@@ -1,0 +1,4 @@
+/.gitattributes text eol=lf
+/fixtures/opencode-v2/openapi.json text eol=lf
+/fixtures/opencode-v2/openapi-v2.4.3.json text eol=lf
+/fixtures/opencode-v2/openapi-v2.3.0.json text eol=crlf
