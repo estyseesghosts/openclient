@@ -1,0 +1,443 @@
+//! Integration tests for the shared client coordinator.
+//!
+//! These use the deterministic fake server and the real runtime supervisor:
+//! `client-core` must resolve targets from the runtime's published catalog, not
+//! from a test-local copy.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use client_core::ActionBlocked;
+use client_core::ClientCoordinator;
+use client_core::ComposerAction;
+use client_core::SessionSelection;
+use fake_opencode::server::FakeConfig;
+use fake_opencode::server::MessageGate;
+use fake_opencode::FakeServer;
+use harness_api::PromptDraft;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use runtime::ConnectionStatus;
+use runtime::ServerCommand;
+use runtime::ServerSnapshot;
+use runtime::SupervisorConfig;
+use serde_json::json;
+use tokio::sync::watch;
+use transport::ClientLimits;
+
+fn session_json(name: &str, title: &str) -> serde_json::Value {
+    json!({
+        "id": name,
+        "projectID": "prj_shared",
+        "agent": "build",
+        "model": {"id": "model", "providerID": "provider"},
+        "cost": 0.0,
+        "tokens": {
+            "input": 0, "output": 0, "reasoning": 0,
+            "cache": {"read": 0, "write": 0}
+        },
+        "time": {"created": 1.0, "updated": 2.0},
+        "title": title,
+        "location": {"directory": "/srv/repo"},
+        "outcome": "succeeded"
+    })
+}
+
+fn fake_config() -> FakeConfig {
+    let mut messages = HashMap::new();
+    messages.insert(
+        "ses_a".to_string(),
+        vec![json!({
+            "id": "msg_a",
+            "type": "user",
+            "time": {"created": 1.0},
+            "text": "hello"
+        })],
+    );
+    FakeConfig {
+        sessions: vec![session_json("ses_a", "A"), session_json("ses_b", "B")],
+        messages,
+        ..FakeConfig::default()
+    }
+}
+
+fn config(fake: &FakeServer, server: ServerId, initial: SessionKey) -> SupervisorConfig {
+    SupervisorConfig {
+        server,
+        connection: runtime::ConnectionSpec {
+            connector: backend_opencode::OpenCodeConnector::shared(
+                transport::ServerEndpoint::parse(
+                    &fake.base_url(),
+                    transport::TransportSecurity::AllowPlaintext,
+                )
+                .expect("endpoint"),
+                None,
+                ClientLimits::default(),
+            ),
+        },
+        initial_session: Some(initial),
+        storage: None,
+        residency: runtime::ResidencyBudget::default(),
+    }
+}
+
+async fn wait_for(
+    updates: &mut watch::Receiver<Arc<ServerSnapshot>>,
+    predicate: impl Fn(&ServerSnapshot) -> bool,
+) -> Arc<ServerSnapshot> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = updates.borrow_and_update().clone();
+        if predicate(&snapshot) {
+            return snapshot;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for a snapshot");
+        tokio::time::timeout(remaining, updates.changed())
+            .await
+            .expect("snapshot arrived before the deadline")
+            .expect("supervisor still running");
+    }
+}
+
+fn prompt(text: &str) -> PromptDraft {
+    PromptDraft {
+        text: text.to_owned(),
+        ..PromptDraft::default()
+    }
+}
+
+#[tokio::test]
+async fn actions_use_the_intended_session_and_settle_by_operation_identity() {
+    let mut settings = fake_config();
+    let gate = MessageGate::default();
+    settings.prompt_gate = Some(gate.clone());
+    let fake = FakeServer::start(settings).await.expect("fake server");
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let b = SessionKey::new(server, SessionId::try_new("ses_b").expect("session id"));
+    let handle = runtime::spawn(config(&fake, server, a.clone()));
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready
+            && snapshot.sessions.len() == 2
+            && snapshot
+                .active
+                .as_ref()
+                .is_some_and(|active| active.key == a)
+    })
+    .await;
+    assert_eq!(snapshot.active.as_ref().expect("active").key, a);
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+    client
+        .select(SessionSelection::new(server, a.clone()).expect("selection"))
+        .expect("select known session");
+
+    // B is not the displayed conversation. The prepared target must still be B.
+    let first = client
+        .prepare_prompt(
+            &b,
+            ComposerAction::Send,
+            "first".to_owned(),
+            prompt("first"),
+        )
+        .expect("prepare first");
+    assert_eq!(first.session(), &b);
+    let first = first.dispatch();
+    let second = client
+        .prepare_prompt(
+            &b,
+            ComposerAction::Send,
+            "second".to_owned(),
+            prompt("second"),
+        )
+        .expect("prepare second");
+    assert_eq!(second.target().session(), &b);
+    let second = second.dispatch();
+    assert_eq!(client.navigation().session(), Some(&a));
+
+    let first_task = tokio::spawn(first);
+    let second_task = tokio::spawn(second);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fake.state().lock().await.admitted_prompts.len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both prompts never reached the fake server"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gate.release.add_permits(2);
+    let first_outcome = first_task.await.expect("first dispatch task");
+    let second_outcome = second_task.await.expect("second dispatch task");
+
+    // Settle the second completion first. It must not consume the first draft.
+    let finished = match client.settle_prompt(second_outcome, Some(&a), true) {
+        client_core::PromptSettlement::Finished(finished) => finished,
+        other => panic!("expected the second prompt to settle, got {other:?}"),
+    };
+    assert_eq!(finished.pending.session, b);
+    assert_eq!(finished.pending.draft, "second");
+    let finished = match client.settle_prompt(first_outcome, Some(&a), true) {
+        client_core::PromptSettlement::Finished(finished) => finished,
+        other => panic!("expected the first prompt to settle, got {other:?}"),
+    };
+    assert_eq!(finished.pending.draft, "first");
+    assert_eq!(client.drafts().pending_len(), 0);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn removing_a_server_refuses_actions_without_dispatching() {
+    let fake = FakeServer::start(fake_config()).await.expect("fake server");
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let handle = runtime::spawn(config(&fake, server, a.clone()));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+    client.detach(server);
+    let error =
+        match client.prepare_prompt(&a, ComposerAction::Send, "lost".to_owned(), prompt("lost")) {
+            Ok(_) => panic!("a detached server cannot prepare an action"),
+            Err(error) => error,
+        };
+    assert_eq!(error, ActionBlocked::ServerNotAttached(server));
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn replacing_a_supervisor_invalidates_the_selected_route_and_confirmation() {
+    let previous = FakeServer::start(fake_config())
+        .await
+        .expect("old fake server");
+    let replacement = FakeServer::start(fake_config())
+        .await
+        .expect("replacement fake server");
+    let server = ServerId::new();
+    let session = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let old_handle = runtime::spawn(config(&previous, server, session.clone()));
+    let new_handle = runtime::spawn(config(&replacement, server, session.clone()));
+    for handle in [&old_handle, &new_handle] {
+        wait_for(&mut handle.subscribe(), |snapshot| {
+            snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 2
+        })
+        .await;
+    }
+    assert_eq!(old_handle.snapshot().epoch, new_handle.snapshot().epoch);
+    let mut client = ClientCoordinator::<String>::new();
+    client.attach(old_handle.clone());
+    client
+        .select(SessionSelection::new(server, session.clone()).expect("route"))
+        .expect("select old session");
+    let revision = client.overview().revision();
+    let capture = client
+        .capture_session_action(&session)
+        .expect("capture old session");
+
+    client.attach(new_handle.clone());
+
+    assert_eq!(client.navigation().server(), Some(server));
+    assert!(client.navigation().session().is_none());
+    assert!(client.overview().revision() > revision);
+    assert!(matches!(
+        client.prepare_captured_session_mutation(capture, client_core::SessionMutation::Delete,),
+        Err(ActionBlocked::StaleRequest { .. })
+    ));
+    assert!(replacement.state().lock().await.config.sessions.len() == 2);
+
+    for handle in [&old_handle, &new_handle] {
+        handle
+            .send(ServerCommand::Shutdown)
+            .await
+            .expect("shutdown");
+    }
+    previous.shutdown();
+    replacement.shutdown();
+}
+
+#[tokio::test]
+async fn identical_upstream_ids_on_two_servers_resolve_to_their_own_targets() {
+    let first = FakeServer::start(fake_config())
+        .await
+        .expect("first server");
+    let second = FakeServer::start(fake_config())
+        .await
+        .expect("second server");
+    let first_id = ServerId::new();
+    let second_id = ServerId::new();
+    let first_key = SessionKey::new(first_id, SessionId::try_new("ses_a").expect("session id"));
+    let second_key = SessionKey::new(second_id, SessionId::try_new("ses_a").expect("session id"));
+    let first_handle = runtime::spawn(config(&first, first_id, first_key.clone()));
+    let second_handle = runtime::spawn(config(&second, second_id, second_key.clone()));
+    let mut first_updates = first_handle.subscribe();
+    let mut second_updates = second_handle.subscribe();
+    wait_for(&mut first_updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    wait_for(&mut second_updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(first_handle.clone());
+    client.attach(second_handle.clone());
+    client.select_server(first_id).expect("select first");
+    client
+        .select(SessionSelection::new(first_id, first_key.clone()).expect("selection"))
+        .expect("select known session");
+
+    let prepared = client
+        .prepare_prompt(
+            &second_key,
+            ComposerAction::Send,
+            "second".to_owned(),
+            prompt("second"),
+        )
+        .expect("prepare second");
+    assert_eq!(prepared.target().session().server(), second_id);
+    assert_eq!(prepared.target().session(), &second_key);
+    assert_ne!(prepared.target().session(), &first_key);
+
+    first_handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("first shutdown");
+    second_handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("second shutdown");
+    first.shutdown();
+    second.shutdown();
+}
+
+#[tokio::test]
+async fn a_job_cancel_keeps_the_owning_session_and_classifies_its_ack() {
+    let fake = FakeServer::start(fake_config()).await.expect("fake server");
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let b = SessionKey::new(server, SessionId::try_new("ses_b").expect("session id"));
+    let handle = runtime::spawn(config(&fake, server, a.clone()));
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    assert_eq!(snapshot.active.as_ref().expect("active").key, a);
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+    client
+        .select(SessionSelection::new(server, a.clone()).expect("selection"))
+        .expect("select known session");
+
+    // B is not displayed; the cancel must still be scoped to B.
+    let cancel = client
+        .prepare_job_cancel(&b, "job_1".into())
+        .expect("prepare cancel for the non-displayed session");
+    let outcome = cancel.dispatch().await;
+    assert_eq!(outcome.kind, client_core::OperationKind::JobCancel);
+    assert_eq!(outcome.session.as_ref(), Some(&b));
+    assert_eq!(
+        outcome.result.expect("cancel outcome"),
+        runtime::JobCancelOutcome::Accepted
+    );
+    assert_eq!(client.navigation().session(), Some(&a));
+    assert_eq!(fake.state().lock().await.job_cancels, 1);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn a_view_receipt_is_prepared_only_for_an_unseen_idle_transition() {
+    let mut settings = fake_config();
+    settings.sessions[0]["time"]["idle"] = json!(2500.0);
+    let fake = FakeServer::start(settings).await.expect("fake server");
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let handle = runtime::spawn(config(&fake, server, a.clone()));
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    let summary = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.key == a)
+        .expect("catalog summary");
+    assert_eq!(summary.idle_ms, Some(2500.0));
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+    let candidate = client_core::ViewCandidate {
+        session: a.clone(),
+        idle_ms: summary.idle_ms,
+        viewed: summary.viewed,
+    };
+    let view = client
+        .prepare_mark_view(candidate.clone())
+        .expect("prepare view");
+    let outcome = view.dispatch().await;
+    assert_eq!(outcome.kind, client_core::OperationKind::MarkViewed);
+    assert_eq!(outcome.session.as_ref(), Some(&a));
+    assert_eq!(
+        outcome.result.expect("view outcome"),
+        runtime::MarkViewedOutcome::Recorded
+    );
+    assert_eq!(fake.state().lock().await.last_view_idle, Some(2500.0));
+
+    // The same transition can no longer be recorded after it was presented.
+    let seen = client_core::ViewCandidate {
+        viewed: true,
+        ..candidate.clone()
+    };
+    match client.prepare_mark_view(seen) {
+        Err(client_core::ViewBlocked::AlreadyViewed(session)) => assert_eq!(session, a),
+        Err(other) => panic!("expected an already-viewed refusal, got {other:?}"),
+        Ok(_) => panic!("a viewed transition was prepared again"),
+    }
+    let never_idle = client_core::ViewCandidate {
+        idle_ms: None,
+        ..candidate
+    };
+    match client.prepare_mark_view(never_idle) {
+        Err(client_core::ViewBlocked::NoIdleTransition(session)) => assert_eq!(session, a),
+        Err(other) => panic!("expected a missing-idle refusal, got {other:?}"),
+        Ok(_) => panic!("a receipt without an idle transition was prepared"),
+    }
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}

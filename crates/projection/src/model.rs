@@ -1,0 +1,277 @@
+use std::fmt;
+
+use crate::tools::DiffPreview;
+use crate::tools::ToolChild;
+use harness_api::ItemId;
+use harness_api::MessageId;
+use harness_api::ObservedModel;
+use identity::MessageKey;
+use identity::PartKey;
+use identity::SessionKey;
+
+/// Maximum characters rendered inline for a tool or shell body. Full available
+/// output belongs to the separate bounded inspector.
+pub const INLINE_PREVIEW_CHARS: usize = 4_096;
+
+/// Stable transcript item identity.
+///
+/// The encoded value is derived only from qualified message/part identity, not
+/// from list position. Recycled renderer rows therefore cannot inherit an item
+/// target by accident.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TranscriptItemId(String);
+
+impl TranscriptItemId {
+    /// Borrows the encoded identity.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Takes ownership of the encoded identity.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    pub(crate) fn message(message: &MessageKey, suffix: &str) -> Self {
+        Self(format!("{message}/{suffix}"))
+    }
+
+    pub(crate) fn part(part: &PartKey) -> Self {
+        Self(part.to_string())
+    }
+
+    // Preserve existing OpenCode row encodings when the item and message are
+    // the same native identity. Other items use a distinct serialized namespace
+    // so a turn-qualified item cannot collide with a message from another turn.
+    pub(crate) fn entry(item: &ItemId, message: Option<&MessageId>, suffix: &str) -> Self {
+        let prefix = entry_prefix(item, message);
+        Self(format!("{prefix}/{suffix}"))
+    }
+
+    pub(crate) fn entry_part(item: &ItemId, message: Option<&MessageId>, suffix: &str) -> Self {
+        let prefix = entry_prefix(item, message);
+        Self(format!("{prefix}:{suffix}"))
+    }
+
+    pub(crate) fn entry_tool(item: &ItemId, message: Option<&MessageId>, tool: &str) -> Self {
+        let prefix = entry_prefix(item, message);
+        Self(format!("{prefix}/tool/{tool}"))
+    }
+
+    /// Stable identity for the folded activity row that starts at `first`.
+    #[must_use]
+    pub fn group(first: &Self) -> Self {
+        Self(format!("{}/group", first.0))
+    }
+
+    /// Builds an identity from an already-encoded value, for tests and
+    /// diagnostics. It does not validate the encoding.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_encoded(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+}
+
+fn entry_prefix(item: &ItemId, message: Option<&MessageId>) -> String {
+    if item.turn().is_none()
+        && message.is_some_and(|message| message.native() == item.native())
+        && !item.native().contains([':', '/'])
+        && !item.session().session().as_str().contains([':', '/'])
+    {
+        return format!("{}:{}", item.session(), item.native());
+    }
+    // Serialized identities are unambiguous even when native IDs contain slashes
+    // or colons, and do not reinterpret a missing message as a made-up message.
+    let encoded = serde_json::to_string(item).expect("item identities are serializable");
+    format!("@item/{}:{encoded}", encoded.len())
+}
+
+impl TranscriptItem {
+    /// The server message behind this row, in the shared key spelling.
+    #[must_use]
+    pub fn message_key(&self) -> Option<identity::MessageKey> {
+        self.message
+            .as_ref()
+            .and_then(|message| identity::MessageId::try_new(message.native()).ok())
+            .map(|message| identity::MessageKey::new(self.session.clone(), message))
+    }
+}
+
+impl fmt::Display for TranscriptItemId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Semantic item family.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ItemKind {
+    /// User-authored text.
+    UserText,
+    /// Assistant answer text.
+    AssistantText,
+    /// Reasoning text, never merged into the answer.
+    Reasoning,
+    /// Tool invocation.
+    Tool,
+    /// Folded run of consecutive successful tool calls.
+    ToolGroup,
+    /// Server-owned shell execution.
+    Shell,
+    /// System or synthetic message.
+    System,
+    /// Skill activation marker.
+    Skill,
+    /// Context compaction marker.
+    Compaction,
+    /// Model/agent/location switch marker.
+    Marker,
+}
+
+/// Item status shown without requiring expansion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItemStatus {
+    /// No lifecycle status applies.
+    None,
+    /// Tool or shell is running.
+    Running,
+    /// Tool or shell completed.
+    Completed,
+    /// Tool or shell failed.
+    Failed,
+    /// The content is a compact timeline marker.
+    Marker,
+}
+
+/// One semantic transcript row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TranscriptItem {
+    /// Stable identity.
+    pub id: TranscriptItemId,
+    /// Owning session.
+    pub session: SessionKey,
+    /// Canonical message this row belongs to.
+    ///
+    /// `None` only for rows that aggregate several messages or have no
+    /// upstream message. Copy and navigation use this to group prose by
+    /// message instead of guessing from list position.
+    pub message: Option<MessageId>,
+    /// Canonical item from which this row was projected.
+    pub item: ItemId,
+    /// Item family.
+    pub kind: ItemKind,
+    /// Content fingerprint. Changes only when this item's rendered content
+    /// changes; used to avoid touching unrelated rows.
+    pub content_rev: u64,
+    /// Short heading, for example a tool name or shell command.
+    pub heading: String,
+    /// Inline body. Bounded for tool/shell content.
+    pub body: String,
+    /// Status.
+    pub status: ItemStatus,
+    /// Whether a full inspector is available for the underlying content.
+    pub has_full_content: bool,
+    /// Whether the inline body is a truncation of available content.
+    pub truncated: bool,
+    /// Server-owned shell identifier, for [`ItemKind::Shell`] rows.
+    ///
+    /// This is deliberately not an identity: two servers may reuse the same
+    /// shell string. It only lets the desktop request the shell's output page.
+    pub shell_id: Option<String>,
+    /// Assistant model that produced this row, when it belongs to an answer.
+    pub model: Option<ObservedModel>,
+    /// Folded tool children, for [`ItemKind::ToolGroup`].
+    pub children: Vec<ToolChild>,
+    /// Parsed edit patch for a standalone tool row or a one-child group.
+    pub diff: Option<DiffPreview>,
+    /// Server message creation time in epoch milliseconds, when known. Used
+    /// only for the speaker strip's help tag; never for ordering.
+    pub created_ms: Option<i64>,
+    /// Measured shell execution time, only when both server timestamps are
+    /// finite and correctly ordered. Never guessed from output text.
+    pub duration_ms: Option<u64>,
+    /// Clearly parseable numeric shell exit status, when the server supplied
+    /// one. `None` means "unknown", never "zero".
+    pub exit_code: Option<i32>,
+    /// How a server shell ended, for shell rows only. A timeout says nothing
+    /// about whether the process still runs in the background; only the
+    /// server's job list can say that.
+    pub shell_end: Option<ShellEnd>,
+}
+
+/// How a server shell stopped being a foreground shell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellEnd {
+    /// The process exited; see `exit_code`.
+    Exited,
+    /// The foreground wait timed out. The process may still be running as a
+    /// background job.
+    TimedOut,
+    /// The process was killed.
+    Killed,
+}
+
+/// A change set produced by [`Projection::refresh`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ChangeSet {
+    /// New items, in transcript order.
+    pub inserted: Vec<TranscriptItemId>,
+    /// Existing items whose content changed.
+    pub updated: Vec<TranscriptItemId>,
+    /// Items no longer present.
+    pub removed: Vec<TranscriptItemId>,
+    /// Existing identities whose relative order changed. A reorder is a
+    /// structural change, not a content update; it advances the projection
+    /// revision even when every `content_rev` is unchanged.
+    pub reordered: bool,
+    /// Projection revision after the refresh.
+    pub revision: u64,
+}
+
+impl ChangeSet {
+    /// Returns true when no item changed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inserted.is_empty()
+            && self.updated.is_empty()
+            && self.removed.is_empty()
+            && !self.reordered
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use harness_api::ItemId;
+    use harness_api::MessageId;
+    use harness_api::TurnId;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::TranscriptItemId;
+
+    #[test]
+    fn turn_qualified_items_have_distinct_rows_and_legacy_messages_keep_their_encoding() {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_1").expect("session"),
+        );
+        let message = MessageId::try_new(session.clone(), "msg_1").expect("message");
+        let legacy = ItemId::try_new(session.clone(), None, "msg_1").expect("item");
+        assert_eq!(
+            TranscriptItemId::entry_part(&legacy, Some(&message), "text/0").as_str(),
+            format!("{session}:msg_1:text/0")
+        );
+        let turn_a = TurnId::try_new(session.clone(), "a").expect("turn");
+        let turn_b = TurnId::try_new(session.clone(), "b").expect("turn");
+        let item_a = ItemId::try_new(session.clone(), Some(turn_a), "shared").expect("item");
+        let item_b = ItemId::try_new(session, Some(turn_b), "shared").expect("item");
+        assert_ne!(
+            TranscriptItemId::entry_part(&item_a, None, "text/0"),
+            TranscriptItemId::entry_part(&item_b, None, "text/0")
+        );
+    }
+}

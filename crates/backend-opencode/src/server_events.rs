@@ -1,0 +1,338 @@
+//! Translation of one OpenCode SSE envelope into the neutral event stream.
+
+use harness_api::ContentUpdate;
+use harness_api::Delivery;
+use harness_api::ExecutionPhase;
+use harness_api::ServerChange;
+use harness_api::ServerEvent;
+use harness_api::SessionStatus;
+use identity::MessageId;
+use identity::ServerId;
+use identity::SessionId;
+use protocol_v2::DecodedEvent;
+use protocol_v2::EventEnvelope;
+
+use crate::conversation::translate_decoded_event;
+use crate::interactions::form_info;
+use crate::interactions::permission_request;
+use crate::session_values::goal_state;
+use crate::session_values::revert_state;
+
+/// The owner OpenCode names on forms that belong to a location.
+const LOCATION_OWNER: &str = "global";
+
+/// Translates one envelope. A payload that does not match the pinned schema
+/// becomes [`ServerChange::Undecodable`] rather than a partial mutation.
+#[must_use]
+pub fn server_event(server: ServerId, envelope: &EventEnvelope) -> ServerEvent {
+    let created = envelope.created;
+    let decoded = match envelope.decode() {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return ServerEvent {
+                created,
+                change: ServerChange::Undecodable(error.to_string()),
+                content: None,
+            }
+        }
+    };
+    let content = content_target(&decoded).map(|(session, message)| ContentUpdate {
+        session: session.clone(),
+        message: message.clone(),
+        streamed: matches!(
+            decoded,
+            DecodedEvent::TextDelta { .. }
+                | DecodedEvent::ReasoningDelta { .. }
+                | DecodedEvent::ToolInputDelta { .. }
+        ),
+        event: translate_decoded_event(server, envelope, &decoded)
+            .map_err(|error| error.to_string()),
+    });
+    ServerEvent {
+        created,
+        change: change(decoded),
+        content,
+    }
+}
+
+fn content_target(event: &DecodedEvent) -> Option<(&SessionId, &MessageId)> {
+    match event {
+        DecodedEvent::TextStarted {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::TextDelta {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::TextEnded {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ReasoningStarted {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ReasoningDelta {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ReasoningEnded {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolInputStarted {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolInputDelta {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolInputEnded {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolCalled {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolProgress {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolSucceeded {
+            session_id,
+            message_id,
+            ..
+        }
+        | DecodedEvent::ToolFailed {
+            session_id,
+            message_id,
+            ..
+        } => Some((session_id, message_id)),
+        _ => None,
+    }
+}
+
+fn change(event: DecodedEvent) -> ServerChange {
+    match event {
+        DecodedEvent::PermissionAsked { request } => {
+            ServerChange::PermissionAsked(permission_request(&request))
+        }
+        DecodedEvent::PermissionReplied {
+            session_id,
+            request_id,
+            ..
+        } => ServerChange::PermissionReplied {
+            session: session_id,
+            request: request_id,
+        },
+        DecodedEvent::FormCreated { form } if form.session_id.as_str() == LOCATION_OWNER => {
+            ServerChange::LocationFormsChanged { created: true }
+        }
+        DecodedEvent::FormCreated { form } => ServerChange::FormCreated(form_info(&form)),
+        DecodedEvent::FormReplied { session_id, .. }
+        | DecodedEvent::FormCancelled { session_id, .. }
+            if session_id.as_str() == LOCATION_OWNER =>
+        {
+            ServerChange::LocationFormsChanged { created: false }
+        }
+        DecodedEvent::FormReplied {
+            session_id,
+            form_id,
+            ..
+        } => ServerChange::FormReplied {
+            session: session_id,
+            form: form_id,
+        },
+        DecodedEvent::FormCancelled {
+            session_id,
+            form_id,
+        } => ServerChange::FormCancelled {
+            session: session_id,
+            form: form_id,
+        },
+        DecodedEvent::InboxEnqueued { session_id, .. } => ServerChange::InboxEnqueued {
+            session: session_id,
+        },
+        DecodedEvent::InboxDelivered {
+            session_id,
+            inbox_id,
+        } => ServerChange::InboxDelivered {
+            session: session_id,
+            input: inbox_id,
+        },
+        DecodedEvent::InboxCancelled {
+            session_id,
+            inbox_id,
+        } => ServerChange::InboxCancelled {
+            session: session_id,
+            input: inbox_id,
+        },
+        DecodedEvent::InboxDeliveryChanged {
+            session_id,
+            inbox_id,
+            delivery,
+        } => ServerChange::InboxDeliveryChanged {
+            session: session_id,
+            input: inbox_id,
+            delivery: match delivery.as_str() {
+                "steer" => Some(Delivery::Steer),
+                "queue" => Some(Delivery::Queue),
+                _ => None,
+            },
+        },
+        DecodedEvent::RevertStaged {
+            session_id, revert, ..
+        } => ServerChange::RevertStaged {
+            session: session_id,
+            revert: revert_state(&revert),
+        },
+        DecodedEvent::RevertCleared { session_id, .. } => ServerChange::RevertCleared {
+            session: session_id,
+        },
+        DecodedEvent::RevertCommitted { session_id, .. } => ServerChange::RevertCommitted {
+            session: session_id,
+        },
+        DecodedEvent::ShellStarted { session_id, .. }
+        | DecodedEvent::ShellEnded { session_id, .. } => ServerChange::ShellChanged {
+            session: session_id,
+        },
+        DecodedEvent::GoalChanged { session_id, goal } => ServerChange::GoalChanged {
+            session: session_id,
+            goal: goal.as_ref().map(goal_state),
+        },
+        DecodedEvent::CompactionStarted {
+            session_id,
+            input_id,
+            ..
+        } => ServerChange::CompactionStarted {
+            session: session_id,
+            input: input_id,
+        },
+        DecodedEvent::CompactionEnded { session_id, .. } => ServerChange::CompactionEnded {
+            session: session_id,
+        },
+        DecodedEvent::CompactionFailed {
+            session_id,
+            error,
+            input_id,
+            ..
+        } => ServerChange::CompactionFailed {
+            session: session_id,
+            reason: error.message,
+            input: input_id,
+        },
+        DecodedEvent::SessionStatus { session_id, status } => ServerChange::SessionStatus {
+            session: session_id,
+            status: session_status(status),
+        },
+        DecodedEvent::SessionExecution { session_id, phase } => ServerChange::SessionExecution {
+            session: session_id,
+            phase: execution_phase(phase),
+        },
+        DecodedEvent::SessionCreated { .. } => ServerChange::SessionCreated,
+        DecodedEvent::SessionMoved {
+            session_id,
+            project_id,
+            location,
+            ..
+        } => ServerChange::SessionMoved {
+            session: session_id,
+            project: project_id,
+            directory: location.directory.as_str().to_owned(),
+        },
+        DecodedEvent::SessionDeleted { session_id } => ServerChange::SessionDeleted {
+            session: session_id,
+        },
+        DecodedEvent::SessionArchived { session_id } => ServerChange::SessionArchived {
+            session: session_id,
+            archived: true,
+        },
+        DecodedEvent::SessionUnarchived { session_id } => ServerChange::SessionArchived {
+            session: session_id,
+            archived: false,
+        },
+        DecodedEvent::SessionRenamed { session_id, title } => ServerChange::SessionRenamed {
+            session: session_id,
+            title,
+        },
+        DecodedEvent::SessionIdle { session_id } => ServerChange::SessionIdle {
+            session: session_id,
+        },
+        DecodedEvent::ToolCalled { session_id, .. } => ServerChange::ToolCalled {
+            session: session_id,
+        },
+        DecodedEvent::ToolSucceeded { session_id, .. }
+        | DecodedEvent::ToolFailed { session_id, .. } => ServerChange::ToolFinished {
+            session: session_id,
+        },
+        DecodedEvent::LocationShutdown | DecodedEvent::FilesystemChanged => ServerChange::Reload,
+        DecodedEvent::Unknown { .. } => ServerChange::Unknown,
+        _ => ServerChange::Other,
+    }
+}
+
+/// Translates a reported session status.
+#[must_use]
+pub fn session_status(status: protocol_v2::SessionStatus) -> SessionStatus {
+    match status {
+        protocol_v2::SessionStatus::Idle => SessionStatus::Idle,
+        protocol_v2::SessionStatus::Busy => SessionStatus::Busy,
+        protocol_v2::SessionStatus::Retry {
+            attempt,
+            message,
+            next,
+            ..
+        } => SessionStatus::Retry {
+            attempt,
+            message,
+            next_ms: next,
+        },
+        protocol_v2::SessionStatus::Unknown => SessionStatus::Unknown,
+    }
+}
+
+const fn execution_phase(phase: protocol_v2::ExecutionPhase) -> ExecutionPhase {
+    match phase {
+        protocol_v2::ExecutionPhase::Started => ExecutionPhase::Started,
+        protocol_v2::ExecutionPhase::Succeeded => ExecutionPhase::Succeeded,
+        protocol_v2::ExecutionPhase::Failed => ExecutionPhase::Failed,
+        protocol_v2::ExecutionPhase::Interrupted => ExecutionPhase::Interrupted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_event_has_no_fabricated_content_or_payload_in_diagnostic() {
+        let envelope = EventEnvelope {
+            id: "event_1".to_owned(),
+            created: None,
+            kind: "future.event".to_owned(),
+            location: None,
+            durable: None,
+            metadata: None,
+            data: json!({"secret": "private content"}),
+        };
+        let event = server_event(ServerId::new(), &envelope);
+        assert!(matches!(&event.change, ServerChange::Unknown));
+        assert!(event.content.is_none());
+        assert!(!format!("{event:?}").contains("private content"));
+    }
+}

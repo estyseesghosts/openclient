@@ -1,0 +1,957 @@
+//! The cloneable server handle and the supervisor's spawn function.
+
+use super::{
+    Actor, ConnectionSpec, RequestCounters, RequestStats, RuntimeError, SupervisorConfig,
+    ADVISORY_QUEUE, COMPLETION_QUEUE, SCENARIO_CONCURRENCY, SCENARIO_PENDING_LIMIT,
+    URGENT_CONCURRENCY, URGENT_PENDING_LIMIT,
+};
+use crate::commands::ChildrenOutcome;
+use crate::commands::CommandOutcome;
+use crate::commands::CreateSessionOutcome;
+use crate::commands::DiffOutcome;
+use crate::commands::HistoryOutcome;
+use crate::commands::InboxMutationOutcome;
+use crate::commands::InboxOutcome;
+use crate::commands::InspectionOutcome;
+use crate::commands::InteractionReplyOutcome;
+use crate::commands::ServerCommand;
+use crate::commands::SessionMutationOutcome;
+use crate::commands::ShellOutputOutcome;
+use crate::commands::SubmissionOutcome;
+use crate::snapshot::Capabilities;
+use crate::snapshot::ConnectionStatus;
+use crate::snapshot::ServerSnapshot;
+use ::interactions::FormKey;
+use ::interactions::PermissionKey;
+use harness_api::Delivery;
+use harness_api::ModelRef;
+use harness_api::PermissionReply;
+use harness_api::PromptDraft;
+use identity::ConnectionEpoch;
+use identity::MessageId;
+use identity::OperationTarget;
+use identity::ServerId;
+use identity::SessionKey;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::sync::watch;
+
+/// A cloneable handle to one server supervisor.
+#[derive(Clone)]
+pub struct ServerHandle {
+    server: ServerId,
+    commands: mpsc::Sender<ServerCommand>,
+    updates: watch::Receiver<Arc<ServerSnapshot>>,
+    requests: Arc<RequestCounters>,
+}
+
+impl ServerHandle {
+    /// The owning server.
+    #[must_use]
+    pub const fn server(&self) -> ServerId {
+        self.server
+    }
+
+    /// Whether two handles send commands to the same supervisor instance.
+    #[must_use]
+    pub fn same_supervisor(&self, other: &Self) -> bool {
+        self.commands.same_channel(&other.commands)
+    }
+
+    /// Sends a command. Fails only when the supervisor has stopped.
+    pub async fn send(&self, command: ServerCommand) -> Result<(), RuntimeError> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Acquires a session-specific detail stream without changing the server's
+    /// compatibility selection. Clones of the returned receiver share a lease;
+    /// dropping the last receiver releases it on the supervisor's next tick.
+    pub async fn subscribe_session(
+        &self,
+        session: SessionKey,
+    ) -> Result<watch::Receiver<Arc<crate::SessionViewSnapshot>>, crate::SessionViewError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SubscribeSession {
+            session,
+            completion,
+        })
+        .await
+        .map_err(|_| crate::SessionViewError::SupervisorStopped)?;
+        outcome
+            .await
+            .map_err(|_| crate::SessionViewError::SupervisorStopped)?
+    }
+
+    /// Replaces endpoint and credential under the same stable server identity.
+    ///
+    /// The supervisor aborts the old event pump and in-flight reads, advances
+    /// the connection epoch, reconnects and reconciles sessions. Cached state,
+    /// drafts and the storage namespace stay under the same [`ServerId`].
+    pub async fn replace_connection(&self, spec: ConnectionSpec) -> Result<(), RuntimeError> {
+        self.send(ServerCommand::ReplaceConnection { spec }).await
+    }
+
+    /// Submits one prompt and waits for the server-proved outcome.
+    ///
+    /// This never retries. A dropped completion means the supervisor stopped
+    /// before it could classify the attempt; callers must treat that as
+    /// unknown, not as a rejection.
+    pub async fn submit_prompt(
+        &self,
+        target: OperationTarget,
+        draft: PromptDraft,
+    ) -> Result<SubmissionOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SendPrompt {
+            target,
+            draft,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Creates one session in an explicit project location.
+    pub async fn create_session(
+        &self,
+        directory: identity::LocationKey,
+        model: Option<ModelRef>,
+        title: Option<String>,
+    ) -> Result<CreateSessionOutcome, RuntimeError> {
+        self.create_session_at(self.snapshot().epoch, directory, (model, None), title)
+            .await
+    }
+
+    /// Creates a session only if the actor still has the captured connection.
+    pub async fn create_session_at(
+        &self,
+        expected_connection: ConnectionEpoch,
+        directory: identity::LocationKey,
+        (model, agent): (Option<ModelRef>, Option<String>),
+        title: Option<String>,
+    ) -> Result<CreateSessionOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::CreateSession {
+            agent,
+            expected_connection,
+            directory,
+            model,
+            title,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Loads one older page of the active conversation.
+    pub async fn load_older(
+        &self,
+        target: OperationTarget,
+    ) -> Result<HistoryOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::LoadOlderHistory { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Schedules an authoritative history tail read for one resident session.
+    /// The result acknowledges scheduling, not completion. Observe the session
+    /// subscription for the resulting data or error. An in-flight read gets a
+    /// coalesced follow-up so this request is not satisfied by an older page.
+    pub async fn refresh_session(
+        &self,
+        target: OperationTarget,
+    ) -> Result<crate::HistoryRefreshOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RefreshSessionHistory { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads unbounded text for one tool or shell row.
+    pub async fn inspect_item(
+        &self,
+        target: OperationTarget,
+        item: projection::TranscriptItemId,
+    ) -> Result<InspectionOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::InspectItem {
+            target,
+            item,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Answers one permission and waits for the typed reply outcome.
+    ///
+    /// A dropped completion means the supervisor stopped before classifying the
+    /// reply; callers must treat that as unknown, not as rejection.
+    pub async fn reply_permission(
+        &self,
+        key: PermissionKey,
+        target: OperationTarget,
+        reply: PermissionReply,
+    ) -> Result<InteractionReplyOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReplyPermission {
+            key,
+            target,
+            reply,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Answers one form and waits for the typed reply outcome.
+    ///
+    /// A dropped completion means the supervisor stopped before classifying the
+    /// reply; callers must treat that as unknown, not as rejection.
+    pub async fn reply_form(
+        &self,
+        key: FormKey,
+        target: OperationTarget,
+        answer: harness_api::FormAnswer,
+    ) -> Result<InteractionReplyOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReplyForm {
+            key,
+            target,
+            answer,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Answers one location-owned form and waits for the typed reply outcome.
+    pub async fn reply_location_form(
+        &self,
+        key: interactions::LocationFormKey,
+        target: identity::LocationTarget,
+        answer: harness_api::FormAnswer,
+    ) -> Result<InteractionReplyOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReplyLocationForm {
+            key,
+            target,
+            answer,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Cancels one location-owned form.
+    pub async fn cancel_location_form(
+        &self,
+        key: interactions::LocationFormKey,
+        target: identity::LocationTarget,
+    ) -> Result<InteractionReplyOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::CancelLocationForm {
+            key,
+            target,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Cancels one session-owned form.
+    pub async fn cancel_form(
+        &self,
+        key: FormKey,
+        target: OperationTarget,
+    ) -> Result<InteractionReplyOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::CancelForm {
+            key,
+            target,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Kills and removes one server-owned background shell. A running
+    /// command ends as `killed`; the job list then reports it finished.
+    pub async fn remove_shell(
+        &self,
+        target: OperationTarget,
+        shell_id: String,
+    ) -> Result<Result<(), String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RemoveShell {
+            target,
+            shell_id,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads one page of a server-owned shell's retained output.
+    ///
+    /// The cursor is an absolute byte offset. Callers use it for the Output
+    /// inspector; the transcript's live tail is maintained by the supervisor
+    /// itself and does not require UI polling.
+    pub async fn read_shell_output(
+        &self,
+        target: OperationTarget,
+        shell_id: String,
+        cursor: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<ShellOutputOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReadShellOutput {
+            target,
+            shell_id,
+            cursor,
+            limit,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads the active session's durable inbox.
+    pub async fn load_inbox(&self, target: OperationTarget) -> Result<InboxOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::LoadInbox { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Changes one inbox item's delivery mode and waits for the server.
+    pub async fn update_inbox_delivery(
+        &self,
+        target: OperationTarget,
+        inbox_id: MessageId,
+        delivery: Delivery,
+    ) -> Result<InboxMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::UpdateInboxDelivery {
+            target,
+            inbox_id,
+            delivery,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Cancels one undelivered inbox item and waits for the server.
+    pub async fn cancel_inbox(
+        &self,
+        target: OperationTarget,
+        inbox_id: MessageId,
+    ) -> Result<InboxMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::CancelInbox {
+            target,
+            inbox_id,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Selects the session's agent and waits for the server.
+    pub async fn switch_agent(
+        &self,
+        target: OperationTarget,
+        agent: String,
+    ) -> Result<Result<(), String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SwitchAgent {
+            target,
+            agent,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Selects the session's model and waits for the server.
+    pub async fn switch_model(
+        &self,
+        target: OperationTarget,
+        model: ModelRef,
+    ) -> Result<Result<(), String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SwitchModel {
+            target,
+            model,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads the server-reported diff for the open session.
+    pub async fn session_diff(
+        &self,
+        target: OperationTarget,
+        from: Option<MessageId>,
+        to: Option<MessageId>,
+        context: Option<u32>,
+    ) -> Result<DiffOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SessionDiff {
+            target,
+            from,
+            to,
+            context,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Exports the open session to a local file without reading rendered rows.
+    pub async fn export_session(
+        &self,
+        target: OperationTarget,
+        destination: std::path::PathBuf,
+        format: crate::export::ExportFormat,
+        include_reasoning: bool,
+    ) -> Result<crate::export::ExportOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ExportSession {
+            target,
+            destination,
+            format,
+            include_reasoning,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Requests every catalog for one location, for example a background
+    /// session's project. Loaded and in-flight catalogs are not read again.
+    pub async fn load_catalogs(&self, location: identity::LocationKey) -> Result<(), RuntimeError> {
+        self.send(ServerCommand::LoadCatalogs { location }).await
+    }
+
+    /// Reads one session's parent link from the server.
+    ///
+    /// This is evidence for ancestry verification only; it never changes the
+    /// session catalog. Callers cache [`ParentLookup::Found`] and
+    /// [`ParentLookup::Missing`] per connection epoch.
+    pub async fn session_parent(
+        &self,
+        session: SessionKey,
+    ) -> Result<crate::commands::ParentLookup, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SessionParent {
+            session,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Lists one parent session's children from the server.
+    pub async fn list_children(&self, parent: SessionKey) -> Result<ChildrenOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ListChildren { parent, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Lists children against a captured parent binding and connection.
+    pub async fn list_children_at(
+        &self,
+        target: OperationTarget,
+    ) -> Result<ChildrenOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ListChildrenAt { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Interrupts a child session without opening its transcript.
+    pub async fn interrupt_child(
+        &self,
+        target: OperationTarget,
+    ) -> Result<Result<(), String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::InterruptChild { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads or changes a client-owned queue and waits for the commit.
+    pub async fn queue(
+        &self,
+        target: OperationTarget,
+        request: crate::QueueRequest,
+    ) -> Result<Result<crate::ClientQueue, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::Queue {
+            target,
+            request,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Recalls one local queue entry and publishes the committed queue.
+    pub async fn recall_local_queue(
+        &self,
+        target: OperationTarget,
+        draft_scope: String,
+        id: u64,
+        revision: u64,
+    ) -> Result<crate::QueueRecallOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RecallLocalQueue {
+            target,
+            draft_scope,
+            id,
+            revision,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads the account's usage limits.
+    pub async fn usage_limits(
+        &self,
+    ) -> Result<Result<Vec<harness_api::UsageLimit>, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::UsageLimits { completion }).await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads the permission policy the harness applies at a location.
+    ///
+    /// This only asks the harness what it is configured to do; it never
+    /// changes the policy or widens any approval scope.
+    pub async fn permission_policy(
+        &self,
+        directory: String,
+    ) -> Result<Result<harness_api::PermissionPolicy, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::PermissionPolicy {
+            directory,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Drops the turn holding `before` and everything after it. Files are not
+    /// changed. Callers confirm with the person first.
+    pub async fn revert_history(
+        &self,
+        target: OperationTarget,
+        before: identity::MessageId,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RevertHistory {
+            target,
+            before,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Renames one session and waits for the authoritative summary.
+    pub async fn rename_session(
+        &self,
+        target: OperationTarget,
+        title: String,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RenameSession {
+            target,
+            title,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Archives or restores one session.
+    pub async fn archive_session(
+        &self,
+        target: OperationTarget,
+        archived: bool,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ArchiveSession {
+            target,
+            archived,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Deletes one session and its server-cascaded descendants.
+    pub async fn delete_session(
+        &self,
+        target: OperationTarget,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::DeleteSession { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Forks one session and returns the server-created child.
+    ///
+    /// The target carries the expected connection and binding; a fork from a
+    /// moved or replaced session is refused instead of being redirected.
+    pub async fn fork_session(
+        &self,
+        target: OperationTarget,
+        before: Option<MessageId>,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ForkSession {
+            target,
+            before,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Moves blocking foreground tools into background observation.
+    pub async fn background_tools(
+        &self,
+        target: OperationTarget,
+    ) -> Result<Result<(), String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::BackgroundTools { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Executes one named OpenCode command.
+    pub async fn run_command(
+        &self,
+        target: OperationTarget,
+        name: String,
+        text: String,
+        files: Vec<harness_api::PromptFileAttachment>,
+        agents: Vec<harness_api::PromptAgentAttachment>,
+        delivery: Option<harness_api::Delivery>,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RunCommand {
+            target,
+            name,
+            text,
+            files,
+            agents,
+            delivery,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Applies an explicit goal action to the captured session.
+    pub async fn change_native_goal(
+        &self,
+        target: OperationTarget,
+        action: harness_api::NativeGoalAction,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ChangeNativeGoal {
+            target,
+            action,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Starts the confirmed native review. Success reports turn admission.
+    pub async fn start_confirmed_review(
+        &self,
+        target: OperationTarget,
+        changes: harness_api::NativeReviewTarget,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::StartNativeReview {
+            target,
+            changes,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Queues a compaction. `Succeeded` reports admission only.
+    pub async fn compact(&self, target: OperationTarget) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::Compact { target, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Asks the server which model it would use by default at a location.
+    pub async fn default_model(
+        &self,
+        directory: String,
+    ) -> Result<Option<harness_api::ModelInfo>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::DefaultModel {
+            directory,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Searches files and folders on the server, never on this machine.
+    pub async fn find_files(
+        &self,
+        directory: String,
+        query: String,
+    ) -> Result<Result<Vec<harness_api::FsEntry>, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::FindFiles {
+            directory,
+            query,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Sends one shell command. Never repeated automatically.
+    pub async fn run_shell(
+        &self,
+        target: OperationTarget,
+        command: String,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::Shell {
+            target,
+            command,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Records that one observed idle transition was presented to a reader.
+    pub async fn mark_viewed(
+        &self,
+        target: OperationTarget,
+        idle: f64,
+    ) -> Result<crate::commands::MarkViewedOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::MarkViewed {
+            target,
+            idle,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Requests cancellation of one known background job. Never repeated
+    /// automatically; an unknown acknowledgement is reported as unknown.
+    pub async fn cancel_job(
+        &self,
+        target: OperationTarget,
+        job_id: String,
+    ) -> Result<crate::commands::JobCancelOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::CancelJob {
+            target,
+            job_id,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Performs one revert step. Never repeated automatically.
+    pub async fn revert(
+        &self,
+        target: OperationTarget,
+        action: crate::commands::RevertAction,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::Revert {
+            target,
+            action,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Copies the latest snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<ServerSnapshot> {
+        self.updates.borrow().clone()
+    }
+
+    /// Lightweight ownership records for every catalog session.
+    ///
+    /// Each record says whether a detailed transcript is materialized,
+    /// summarized or released, and whether the queue is unread, loading,
+    /// current, stale or unavailable. Rendering does not need to infer any of
+    /// those states from the selected conversation.
+    #[must_use]
+    pub fn resources(&self) -> Arc<[crate::snapshot::SessionResource]> {
+        self.snapshot().resources.clone()
+    }
+
+    /// One session's ownership record, if it is still in the catalog.
+    #[must_use]
+    pub fn resource(&self, session: &SessionKey) -> Option<crate::snapshot::SessionResource> {
+        self.snapshot()
+            .resources
+            .iter()
+            .find(|resource| &resource.key == session)
+            .cloned()
+    }
+
+    /// Builds the authoritative action target for one session.
+    ///
+    /// The target is derived from the latest published catalog, not from the
+    /// displayed conversation or a caller-supplied path. A session absent from
+    /// the catalog has no target. Dispatch revalidates the binding and epoch,
+    /// so a move or reconnect after this call is refused rather than applied.
+    #[must_use]
+    pub fn action_target(&self, session: &SessionKey) -> Option<OperationTarget> {
+        if session.server() != self.server {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        let summary = snapshot
+            .sessions
+            .iter()
+            .find(|summary| &summary.key == session)?;
+        Some(OperationTarget::new(
+            session.clone(),
+            summary.binding,
+            snapshot.epoch,
+        ))
+    }
+
+    /// Subscribes to future snapshots.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Arc<ServerSnapshot>> {
+        self.updates.clone()
+    }
+
+    /// Returns the current request-lifetime counters.
+    ///
+    /// `in_flight` excludes completed, aborted and panicked tasks once the
+    /// actor has observed their settlement. It is a diagnostic, not a
+    /// synchronization primitive: a request may settle immediately after a
+    /// read.
+    #[must_use]
+    pub fn request_stats(&self) -> RequestStats {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        RequestStats {
+            in_flight: self.requests.in_flight.load(Relaxed),
+            issued: self.requests.issued.load(Relaxed),
+            retired: self.requests.retired.load(Relaxed),
+            active: super::NETWORK_CONCURRENCY
+                .saturating_sub(self.requests.budget.available_permits()),
+            waiting: self.requests.waiting.load(Relaxed),
+            urgent_waiting: URGENT_PENDING_LIMIT
+                .saturating_sub(self.requests.urgent_queue.available_permits()),
+            scenario_waiting: SCENARIO_PENDING_LIMIT
+                .saturating_sub(self.requests.scenario_queue.available_permits()),
+            urgent_active: URGENT_CONCURRENCY
+                .saturating_sub(self.requests.urgent_budget.available_permits()),
+            scenario_active: SCENARIO_CONCURRENCY
+                .saturating_sub(self.requests.scenario_budget.available_permits()),
+            local_overloads: self.requests.local_overloads.load(Relaxed),
+            completion_depth: self.requests.completion_depth.load(Relaxed),
+            max_dispatch_ns: self.requests.max_dispatch_ns.load(Relaxed),
+            advisory_backpressure: self.requests.advisory_backpressure.load(Relaxed),
+        }
+    }
+}
+
+/// Starts one independent server supervisor.
+///
+/// The task owns the client, canonical conversation, projection and pending
+/// interactions. UI code only receives immutable snapshots and sends typed
+/// commands through the returned handle.
+pub fn spawn(config: SupervisorConfig) -> ServerHandle {
+    let server = config.server;
+    let initial = Arc::new(ServerSnapshot {
+        server,
+        epoch: ConnectionEpoch::INITIAL,
+        status: ConnectionStatus::Connecting,
+        version: None,
+        server_now_ms: 0,
+        sessions: Arc::from(Vec::new()),
+        resources: Arc::from(Vec::new()),
+        models: Arc::from(Vec::new()),
+        agents: Arc::from(Vec::new()),
+        commands: Arc::from(Vec::new()),
+        mcp_servers: Arc::from(Vec::new()),
+        location_catalogs: std::sync::Arc::from(Vec::new()),
+        capabilities: Capabilities::default(),
+        inbox: Arc::from(Vec::new()),
+        active: None,
+        compaction: None,
+        goal: Default::default(),
+        jobs: Default::default(),
+        queue: None,
+        turn_work: None,
+        revert_phase: None,
+        permissions: Arc::from(Vec::new()),
+        location_forms: Arc::from(Vec::new()),
+        forms: Arc::from(Vec::new()),
+        shell_outputs: Arc::from(Vec::new()),
+        last_error: None,
+        transcript_revision: 0,
+        sessions_revision: 0,
+        resources_revision: 0,
+        interactions_revision: 0,
+        inbox_revision: 0,
+        catalog_revision: 0,
+        shell_output_revision: 0,
+        connection_revision: 0,
+        publication_revision: 0,
+    });
+    let (updates, updates_rx) = watch::channel(initial);
+    let (commands, commands_rx) = mpsc::channel(64);
+    let (inputs, inputs_rx) = mpsc::channel(512);
+    let (completions, completions_rx) = mpsc::channel(COMPLETION_QUEUE);
+    let (advisories, advisories_rx) = mpsc::channel(ADVISORY_QUEUE);
+    let requests = Arc::new(RequestCounters::default());
+    let actor = Actor::new(
+        config,
+        updates,
+        inputs,
+        completions,
+        advisories,
+        requests.clone(),
+    );
+    tokio::spawn(actor.run(commands_rx, inputs_rx, completions_rx, advisories_rx));
+    ServerHandle {
+        server,
+        commands,
+        updates: updates_rx,
+        requests,
+    }
+}

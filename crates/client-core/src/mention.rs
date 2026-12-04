@@ -1,0 +1,124 @@
+//! `@` tokens, agents and server file URIs.
+//!
+//! Parsing a draft's references lives in [`crate::file_reference`].
+//!
+//! Nothing here reads this machine's filesystem. Paths come from the server and
+//! are turned into the server's own `file:` URLs.
+
+use harness_api::AgentInfo;
+use harness_api::AgentMode;
+
+/// The token to insert for a mention, in the grammar of
+/// [`crate::file_reference`].
+///
+/// A name stays bare unless bare parsing would change it: whitespace, a
+/// leading quote or trailing prose punctuation. A quoted name uses the first
+/// quote character it does not contain, because the grammar has no escapes;
+/// backslashes stay literal, as Windows paths need.
+#[must_use]
+pub fn mention_token(name: &str) -> String {
+    let needs_quotes = name.contains(char::is_whitespace)
+        || name.starts_with(['"', '\'', '`'])
+        || name.ends_with([',', '.', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '`']);
+    if !needs_quotes {
+        return format!("@{name}");
+    }
+    let quote = ['"', '\'', '`']
+        .into_iter()
+        .find(|quote| !name.contains(*quote))
+        .unwrap_or('"');
+    format!("@{quote}{name}{quote}")
+}
+
+/// Agents that may be mentioned: visible, and usable as a subagent.
+#[must_use]
+pub fn mentionable_agents<'a>(agents: &'a [AgentInfo], query: &str) -> Vec<&'a AgentInfo> {
+    let query = query.to_lowercase();
+    agents
+        .iter()
+        .filter(|agent| !agent.hidden && agent.mode != AgentMode::Primary)
+        .filter(|agent| {
+            agent.id.to_lowercase().contains(&query) || agent.name.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+/// The server's `file:` URL for a path the server listed under `directory`.
+///
+/// The directory is in the server's spelling, which may be Windows or POSIX
+/// whatever this machine is. A path that climbs out is refused.
+#[must_use]
+pub fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
+    if relative.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    let windows = directory.as_bytes().get(1) == Some(&b':') || directory.starts_with("\\\\");
+    let (directory, relative) = if windows {
+        (directory.replace('\\', "/"), relative.replace('\\', "/"))
+    } else {
+        (directory.to_owned(), relative.to_owned())
+    };
+    let joined = format!(
+        "{}/{}",
+        directory.trim_end_matches('/'),
+        relative.trim_start_matches('/').trim_end_matches('/')
+    );
+    let mut uri = String::from(if joined.starts_with("//") {
+        "file:"
+    } else if joined.starts_with('/') {
+        "file://"
+    } else if windows {
+        "file:///"
+    } else {
+        return None;
+    });
+    for byte in joined.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mention_token;
+    use super::server_file_uri;
+
+    #[test]
+    fn tokens_parse_back_to_the_same_name() {
+        for name in [
+            "src/lib.rs",
+            "src/my file.rs",
+            "a \"b\"",
+            "it's \"here\"",
+            r"C:\work\my docs\a b.md",
+            "notes.",
+            "\"quoted",
+        ] {
+            let token = mention_token(name);
+            let text = format!("see {token} now");
+            let found = crate::file_reference::find_file_mentions(&text);
+            assert_eq!(found.len(), 1, "{token}");
+            assert_eq!(found[0].path, name, "{token}");
+        }
+        assert_eq!(mention_token("src/lib.rs"), "@src/lib.rs");
+        assert_eq!(mention_token("src/my file.rs"), "@\"src/my file.rs\"");
+    }
+
+    #[test]
+    fn uris_follow_the_servers_path_syntax() {
+        assert_eq!(
+            server_file_uri("C:\\work\\app", "src\\a b.rs").as_deref(),
+            Some("file:///C:/work/app/src/a%20b.rs")
+        );
+        assert_eq!(
+            server_file_uri("/srv/app", "dir/").as_deref(),
+            Some("file:///srv/app/dir")
+        );
+        assert_eq!(server_file_uri("/srv/app", "../etc/passwd"), None);
+        assert_eq!(server_file_uri("relative", "a"), None);
+    }
+}

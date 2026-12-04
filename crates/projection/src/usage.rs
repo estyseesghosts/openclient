@@ -1,0 +1,418 @@
+//! Honest session usage.
+//!
+//! Three quantities are kept apart: lifetime consumption (reported by the
+//! server on the session), current context occupancy (the latest assistant
+//! step since the last completed compaction, against that step's own model),
+//! and activity counted from the loaded messages. Anything that cannot be
+//! measured is absent, never zero.
+
+use harness_api::CompactionStatus;
+use harness_api::ContentPart;
+use harness_api::ConversationEntry;
+use harness_api::EntryContent;
+use harness_api::ObservedModel;
+use harness_api::ToolState;
+use harness_api::Usage;
+
+use crate::tools::classify;
+use crate::tools::ToolCategory;
+
+/// Tool calls in the loaded messages, by category.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ToolCategories {
+    /// Reading a file or directory.
+    pub read: u64,
+    /// Searching.
+    pub search: u64,
+    /// Changing files.
+    pub edit: u64,
+    /// Shell commands.
+    pub shell: u64,
+    /// Code Mode scripts.
+    pub code: u64,
+    /// Network access.
+    pub web: u64,
+    /// Child agents.
+    pub delegate: u64,
+    /// MCP and unrecognised tools.
+    pub other: u64,
+}
+
+impl ToolCategories {
+    fn add(&mut self, category: ToolCategory) {
+        let count = match category {
+            ToolCategory::Read => &mut self.read,
+            ToolCategory::Search => &mut self.search,
+            ToolCategory::Edit => &mut self.edit,
+            ToolCategory::Shell => &mut self.shell,
+            ToolCategory::Code => &mut self.code,
+            ToolCategory::Web => &mut self.web,
+            ToolCategory::Delegate => &mut self.delegate,
+            ToolCategory::Other => &mut self.other,
+        };
+        *count += 1;
+    }
+}
+
+/// Tool and turn counts from the loaded messages only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Activity {
+    /// Prompts whose reply completed. Several steps are still one turn.
+    pub completed_turns: u64,
+    /// Completed turns that called a tool.
+    pub tool_turns: u64,
+    /// All tool calls.
+    pub tool_calls: u64,
+    /// Calls by category.
+    pub categories: ToolCategories,
+    /// Calls that succeeded.
+    pub succeeded: u64,
+    /// Calls that failed.
+    pub failed: u64,
+    /// Calls the server reports as running.
+    pub running: u64,
+    /// Streaming or unrecognised states.
+    pub other: u64,
+}
+
+/// One assistant step's reported usage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    /// Sum of every token category. OpenCode reports cached input separately
+    /// from input, so nothing is counted twice.
+    pub tokens: f64,
+    /// The model that produced the step, when reported.
+    pub model: Option<ObservedModel>,
+}
+
+/// What the loaded messages show. Computed once per structural change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MessageUsage {
+    /// Latest step with usage since the last completed compaction.
+    pub latest_step: Option<Step>,
+    /// Tokens of the steps since that compaction, when there was one.
+    pub since_compaction: Option<f64>,
+    /// Completed compactions in the loaded messages.
+    pub compactions: u64,
+    /// Creation time of the last completed compaction, in milliseconds.
+    pub last_compaction_ms: Option<f64>,
+    /// Tool and turn counts.
+    pub activity: Activity,
+}
+
+fn step_tokens(usage: &Usage) -> Option<f64> {
+    let parts = [
+        usage.input,
+        usage.output,
+        usage.reasoning,
+        usage.cache_read,
+        usage.cache_write,
+    ];
+    if parts.iter().any(|value| !value.is_finite() || *value < 0.0) {
+        return None;
+    }
+    let total: f64 = parts.iter().sum();
+    // A step that reports nothing at all was never measured.
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+#[derive(Default)]
+struct Turn {
+    open: bool,
+    completed: bool,
+    used_tools: bool,
+}
+
+impl Turn {
+    fn finish(&mut self, activity: &mut Activity) {
+        if self.open && self.completed {
+            activity.completed_turns += 1;
+            activity.tool_turns += u64::from(self.used_tools);
+        }
+        *self = Self::default();
+    }
+}
+
+/// Reads usage out of canonical messages in transcript order.
+#[must_use]
+pub fn message_usage<'a>(messages: impl Iterator<Item = &'a ConversationEntry>) -> MessageUsage {
+    let mut usage = MessageUsage::default();
+    let mut turn = Turn::default();
+    let mut since = 0.0;
+    for message in messages {
+        match &message.content {
+            // Only a completed compaction replaces the context.
+            EntryContent::Compaction(compaction)
+                if compaction.status == CompactionStatus::Completed =>
+            {
+                usage.compactions += 1;
+                usage.last_compaction_ms = message.time.created;
+                usage.latest_step = None;
+                since = 0.0;
+            }
+            EntryContent::User { .. } => {
+                turn.finish(&mut usage.activity);
+                turn.open = true;
+            }
+            EntryContent::Assistant(assistant) => {
+                if let Some(tokens) = assistant.usage.as_ref().and_then(step_tokens) {
+                    since += tokens;
+                    usage.latest_step = Some(Step {
+                        tokens,
+                        model: assistant.model.clone(),
+                    });
+                }
+                turn.completed |= message.time.completed.is_some();
+                for part in &assistant.parts {
+                    let ContentPart::Tool(tool) = part else {
+                        continue;
+                    };
+                    turn.used_tools = true;
+                    usage.activity.tool_calls += 1;
+                    usage.activity.categories.add(classify(&tool.name));
+                    let count = match tool.state {
+                        ToolState::Completed { .. } => &mut usage.activity.succeeded,
+                        ToolState::Error { .. } => &mut usage.activity.failed,
+                        ToolState::Running { .. } => &mut usage.activity.running,
+                        ToolState::Streaming { .. } | ToolState::Unknown(_) => {
+                            &mut usage.activity.other
+                        }
+                    };
+                    *count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    turn.finish(&mut usage.activity);
+    usage.since_compaction = (usage.compactions > 0 && since.is_finite()).then_some(since);
+    usage
+}
+
+/// How full the context was at the latest step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Context {
+    /// No step with usage is loaded.
+    Unknown,
+    /// Compacted, and no step has run since.
+    AwaitingStep,
+    /// A measured step.
+    Measured {
+        /// Tokens of that step.
+        tokens: f64,
+        /// Context limit of the step's model, when the catalog has it.
+        limit: Option<u64>,
+        /// Percentage, only when the limit is known.
+        percent: Option<f64>,
+        /// The step's model, not the one selected now.
+        model: Option<ObservedModel>,
+    },
+}
+
+/// A provider-qualified model and its reported context limit.
+///
+/// `None` means no limit was reported; it is never interpreted as zero.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelContextLimit {
+    /// Provider identity as observed in the catalog.
+    pub provider: String,
+    /// Model identity within that provider.
+    pub model: String,
+    /// Maximum context tokens, when known.
+    pub context: Option<u64>,
+}
+
+/// Everything a usage display shows, from one calculation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageSnapshot {
+    /// Lifetime server totals for the session.
+    pub lifetime: Usage,
+    /// Lifetime server-reported cost in US dollars.
+    pub cost: f64,
+    /// Occupancy at the latest step.
+    pub context: Context,
+    /// Message-derived figures.
+    pub messages: MessageUsage,
+    /// Whether older messages are not loaded, so counts are partial.
+    pub loaded_only: bool,
+    /// Whether the figures may be out of date.
+    pub stale: bool,
+}
+
+/// Combines message figures with the session's totals and the model catalog.
+#[must_use]
+pub fn usage_snapshot(
+    messages: &MessageUsage,
+    lifetime: &Usage,
+    cost: f64,
+    models: &[ModelContextLimit],
+    loaded_only: bool,
+    stale: bool,
+) -> UsageSnapshot {
+    let context = match &messages.latest_step {
+        None if messages.compactions > 0 => Context::AwaitingStep,
+        None => Context::Unknown,
+        Some(step) => {
+            let limit = step
+                .model
+                .as_ref()
+                .and_then(|model| {
+                    models
+                        .iter()
+                        .find(|info| info.provider == model.provider && info.model == model.model)
+                })
+                .and_then(|info| info.context)
+                .filter(|limit| *limit > 0);
+            Context::Measured {
+                tokens: step.tokens,
+                limit,
+                percent: limit.map(|limit| (step.tokens / limit as f64 * 100.0).min(100.0)),
+                model: step.model.clone(),
+            }
+        }
+    };
+    UsageSnapshot {
+        lifetime: *lifetime,
+        cost,
+        context,
+        messages: messages.clone(),
+        loaded_only,
+        stale,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backend_opencode::decode_history_entry;
+    use backend_opencode::HistoryEntry;
+    use harness_api::Usage;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use serde_json::json;
+
+    use super::message_usage;
+    use super::usage_snapshot;
+    use super::Context;
+    use super::MessageUsage;
+    use super::ModelContextLimit;
+
+    fn read(values: &[serde_json::Value]) -> MessageUsage {
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("usage").expect("session"),
+        );
+        let messages: Vec<_> = values
+            .iter()
+            .map(
+                |value| match decode_history_entry(&session, value).expect("message") {
+                    HistoryEntry::Entry(entry) => *entry,
+                    HistoryEntry::Diagnostic(_) => panic!("expected known message"),
+                },
+            )
+            .collect();
+        message_usage(messages.iter())
+    }
+
+    fn user(id: &str) -> serde_json::Value {
+        json!({"type": "user", "id": id, "time": {"created": 1.0}, "text": "go"})
+    }
+
+    fn step(id: &str, model: &str, input: f64, tools: &[&str]) -> serde_json::Value {
+        let content: Vec<_> = tools
+            .iter()
+            .map(|name| {
+                json!({"type": "tool", "id": name, "name": name, "time": {"created": 1.0},
+                    "state": {"status": "streaming", "input": ""}})
+            })
+            .collect();
+        json!({"type": "assistant", "id": id, "time": {"created": 1.0, "completed": 2.0},
+            "model": {"id": model, "providerID": "p"}, "content": content,
+            "tokens": {"input": input, "output": 10.0, "reasoning": 5.0,
+                "cache": {"read": 3.0, "write": 2.0}}})
+    }
+
+    fn compaction(id: &str, status: &str) -> serde_json::Value {
+        json!({"type": "compaction", "id": id, "time": {"created": 7.0}, "status": status})
+    }
+
+    fn catalog() -> Vec<ModelContextLimit> {
+        vec![ModelContextLimit {
+            provider: "p".into(),
+            model: "old".into(),
+            context: Some(1000),
+        }]
+    }
+
+    #[test]
+    fn steps_of_one_prompt_are_one_turn_and_use_their_own_model() {
+        let usage = read(&[
+            user("msg_u1"),
+            step("msg_a1", "new", 50.0, &["read", "bash"]),
+            step("msg_a2", "old", 80.0, &[]),
+            user("msg_u2"),
+        ]);
+        assert_eq!(usage.activity.completed_turns, 1);
+        assert_eq!(usage.activity.tool_turns, 1);
+        assert_eq!(usage.activity.tool_calls, 2);
+        assert_eq!(usage.activity.categories.shell, 1);
+        assert_eq!(usage.activity.other, 2);
+        assert_eq!(usage.since_compaction, None);
+        // Lifetime totals never stand in for occupancy.
+        let lifetime = Usage {
+            input: 9_999.0,
+            ..Usage::default()
+        };
+        let snapshot = usage_snapshot(&usage, &lifetime, 0.5, &catalog(), false, false);
+        let Context::Measured {
+            tokens,
+            limit,
+            percent,
+            ..
+        } = snapshot.context
+        else {
+            panic!("a measured step");
+        };
+        assert_eq!((tokens, limit, percent), (100.0, Some(1000), Some(10.0)));
+        assert_eq!(snapshot.lifetime.input, 9_999.0);
+    }
+
+    #[test]
+    fn a_model_without_a_limit_has_tokens_but_no_percentage() {
+        let usage = read(&[user("msg_u1"), step("msg_a1", "new", 1.0, &[])]);
+        let snapshot = usage_snapshot(&usage, &Usage::default(), 0.0, &catalog(), true, false);
+        assert!(matches!(
+            snapshot.context,
+            Context::Measured {
+                limit: None,
+                percent: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn only_a_completed_compaction_resets_the_context() {
+        let before = [user("msg_u1"), step("msg_a1", "old", 80.0, &[])];
+        let failed = read(&[&before[..], &[compaction("msg_c1", "failed")]].concat());
+        assert!(failed.latest_step.is_some());
+        assert_eq!(failed.compactions, 0);
+
+        let done = read(&[&before[..], &[compaction("msg_c1", "completed")]].concat());
+        assert_eq!(done.latest_step, None);
+        assert_eq!(done.since_compaction, Some(0.0));
+        assert_eq!(done.last_compaction_ms, Some(7.0));
+        let snapshot = usage_snapshot(&done, &Usage::default(), 0.0, &catalog(), false, false);
+        assert_eq!(snapshot.context, Context::AwaitingStep);
+    }
+
+    #[test]
+    fn missing_or_impossible_usage_is_unknown_rather_than_zero() {
+        let mut absent = step("msg_a1", "old", 1.0, &[]);
+        absent.as_object_mut().expect("object").remove("tokens");
+        let usage = read(&[user("msg_u1"), absent, step("msg_a2", "old", -1.0, &[])]);
+        assert_eq!(usage.latest_step, None);
+        let snapshot = usage_snapshot(&usage, &Usage::default(), 0.0, &catalog(), false, false);
+        assert_eq!(snapshot.context, Context::Unknown);
+    }
+}

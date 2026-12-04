@@ -1,0 +1,27 @@
+[package]
+name = "fake-codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A scripted stand-in for `codex app-server`, used by tests."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+backend-codex.workspace = true
+backend-opencode.workspace = true
+fake-opencode.workspace = true
+harness-api.workspace = true
+identity.workspace = true
+runtime.workspace = true
+storage-redb.workspace = true
+tempfile.workspace = true
+transport.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

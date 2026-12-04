@@ -1,0 +1,228 @@
+heap supervisor_inactive_release process_live_bytes_before=2367248 loaded=2962036 released=2372209
+heap supervisor_sse_burst_100 blocks=9123 bytes=2954738 live_bytes=3103205
+heap opencode_sse_text_delta_100 blocks=600 bytes=21200 live_bytes=2221
+heap opencode_history_page blocks=460 bytes=133092 live_bytes=125720
+heap projection_refresh_10k blocks=10016 bytes=1020656 live_bytes=13049114
+heap coding_refresh_100 blocks=111 bytes=12768 live_bytes=13559712
+heap coding_refresh_1k blocks=1015 bytes=165168 live_bytes=18258265
+heap coding_refresh_10k blocks=10018 bytes=1450832 live_bytes=64833791
+heap session_index_100 blocks=9 bytes=7556 live_bytes=13096126
+heap session_index_1k blocks=12 bytes=100612 live_bytes=13514626
+heap session_index_10k blocks=16 bytes=934148 live_bytes=17700522
+heap family_cache_hit_100 blocks=0 bytes=0 live_bytes=13103838
+heap family_cache_hit_1k blocks=0 bytes=0 live_bytes=13575314
+heap family_cache_hit_10k blocks=0 bytes=0 live_bytes=18291466
+heap conformance_replay_with_faults blocks=308 bytes=38131 live_bytes=13055432
+heap viewport_anchor_10k blocks=20012 bytes=1157915 live_bytes=14095479
+heap redact_settings_1k blocks=23001 bytes=1373560 live_bytes=14927369
+heap streamed_delta_10k blocks=349 bytes=881064 live_bytes=97882931
+heap streamed_refresh_only_10k blocks=160 bytes=703887 live_bytes=149691087
+heap streamed_items_reconcile_10k blocks=3 bytes=4672 live_bytes=150022637
+heap token_burst_100_10k blocks=1050 bytes=768611 live_bytes=151163487
+heap merge_tool_run_1k blocks=12044 bytes=1061148 live_bytes=154965998
+{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 64,
+      "max_ns": 24602300,
+      "min_ns": 19593400,
+      "name": "supervisor_sse_burst_100",
+      "p50_ns": 22068400,
+      "p95_ns": 24002100,
+      "p99_ns": 24602300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1199200,
+      "min_ns": 709700,
+      "name": "opencode_sse_text_delta_100",
+      "p50_ns": 830000,
+      "p95_ns": 1133600,
+      "p99_ns": 1199200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1117900,
+      "min_ns": 380100,
+      "name": "opencode_history_page",
+      "p50_ns": 693600,
+      "p95_ns": 1102600,
+      "p99_ns": 1117900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 192398900,
+      "min_ns": 18459300,
+      "name": "projection_refresh_10k",
+      "p50_ns": 25866800,
+      "p95_ns": 29081200,
+      "p99_ns": 192398900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 9078900,
+      "min_ns": 68400,
+      "name": "coding_refresh_100",
+      "p50_ns": 99800,
+      "p95_ns": 163400,
+      "p99_ns": 9078900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 131764500,
+      "min_ns": 1163600,
+      "name": "coding_refresh_1k",
+      "p50_ns": 1574600,
+      "p95_ns": 2008700,
+      "p99_ns": 131764500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1275895800,
+      "min_ns": 26773900,
+      "name": "coding_refresh_10k",
+      "p50_ns": 33231000,
+      "p95_ns": 38269800,
+      "p99_ns": 1275895800
+    },
+    {
+      "iterations": 64,
+      "max_ns": 50900,
+      "min_ns": 13800,
+      "name": "session_index_100",
+      "p50_ns": 14400,
+      "p95_ns": 17600,
+      "p99_ns": 50900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 242300,
+      "min_ns": 88200,
+      "name": "session_index_1k",
+      "p50_ns": 99500,
+      "p95_ns": 148000,
+      "p99_ns": 242300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 3240700,
+      "min_ns": 896100,
+      "name": "session_index_10k",
+      "p50_ns": 1140800,
+      "p95_ns": 1559200,
+      "p99_ns": 3240700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 300,
+      "min_ns": 0,
+      "name": "family_cache_hit_100",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 200,
+      "min_ns": 0,
+      "name": "family_cache_hit_1k",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 400,
+      "min_ns": 0,
+      "name": "family_cache_hit_10k",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 400
+    },
+    {
+      "iterations": 64,
+      "max_ns": 690600,
+      "min_ns": 227300,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 607900,
+      "p95_ns": 651700,
+      "p99_ns": 690600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 44752900,
+      "min_ns": 28867400,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 38308000,
+      "p95_ns": 43723800,
+      "p99_ns": 44752900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 49126600,
+      "min_ns": 30908700,
+      "name": "redact_settings_1k",
+      "p50_ns": 34983200,
+      "p95_ns": 45093800,
+      "p99_ns": 49126600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 41254100,
+      "min_ns": 10862700,
+      "name": "streamed_delta_10k",
+      "p50_ns": 16226500,
+      "p95_ns": 19483300,
+      "p99_ns": 41254100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 35745500,
+      "min_ns": 2636700,
+      "name": "streamed_refresh_only_10k",
+      "p50_ns": 4502100,
+      "p95_ns": 6689500,
+      "p99_ns": 35745500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 201300,
+      "min_ns": 37700,
+      "name": "streamed_items_reconcile_10k",
+      "p50_ns": 39000,
+      "p95_ns": 48500,
+      "p99_ns": 201300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 10854200,
+      "min_ns": 3623900,
+      "name": "token_burst_100_10k",
+      "p50_ns": 5529900,
+      "p95_ns": 9637100,
+      "p99_ns": 10854200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 22826900,
+      "min_ns": 14847100,
+      "name": "merge_tool_run_1k",
+      "p50_ns": 16795300,
+      "p95_ns": 19111600,
+      "p99_ns": 22826900
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "streamed_delta_work": {
+    "canonical_items_traversed": 2307500,
+    "changed_rows_returned": 65,
+    "presentation_rows_rebuilt": 130,
+    "projected_changes": 65,
+    "projected_messages_recomputed": 65
+  },
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}

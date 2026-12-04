@@ -1,0 +1,908 @@
+//! Session catalog refresh, mutation and child-session completions.
+
+use super::{
+    fetch_children, fetch_sessions, Actor, CallerSettlement, CatalogField, Completion,
+    SessionMutationKind,
+};
+use crate::commands::ChildrenOutcome;
+use crate::commands::CreateSessionOutcome;
+use crate::commands::SessionMutationOutcome;
+use crate::snapshot::SessionSummary;
+use harness_api::BackendError;
+use harness_api::ModelRef;
+use identity::BindingRevision;
+use identity::ConnectionEpoch;
+use identity::MessageId;
+use identity::OperationTarget;
+use identity::ServerId;
+use identity::SessionKey;
+use tokio::sync::oneshot;
+
+/// Converts one wire session into the presentation summary.
+pub(super) fn summary_from_info(
+    server: ServerId,
+    session: harness_api::SessionRecord,
+) -> SessionSummary {
+    // A list response cannot prove a session is working when it carries no
+    // busy/idle timestamp. Treat that as Unknown, not Idle: cached optimistic
+    // state must not outlive the authoritative reconcile.
+    let activity = match (session.busy_ms, session.idle_ms) {
+        (Some(busy), Some(idle)) if busy > idle => crate::snapshot::SessionActivity::Busy,
+        (Some(_), None) => crate::snapshot::SessionActivity::Busy,
+        (_, Some(_)) => crate::snapshot::SessionActivity::Idle,
+        (None, None) => crate::snapshot::SessionActivity::Unknown,
+    };
+    let last_execution = session
+        .outcome
+        .map(crate::snapshot::ExecutionResult::from_outcome);
+    SessionSummary {
+        revert: session.revert,
+        key: SessionKey::new(server, session.id),
+        title: session
+            .title
+            .unwrap_or_else(|| "Untitled session".to_owned()),
+        project_id: session.project,
+        location: session.directory,
+        parent: session.parent,
+        updated_ms: session.updated_ms as i64,
+        agent: session.agent,
+        model: session.model,
+        cost: session.cost,
+        tokens: session.tokens,
+        outcome: session.outcome,
+        viewed: session.viewed,
+        idle_ms: session.idle_ms,
+        busy: activity.is_working(),
+        activity,
+        last_execution,
+        status_observed_ms: 0,
+        archived: session.archived,
+        binding: BindingRevision::INITIAL,
+    }
+}
+
+impl Actor {
+    pub(super) fn create_session(
+        &mut self,
+        expected_connection: ConnectionEpoch,
+        directory: identity::LocationKey,
+        (model, agent): (Option<ModelRef>, Option<String>),
+        title: Option<String>,
+        completion: oneshot::Sender<CreateSessionOutcome>,
+    ) {
+        if expected_connection != self.connection.epoch {
+            let _ = completion.send(CreateSessionOutcome::Rejected {
+                reason: "the connection changed before session creation was dispatched".into(),
+            });
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(CreateSessionOutcome::Rejected {
+                reason: "offline; a session cannot be created".into(),
+            });
+            return;
+        };
+        // A requested model must be offered by this location's catalog, with
+        // its variant; the server would otherwise substitute or bill another.
+        if let Some(model) = &model {
+            let checked = self
+                .location_catalog(directory.as_str().to_owned(), |entry| &entry.models)
+                .and_then(|models| {
+                    harness_api::check_model(model, Some(&models)).map_err(|why| why.to_string())
+                });
+            if let Err(why) = checked {
+                let _ = completion.send(CreateSessionOutcome::Rejected {
+                    reason: format!(
+                        "{}/{} was not used: {why}; the session was not created",
+                        model.provider_id, model.id
+                    ),
+                });
+                return;
+            }
+        }
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(CreateSessionOutcome::LocalOverload {
+                reason: "the local control queue is full; the session was not created".into(),
+            });
+            return;
+        };
+        let mut settle = CallerSettlement::new(
+            completion,
+            CreateSessionOutcome::Rejected {
+                reason: "session creation was cancelled before dispatch".into(),
+            },
+            CreateSessionOutcome::Unknown {
+                reason: "connection changed before session creation was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client
+                .create_session(&harness_api::NewSession {
+                    directory,
+                    model,
+                    agent,
+                    title,
+                })
+                .await;
+            let completion = settle.take_sender();
+            Completion::CreateSession {
+                epoch,
+                completion,
+                result,
+            }
+        });
+    }
+
+    pub(super) fn list_children(
+        &mut self,
+        parent: SessionKey,
+        target: Option<OperationTarget>,
+        completion: oneshot::Sender<ChildrenOutcome>,
+    ) {
+        let unavailable = |reason: &str| ChildrenOutcome::Unavailable {
+            reason: reason.into(),
+        };
+        if parent.server() != self.config.server {
+            let _ = completion.send(unavailable("children belong to another server"));
+            return;
+        }
+        if target.as_ref().is_some_and(|target| {
+            target.expected_connection() != self.connection.epoch
+                || target.expected_binding() != self.binding_for(target.session())
+        }) {
+            let _ = completion.send(unavailable("the parent session target is stale"));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(unavailable("offline; children cannot be listed"));
+            return;
+        };
+        let server = self.config.server;
+        let epoch = self.connection.epoch;
+        let started_generation = self.sessions.generation;
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = fetch_children(client.as_ref(), server, &parent).await;
+            Completion::Children {
+                target,
+                epoch,
+                started_generation,
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Reads one session's parent link. The answer carries the connection it
+    /// was read on; nothing in the actor's state is changed by it.
+    pub(super) fn session_parent(
+        &mut self,
+        session: SessionKey,
+        completion: oneshot::Sender<crate::commands::ParentLookup>,
+    ) {
+        use crate::commands::ParentLookup;
+        if session.server() != self.config.server {
+            let _ = completion.send(ParentLookup::ForeignServer);
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(ParentLookup::Offline);
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.session(&session).await;
+            Completion::ParentLookup {
+                epoch,
+                completion,
+                result,
+            }
+        });
+    }
+
+    pub(super) fn session_mutation(
+        &mut self,
+        target: OperationTarget,
+        kind: SessionMutationKind,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+        title: Option<String>,
+        archived: Option<bool>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        if target.session().server() != self.config.server {
+            let _ = completion.send(failed("session belongs to another server"));
+            return;
+        }
+        if target.expected_connection() != self.connection.epoch
+            || target.expected_binding() != self.binding_for(target.session())
+        {
+            let _ = completion.send(failed("session target is stale; refresh the session list"));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(failed("offline; the session was not changed"));
+            return;
+        };
+        if !client.supports(harness_api::Feature::SessionEditing) {
+            let _ = completion.send(failed("this harness does not support the action"));
+            return;
+        }
+        let epoch = self.connection.epoch;
+        let session = target.session().clone();
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(SessionMutationOutcome::LocalOverload {
+                reason: "the local control queue is full; the session was not changed".into(),
+            });
+            return;
+        };
+        let mut settle = CallerSettlement::new(
+            completion,
+            SessionMutationOutcome::Failed {
+                reason: "the session mutation was cancelled before dispatch".into(),
+            },
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the session mutation was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = match kind {
+                SessionMutationKind::Rename => client
+                    .management()
+                    .update_session(&target, title.as_deref(), None)
+                    .await
+                    .map(|()| None),
+                SessionMutationKind::Archive => client
+                    .management()
+                    .update_session(&target, None, archived)
+                    .await
+                    .map(|()| None),
+                SessionMutationKind::Delete => client
+                    .management()
+                    .delete_session(&target)
+                    .await
+                    .map(|()| None),
+                SessionMutationKind::Fork | SessionMutationKind::RevertHistory => {
+                    Err(BackendError::decode("this action uses a dedicated command"))
+                }
+            };
+            let completion = settle.take_sender();
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind,
+                completion,
+                result: Box::new(result),
+            }
+        });
+    }
+
+    pub(super) fn usage_limits(
+        &mut self,
+        completion: oneshot::Sender<Result<Vec<harness_api::UsageLimit>, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(Err("offline; limits are unavailable".into()));
+            return;
+        };
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(Err("the local control queue is full".into()));
+            return;
+        };
+        let id = self.next_request();
+        self.spawn_scenario_request(id, slot, async move {
+            let result = client.inspection().usage_limits().await;
+            Completion::UsageLimits { completion, result }
+        });
+    }
+
+    /// Reads the harness's own permission policy for one location. This is an
+    /// inspection: nothing about the harness configuration is changed.
+    pub(super) fn permission_policy(
+        &mut self,
+        directory: String,
+        completion: oneshot::Sender<Result<harness_api::PermissionPolicy, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(Err("offline; the policy is unavailable".into()));
+            return;
+        };
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.inspection().permission_policy(&directory).await;
+            Completion::PermissionPolicy { completion, result }
+        });
+    }
+
+    pub(super) fn revert_history(
+        &mut self,
+        target: OperationTarget,
+        before: MessageId,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::HistoryRevert) {
+            let _ = completion.send(failed(block.message()));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(failed("offline; nothing was reverted"));
+            return;
+        };
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(SessionMutationOutcome::LocalOverload {
+                reason: "the local control queue is full; nothing was reverted".into(),
+            });
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let session = target.session().clone();
+        // A queued prompt was written against the turns about to go.
+        self.stop_queue(&session, storage_redb::QueuePause::Interrupted);
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            failed("the revert was cancelled before dispatch"),
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the revert was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client
+                .management()
+                .revert_history(&target, &before)
+                .await
+                .map(|()| None);
+            let completion = settle.take_sender();
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind: SessionMutationKind::RevertHistory,
+                completion,
+                result: Box::new(result),
+            }
+        });
+    }
+
+    /// Discards everything held about a session's turns and reads them again.
+    pub(super) fn reset_history(&mut self, session: &SessionKey) {
+        self.abort_history(session);
+        self.conversation.remove(session);
+        self.turn_work.forget(session);
+        self.ledger.mark_dirty(session);
+        if self.sessions.active_key.as_ref() == Some(session) {
+            let binding = self.binding_for(session);
+            self.conversation
+                .acquire(session.clone(), self.connection.epoch, binding);
+            self.ledger.mark_materialized(session);
+            self.request_history_tail(session.clone());
+        }
+    }
+
+    pub(super) fn fork_session(
+        &mut self,
+        target: OperationTarget,
+        before: Option<MessageId>,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        if target.session().server() != self.config.server {
+            let _ = completion.send(failed("session belongs to another server"));
+            return;
+        }
+        if target.expected_connection() != self.connection.epoch
+            || target.expected_binding() != self.binding_for(target.session())
+        {
+            let _ = completion.send(failed("fork target is stale; refresh the session list"));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(failed("offline; the session was not forked"));
+            return;
+        };
+        if !client.supports(harness_api::Feature::Fork) {
+            let _ = completion.send(failed("this harness does not support the action"));
+            return;
+        }
+        let epoch = self.connection.epoch;
+        let session = target.session().clone();
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(SessionMutationOutcome::LocalOverload {
+                reason: "the local control queue is full; the session was not forked".into(),
+            });
+            return;
+        };
+        let mut settle = CallerSettlement::new(
+            completion,
+            SessionMutationOutcome::Failed {
+                reason: "the fork was cancelled before dispatch".into(),
+            },
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the fork was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client
+                .management()
+                .fork_session(target.session(), before.as_ref())
+                .await
+                .map(Some);
+            let completion = settle.take_sender();
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind: SessionMutationKind::Fork,
+                completion,
+                result: Box::new(result),
+            }
+        });
+    }
+
+    /// Starts a session-list refresh off the actor.
+    ///
+    /// One request may be in flight at a time. A caller that needs fresher
+    /// data while it is pending asks for exactly one follow-up instead of
+    /// spawning an equivalent request.
+    pub(super) fn refresh_sessions(&mut self) {
+        if self.sessions.refresh_pending {
+            self.sessions.refresh_again = true;
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            return;
+        };
+        self.sessions.refresh_pending = true;
+        let server = self.config.server;
+        let epoch = self.connection.epoch;
+        let started_generation = self.next_catalog_generation();
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = fetch_sessions(client.as_ref(), server).await;
+            Completion::Sessions {
+                epoch,
+                started_generation,
+                result,
+            }
+        });
+    }
+
+    /// Clears a pending catalog request after an abort or reconnect.
+    pub(super) fn reset_catalog_refresh(&mut self) {
+        self.sessions.refresh_pending = false;
+        self.sessions.refresh_again = false;
+    }
+
+    fn next_catalog_generation(&mut self) -> u64 {
+        self.sessions.generation = self.sessions.generation.wrapping_add(1);
+        self.sessions.generation
+    }
+
+    /// Applies one catalog generation to a session's field marks.
+    pub(super) fn mark_session(&mut self, key: &SessionKey, field: CatalogField) -> u64 {
+        let generation = self.next_catalog_generation();
+        let observation = self.sessions.observations.entry(key.clone()).or_default();
+        match field {
+            CatalogField::Activity => observation.activity = generation,
+            CatalogField::Binding => observation.binding = generation,
+            CatalogField::Title => observation.title = generation,
+            CatalogField::Archive => observation.archive = generation,
+            CatalogField::Deletion => observation.deletion = generation,
+            CatalogField::Creation => observation.creation = generation,
+        }
+        generation
+    }
+
+    /// Merges a fetched catalog with newer local observations.
+    ///
+    /// A list response is authoritative only for fields that have not changed
+    /// since the request began. Binding, title, archive state, activity and
+    /// tombstones are preserved independently, so a move during a refresh does
+    /// not roll back to the earlier directory and a rename does not resurrect
+    /// an old title.
+    fn reconcile_session_list(
+        &mut self,
+        fetched: Vec<SessionSummary>,
+        started_generation: u64,
+    ) -> Vec<SessionSummary> {
+        let mut merged = Vec::with_capacity(fetched.len());
+        let mut returned = std::collections::HashSet::new();
+        for mut incoming in fetched {
+            let key = incoming.key.clone();
+            returned.insert(key.clone());
+            let observation = self
+                .sessions
+                .observations
+                .get(&key)
+                .copied()
+                .unwrap_or_default();
+            if observation.deletion > started_generation {
+                continue;
+            }
+            if let Some(old) = self.sessions.all.iter().find(|summary| summary.key == key) {
+                if observation.activity > started_generation {
+                    incoming.activity = old.activity.clone();
+                    incoming.busy = old.busy;
+                    incoming.last_execution = old.last_execution;
+                    incoming.status_observed_ms = old.status_observed_ms;
+                }
+                if observation.binding > started_generation {
+                    incoming.project_id = old.project_id.clone();
+                    incoming.location = old.location.clone();
+                }
+                if observation.title > started_generation {
+                    incoming.title = old.title.clone();
+                }
+                if observation.archive > started_generation {
+                    incoming.archived = old.archived;
+                }
+            }
+            incoming.binding = self
+                .sessions
+                .bindings
+                .get(&key)
+                .copied()
+                .unwrap_or(BindingRevision::INITIAL);
+            merged.push(incoming);
+        }
+
+        // A local creation completion may be newer than the response. Keep it
+        // until a later list proves it is present.
+        for old in &self.sessions.all {
+            if returned.contains(&old.key) {
+                continue;
+            }
+            let observation = self
+                .sessions
+                .observations
+                .get(&old.key)
+                .copied()
+                .unwrap_or_default();
+            if observation.creation > started_generation
+                && observation.deletion <= started_generation
+            {
+                merged.insert(0, old.clone());
+            }
+        }
+
+        // Observations folded into this response no longer need to be kept.
+        // A newer tombstone remains until a later list supersedes it.
+        self.sessions
+            .observations
+            .retain(|_, observation| observation.deletion > started_generation);
+        merged
+    }
+
+    /// Applies a session-list refresh or session creation.
+    pub(super) async fn complete_sessions(&mut self, completion: Completion) {
+        match completion {
+            Completion::Sessions {
+                epoch,
+                started_generation,
+                result,
+            } => {
+                if epoch != self.connection.epoch {
+                    // The replacement connection already reset the pending
+                    // flag when it connected; clearing it here would discard
+                    // the request that belongs to the new generation.
+                    return;
+                }
+                self.sessions.refresh_pending = false;
+                let refresh_again = std::mem::take(&mut self.sessions.refresh_again);
+                match result {
+                    Ok(sessions) => {
+                        self.sessions.all =
+                            self.reconcile_session_list(sessions, started_generation);
+                        self.ledger
+                            .retain(self.sessions.all.iter().map(|summary| summary.key.clone()));
+                        self.persist_sessions().await;
+                        if let Some(active) = &self.sessions.active_key {
+                            if let Some(location) = self
+                                .sessions
+                                .all
+                                .iter()
+                                .find(|summary| &summary.key == active)
+                                .map(|summary| summary.location.clone())
+                            {
+                                self.refresh_models(location);
+                            }
+                        }
+                        // A location-owned form can only be queried once the
+                        // catalog names its location.
+                        if let Some(client) = self.connection.client.clone() {
+                            self.spawn_location_pending(client);
+                        }
+                        self.refresh_mcp();
+                    }
+                    Err(error) => self.connection.last_error = Some(error.message),
+                }
+                if refresh_again {
+                    self.refresh_sessions();
+                }
+                self.publish();
+            }
+            Completion::CreateSession {
+                epoch,
+                completion,
+                result,
+            } => {
+                if epoch != self.connection.epoch {
+                    // A result from a replaced connection is historical. It may
+                    // be reported to its caller, but it must not mutate the
+                    // replacement generation's catalog, persistence or
+                    // diagnostics.
+                    let outcome = match result {
+                        Ok(info) => CreateSessionOutcome::Created {
+                            session: SessionKey::new(self.config.server, info.id),
+                        },
+                        Err(error) if error.kind.admission_unknown() => {
+                            CreateSessionOutcome::Unknown {
+                                reason: format!(
+                                    "session creation is unknown ({}); the connection was replaced",
+                                    error.message
+                                ),
+                            }
+                        }
+                        Err(error) => CreateSessionOutcome::Rejected {
+                            reason: error.message,
+                        },
+                    };
+                    let _ = completion.send(outcome);
+                    return;
+                }
+
+                let outcome = match result {
+                    Ok(info) => {
+                        let key = SessionKey::new(self.config.server, info.id.clone());
+                        self.sessions.all.retain(|summary| summary.key != key);
+                        self.sessions
+                            .all
+                            .insert(0, summary_from_info(self.config.server, info));
+                        self.sessions.shared = self.sessions.all.clone().into();
+                        self.mark_session(&key, CatalogField::Creation);
+                        self.publication.sessions_revision =
+                            self.publication.sessions_revision.wrapping_add(1);
+                        self.connection.last_error = None;
+                        self.persist_sessions().await;
+                        CreateSessionOutcome::Created { session: key }
+                    }
+                    Err(error) if error.kind.admission_unknown() => {
+                        // The session may exist without a returned identity.
+                        // Return Unknown immediately and reconcile through the
+                        // tracked catalog request, never by awaiting inside the
+                        // actor's completion handler.
+                        let reason = format!(
+                            "session creation is unknown ({}); reconciling the session list",
+                            error.message
+                        );
+                        self.connection.last_error = Some(reason.clone());
+                        self.refresh_sessions();
+                        CreateSessionOutcome::Unknown { reason }
+                    }
+                    Err(error) => {
+                        self.connection.last_error = Some(error.message.clone());
+                        CreateSessionOutcome::Rejected {
+                            reason: error.message,
+                        }
+                    }
+                };
+                if matches!(&outcome, CreateSessionOutcome::Created { .. }) {
+                    self.refresh_sessions();
+                }
+                self.publish();
+                let _ = completion.send(outcome);
+            }
+            _ => unreachable!("complete_sessions received another completion"),
+        }
+    }
+
+    /// Applies a rename, archive, fork or delete result.
+    pub(super) fn complete_session_mutation(&mut self, completion: Completion) {
+        match completion {
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind,
+                completion,
+                result,
+            } => {
+                let result = *result;
+                if epoch != self.connection.epoch {
+                    // A mutation result from a replaced connection is
+                    // historical. Report it as unknown without touching the
+                    // replacement generation's catalog or diagnostics.
+                    let reason =
+                        "connection changed before the session mutation settled".to_owned();
+                    let _ = completion.send(SessionMutationOutcome::Unknown { reason });
+                    return;
+                }
+                let outcome = match result {
+                    Ok(info) => {
+                        self.connection.last_error = None;
+                        match kind {
+                            SessionMutationKind::Delete => {
+                                if self.sessions.active_key.as_ref() == Some(&session) {
+                                    self.sessions.active_key = None;
+                                    self.conversation.release();
+                                    self.publish_inbox();
+                                    self.clear_background_intent();
+                                }
+                                self.abort_history(&session);
+                                self.clear_shell_session_state(&session);
+                                self.conversation.remove(&session);
+                                self.ledger.forget(&session);
+                                self.retire_inbox(&session);
+                                self.refresh_sessions();
+                                SessionMutationOutcome::Succeeded
+                            }
+                            SessionMutationKind::Fork => {
+                                self.catalogs
+                                    .capabilities
+                                    .record(harness_api::Feature::Fork, info.is_some());
+                                self.refresh_sessions();
+                                info.map_or_else(
+                                    || SessionMutationOutcome::Failed {
+                                        reason: "the fork response carried no session".into(),
+                                    },
+                                    |info| SessionMutationOutcome::Forked {
+                                        session: SessionKey::new(self.config.server, info.id),
+                                    },
+                                )
+                            }
+                            SessionMutationKind::RevertHistory => {
+                                self.reset_history(&session);
+                                self.refresh_sessions();
+                                SessionMutationOutcome::Succeeded
+                            }
+                            SessionMutationKind::Rename | SessionMutationKind::Archive => {
+                                self.refresh_sessions();
+                                SessionMutationOutcome::Succeeded
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.connection.last_error = Some(error.message.clone());
+                        if error.kind.admission_unknown() {
+                            // The mutation may have been applied. Reconcile the
+                            // catalog rather than reporting a false rejection.
+                            if kind == SessionMutationKind::RevertHistory {
+                                self.reset_history(&session);
+                            }
+                            self.refresh_sessions();
+                            SessionMutationOutcome::Unknown {
+                                reason: error.message,
+                            }
+                        } else {
+                            SessionMutationOutcome::Failed {
+                                reason: error.message,
+                            }
+                        }
+                    }
+                };
+                self.publish();
+                let _ = completion.send(outcome);
+            }
+            _ => unreachable!("complete_session_mutation received another completion"),
+        }
+    }
+
+    /// Applies a child interrupt, child list or export result.
+    pub(super) fn complete_child_request(&mut self, completion: Completion) {
+        match completion {
+            Completion::InterruptChild { completion, result } => {
+                let _ = completion.send(match result {
+                    Ok(interrupted) if interrupted => Ok(()),
+                    Ok(_) => Err("the child had no active execution".into()),
+                    Err(error) => Err(error.message),
+                });
+            }
+            Completion::Children {
+                target,
+                epoch,
+                started_generation,
+                completion,
+                result,
+            } => {
+                if epoch != self.connection.epoch
+                    || target.as_ref().is_some_and(|target| {
+                        target.expected_binding() != self.binding_for(target.session())
+                    })
+                {
+                    let _ = completion.send(ChildrenOutcome::Unavailable {
+                        reason: "the parent session target changed while loading children".into(),
+                    });
+                    return;
+                }
+                let _ = completion.send(match result {
+                    Ok(children) => match self.admit_listed_children(children, started_generation) {
+                        Some(children) => ChildrenOutcome::Loaded { children },
+                        None => ChildrenOutcome::Unavailable {
+                            reason: "the session catalog changed while loading children; refresh the list".into(),
+                        },
+                    },
+                    Err(error) => ChildrenOutcome::Unavailable {
+                        reason: error.message,
+                    },
+                });
+            }
+            Completion::Export { completion, result } => {
+                let _ = completion.send(result);
+            }
+            Completion::ParentLookup {
+                epoch,
+                completion,
+                result,
+            } => {
+                use crate::commands::ParentLookup;
+                let _ = completion.send(if epoch != self.connection.epoch {
+                    ParentLookup::Replaced
+                } else {
+                    match result {
+                        Ok(info) => ParentLookup::Found {
+                            epoch,
+                            parent: info.parent,
+                        },
+                        Err(error) if error.status == Some(404) => ParentLookup::Missing { epoch },
+                        Err(error) => ParentLookup::Failed {
+                            reason: error.message,
+                        },
+                    }
+                });
+            }
+            _ => unreachable!("complete_child_request received another completion"),
+        }
+    }
+
+    fn admit_listed_children(
+        &mut self,
+        mut children: Vec<SessionSummary>,
+        started_generation: u64,
+    ) -> Option<Vec<SessionSummary>> {
+        let known: std::collections::HashMap<_, _> = self
+            .sessions
+            .all
+            .iter()
+            .map(|summary| (&summary.key, summary))
+            .collect();
+        // An omitted child has no current fields to reconcile with. When the
+        // catalog changed in flight, its absence may mean it was deleted.
+        if self.sessions.generation != started_generation
+            && children.iter().any(|child| !known.contains_key(&child.key))
+        {
+            return None;
+        }
+        let mut additions = Vec::new();
+        for child in &mut children {
+            if let Some(summary) = known.get(&child.key) {
+                *child = (*summary).clone();
+            } else {
+                child.binding = self.binding_for(&child.key);
+                additions.push(child.clone());
+            }
+        }
+        if !additions.is_empty() {
+            // Keep the known catalog bounded even when repeatedly listing
+            // children that are outside the top-level page window.
+            let max_sessions = super::MAX_SESSION_PAGES * super::SESSION_PAGE_LIMIT as usize * 2;
+            if additions.len() > max_sessions.saturating_sub(self.sessions.all.len()) {
+                return None;
+            }
+            self.sessions.all.extend(additions);
+            self.publish();
+        }
+        Some(children)
+    }
+}

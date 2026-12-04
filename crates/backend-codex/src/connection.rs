@@ -1,0 +1,1109 @@
+//! One connection generation: its owned process and the requests it serves.
+//!
+//! The process starts with the first request and is killed when the connection
+//! is dropped. Each mutation is sent once; a lost answer stays unknown.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use harness_api as domain;
+use harness_api::BackendError;
+use harness_api::ErrorKind;
+use harness_api::Feature;
+use harness_api::Pending;
+use identity::ConnectionEpoch;
+use identity::MessageId;
+use identity::MessageKey;
+use identity::OperationTarget;
+use identity::ProjectId;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::sync::OnceCell;
+
+use crate::file_uri;
+use crate::items;
+use crate::process;
+use crate::process::CodexSettings;
+use crate::process::Held;
+use crate::rpc::Rpc;
+use crate::state::EventResult;
+use crate::state::Shared;
+use crate::wire;
+
+pub(crate) const BUDGET: Duration = Duration::from_secs(30);
+/// How long an interrupt waits for a just-admitted turn to start.
+const START_WAIT: Duration = Duration::from_secs(5);
+/// Turns per history request. A turn holds any number of items.
+const TURNS_PER_PAGE: u32 = 50;
+/// Codex reports one provider per thread and none per model.
+const PROVIDER: &str = "codex";
+
+/// Builds Codex connections for one profile.
+#[derive(Clone, Debug)]
+pub struct CodexConnector(pub CodexSettings);
+
+impl domain::Connector for CodexConnector {
+    fn connect(
+        &self,
+        server: ServerId,
+        epoch: ConnectionEpoch,
+    ) -> Result<Arc<dyn domain::Connection>, BackendError> {
+        let (shared, events) = Shared::new(server, epoch);
+        Ok(Arc::new(CodexConnection {
+            settings: self.0.clone(),
+            shared: Arc::new(shared),
+            live: OnceCell::new(),
+            events: Mutex::new(Some(events)),
+        }))
+    }
+}
+
+pub(crate) struct Live {
+    pub(crate) rpc: Rpc,
+    /// The release that answered.
+    pub(crate) version: String,
+    /// Dropping this stops our own child, or leaves the daemon.
+    pub(crate) _held: Held,
+}
+
+pub(crate) struct CodexConnection {
+    settings: CodexSettings,
+    pub(crate) shared: Arc<Shared>,
+    live: OnceCell<Live>,
+    events: Mutex<Option<mpsc::Receiver<EventResult>>>,
+}
+
+struct Events(mpsc::Receiver<EventResult>);
+
+impl domain::EventSource for Events {
+    fn next(&mut self) -> domain::NextEvent<'_> {
+        Box::pin(self.0.recv())
+    }
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, BackendError> {
+    serde_json::from_value(value)
+        .map_err(|_| BackendError::decode("Codex answered outside the supported schema"))
+}
+
+pub(crate) fn refuse(message: impl Into<String>) -> BackendError {
+    BackendError::new(ErrorKind::InvalidRequest, message)
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+}
+
+/// Root catalogs omit internal threads; a child catalog requires an exact parent.
+fn listed(thread: &wire::Thread, parent: Option<&SessionId>) -> bool {
+    match parent {
+        Some(parent) => thread.parent_thread_id.as_deref() == Some(parent.as_str()),
+        None => {
+            !thread.ephemeral
+                && thread.parent_thread_id.is_none()
+                && thread.source.get("subAgent").is_none()
+        }
+    }
+}
+
+fn model_ref(id: String, variant: Option<String>) -> domain::ModelRef {
+    domain::ModelRef {
+        id,
+        provider_id: PROVIDER.to_owned(),
+        variant,
+    }
+}
+
+impl CodexConnection {
+    pub(crate) async fn live(&self) -> Result<&Live, BackendError> {
+        self.live
+            .get_or_try_init(|| process::start(&self.settings, &self.shared))
+            .await
+    }
+
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.live().await?.rpc.call(method, params, BUDGET).await
+    }
+
+    pub(crate) async fn ask<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, BackendError> {
+        decode(self.call(method, params).await?)
+    }
+
+    pub(crate) fn own(&self, session: &SessionKey) -> Result<String, BackendError> {
+        if session.server() != self.shared.server {
+            return Err(refuse("the session belongs to another connection"));
+        }
+        Ok(session.session().as_str().to_owned())
+    }
+
+    pub(crate) fn target(&self, target: &OperationTarget) -> Result<String, BackendError> {
+        if target.expected_connection() != self.shared.epoch {
+            return Err(BackendError::new(
+                ErrorKind::Conflict,
+                "the connection changed since this action was prepared",
+            ));
+        }
+        self.own(target.session())
+    }
+
+    /// Loads a thread into this process so it accepts input and reports events.
+    async fn resume(&self, thread: &str) -> Result<(), BackendError> {
+        let revision = {
+            let mut inner = self.shared.lock();
+            let state = inner.thread(thread);
+            if state.loaded {
+                return Ok(());
+            }
+            state.execution_revision
+        };
+        let resumed: wire::ThreadEnvelope = self
+            .ask(
+                "thread/resume",
+                json!({ "threadId": thread, "excludeTurns": true }),
+            )
+            .await?;
+        if resumed.thread.id != thread {
+            return Err(BackendError::decode("Codex resumed a different thread"));
+        }
+        let status = resumed.thread.status;
+        let active = if status == Some(wire::ThreadStatus::Active) {
+            match self.turns(thread, 1, None, "desc").await {
+                Ok(page) => page.data.into_iter().next().and_then(|turn| {
+                    (turn.status == wire::TurnStatus::InProgress && !turn.id.is_empty())
+                        .then_some(turn.id)
+                }),
+                Err(error) if error.kind == ErrorKind::Incompatible => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let mut inner = self.shared.lock();
+        let state = inner.thread(thread);
+        state.reconcile_execution(revision, status, active);
+        if state.status == Some(wire::ThreadStatus::NotLoaded) {
+            return Err(BackendError::new(
+                ErrorKind::Busy,
+                "Codex closed the thread while resuming it",
+            ));
+        }
+        state.loaded = true;
+        Ok(())
+    }
+
+    /// Resumes before a mutation. A failure here proves nothing was sent.
+    pub(crate) async fn resume_for_change(&self, thread: &str) -> Result<(), BackendError> {
+        self.resume(thread).await.map_err(|error| {
+            if error.kind.admission_unknown() {
+                BackendError::new(ErrorKind::Busy, error.message)
+            } else {
+                error
+            }
+        })
+    }
+
+    fn record(
+        &self,
+        thread: wire::Thread,
+        archived: Option<bool>,
+    ) -> Result<domain::SessionRecord, BackendError> {
+        let id = SessionId::try_new(&thread.id)
+            .map_err(|_| BackendError::decode("Codex sent an invalid thread identifier"))?;
+        // Codex has no project identity; threads group by working directory.
+        let project = ProjectId::try_new(&thread.cwd)
+            .or_else(|_| ProjectId::try_new(PROVIDER))
+            .map_err(|_| BackendError::decode("a project identity is invalid"))?;
+        let mut inner = self.shared.lock();
+        let state = inner.thread(&thread.id);
+        if let Some(archived) = archived {
+            state.archived = archived;
+        }
+        let archived = state.archived;
+        let updated_ms = thread.updated_at as f64 * 1000.0;
+        let active = state.active.is_some()
+            || state.status.or(thread.status) == Some(wire::ThreadStatus::Active);
+        let model = state.model.clone().or_else(|| {
+            thread
+                .model
+                .map(|model| model_ref(model, thread.reasoning_effort))
+        });
+        let title = thread
+            .name
+            .or_else(|| thread.preview.lines().next().map(str::to_owned))
+            .filter(|title| !title.is_empty())
+            .map(|title| title.chars().take(200).collect());
+        let parent = thread
+            .parent_thread_id
+            .as_deref()
+            .map(SessionId::try_new)
+            .transpose()
+            .map_err(|_| BackendError::decode("Codex sent an invalid parent thread identifier"))?;
+        Ok(domain::SessionRecord {
+            id,
+            parent,
+            project,
+            agent: None,
+            model,
+            cost: 0.0,
+            tokens: state.usage.unwrap_or_default(),
+            outcome: None,
+            title,
+            directory: thread.cwd,
+            revert: None,
+            busy_ms: active.then_some(updated_ms),
+            idle_ms: (!active).then_some(updated_ms),
+            updated_ms,
+            viewed: true,
+            archived,
+        })
+    }
+
+    async fn read_thread(&self, thread: &str) -> Result<wire::Thread, BackendError> {
+        let read: wire::ThreadEnvelope = self
+            .ask(
+                "thread/read",
+                json!({ "threadId": thread, "includeTurns": false }),
+            )
+            .await?;
+        Ok(read.thread)
+    }
+
+    /// Lists active threads, then archived ones. The cursor names which.
+    async fn list(
+        &self,
+        filter: &domain::SessionFilter,
+    ) -> Result<domain::SessionPage, BackendError> {
+        let (archived, cursor) = match filter.cursor.as_deref() {
+            None => (false, None),
+            Some(cursor) => match cursor.split_once(':') {
+                Some(("a", rest)) => (true, (!rest.is_empty()).then_some(rest)),
+                Some(("n", rest)) => (false, Some(rest)),
+                _ => return Err(refuse("the session cursor is not from Codex")),
+            },
+        };
+        let mut params = json!({
+            "limit": filter.limit.unwrap_or(50),
+            "cursor": cursor,
+            "archived": archived,
+        });
+        if filter.parent.is_some() {
+            params["sourceKinds"] = json!([
+                "subAgent",
+                "subAgentReview",
+                "subAgentCompact",
+                "subAgentThreadSpawn",
+                "subAgentOther",
+            ]);
+        }
+        let page: wire::Page<wire::Thread> = self.ask("thread/list", params).await?;
+        let mut threads = page.data;
+        if filter.cursor.is_none() {
+            let provisional: Vec<wire::Thread> = {
+                let inner = self.shared.lock();
+                inner
+                    .threads
+                    .values()
+                    .filter_map(|state| state.provisional.as_ref())
+                    .filter(|new| !threads.iter().any(|thread| thread.id == new.id))
+                    .map(copy_thread)
+                    .collect()
+            };
+            threads.splice(0..0, provisional);
+        }
+        let sessions = threads
+            .into_iter()
+            .filter(|thread| listed(thread, filter.parent.as_ref()))
+            .map(|thread| self.record(thread, Some(archived)))
+            .collect::<Result<_, _>>()?;
+        let next = match page.next_cursor {
+            Some(cursor) => Some(format!("{}:{cursor}", if archived { "a" } else { "n" })),
+            None => (!archived).then(|| "a:".to_owned()),
+        };
+        Ok(domain::SessionPage { sessions, next })
+    }
+
+    async fn create(
+        &self,
+        new: &domain::NewSession,
+    ) -> Result<domain::SessionRecord, BackendError> {
+        if new.agent.is_some() {
+            return Err(BackendError::unsupported("choosing an agent"));
+        }
+        let model = new.model.as_ref().map(|model| model.id.clone());
+        let started: wire::ThreadEnvelope = self
+            .ask(
+                "thread/start",
+                json!({ "cwd": new.directory.as_str(), "model": model }),
+            )
+            .await?;
+        let mut thread = started.thread;
+        if let Some(title) = &new.title {
+            // The thread exists now, so a failed rename must not read as a
+            // failed creation.
+            if self
+                .call(
+                    "thread/name/set",
+                    json!({ "threadId": thread.id, "name": title }),
+                )
+                .await
+                .is_ok()
+            {
+                thread.name = Some(title.clone());
+            }
+        }
+        {
+            let mut inner = self.shared.lock();
+            let state = inner.thread(&thread.id);
+            state.loaded = true;
+            state.model.clone_from(&new.model);
+            state.provisional = Some(copy_thread(&thread));
+        }
+        self.record(thread, Some(false))
+    }
+
+    async fn turns(
+        &self,
+        thread: &str,
+        limit: u32,
+        cursor: Option<&str>,
+        direction: &str,
+    ) -> Result<wire::Page<wire::Turn>, BackendError> {
+        self.ask(
+            "thread/turns/list",
+            json!({
+                "threadId": thread,
+                "limit": limit,
+                "cursor": cursor,
+                "itemsView": "full",
+                "sortDirection": direction,
+            }),
+        )
+        .await
+    }
+
+    async fn page(
+        &self,
+        session: &SessionKey,
+        query: &domain::HistoryQuery,
+    ) -> Result<domain::HistoryPage, BackendError> {
+        let thread = self.own(session)?;
+        // Resuming subscribes to live events. Reading works without it.
+        let _ = self.resume(&thread).await;
+        let descending = query.order != Some(domain::PageOrder::Ascending);
+        let direction = if descending { "desc" } else { "asc" };
+        let limit = query
+            .limit
+            .unwrap_or(TURNS_PER_PAGE)
+            .clamp(1, TURNS_PER_PAGE);
+        let (turns, next) = match self
+            .turns(&thread, limit, query.cursor.as_deref(), direction)
+            .await
+        {
+            Ok(page) => (page.data, page.next_cursor),
+            Err(error) if error.kind == ErrorKind::Incompatible => {
+                if self.shared.lock().thread(&thread).provisional.is_some() {
+                    (Vec::new(), None)
+                } else {
+                    (self.whole_history(&thread, descending).await?, None)
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let mut records = Vec::new();
+        for turn in turns {
+            let mut turn_records = items::turn_records(session, turn);
+            if descending {
+                turn_records.reverse();
+            }
+            records.append(&mut turn_records);
+        }
+        Ok(domain::HistoryPage { records, next })
+    }
+
+    /// Threads from older Codex releases cannot be paged.
+    async fn whole_history(
+        &self,
+        thread: &str,
+        descending: bool,
+    ) -> Result<Vec<wire::Turn>, BackendError> {
+        let read = self
+            .call(
+                "thread/read",
+                json!({ "threadId": thread, "includeTurns": true }),
+            )
+            .await?;
+        let turns = read
+            .pointer("/thread/turns")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mut turns: Vec<wire::Turn> = decode(turns)?;
+        if descending {
+            turns.reverse();
+        }
+        Ok(turns)
+    }
+
+    async fn prompt(
+        &self,
+        target: &OperationTarget,
+        draft: &domain::PromptDraft,
+    ) -> Result<domain::InboxUser, BackendError> {
+        let thread = self.target(target)?;
+        let input = input(draft)?;
+        self.resume_for_change(&thread).await?;
+        let client_id = uuid::Uuid::new_v4().to_string();
+        let (active, model, revision) = {
+            let mut inner = self.shared.lock();
+            let state = inner.thread(&thread);
+            if state.active.is_none() && state.status == Some(wire::ThreadStatus::Active) {
+                return Err(BackendError::new(
+                    ErrorKind::Busy,
+                    "Codex is working but its active turn is unknown",
+                ));
+            }
+            (
+                state.active.clone(),
+                state.model.clone(),
+                state.execution_revision,
+            )
+        };
+        match active {
+            Some(turn) => {
+                if draft.delivery == Some(domain::Delivery::Queue) {
+                    return Err(BackendError::new(
+                        ErrorKind::Busy,
+                        "Codex is working; steer the turn or wait for it to finish",
+                    ));
+                }
+                self.call(
+                    "turn/steer",
+                    json!({
+                        "threadId": thread,
+                        "expectedTurnId": turn,
+                        "input": input,
+                        "clientUserMessageId": client_id,
+                    }),
+                )
+                .await?;
+            }
+            None => {
+                let mut params = json!({
+                    "threadId": thread,
+                    "input": input,
+                    "clientUserMessageId": client_id,
+                });
+                if let (Some(model), Some(params)) = (model, params.as_object_mut()) {
+                    params.insert("model".into(), json!(model.id));
+                    if let Some(effort) = model.variant {
+                        params.insert("effort".into(), json!(effort));
+                    }
+                }
+                let started = self.call("turn/start", params).await?;
+                if let Some(turn) = started.pointer("/turn/id").and_then(Value::as_str) {
+                    let mut inner = self.shared.lock();
+                    let state = inner.thread(&thread);
+                    if state.execution_revision == revision
+                        && state.finished.as_deref() != Some(turn)
+                    {
+                        state.active = Some(turn.to_owned());
+                        state.status = Some(wire::ThreadStatus::Active);
+                    }
+                }
+            }
+        }
+        Ok(domain::InboxUser {
+            id: MessageId::try_new(&client_id)
+                .map_err(|_| BackendError::decode("a prompt identity is invalid"))?,
+            session_id: target.session().session().clone(),
+            time: domain::InboxTime { created: now_ms() },
+            payload: domain::InboxUserPayload {
+                text: draft.text.clone(),
+                files: draft
+                    .files
+                    .iter()
+                    .map(|file| domain::InboxFile {
+                        name: file.name.clone(),
+                    })
+                    .collect(),
+            },
+            delivery: domain::Delivery::Steer,
+        })
+    }
+
+    async fn stop(&self, session: &SessionKey) -> Result<bool, BackendError> {
+        let thread = self.own(session)?;
+        self.resume_for_change(&thread).await?;
+        let turn = {
+            let mut inner = self.shared.lock();
+            let state = inner.thread(&thread);
+            match &state.active {
+                Some(turn) => turn.clone(),
+                None if state.is_busy() => {
+                    return Err(BackendError::new(
+                        ErrorKind::Busy,
+                        "Codex is working but its active turn is unknown",
+                    ));
+                }
+                None => return Ok(false),
+            }
+        };
+        // Codex refuses an interrupt between accepting a turn and starting it.
+        let mut changes = self.shared.turns.subscribe();
+        let ready = async {
+            loop {
+                {
+                    let mut inner = self.shared.lock();
+                    let state = inner.thread(&thread);
+                    if state.active.as_deref() != Some(turn.as_str()) {
+                        return false;
+                    }
+                    if state.started.as_deref() == Some(turn.as_str()) {
+                        return true;
+                    }
+                }
+                if changes.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        // On a timeout the interrupt is still sent and Codex decides.
+        if tokio::time::timeout(START_WAIT, ready).await == Ok(false) {
+            return Ok(false);
+        }
+        if self.shared.lock().thread(&thread).active.as_deref() != Some(turn.as_str()) {
+            return Ok(false);
+        }
+        self.call(
+            "turn/interrupt",
+            json!({ "threadId": thread, "turnId": turn }),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn all_models(&self) -> Result<Vec<wire::Model>, BackendError> {
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        // Bounded so a repeating cursor cannot loop forever.
+        for _ in 0..20 {
+            let page: wire::Page<wire::Model> = self
+                .ask("model/list", json!({ "cursor": cursor, "limit": 100 }))
+                .await?;
+            models.extend(page.data);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(models)
+    }
+
+    async fn fork(
+        &self,
+        session: &SessionKey,
+        before: Option<&MessageId>,
+    ) -> Result<domain::SessionRecord, BackendError> {
+        let thread = self.own(session)?;
+        self.resume_for_change(&thread).await?;
+        let last = match before {
+            None => None,
+            Some(message) => {
+                let boundary = message.as_str().split_once(':').map(|(turn, _)| turn);
+                let boundary = boundary.ok_or_else(|| refuse("the message names no turn"))?;
+                Some(self.turn_before(&thread, boundary).await?)
+            }
+        };
+        let forked: wire::ThreadEnvelope = self
+            .ask(
+                "thread/fork",
+                json!({ "threadId": thread, "lastTurnId": last, "excludeTurns": true }),
+            )
+            .await?;
+        self.shared.lock().thread(&forked.thread.id).loaded = true;
+        self.record(forked.thread, Some(false))
+    }
+
+    /// The turn preceding `boundary`, which a fork keeps through.
+    async fn turn_before(&self, thread: &str, boundary: &str) -> Result<String, BackendError> {
+        let mut cursor: Option<String> = None;
+        let mut previous = None;
+        for _ in 0..200 {
+            let page = self
+                .turns(thread, TURNS_PER_PAGE, cursor.as_deref(), "asc")
+                .await?;
+            for turn in page.data {
+                if turn.id == boundary {
+                    return previous
+                        .ok_or_else(|| refuse("there is nothing before the first turn to fork"));
+                }
+                previous = Some(turn.id);
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Err(BackendError::new(
+            ErrorKind::NotFound,
+            "the turn to fork before was not found",
+        ))
+    }
+}
+
+fn copy_thread(thread: &wire::Thread) -> wire::Thread {
+    wire::Thread {
+        id: thread.id.clone(),
+        cwd: thread.cwd.clone(),
+        preview: thread.preview.clone(),
+        name: thread.name.clone(),
+        model: thread.model.clone(),
+        reasoning_effort: thread.reasoning_effort.clone(),
+        updated_at: thread.updated_at,
+        status: thread.status,
+        parent_thread_id: thread.parent_thread_id.clone(),
+        source: thread.source.clone(),
+        ephemeral: thread.ephemeral,
+    }
+}
+
+/// Builds turn input. Files other than inline images are named in the text and
+/// read by Codex under its own sandbox.
+fn input(draft: &domain::PromptDraft) -> Result<Vec<Value>, BackendError> {
+    if !draft.agents.is_empty() {
+        return Err(BackendError::unsupported("agent mentions"));
+    }
+    let mut text = draft.text.clone();
+    let mut images = Vec::new();
+    for file in &draft.files {
+        if file.uri.starts_with("data:image/") {
+            images.push(json!({ "type": "image", "url": file.uri }));
+        } else if file.uri.starts_with("data:") {
+            return Err(refuse("Codex accepts inline images only"));
+        } else if file.mention.is_none() {
+            let reference = file_uri::reference(&file.uri)
+                .ok_or_else(|| refuse("a file path cannot be referenced safely"))?;
+            text.push('\n');
+            text.push_str(&reference);
+        }
+    }
+    let mut input = vec![json!({ "type": "text", "text": text })];
+    input.append(&mut images);
+    Ok(input)
+}
+
+impl domain::SessionBackend for CodexConnection {
+    fn info(&self) -> Pending<'_, domain::BackendInfo> {
+        Box::pin(async move {
+            let live = self.live().await?;
+            Ok(domain::BackendInfo {
+                version: live.version.clone(),
+            })
+        })
+    }
+
+    fn events(&self) -> Pending<'_, Box<dyn domain::EventSource>> {
+        Box::pin(async move {
+            self.live().await?;
+            let receiver = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| refuse("the event stream is already open"))?;
+            Ok(Box::new(Events(receiver)) as Box<dyn domain::EventSource>)
+        })
+    }
+
+    fn list_sessions<'a>(
+        &'a self,
+        filter: &'a domain::SessionFilter,
+    ) -> Pending<'a, domain::SessionPage> {
+        Box::pin(self.list(filter))
+    }
+
+    fn session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, domain::SessionRecord> {
+        Box::pin(async move {
+            let thread = self.read_thread(&self.own(session)?).await?;
+            self.record(thread, None)
+        })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        new: &'a domain::NewSession,
+    ) -> Pending<'a, domain::SessionRecord> {
+        Box::pin(self.create(new))
+    }
+
+    fn history<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        query: &'a domain::HistoryQuery,
+    ) -> Pending<'a, domain::HistoryPage> {
+        Box::pin(self.page(session, query))
+    }
+
+    fn message<'a>(&'a self, message: &'a MessageKey) -> Pending<'a, domain::HistoryRecord> {
+        Box::pin(async move {
+            let session = message.session().clone();
+            let query = domain::HistoryQuery::default();
+            let wanted = message.message().as_str();
+            self.page(&session, &query)
+                .await?
+                .records
+                .into_iter()
+                .find(|record| match record {
+                    domain::HistoryRecord::Entry(entry) => {
+                        entry.item().native() == wanted
+                            || entry.message().is_some_and(|id| id.native() == wanted)
+                    }
+                    domain::HistoryRecord::Diagnostic(_) => false,
+                })
+                .ok_or_else(|| BackendError::new(ErrorKind::NotFound, "no such message"))
+        })
+    }
+
+    fn send_prompt<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        draft: &'a domain::PromptDraft,
+    ) -> Pending<'a, domain::InboxUser> {
+        Box::pin(self.prompt(target, draft))
+    }
+
+    fn interrupt<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, bool> {
+        Box::pin(self.stop(session))
+    }
+}
+
+impl domain::ManagementBackend for CodexConnection {
+    fn start_review<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        changes: &'a domain::NativeReviewTarget,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { self.start_native_review(target, changes).await })
+    }
+
+    fn update_session<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        title: Option<&'a str>,
+        archived: Option<bool>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let thread = self.target(target)?;
+            if let Some(title) = title {
+                self.resume_for_change(&thread).await?;
+                self.call(
+                    "thread/name/set",
+                    json!({ "threadId": thread, "name": title }),
+                )
+                .await?;
+            }
+            if let Some(archived) = archived {
+                let method = if archived {
+                    "thread/archive"
+                } else {
+                    "thread/unarchive"
+                };
+                self.call(method, json!({ "threadId": thread })).await?;
+                let mut inner = self.shared.lock();
+                let state = inner.thread(&thread);
+                state.loaded = false;
+                state.archived = archived;
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_session<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let thread = self.target(target)?;
+            self.call("thread/delete", json!({ "threadId": thread }))
+                .await?;
+            self.shared.lock().threads.remove(&thread);
+            Ok(())
+        })
+    }
+
+    fn fork_session<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        before: Option<&'a MessageId>,
+    ) -> Pending<'a, domain::SessionRecord> {
+        Box::pin(self.fork(session, before))
+    }
+
+    fn revert_history<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        before: &'a MessageId,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let thread = self.target(target)?;
+            let (turn, _) = before
+                .as_str()
+                .split_once(':')
+                .ok_or_else(|| refuse("the message names no turn"))?;
+            self.resume_for_change(&thread).await?;
+            if self.shared.lock().thread(&thread).is_busy() {
+                return Err(BackendError::new(
+                    ErrorKind::Busy,
+                    "Codex is working; stop the turn before reverting",
+                ));
+            }
+            self.call(
+                "thread/revert",
+                json!({ "threadId": thread, "beforeTurnId": turn }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        model: &'a domain::ModelRef,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let thread = self.target(target)?;
+            // Codex takes the model with the next turn.
+            self.shared.lock().thread(&thread).model = Some(model.clone());
+            Ok(())
+        })
+    }
+}
+
+impl domain::CatalogBackend for CodexConnection {
+    fn models<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<domain::ModelInfo>> {
+        Box::pin(async move {
+            Ok(self
+                .all_models()
+                .await?
+                .into_iter()
+                .map(model_info)
+                .collect())
+        })
+    }
+
+    fn default_model<'a>(&'a self, _directory: &'a str) -> Pending<'a, Option<domain::ModelInfo>> {
+        Box::pin(async move {
+            let models = self.all_models().await?;
+            Ok(models
+                .into_iter()
+                .find(|model| model.is_default)
+                .map(model_info))
+        })
+    }
+}
+
+fn model_info(model: wire::Model) -> domain::ModelInfo {
+    domain::ModelInfo {
+        provider_id: PROVIDER.to_owned(),
+        id: model.model,
+        name: Some(model.display_name),
+        kind: None,
+        enabled: !model.hidden,
+        variants: model
+            .supported_reasoning_efforts
+            .into_iter()
+            .map(|effort| domain::ModelVariant {
+                id: effort.reasoning_effort,
+            })
+            .collect(),
+        limit: None,
+    }
+}
+
+impl domain::InboxBackend for CodexConnection {
+    fn compact<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, domain::InboxCompaction> {
+        Box::pin(async move {
+            let thread = self.target(target)?;
+            self.resume_for_change(&thread).await?;
+            self.call("thread/compact/start", json!({ "threadId": thread }))
+                .await?;
+            Ok(domain::InboxCompaction {
+                id: MessageId::try_new(format!("compact-{}", uuid::Uuid::new_v4()))
+                    .map_err(|_| BackendError::decode("a compaction identity is invalid"))?,
+                session_id: target.session().session().clone(),
+                time: domain::InboxTime { created: now_ms() },
+                delivery: domain::Delivery::Steer,
+            })
+        })
+    }
+
+    fn pending_compactions<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+    ) -> Pending<'a, Vec<domain::InboxCompaction>> {
+        // Codex runs compaction as a turn and keeps no queue of them.
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+impl domain::InspectionBackend for CodexConnection {
+    fn native_goal<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        _directory: &'a str,
+    ) -> Pending<'a, Option<domain::NativeGoal>> {
+        Box::pin(async move { self.read_native_goal(&self.own(session)?).await })
+    }
+
+    fn change_native_goal<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        action: &'a domain::NativeGoalAction,
+    ) -> Pending<'a, Option<domain::NativeGoal>> {
+        Box::pin(async move { self.apply_native_goal(&self.target(target)?, action).await })
+    }
+
+    fn permission_policy<'a>(
+        &'a self,
+        directory: &'a str,
+    ) -> Pending<'a, domain::PermissionPolicy> {
+        Box::pin(async move {
+            let answer = self
+                .call(
+                    "config/read",
+                    json!({ "cwd": directory, "includeLayers": false }),
+                )
+                .await?;
+            policy(&answer)
+        })
+    }
+
+    fn usage_limits<'a>(&'a self) -> Pending<'a, Vec<domain::UsageLimit>> {
+        Box::pin(async move {
+            let answer = self.call("account/rateLimits/read", Value::Null).await?;
+            Ok(["primary", "secondary"]
+                .into_iter()
+                .filter_map(|name| limit(answer.get("rateLimits")?.get(name)?))
+                .collect())
+        })
+    }
+
+    fn find_files<'a>(
+        &'a self,
+        directory: &'a str,
+        query: &'a str,
+        limit: u32,
+    ) -> Pending<'a, Vec<domain::FsEntry>> {
+        Box::pin(async move {
+            let found = self
+                .call(
+                    "fuzzyFileSearch",
+                    json!({ "query": query, "roots": [directory] }),
+                )
+                .await?;
+            Ok(found
+                .get("files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(limit as usize)
+                .filter_map(|file| {
+                    let path = file.get("path")?.as_str()?.to_owned();
+                    let kind = match file.get("match_type").and_then(Value::as_str) {
+                        Some("directory") => "directory",
+                        _ => "file",
+                    };
+                    Some(domain::FsEntry {
+                        path,
+                        kind: kind.to_owned(),
+                    })
+                })
+                .collect())
+        })
+    }
+}
+
+impl domain::Connection for CodexConnection {
+    fn supports(&self, feature: Feature) -> bool {
+        if matches!(feature, Feature::Goals | Feature::NativeReview) {
+            return self.live.get().is_some_and(|live| match feature {
+                Feature::Goals => crate::supports_native_goals(&live.version),
+                Feature::NativeReview => crate::supports_native_review(&live.version),
+                _ => false,
+            });
+        }
+        matches!(
+            feature,
+            Feature::SessionEditing
+                | Feature::Fork
+                | Feature::ModelSelection
+                | Feature::Models
+                | Feature::Interactions
+                | Feature::Compaction
+                | Feature::FileSearch
+                | Feature::HistoryRevert
+                | Feature::UsageLimits
+        )
+    }
+    fn management(&self) -> &dyn domain::ManagementBackend {
+        self
+    }
+    fn catalogs(&self) -> &dyn domain::CatalogBackend {
+        self
+    }
+    fn interactions(&self) -> &dyn domain::InteractionBackend {
+        self
+    }
+    fn inbox(&self) -> &dyn domain::InboxBackend {
+        self
+    }
+    fn inspection(&self) -> &dyn domain::InspectionBackend {
+        self
+    }
+}
+
+/// Reads the two policy fields Codex reported.
+///
+/// A field it did not report, or a value this build does not interpret, is
+/// unknown rather than a guessed default. A response without a configuration
+/// object is malformed.
+fn policy(answer: &Value) -> Result<domain::PermissionPolicy, BackendError> {
+    let config = answer
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or_else(|| BackendError::decode("config/read returned no configuration"))?;
+    let approval = match config.get("approval_policy").and_then(Value::as_str) {
+        Some("untrusted") => domain::ApprovalPolicy::Untrusted,
+        Some("on-request") => domain::ApprovalPolicy::OnRequest,
+        Some("never") => domain::ApprovalPolicy::Never,
+        _ => domain::ApprovalPolicy::Unknown,
+    };
+    let sandbox = match config.get("sandbox_mode").and_then(Value::as_str) {
+        Some("read-only") => domain::SandboxPolicy::ReadOnly,
+        Some("workspace-write") => domain::SandboxPolicy::WorkspaceWrite,
+        Some("danger-full-access") => domain::SandboxPolicy::DangerFullAccess,
+        _ => domain::SandboxPolicy::Unknown,
+    };
+    Ok(domain::PermissionPolicy::new(approval, sandbox))
+}
+
+/// A reported window; one without a usage figure says nothing.
+fn limit(window: &Value) -> Option<domain::UsageLimit> {
+    let used = window.get("usedPercent")?.as_f64()?;
+    Some(domain::UsageLimit {
+        window_minutes: window.get("windowDurationMins").and_then(Value::as_u64),
+        used_percent: used.clamp(0.0, 100.0).round() as u8,
+        resets_at: window.get("resetsAt").and_then(Value::as_i64),
+    })
+}

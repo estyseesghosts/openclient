@@ -1,0 +1,408 @@
+//! Compaction requests and what the server has proved about them.
+//!
+//! An accepted request is only a durable inbox item. Running, completed and
+//! failed are reported separately by events or by canonical messages, and a
+//! gap that hides them leaves the state unknown rather than assumed.
+
+use std::collections::HashMap;
+
+use harness_api::BackendError;
+use harness_api::CompactionStatus;
+use harness_api::Connection;
+use harness_api::EntryContent;
+use harness_api::HistoryRecord;
+use harness_api::InboxCompaction;
+use harness_api::ServerChange;
+use identity::ConnectionEpoch;
+use identity::MessageId;
+use identity::MessageKey;
+use identity::OperationTarget;
+use identity::SessionKey;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+
+use super::requests::CallerSettlement;
+use super::Actor;
+use super::Completion;
+use super::Input;
+use crate::commands::CommandOutcome;
+use crate::snapshot::CompactionPhase;
+
+#[derive(Clone, Debug)]
+struct Tracked {
+    phase: CompactionPhase,
+    /// The inbox item, once the server named it. Its message reuses the id.
+    input: Option<MessageId>,
+}
+
+/// The latest compaction known for each session.
+#[derive(Debug, Default)]
+pub(super) struct Compactions {
+    sessions: HashMap<SessionKey, Tracked>,
+}
+
+impl Compactions {
+    pub(super) fn phase(&self, session: &SessionKey) -> Option<CompactionPhase> {
+        self.sessions
+            .get(session)
+            .map(|tracked| tracked.phase.clone())
+    }
+
+    pub(super) fn forget(&mut self, session: &SessionKey) {
+        self.sessions.remove(session);
+    }
+
+    fn outstanding(&self, session: &SessionKey) -> bool {
+        matches!(
+            self.phase(session),
+            Some(CompactionPhase::Requested | CompactionPhase::Running)
+        )
+    }
+
+    fn set(&mut self, session: SessionKey, phase: CompactionPhase, input: Option<MessageId>) {
+        let input = input.or_else(|| self.sessions.get(&session)?.input.clone());
+        self.sessions.insert(session, Tracked { phase, input });
+    }
+
+    fn begin_request(&mut self, session: SessionKey) {
+        self.sessions.insert(
+            session,
+            Tracked {
+                phase: CompactionPhase::Requested,
+                input: None,
+            },
+        );
+    }
+
+    /// Whether the request is still waiting for its acknowledgement, with no
+    /// event having reported anything newer.
+    fn awaiting_acknowledgement(&self, session: &SessionKey) -> bool {
+        self.sessions.get(session).is_some_and(|tracked| {
+            tracked.input.is_none() && tracked.phase == CompactionPhase::Requested
+        })
+    }
+
+    /// A new connection cannot have seen what happened in between.
+    fn lose_sight(&mut self) -> Vec<(SessionKey, Option<MessageId>)> {
+        let mut unsettled = Vec::new();
+        for (session, tracked) in &mut self.sessions {
+            if matches!(
+                tracked.phase,
+                CompactionPhase::Requested | CompactionPhase::Running | CompactionPhase::Unknown
+            ) {
+                tracked.phase = CompactionPhase::Unknown;
+                unsettled.push((session.clone(), tracked.input.clone()));
+            }
+        }
+        unsettled
+    }
+}
+
+/// What a re-read of one session proved.
+pub(super) enum CompactionEvidence {
+    /// Still waiting in the inbox.
+    Pending(MessageId),
+    /// The request's own message and its status.
+    Recorded(CompactionStatus, Option<String>),
+    /// Nothing names the request.
+    Absent,
+}
+
+async fn read_evidence(
+    client: &dyn Connection,
+    session: &SessionKey,
+    input: Option<MessageId>,
+) -> Result<CompactionEvidence, BackendError> {
+    let pending = client.inbox().pending_compactions(session).await?;
+    if let Some(item) = pending
+        .iter()
+        .find(|item| input.as_ref().is_none_or(|input| &item.id == input))
+    {
+        return Ok(CompactionEvidence::Pending(item.id.clone()));
+    }
+    let Some(input) = input else {
+        return Ok(CompactionEvidence::Absent);
+    };
+    match client
+        .message(&MessageKey::new(session.clone(), input))
+        .await
+    {
+        Ok(HistoryRecord::Entry(entry)) => Ok(match entry.content {
+            EntryContent::Compaction(compaction) => CompactionEvidence::Recorded(
+                compaction.status,
+                compaction.error.map(|error| error.message),
+            ),
+            _ => CompactionEvidence::Absent,
+        }),
+        Ok(HistoryRecord::Diagnostic(_)) => Ok(CompactionEvidence::Absent),
+        Err(error) if error.status == Some(404) => Ok(CompactionEvidence::Absent),
+        Err(error) => Err(error),
+    }
+}
+
+impl Actor {
+    pub(super) fn compact(
+        &mut self,
+        target: OperationTarget,
+        completion: oneshot::Sender<CommandOutcome>,
+    ) {
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::Compaction) {
+            let _ = completion.send(CommandOutcome::Stale {
+                reason: block.message().to_owned(),
+            });
+            return;
+        }
+        let session = target.session().clone();
+        if self.compactions.outstanding(&session) {
+            let _ = completion.send(CommandOutcome::NotAdmitted {
+                reason: "A compaction is already pending or running.".into(),
+            });
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(CommandOutcome::Rejected {
+                reason: "offline; compaction was not requested".into(),
+            });
+            return;
+        };
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(CommandOutcome::LocalOverload {
+                reason: "the local control queue is full; compaction was not requested".into(),
+            });
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            CommandOutcome::NotAdmitted {
+                reason: "compaction was cancelled before dispatch".into(),
+            },
+            CommandOutcome::Unknown {
+                reason: "connection changed before the compaction request was known".into(),
+            },
+        );
+        self.compactions.begin_request(session.clone());
+        self.spawn_scenario_request(id, slot, async move {
+            // The inbox, not local memory, says whether one already waits:
+            // another client may have asked.
+            let result = match client.inbox().pending_compactions(&session).await {
+                Ok(pending) if !pending.is_empty() => Ok(CompactionRequest::AlreadyPending(
+                    pending.into_iter().next().map(|item| item.id),
+                )),
+                Ok(_) => {
+                    settle.mark_dispatched();
+                    client
+                        .inbox()
+                        .compact(&target)
+                        .await
+                        .map(CompactionRequest::Queued)
+                }
+                // The read failed, so nothing was sent.
+                Err(error) => Ok(CompactionRequest::NotSent(error.message)),
+            };
+            Completion::Compact {
+                epoch,
+                session,
+                completion: settle.take_sender(),
+                result,
+            }
+        });
+        self.publish();
+    }
+
+    pub(super) async fn complete_compact(
+        &mut self,
+        completion: Completion,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        let Completion::Compact {
+            epoch,
+            session,
+            completion,
+            result,
+        } = completion
+        else {
+            unreachable!("complete_compact received another completion");
+        };
+        let awaiting = self.compactions.awaiting_acknowledgement(&session);
+        let mut reconcile = false;
+        let outcome = if epoch != self.connection.epoch {
+            CommandOutcome::Unknown {
+                reason: "connection changed before the compaction request was known".into(),
+            }
+        } else {
+            match result {
+                Ok(CompactionRequest::Queued(item)) => {
+                    if awaiting {
+                        self.compactions.set(
+                            session.clone(),
+                            CompactionPhase::Requested,
+                            Some(item.id),
+                        );
+                    }
+                    CommandOutcome::Succeeded
+                }
+                Ok(CompactionRequest::AlreadyPending(input)) => {
+                    self.compactions
+                        .set(session.clone(), CompactionPhase::Requested, input);
+                    CommandOutcome::NotAdmitted {
+                        reason: "A compaction is already pending.".into(),
+                    }
+                }
+                Ok(CompactionRequest::NotSent(reason)) => {
+                    self.compactions.forget(&session);
+                    CommandOutcome::NotAdmitted { reason }
+                }
+                Err(error) if error.kind.admission_unknown() => {
+                    if awaiting {
+                        self.compactions
+                            .set(session.clone(), CompactionPhase::Unknown, None);
+                        reconcile = true;
+                    }
+                    CommandOutcome::Unknown {
+                        reason: format!(
+                            "compaction request result is unknown ({}); not resending",
+                            error.message
+                        ),
+                    }
+                }
+                Err(error) => {
+                    self.compactions.forget(&session);
+                    CommandOutcome::Rejected {
+                        reason: error.message,
+                    }
+                }
+            }
+        };
+        if reconcile {
+            // Re-reading includes this compaction.
+            self.refresh(inputs).await;
+        }
+        self.publish();
+        let _ = completion.send(outcome);
+    }
+
+    /// Applies a `session.compaction.*` or inbox cancellation event.
+    pub(super) async fn apply_compaction_event(
+        &mut self,
+        event: &ServerChange,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        let server = self.config.server;
+        let key = |session: &identity::SessionId| SessionKey::new(server, session.clone());
+        let (session, phase, input) = match event {
+            ServerChange::CompactionStarted { session, input } => {
+                (key(session), CompactionPhase::Running, input.clone())
+            }
+            ServerChange::CompactionEnded { session } => {
+                (key(session), CompactionPhase::Completed, None)
+            }
+            ServerChange::CompactionFailed {
+                session,
+                reason,
+                input,
+            } => (
+                key(session),
+                CompactionPhase::Failed {
+                    reason: reason.clone(),
+                },
+                input.clone(),
+            ),
+            ServerChange::InboxCancelled {
+                session,
+                input: cancelled,
+            } => {
+                let session = key(session);
+                if self
+                    .compactions
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|tracked| tracked.input.as_ref() == Some(cancelled))
+                {
+                    self.compactions.forget(&session);
+                    self.publish();
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.compactions.set(session.clone(), phase, input);
+        self.publish();
+        // The events carry no message identity, so the transcript is re-read.
+        if self.sessions.active_key.as_ref() == Some(&session) {
+            self.reload_active(inputs).await;
+        }
+    }
+
+    /// Re-reads every compaction whose outcome a connection gap may hide.
+    pub(super) fn reconcile_compactions(&mut self) {
+        if !self.supports(harness_api::Feature::Compaction) {
+            return;
+        }
+        for (session, input) in self.compactions.lose_sight() {
+            self.request_compaction_evidence(session, input);
+        }
+    }
+
+    fn request_compaction_evidence(&mut self, session: SessionKey, input: Option<MessageId>) {
+        let Some(client) = self.connection.client.clone() else {
+            return;
+        };
+        let epoch: ConnectionEpoch = self.connection.epoch;
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = read_evidence(client.as_ref(), &session, input).await;
+            Completion::CompactionEvidence {
+                epoch,
+                session,
+                result,
+            }
+        });
+    }
+
+    pub(super) fn complete_compaction_evidence(&mut self, completion: Completion) {
+        let Completion::CompactionEvidence {
+            epoch,
+            session,
+            result,
+        } = completion
+        else {
+            unreachable!("complete_compaction_evidence received another completion");
+        };
+        // Only an unknown state is resolved here: a live event that arrived
+        // first is newer than this read.
+        if epoch != self.connection.epoch
+            || self.compactions.phase(&session) != Some(CompactionPhase::Unknown)
+        {
+            return;
+        }
+        match result {
+            Ok(CompactionEvidence::Pending(input)) => {
+                self.compactions
+                    .set(session, CompactionPhase::Requested, Some(input));
+            }
+            Ok(CompactionEvidence::Recorded(status, reason)) => {
+                let phase = match status {
+                    CompactionStatus::Running => CompactionPhase::Running,
+                    CompactionStatus::Completed => CompactionPhase::Completed,
+                    CompactionStatus::Failed => CompactionPhase::Failed {
+                        reason: reason.unwrap_or_else(|| "the server gave no reason".into()),
+                    },
+                    CompactionStatus::Unknown => CompactionPhase::Unknown,
+                };
+                self.compactions.set(session, phase, None);
+            }
+            Ok(CompactionEvidence::Absent) => {}
+            Err(error) => self.connection.last_error = Some(error.message),
+        }
+        self.publish();
+    }
+}
+
+/// How one request attempt ended.
+pub(super) enum CompactionRequest {
+    Queued(InboxCompaction),
+    AlreadyPending(Option<MessageId>),
+    NotSent(String),
+}

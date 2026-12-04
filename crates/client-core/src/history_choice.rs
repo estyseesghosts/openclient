@@ -1,0 +1,155 @@
+//! Portable history-boundary decisions for fork, undo and redo.
+//!
+//! Boundaries come from canonical user messages, never from a truncated
+//! projected card. A chosen message must belong to the captured session and
+//! must be a real, non-empty message; those checks are owned here so every
+//! renderer applies the same rule.
+
+use identity::MessageId;
+
+/// A candidate boundary from canonical history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateBoundary {
+    /// Canonical message identity.
+    pub message: MessageId,
+    /// Recoverable text from the canonical message.
+    pub text: String,
+    /// Whether the server marked the message synthetic.
+    pub synthetic: bool,
+}
+
+/// How the reader asked to fork.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForkMode {
+    /// Copy the whole session.
+    Full,
+    /// Copy history strictly before one selected message.
+    Before,
+}
+
+/// Exact fork request, ready for `SessionMutation::Fork { before }`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForkChoice {
+    /// Boundary to pass to the server; `None` only for a full fork.
+    pub before: Option<MessageId>,
+}
+
+/// Builds the exact fork request after review.
+///
+/// A `Before` request without a validated boundary is refused rather than
+/// silently downgraded to a full fork.
+#[must_use]
+pub fn fork_choice(mode: ForkMode, boundary: Option<MessageId>) -> Option<ForkChoice> {
+    match mode {
+        ForkMode::Full => Some(ForkChoice { before: None }),
+        ForkMode::Before => boundary.map(|before| ForkChoice {
+            before: Some(before),
+        }),
+    }
+}
+
+/// Validates a selected boundary and returns its canonical message identity.
+///
+/// Synthetic, empty and out-of-range selections are rejected. The caller must
+/// pass boundaries from the captured session only.
+#[must_use]
+pub fn select_boundary(candidates: &[CandidateBoundary], index: usize) -> Option<MessageId> {
+    let candidate = candidates.get(index)?;
+    if candidate.synthetic || candidate.text.trim().is_empty() {
+        return None;
+    }
+    Some(candidate.message.clone())
+}
+
+/// What an undo of one user message must do.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UndoPlan {
+    /// A queued prompt can be taken back locally without a file revert.
+    LocalTakeBack,
+    /// A delivered prompt needs an interrupt, authoritative settlement and
+    /// only then an explicit staged revert confirmation.
+    InterruptThenStage,
+}
+
+/// Classifies an undo from the message's delivery state.
+#[must_use]
+pub fn undo_plan(delivered: bool) -> UndoPlan {
+    if delivered {
+        UndoPlan::InterruptThenStage
+    } else {
+        UndoPlan::LocalTakeBack
+    }
+}
+
+/// Whether redo may clear a staged revert.
+///
+/// Redo clears the server's staged state; it never replays text as a turn.
+#[must_use]
+pub fn redo_clears(staged: bool) -> bool {
+    staged
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::MessageId;
+
+    use super::*;
+
+    fn message(value: &str) -> MessageId {
+        MessageId::try_new(value).expect("message id")
+    }
+
+    fn boundary(value: &str, text: &str, synthetic: bool) -> CandidateBoundary {
+        CandidateBoundary {
+            message: message(value),
+            text: text.into(),
+            synthetic,
+        }
+    }
+
+    #[test]
+    fn a_full_fork_never_invents_a_boundary() {
+        let choice = fork_choice(ForkMode::Full, None).expect("full fork");
+        assert_eq!(choice.before, None);
+    }
+
+    #[test]
+    fn a_before_fork_uses_the_exact_selected_message() {
+        let choice = fork_choice(ForkMode::Before, Some(message("msg_7"))).expect("boundary fork");
+        assert_eq!(choice.before, Some(message("msg_7")));
+    }
+
+    #[test]
+    fn a_before_fork_without_a_boundary_is_refused() {
+        assert_eq!(fork_choice(ForkMode::Before, None), None);
+    }
+
+    #[test]
+    fn boundary_selection_rejects_synthetic_empty_and_out_of_range() {
+        let candidates = vec![
+            boundary("msg_1", "first", false),
+            boundary("msg_2", "", false),
+            boundary("msg_3", "typed", true),
+            boundary("msg_4", "fourth", false),
+        ];
+        assert_eq!(select_boundary(&candidates, 0), Some(message("msg_1")));
+        assert_eq!(select_boundary(&candidates, 3), Some(message("msg_4")));
+        assert_eq!(select_boundary(&candidates, 1), None);
+        assert_eq!(select_boundary(&candidates, 2), None);
+        assert_eq!(select_boundary(&candidates, 4), None);
+    }
+
+    #[test]
+    fn queued_and_delivered_undo_are_distinct() {
+        assert_eq!(undo_plan(false), UndoPlan::LocalTakeBack);
+        assert_eq!(undo_plan(true), UndoPlan::InterruptThenStage);
+    }
+
+    #[test]
+    fn redo_only_clears_a_staged_revert() {
+        assert!(redo_clears(true));
+        assert!(!redo_clears(false));
+    }
+}

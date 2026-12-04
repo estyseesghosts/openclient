@@ -1,0 +1,209 @@
+//! Binary key encoding for every redb table.
+//!
+//! Keys are built here and nowhere else. Two rules make them safe:
+//!
+//! - the locally generated [`ServerId`] is the first component of every
+//!   server-scoped key, so two servers cannot collide even with identical
+//!   upstream IDs;
+//! - every variable-length component is length-prefixed, so `("a", "bc")` and
+//!   `("ab", "c")` produce different keys.
+//!
+//! Text is stored as its UTF-8 bytes. Locations are data, never normalized by
+//! the frontend OS, so a Windows client and a Linux server can disagree about
+//! separators and still round-trip exactly.
+
+use identity::ServerId;
+use identity::SessionId;
+
+/// Longest identifier or location this client accepts.
+const MAX_COMPONENT_BYTES: usize = 64 * 1024;
+
+fn server_prefix(server: ServerId) -> Vec<u8> {
+    server.as_uuid().as_bytes().to_vec()
+}
+
+fn push_component(buffer: &mut Vec<u8>, value: &str) {
+    debug_assert!(value.len() <= MAX_COMPONENT_BYTES);
+    let length = u16::try_from(value.len()).unwrap_or(u16::MAX);
+    buffer.extend_from_slice(&length.to_be_bytes());
+    buffer.extend_from_slice(value.as_bytes());
+}
+
+/// Maps a signed millisecond order key onto an unsigned key that sorts the same
+/// way under redb's byte order.
+fn order_key(millis: i64) -> u64 {
+    (millis as u64) ^ 0x8000_0000_0000_0000
+}
+
+/// Profile key: server UUID only.
+#[must_use]
+pub fn server_profile(server: ServerId) -> Vec<u8> {
+    server_prefix(server)
+}
+
+/// Session record key: server UUID, then the session ID.
+#[must_use]
+pub fn session_record(server: ServerId, session: &SessionId) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, session.as_str());
+    key
+}
+
+/// Session index key: server, project, location spelling, update time, session.
+///
+/// The location participates so two projects with the same project ID on
+/// different hosts or directories stay distinct; the session ID terminates the
+/// key so equal timestamps cannot overwrite each other.
+#[must_use]
+pub fn session_by_project(
+    server: ServerId,
+    project_id: &str,
+    location: &str,
+    updated_ms: i64,
+    session: &SessionId,
+) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, project_id);
+    push_component(&mut key, location);
+    key.extend_from_slice(&order_key(updated_ms).to_be_bytes());
+    push_component(&mut key, session.as_str());
+    key
+}
+
+/// Prefix of every session index key for one project binding.
+#[must_use]
+pub fn session_by_project_prefix(server: ServerId, project_id: &str, location: &str) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, project_id);
+    push_component(&mut key, location);
+    key
+}
+
+/// Message record key: server, session, message.
+#[must_use]
+pub fn message_record(server: ServerId, session: &SessionId, message_id: &str) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, session.as_str());
+    push_component(&mut key, message_id);
+    key
+}
+
+/// Message index key: server, session, server order key, message.
+#[must_use]
+pub fn message_by_session(
+    server: ServerId,
+    session: &SessionId,
+    order: i64,
+    message_id: &str,
+) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, session.as_str());
+    key.extend_from_slice(&order_key(order).to_be_bytes());
+    push_component(&mut key, message_id);
+    key
+}
+
+/// Prefix of every message key for one session.
+#[must_use]
+pub fn message_prefix(server: ServerId, session: &SessionId) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, session.as_str());
+    key
+}
+
+/// Submitted-prompt key: the draft key, then revision and operation, so a
+/// scan of one scope returns submissions in the order they were sent.
+#[must_use]
+pub fn submission(server: ServerId, scope: &str, revision: u64, operation: u64) -> Vec<u8> {
+    let mut key = draft(server, scope);
+    key.extend_from_slice(&revision.to_be_bytes());
+    key.extend_from_slice(&operation.to_be_bytes());
+    key
+}
+
+/// Draft key: server, then an opaque draft scope (session or composer).
+#[must_use]
+pub fn draft(server: ServerId, scope: &str) -> Vec<u8> {
+    let mut key = server_prefix(server);
+    push_component(&mut key, scope);
+    key
+}
+
+/// View-state key: installation, server, session, window.
+#[must_use]
+pub fn view_state(
+    installation: &str,
+    server: ServerId,
+    session: &SessionId,
+    window: &str,
+) -> Vec<u8> {
+    let mut key = Vec::new();
+    push_component(&mut key, installation);
+    key.extend_from_slice(&server_prefix(server));
+    push_component(&mut key, session.as_str());
+    push_component(&mut key, window);
+    key
+}
+
+/// Preference key: a namespaced preference name.
+#[must_use]
+pub fn preference(name: &str) -> Vec<u8> {
+    let mut key = Vec::new();
+    push_component(&mut key, name);
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server() -> ServerId {
+        ServerId::from_uuid(uuid::Uuid::from_u128(7))
+    }
+
+    fn session(value: &str) -> SessionId {
+        SessionId::try_new(value).expect("session id")
+    }
+
+    #[test]
+    fn adjacent_components_cannot_be_confused() {
+        let server = server();
+        let first = message_record(server, &session("a"), "bc");
+        let second = message_record(server, &session("ab"), "c");
+        assert_ne!(first, second);
+
+        let first = draft(server, "ab");
+        let second = draft(server, "a");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn different_servers_never_share_a_key() {
+        let session = session("ses_shared");
+        assert_ne!(
+            session_record(ServerId::from_uuid(uuid::Uuid::from_u128(1)), &session),
+            session_record(ServerId::from_uuid(uuid::Uuid::from_u128(2)), &session),
+        );
+    }
+
+    #[test]
+    fn order_keys_sort_like_signed_milliseconds() {
+        let server = server();
+        let session = session("ses_1");
+        let past = message_by_session(server, &session, -5, "msg_a");
+        let epoch = message_by_session(server, &session, 0, "msg_a");
+        let future = message_by_session(server, &session, 9, "msg_a");
+        assert!(past < epoch);
+        assert!(epoch < future);
+    }
+
+    #[test]
+    fn prefix_ends_before_the_order_key() {
+        let server = server();
+        let session = session("ses_1");
+        let prefix = message_prefix(server, &session);
+        let key = message_by_session(server, &session, 10, "msg_1");
+        assert!(key.starts_with(&prefix));
+        assert_eq!(key[prefix.len()..].len(), 8 + 2 + "msg_1".len());
+    }
+}

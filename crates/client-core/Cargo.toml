@@ -1,0 +1,30 @@
+[package]
+name = "client-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Portable client application behavior above the raw runtime; no renderer dependency."
+
+[lints]
+workspace = true
+
+[dependencies]
+harness-api.workspace = true
+identity.workspace = true
+interactions.workspace = true
+projection.workspace = true
+serde.workspace = true
+storage-redb.workspace = true
+serde_json.workspace = true
+runtime.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+protocol-v2.workspace = true
+transport.workspace = true
+backend-opencode.workspace = true
+tempfile.workspace = true
+fake-opencode.workspace = true
+uuid.workspace = true

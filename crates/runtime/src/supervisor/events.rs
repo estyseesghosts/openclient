@@ -1,0 +1,666 @@
+//! Server event application: envelopes, queued drains and event identity.
+
+use super::{Actor, CatalogField, Input};
+use crate::snapshot::ExecutionResult;
+use crate::snapshot::SessionActivity;
+use ::interactions::FormKey;
+use ::interactions::PermissionKey;
+use harness_api::ContentUpdate;
+use harness_api::ServerChange;
+use harness_api::ServerEvent;
+use identity::SessionKey;
+use tokio::sync::mpsc;
+
+/// What [`Actor::reconcile_session`] re-reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReconcileScope {
+    /// Only the transcript tail.
+    Transcript,
+    /// The transcript tail and the session's server inbox.
+    TranscriptAndInbox,
+}
+
+impl Actor {
+    /// Applies one server-reported activity to the exact owned session.
+    ///
+    /// The catalog is the only status owner. An unknown session triggers one
+    /// catalog refresh instead of guessing; an older event for a session we
+    /// already observed is ignored.
+    fn apply_session_activity(
+        &mut self,
+        session_id: &identity::SessionId,
+        activity: SessionActivity,
+        observed_ms: i64,
+    ) {
+        let key = SessionKey::new(self.config.server, session_id.clone());
+        let Some(index) = self
+            .sessions
+            .all
+            .iter()
+            .position(|summary| summary.key == key)
+        else {
+            self.refresh_sessions();
+            return;
+        };
+        self.mark_session(&key, CatalogField::Activity);
+        let summary = &mut self.sessions.all[index];
+        let busy = activity.is_working();
+        let changed = summary.activity != activity || summary.busy != busy;
+        summary.activity = activity;
+        summary.busy = busy;
+        summary.status_observed_ms = observed_ms;
+        if !changed {
+            // The observation is newer even when the visible value is not;
+            // future list responses must see that this session was observed.
+            return;
+        }
+        self.publication.sessions_revision = self.publication.sessions_revision.wrapping_add(1);
+        self.publish();
+    }
+
+    /// Applies one execution phase to the exact owned session.
+    fn apply_session_execution(
+        &mut self,
+        session_id: &identity::SessionId,
+        phase: harness_api::ExecutionPhase,
+        observed_ms: i64,
+    ) {
+        let key = SessionKey::new(self.config.server, session_id.clone());
+        let Some(index) = self
+            .sessions
+            .all
+            .iter()
+            .position(|summary| summary.key == key)
+        else {
+            self.refresh_sessions();
+            return;
+        };
+        self.mark_session(&key, CatalogField::Activity);
+        let summary = &mut self.sessions.all[index];
+        match ExecutionResult::from_phase(phase) {
+            Some(result) => {
+                let changed = summary.last_execution != Some(result)
+                    || summary.activity != SessionActivity::Idle;
+                summary.last_execution = Some(result);
+                summary.activity = SessionActivity::Idle;
+                summary.busy = false;
+                summary.status_observed_ms = observed_ms;
+                if changed {
+                    self.publication.sessions_revision =
+                        self.publication.sessions_revision.wrapping_add(1);
+                    self.publish();
+                }
+                let stopped = match result {
+                    ExecutionResult::Succeeded => None,
+                    ExecutionResult::Failed | ExecutionResult::Unknown => {
+                        Some(storage_redb::QueuePause::Failed)
+                    }
+                    ExecutionResult::Interrupted => Some(storage_redb::QueuePause::Interrupted),
+                };
+                self.queue_turn_ended(&key, stopped);
+            }
+            None => {
+                let changed = summary.activity != SessionActivity::Busy;
+                summary.activity = SessionActivity::Busy;
+                summary.busy = true;
+                summary.status_observed_ms = observed_ms;
+                if changed {
+                    self.publication.sessions_revision =
+                        self.publication.sessions_revision.wrapping_add(1);
+                    self.publish();
+                }
+            }
+        }
+    }
+
+    pub(super) async fn apply_server_event(
+        &mut self,
+        event: ServerEvent,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        let created_ms = event.created.map_or(0, |created| created as i64);
+        if created_ms > self.connection.server_now_ms {
+            self.connection.server_now_ms = created_ms;
+        }
+        if let ServerChange::Undecodable(error) = &event.change {
+            self.connection.last_error = Some(format!("event decode failure: {error}"));
+            self.refresh(inputs).await;
+            return;
+        }
+        if matches!(&event.change, ServerChange::Unknown) {
+            if self.connection.unknown_event_epoch != Some(self.connection.epoch) {
+                self.connection.unknown_event_epoch = Some(self.connection.epoch);
+                self.connection.last_error = Some("unrecognized server event".to_owned());
+                self.refresh(inputs).await;
+            }
+            return;
+        }
+
+        // Job lifecycle: a finished step or tool, or idle, can end a job; a
+        // tool call can start one the server lists a moment later.
+        match &event.change {
+            ServerChange::ToolCalled { session } => {
+                // One immediate read and one deferred read, as Margarita does
+                // (docs/26-job-state-lifecycle.md, "Job request timing").
+                let key = SessionKey::new(self.config.server, session.clone());
+                self.note_job_event(&key);
+                self.probe_jobs_later(&key);
+            }
+            ServerChange::ToolFinished { session } | ServerChange::SessionIdle { session } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                self.note_job_event(&key);
+            }
+            _ => {}
+        }
+
+        match &event.change {
+            ServerChange::PermissionAsked(request) => {
+                let key = SessionKey::new(self.config.server, request.session_id.clone());
+                let binding = self.binding_for(&key);
+                self.note_pending_change(&key);
+                self.interactions.store.upsert_permission(
+                    key,
+                    self.connection.epoch,
+                    binding,
+                    request.clone(),
+                );
+                self.publish();
+            }
+            ServerChange::PermissionReplied { session, request } => {
+                let key = PermissionKey::new(
+                    SessionKey::new(self.config.server, session.clone()),
+                    request.clone(),
+                );
+                self.note_pending_change(key.session());
+                self.interactions.store.remove_permission(&key);
+                self.publish();
+            }
+            ServerChange::LocationFormsChanged { created } => {
+                // A location-owned form carries no directory on the event. Do
+                // not invent a session for it, or remove an arbitrary
+                // location's form with the same id; re-list every location.
+                if *created {
+                    self.catalogs
+                        .capabilities
+                        .record(harness_api::Feature::LocationFormEvents, true);
+                }
+                self.interactions.live_changes += 1;
+                if let Some(client) = self.connection.client.clone() {
+                    self.spawn_location_pending(client);
+                }
+                self.publish();
+            }
+            ServerChange::FormCreated(form) => {
+                let key = SessionKey::new(self.config.server, form.session_id.clone());
+                let binding = self.binding_for(&key);
+                self.note_pending_change(&key);
+                self.interactions.store.upsert_form(
+                    key,
+                    self.connection.epoch,
+                    binding,
+                    form.clone(),
+                );
+                self.publish();
+            }
+            ServerChange::FormReplied { session, form }
+            | ServerChange::FormCancelled { session, form } => {
+                let key = FormKey::new(
+                    SessionKey::new(self.config.server, session.clone()),
+                    form.clone(),
+                );
+                self.note_pending_change(key.session());
+                self.interactions.store.remove_form(&key);
+                self.publish();
+            }
+            ServerChange::InboxEnqueued { session } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                self.invalidate_inbox(&key);
+                if self.sessions.active_key.as_ref() == Some(&key) {
+                    if let Some(client) = self.connection.client.clone() {
+                        self.request_inbox(client, key);
+                    }
+                }
+                self.publish();
+            }
+            ServerChange::InboxDelivered {
+                session: session_id,
+                input: inbox_id,
+            } => {
+                let key = SessionKey::new(self.config.server, session_id.clone());
+                let applied = self
+                    .interactions
+                    .inboxes
+                    .apply_delivery(&key, inbox_id, None);
+                if !applied {
+                    self.invalidate_inbox(&key);
+                }
+                if self.sessions.active_key.as_ref() == Some(&key) {
+                    self.publish_inbox();
+                    // Delivery removes the queue row but carries no message
+                    // body. Fetch the delivered message by identity so the
+                    // reader sees their own prompt without waiting for the
+                    // turn to end.
+                    if let Some(client) = self.connection.client.clone() {
+                        if let Some(view) = self.conversation.view_for_mut(&key) {
+                            let after = view
+                                .delivery_tail
+                                .clone()
+                                .or_else(|| view.store.last_message_id());
+                            let ticket = view.store.snapshot_ticket();
+                            view.delivery_tail =
+                                harness_api::ItemId::try_new(key.clone(), None, inbox_id.as_str())
+                                    .ok();
+                            self.request_delivered_message(
+                                client,
+                                key,
+                                inbox_id.clone(),
+                                after,
+                                ticket,
+                            );
+                        }
+                    }
+                }
+                self.publish();
+            }
+            ServerChange::RevertStaged {
+                session: session_id,
+                revert,
+            } => {
+                self.apply_revert_event(session_id, Some(revert.clone()), false, inputs)
+                    .await;
+            }
+            ServerChange::RevertCleared {
+                session: session_id,
+            } => {
+                self.apply_revert_event(session_id, None, false, inputs)
+                    .await;
+            }
+            ServerChange::RevertCommitted {
+                session: session_id,
+            } => {
+                self.apply_revert_event(session_id, None, true, inputs)
+                    .await;
+            }
+            ServerChange::ShellChanged {
+                session: session_id,
+            } => {
+                let key = SessionKey::new(self.config.server, session_id.clone());
+                self.note_job_event(&key);
+            }
+            ServerChange::GoalChanged {
+                session: session_id,
+                goal,
+            } => {
+                self.apply_goal_change(session_id, goal.clone());
+            }
+            ServerChange::NativeGoalChanged { session, goal } => {
+                self.apply_native_goal_change(session, goal.clone());
+            }
+            ServerChange::CompactionStarted { .. }
+            | ServerChange::CompactionEnded { .. }
+            | ServerChange::CompactionFailed { .. } => {
+                self.apply_compaction_event(&event.change, inputs).await;
+            }
+            ServerChange::InboxCancelled {
+                session: session_id,
+                input: inbox_id,
+            } => {
+                self.apply_compaction_event(&event.change, inputs).await;
+                let key = SessionKey::new(self.config.server, session_id.clone());
+                let applied = self
+                    .interactions
+                    .inboxes
+                    .apply_delivery(&key, inbox_id, None);
+                if !applied {
+                    self.invalidate_inbox(&key);
+                }
+                if self.sessions.active_key.as_ref() == Some(&key) {
+                    self.publish_inbox();
+                }
+                self.publish();
+            }
+            ServerChange::InboxDeliveryChanged {
+                session: session_id,
+                input: inbox_id,
+                delivery,
+            } => {
+                let key = SessionKey::new(self.config.server, session_id.clone());
+                match *delivery {
+                    Some(delivery) => {
+                        let applied = self.interactions.inboxes.apply_delivery(
+                            &key,
+                            inbox_id,
+                            Some(delivery),
+                        );
+                        if !applied {
+                            self.invalidate_inbox(&key);
+                        }
+                    }
+                    None => self.invalidate_inbox(&key),
+                }
+                if self.sessions.active_key.as_ref() == Some(&key) {
+                    self.publish_inbox();
+                }
+                self.publish();
+            }
+            ServerChange::SessionStatus {
+                session: session_id,
+                status,
+            } => {
+                self.apply_session_activity(
+                    session_id,
+                    SessionActivity::from_status(status),
+                    created_ms,
+                );
+            }
+            ServerChange::SessionExecution {
+                session: session_id,
+                phase,
+            } => {
+                self.apply_session_execution(session_id, *phase, created_ms);
+            }
+            ServerChange::SessionCreated => {
+                self.refresh_sessions();
+                self.publish();
+            }
+            ServerChange::SessionDeleted {
+                session: session_id,
+            } => {
+                let deleted = SessionKey::new(self.config.server, session_id.clone());
+                self.mark_session(&deleted, CatalogField::Deletion);
+                self.sessions.all.retain(|summary| summary.key != deleted);
+                self.sessions.bindings.remove(&deleted);
+                self.interactions.store.mark_session_stale(&deleted);
+                self.ledger.forget(&deleted);
+                self.retire_inbox(&deleted);
+                self.compactions.forget(&deleted);
+                self.goals.forget(&deleted);
+                self.jobs.forget(&deleted);
+                self.reverts.forget(&deleted);
+                self.queues.forget(&deleted);
+                self.turn_work.forget(&deleted);
+                if self.sessions.active_key.as_ref() == Some(&deleted) {
+                    self.sessions.active_key = None;
+                    self.conversation.release();
+                    self.publish_inbox();
+                    self.clear_background_intent();
+                }
+                self.abort_history(&deleted);
+                self.clear_shell_session_state(&deleted);
+                self.conversation.remove(&deleted);
+                self.persist_sessions().await;
+                self.publish();
+            }
+            ServerChange::SessionArchived {
+                session: session_id,
+                archived,
+            } => {
+                let key = SessionKey::new(self.config.server, session_id.clone());
+                self.mark_session(&key, CatalogField::Archive);
+                if let Some(summary) = self
+                    .sessions
+                    .all
+                    .iter_mut()
+                    .find(|summary| summary.key == key)
+                {
+                    summary.archived = *archived;
+                } else {
+                    self.refresh_sessions();
+                }
+                self.persist_sessions().await;
+                self.publish();
+            }
+            ServerChange::SessionRenamed {
+                session: session_id,
+                title,
+            } => {
+                let key = SessionKey::new(self.config.server, session_id.clone());
+                self.mark_session(&key, CatalogField::Title);
+                if let Some(summary) = self
+                    .sessions
+                    .all
+                    .iter_mut()
+                    .find(|summary| summary.key == key)
+                {
+                    summary.title = title.clone();
+                } else {
+                    self.refresh_sessions();
+                }
+                self.persist_sessions().await;
+                self.publish();
+            }
+            ServerChange::SessionMoved {
+                session: session_id,
+                project: project_id,
+                directory,
+            } => {
+                let moved = SessionKey::new(self.config.server, session_id.clone());
+                // The move changes only this session's project/location
+                // binding. Pending actions for sibling sessions on the same
+                // connection stay valid.
+                self.mark_session(&moved, CatalogField::Binding);
+                self.bump_binding(&moved);
+                self.abort_history(&moved);
+                if let Some(summary) = self
+                    .sessions
+                    .all
+                    .iter_mut()
+                    .find(|summary| summary.key == moved)
+                {
+                    summary.project_id = project_id.clone();
+                    summary.location = directory.clone();
+                } else {
+                    self.refresh_sessions();
+                }
+                self.interactions.store.mark_session_stale(&moved);
+                self.invalidate_inbox(&moved);
+                self.persist_sessions().await;
+                if self.sessions.active_key.as_ref() == Some(&moved) {
+                    // Reconcile the moved conversation before accepting any
+                    // location-sensitive mutation. `load_session` advances the
+                    // binding again, so targets captured before the move stay
+                    // stale even if the reader returns to the same route.
+                    self.load_session(moved, inputs).await;
+                } else if self.conversation.view_for(&moved).is_some() {
+                    let binding = self.binding_for(&moved);
+                    if let Some(view) = self.conversation.view_for_mut(&moved) {
+                        view.binding = binding;
+                        view.history_error =
+                            Some("session moved; history needs reconciliation".into());
+                    }
+                    self.request_history_tail(moved);
+                }
+                self.publish();
+            }
+            ServerChange::SessionIdle {
+                session: session_id,
+            } => {
+                self.apply_session_activity(session_id, SessionActivity::Idle, created_ms);
+                let idle = SessionKey::new(self.config.server, session_id.clone());
+                self.dispatch_queued(&idle);
+                if self
+                    .sessions
+                    .active_key
+                    .as_ref()
+                    .is_some_and(|active| active.session() == session_id)
+                {
+                    self.clear_background_intent();
+                    self.reload_active(inputs).await;
+                    self.flush_persisted();
+                } else {
+                    let key = SessionKey::new(self.config.server, session_id.clone());
+                    if self.conversation.view_for(&key).is_some() {
+                        self.request_history_tail(key);
+                    }
+                }
+            }
+            ServerChange::TurnPlan {
+                session,
+                turn,
+                explanation,
+                steps,
+            } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                self.turn_work.update(key, turn, |work| {
+                    work.explanation = explanation.clone();
+                    work.plan = steps.clone();
+                });
+                self.publish();
+            }
+            ServerChange::TurnDiff {
+                session,
+                turn,
+                diff,
+            } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                self.turn_work
+                    .update(key, turn, |work| work.diff = Some(diff.clone()));
+                self.publish();
+            }
+            ServerChange::AccountChanged => {
+                self.queues.disarm_all();
+                self.publish();
+            }
+            ServerChange::Reload => {
+                self.refresh(inputs).await;
+            }
+            _ => {}
+        }
+
+        if let Some(session_id) = event.history_hint() {
+            let key = SessionKey::new(self.config.server, session_id.clone());
+            self.reconcile_history_hint(key);
+        }
+        if let Some(content) = &event.content {
+            self.apply_content_update(content);
+        }
+    }
+
+    fn reconcile_history_hint(&mut self, key: SessionKey) {
+        if !self.sessions.all.iter().any(|summary| summary.key == key) {
+            if !self.sessions.refresh_pending {
+                self.refresh_sessions();
+            }
+            return;
+        }
+        self.reconcile_session(key, ReconcileScope::Transcript);
+    }
+
+    /// Re-reads authoritative state for exactly one session.
+    ///
+    /// A resident view is marked stale and its tail is read now; an
+    /// unresident one is marked dirty and read when a reader next acquires
+    /// it. With [`ReconcileScope::TranscriptAndInbox`] the session's queue
+    /// cache is invalidated and, when online, re-listed. No other session's
+    /// view, inbox or selection is touched, and nothing is resent.
+    pub(super) fn reconcile_session(&mut self, key: SessionKey, scope: ReconcileScope) {
+        if scope == ReconcileScope::TranscriptAndInbox {
+            self.invalidate_inbox(&key);
+            if let Some(client) = self.connection.client.clone() {
+                self.request_inbox(client, key.clone());
+            }
+        }
+        if let Some(view) = self.conversation.view_for_mut(&key) {
+            view.history_error = Some("server state requires history reconciliation".into());
+            self.request_history_tail(key);
+        } else {
+            self.ledger.mark_dirty(&key);
+        }
+        self.publish();
+    }
+
+    /// Reduces a transcript event into its owning resident view.
+    fn apply_content_update(&mut self, content: &ContentUpdate) {
+        let key = SessionKey::new(self.config.server, content.session.clone());
+        if !self.sessions.all.iter().any(|summary| summary.key == key) {
+            // Coalesce unknown-owner events into the catalog read already in
+            // progress; do not manufacture a session or retain arbitrary IDs.
+            if !self.sessions.refresh_pending {
+                self.refresh_sessions();
+            }
+            return;
+        }
+        let translated = match &content.event {
+            Ok(Some(event)) => event,
+            Ok(None) => return,
+            Err(error) => {
+                self.connection.last_error =
+                    Some(format!("conversation translation failed: {error}"));
+                self.request_history_tail(key);
+                return;
+            }
+        };
+        let applied = self
+            .conversation
+            .view_for_mut(&key)
+            .map(|view| view.store.apply_event(translated));
+        let Some(applied) = applied else {
+            self.ledger.mark_dirty(&key);
+            self.publish();
+            return;
+        };
+        match applied {
+            Ok(conversations::EventOutcome::Changed { .. }) => {
+                if self.requests.history_tails.contains_key(&key)
+                    || self.requests.history_older.contains_key(&key)
+                {
+                    self.requests.history_dirty.insert(key.clone());
+                }
+                self.refresh_projection_for(&key);
+                // An adapter whose entries are qualified by turn names them in
+                // the change itself.
+                if let Some(item) = translated.change().item() {
+                    self.persist_message_for(&key, item);
+                } else if let Ok(item) =
+                    harness_api::ItemId::try_new(key.clone(), None, content.message.as_str())
+                {
+                    self.persist_message_for(&key, &item);
+                }
+                if self.sessions.active_key.as_ref() == Some(&key) {
+                    self.note_shell_transition(&key);
+                }
+                self.publish();
+            }
+            Ok(conversations::EventOutcome::Ignored(_)) => {}
+            Err(error) => {
+                if self.requests.history_tails.contains_key(&key)
+                    || self.requests.history_older.contains_key(&key)
+                {
+                    self.requests.history_dirty.insert(key.clone());
+                }
+                self.connection.last_error = Some(format!("conversation update rejected: {error}"));
+                if let Some(view) = self.conversation.view_for_mut(&key) {
+                    view.history_error = Some("conversation update rejected; reconciling".into());
+                }
+                self.request_history_tail(key);
+                self.publish();
+            }
+        }
+    }
+
+    /// Applies events already queued before a history completion is merged.
+    ///
+    /// The request task and the SSE pump feed two channels; this drains the
+    /// event channel first so a delta the page already contains is in the
+    /// store when the snapshot ticket is compared.
+    pub(super) fn absorb_queued_events(&mut self, inputs: &mut mpsc::Receiver<Input>) {
+        while let Ok(input) = inputs.try_recv() {
+            if let Input::Event { epoch, event } = &input {
+                if *epoch == self.connection.epoch {
+                    if let Some(session_id) = event.history_hint() {
+                        let key = SessionKey::new(self.config.server, session_id.clone());
+                        if self.requests.history_tails.contains_key(&key)
+                            || self.requests.history_older.contains_key(&key)
+                        {
+                            self.requests.history_dirty.insert(key);
+                        }
+                    }
+                    if let Some(content) = &event.content {
+                        self.apply_content_update(content);
+                    }
+                }
+            }
+            self.deferred_inputs.push_back(input);
+        }
+    }
+}

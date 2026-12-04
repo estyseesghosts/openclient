@@ -1,0 +1,2138 @@
+use protocol_v2::RevertState;
+use secrets::SecretString;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use identity::ConnectionEpoch;
+use identity::LocationKey;
+use identity::MessageId;
+use identity::MessageKey;
+use identity::OperationTarget;
+use identity::PermissionId;
+use identity::ProjectId;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use protocol_v2::ActiveSessions;
+use protocol_v2::AgentInfo;
+use protocol_v2::AgentList;
+use protocol_v2::ApiErrorKind;
+use protocol_v2::AutomationSummary;
+use protocol_v2::CommandInfo;
+use protocol_v2::CommandList;
+use protocol_v2::Delivery;
+use protocol_v2::EventEnvelope;
+use protocol_v2::FileDiff;
+use protocol_v2::FormAnswer;
+use protocol_v2::FormInfo;
+use protocol_v2::GenerateResponse;
+use protocol_v2::GeneratedText;
+use protocol_v2::GoalGetResponse;
+use protocol_v2::GoalState;
+use protocol_v2::InboxCompaction;
+use protocol_v2::InboxUser;
+use protocol_v2::IntegrationSummary;
+use protocol_v2::LocationEnvelope;
+use protocol_v2::LocationPublicInfo;
+use protocol_v2::McpResourceCatalog;
+use protocol_v2::McpServerInfo;
+use protocol_v2::Message;
+use protocol_v2::MessagePage;
+use protocol_v2::ModelInfo;
+use protocol_v2::ModelList;
+use protocol_v2::ModelRef;
+use protocol_v2::Operation;
+use protocol_v2::PermissionReply;
+use protocol_v2::PermissionRequest;
+use protocol_v2::ProjectInfo;
+use protocol_v2::PromptAgentAttachment;
+use protocol_v2::PromptFileAttachment;
+use protocol_v2::ProviderInfo;
+use protocol_v2::ReferenceInfo;
+use protocol_v2::ServerInfo;
+use protocol_v2::SessionActiveKind;
+use protocol_v2::SessionInfo;
+use protocol_v2::SessionsPage;
+use protocol_v2::ShellInfo;
+use protocol_v2::ShellOutput;
+use protocol_v2::SkillSummary;
+use protocol_v2::UsageLimits;
+use protocol_v2::WireError;
+use protocol_v2::WorktreeDirectory;
+use protocol_v2::GOAL_RPC_ID;
+use reqwest::Client;
+use reqwest::Method;
+use reqwest::RequestBuilder;
+use reqwest::Response;
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use crate::auth::Credential;
+use crate::endpoint::ServerEndpoint;
+use crate::error::TransportError;
+use crate::sse::SseEvent;
+use crate::sse::SseParser;
+
+/// Message rows before DTO decoding discards unknown fields.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RawMessagePage {
+    pub data: Vec<Value>,
+    pub cursor: protocol_v2::session::Cursors,
+}
+
+/// Per-client network bounds.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientLimits {
+    /// TCP/TLS connection budget.
+    pub connect_timeout: Duration,
+    /// Budget for a single non-streaming request, including body read.
+    pub request_timeout: Duration,
+    /// Maximum accepted JSON response body.
+    pub max_json_bytes: usize,
+    /// Maximum buffered error body used for diagnostics.
+    pub max_error_bytes: usize,
+    /// Maximum unparsed SSE buffer.
+    pub sse_buffer_bytes: usize,
+    /// Maximum single SSE event payload.
+    pub sse_event_bytes: usize,
+}
+
+impl Default for ClientLimits {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(30),
+            max_json_bytes: 8 * 1024 * 1024,
+            max_error_bytes: 64 * 1024,
+            sse_buffer_bytes: 1024 * 1024,
+            sse_event_bytes: 512 * 1024,
+        }
+    }
+}
+
+/// Ordering for a session list request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionOrder {
+    /// Newest first.
+    Descending,
+    /// Oldest first.
+    Ascending,
+}
+
+impl SessionOrder {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Descending => "desc",
+            Self::Ascending => "asc",
+        }
+    }
+}
+
+/// Parent filter for `session.list`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ParentFilter {
+    /// No parent filter.
+    #[default]
+    Any,
+    /// Only root sessions (`parentID: null`).
+    Roots,
+    /// Children of one session.
+    Of(SessionId),
+}
+
+/// Filters for `GET /api/session`.
+#[derive(Clone, Debug, Default)]
+pub struct SessionQuery {
+    /// Maximum page size.
+    pub limit: Option<u32>,
+    /// Page order.
+    pub order: Option<SessionOrder>,
+    /// Server location filter, in the server's path semantics.
+    pub directory: Option<LocationKey>,
+    /// Server project filter.
+    pub project: Option<ProjectId>,
+    /// Parent filter.
+    pub parent: ParentFilter,
+    /// Archived filter.
+    pub archived: Option<bool>,
+    /// Free-text search performed by the server.
+    pub search: Option<String>,
+    /// Opaque page cursor from a previous response.
+    pub cursor: Option<String>,
+}
+
+impl SessionQuery {
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(limit) = self.limit {
+            pairs.push(("limit", limit.to_string()));
+        }
+        if let Some(order) = self.order {
+            pairs.push(("order", order.as_str().to_string()));
+        }
+        if let Some(directory) = &self.directory {
+            pairs.push(("directory", directory.as_str().to_string()));
+        }
+        if let Some(project) = &self.project {
+            pairs.push(("project", project.as_str().to_string()));
+        }
+        match &self.parent {
+            ParentFilter::Any => {}
+            ParentFilter::Roots => pairs.push(("parentID", "null".to_string())),
+            ParentFilter::Of(session) => pairs.push(("parentID", session.as_str().to_string())),
+        }
+        if let Some(archived) = self.archived {
+            pairs.push(("archived", archived.to_string()));
+        }
+        if let Some(search) = &self.search {
+            pairs.push(("search", search.clone()));
+        }
+        if let Some(cursor) = &self.cursor {
+            pairs.push(("cursor", cursor.clone()));
+        }
+        pairs
+    }
+}
+
+/// Filters for `GET /api/session/{sessionID}/message`.
+#[derive(Clone, Debug, Default)]
+pub struct MessageQuery {
+    /// Maximum page size.
+    pub limit: Option<u32>,
+    /// Page order.
+    ///
+    /// Only honoured on the first page. The server rejects `order` together
+    /// with `cursor` because the cursor already carries the order and the
+    /// direction it was issued with.
+    pub order: Option<SessionOrder>,
+    /// Opaque page cursor.
+    pub cursor: Option<String>,
+    /// Server message-type filter.
+    pub kind: Option<String>,
+}
+
+impl MessageQuery {
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(limit) = self.limit {
+            pairs.push(("limit", limit.to_string()));
+        }
+        // Sending both makes the server answer 400 InvalidCursorError. The
+        // cursor already names the order it was encoded with.
+        if let Some(order) = self.order.filter(|_| self.cursor.is_none()) {
+            pairs.push(("order", order.as_str().to_string()));
+        }
+        if let Some(cursor) = &self.cursor {
+            pairs.push(("cursor", cursor.clone()));
+        }
+        if let Some(kind) = &self.kind {
+            pairs.push(("type", kind.clone()));
+        }
+        pairs
+    }
+}
+
+/// A prompt draft. Admission is explicit; a draft is not a sent message.
+#[derive(Clone, Debug, Default)]
+pub struct PromptDraft {
+    /// Authored text.
+    pub text: String,
+    /// Delivery mode. `None` lets the server apply its documented default.
+    pub delivery: Option<Delivery>,
+    /// Attachment URIs supported by the server.
+    pub files: Vec<PromptFileAttachment>,
+    /// Explicit `@agent` mentions; these do not switch the session agent.
+    pub agents: Vec<PromptAgentAttachment>,
+    /// Whether to resume the agent loop.
+    pub resume: Option<bool>,
+}
+
+/// One entry the server's file search returned.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct FsEntry {
+    /// Path relative to the searched location, in the server's spelling.
+    pub path: String,
+    /// `file` or `directory`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// A bounded, read-only byte preview returned by `fs.read`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileBytes {
+    /// Captured bytes, never larger than the caller's budget.
+    pub bytes: Vec<u8>,
+    /// Content type reported by the server, when present.
+    pub content_type: Option<String>,
+    /// Number of captured bytes.
+    pub size: usize,
+}
+
+/// One background job as the server lists it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct JobInfo {
+    /// Job identity.
+    pub id: String,
+    /// `shell`, `subagent` and others.
+    pub kind: String,
+    /// `running`, `completed`, `error` or `cancelled`.
+    pub status: String,
+    /// Display title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Shell command, for shell jobs.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Subagent description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Server shell this job runs, for shell jobs.
+    #[serde(default, rename = "shellID")]
+    pub shell_id: Option<String>,
+    /// Child session this job runs, for subagent jobs.
+    #[serde(default, rename = "childSessionID")]
+    pub child_session_id: Option<String>,
+}
+
+/// A new session to create at one explicit server location.
+///
+/// Creation is a mutation: callers name the location and, when they need a
+/// non-default model, the exact server-advertised reference. The server never
+/// guesses which project or model an unqualified request meant.
+#[derive(Clone, Debug)]
+pub struct NewSession {
+    /// Server location to create the session in, in the server's own spelling.
+    pub directory: LocationKey,
+    /// Model to pin, or `None` to let the server use its default.
+    pub model: Option<ModelRef>,
+    /// Agent to start with, or `None` for the server's choice.
+    pub agent: Option<String>,
+    /// Display title. Presentation only; the server may replace it.
+    pub title: Option<String>,
+}
+
+/// One OpenCode v2 server connection.
+///
+/// The client is immutable apart from its HTTP pool. Replacing a credential or
+/// endpoint means constructing a new client with a new connection epoch, not
+/// mutating this one in place.
+#[derive(Clone, Debug)]
+pub struct OpenCodeClient {
+    server: ServerId,
+    epoch: ConnectionEpoch,
+    endpoint: ServerEndpoint,
+    credential: Option<Credential>,
+    http: Client,
+    limits: ClientLimits,
+}
+
+impl OpenCodeClient {
+    /// Builds a client for one server generation.
+    pub fn new(
+        server: ServerId,
+        epoch: ConnectionEpoch,
+        endpoint: ServerEndpoint,
+        credential: Option<Credential>,
+        limits: ClientLimits,
+    ) -> Result<Self, TransportError> {
+        // Android uses rustls without a default provider so the pure-Rust ring
+        // backend is selected. Windows uses Schannel and never reaches this.
+        #[cfg(target_os = "android")]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Redirects are never followed: a redirect could carry the Basic
+        // credential or a pairing code to another origin, and an OpenCode API
+        // response is never legitimately one.
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(limits.connect_timeout)
+            .user_agent(concat!("sandcat/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| TransportError::from_reqwest(&error))?;
+        Ok(Self {
+            server,
+            epoch,
+            endpoint,
+            credential,
+            http,
+            limits,
+        })
+    }
+
+    /// The owning server.
+    #[must_use]
+    pub const fn server(&self) -> ServerId {
+        self.server
+    }
+
+    /// The connection generation captured by this client.
+    #[must_use]
+    pub const fn epoch(&self) -> ConnectionEpoch {
+        self.epoch
+    }
+
+    /// The immutable base endpoint.
+    #[must_use]
+    pub const fn endpoint(&self) -> &ServerEndpoint {
+        &self.endpoint
+    }
+
+    /// Probes `GET /api/info`.
+    ///
+    /// A `404` is classified as incompatible because it means this process is
+    /// not a v2 service with the health route, not that it is an old version.
+    pub async fn info(&self) -> Result<ServerInfo, TransportError> {
+        let request = self.request("server.info", &[], &[])?;
+        self.send_json(request).await.map_err(|error| {
+            if error.status == Some(StatusCode::NOT_FOUND.as_u16()) {
+                TransportError {
+                    kind: ApiErrorKind::Incompatible,
+                    ..error
+                }
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Redeems a one-use pairing code (`GET /auth/connect/{code}` with
+    /// `Accept: application/json`) for a session token.
+    ///
+    /// The token is the Basic password for later requests; verify it with
+    /// [`Self::info`] on a client that carries it before persisting anything.
+    /// An expired or already used code is `Unauthorized`. A redirect, which
+    /// is what a browser-style response would be, is refused.
+    pub async fn redeem_pairing_code(
+        &self,
+        code: &SecretString,
+    ) -> Result<SecretString, TransportError> {
+        #[derive(serde::Deserialize)]
+        struct PairingSession {
+            token: String,
+        }
+        let request = self
+            .request("server.connect", &[("code", code.expose())], &[])?
+            .header(reqwest::header::ACCEPT, "application/json");
+        let session: PairingSession = self.send_json(request).await?;
+        if session.token.is_empty() {
+            return Err(TransportError::decode(
+                "the server returned an empty pairing token",
+            ));
+        }
+        Ok(SecretString::new(session.token))
+    }
+
+    /// Lists the chat model catalog available at one location.
+    ///
+    /// The catalog supplies the human-readable model name; it is not identity.
+    /// A missing or failed catalog never blocks a session.
+    pub async fn list_models(&self, directory: &str) -> Result<Vec<ModelInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("model.list", &[], &query)?;
+        let envelope: ModelList = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists the MCP servers configured for one location.
+    pub async fn list_mcp_servers(
+        &self,
+        directory: &str,
+    ) -> Result<Vec<McpServerInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("mcp.list", &[], &query)?;
+        let envelope: DataEnvelope<Vec<McpServerInfo>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads one provider's display-safe availability at a location.
+    pub async fn provider(
+        &self,
+        provider_id: &str,
+        directory: &str,
+    ) -> Result<ProviderInfo, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("provider.get", &[("providerID", provider_id)], &query)?;
+        let envelope: LocationEnvelope<ProviderInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists integration identities at a location without connection details.
+    pub async fn list_integrations(
+        &self,
+        directory: &str,
+    ) -> Result<Vec<IntegrationSummary>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("integration.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<IntegrationSummary>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads one integration identity without connection or credential data.
+    pub async fn integration(
+        &self,
+        integration_id: &str,
+        directory: &str,
+    ) -> Result<IntegrationSummary, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request(
+            "integration.get",
+            &[("integrationID", integration_id)],
+            &query,
+        )?;
+        let envelope: LocationEnvelope<IntegrationSummary> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads OpenCode Go and Console limits. `None` is a genuine null.
+    pub async fn usage_limits(
+        &self,
+        directory: &str,
+    ) -> Result<Option<UsageLimits>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("experimental.usage.limits", &[], &query)?;
+        let envelope: LocationEnvelope<Option<UsageLimits>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads MCP resource metadata. Templates are distinct from resources.
+    pub async fn mcp_resource_catalog(
+        &self,
+        directory: &str,
+    ) -> Result<McpResourceCatalog, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("mcp.resource.catalog", &[], &query)?;
+        let envelope: LocationEnvelope<McpResourceCatalog> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists the server's skill identities without reading any skill file.
+    pub async fn list_skills(&self, directory: &str) -> Result<Vec<SkillSummary>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("skill.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<SkillSummary>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads one agent's display-safe identity at a location.
+    pub async fn agent(
+        &self,
+        agent_id: &str,
+        directory: &str,
+    ) -> Result<AgentInfo, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("agent.get", &[("agentID", agent_id)], &query)?;
+        let envelope: LocationEnvelope<AgentInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists pending permission requests owned by a location.
+    ///
+    /// This is discovery only; it never grants a permission or invents one.
+    pub async fn list_location_permissions(
+        &self,
+        directory: &str,
+    ) -> Result<Vec<PermissionRequest>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("permission.request.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<PermissionRequest>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists authoritative projects, including those without sessions.
+    pub async fn list_projects(&self) -> Result<Vec<ProjectInfo>, TransportError> {
+        let request = self.request("project.list", &[], &[])?;
+        let projects: Vec<ProjectInfo> = self.send_json(request).await?;
+        Ok(projects)
+    }
+
+    /// Validates one directory and returns its server-owned project identity.
+    pub async fn location(&self, directory: &str) -> Result<LocationPublicInfo, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("location.get", &[], &query)?;
+        self.send_json(request).await
+    }
+
+    /// Moves a captured session to an explicitly validated directory.
+    ///
+    /// The delivery boundary is sent only when the caller selected one. This
+    /// is a server mutation; a lost acknowledgement is never retried locally.
+    pub async fn move_session(
+        &self,
+        target: &OperationTarget,
+        directory: &str,
+        delivery: Option<Delivery>,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let mut body = serde_json::Map::new();
+        body.insert("directory".into(), Value::String(directory.to_owned()));
+        if let Some(delivery) = delivery {
+            body.insert("delivery".into(), json!(delivery));
+        }
+        let request = self.request(
+            "session.move",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&Value::Object(body))).await
+    }
+
+    /// Lists the saved worktree inventory for one project.
+    ///
+    /// The route answers a bare array, not a `data` envelope.
+    pub async fn list_worktrees(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<WorktreeDirectory>, TransportError> {
+        let query = [("projectID", project_id.to_owned())];
+        let request = self.request("worktree.list", &[], &query)?;
+        self.send_json(request).await
+    }
+
+    /// Reads the snapshot of sessions running in this server process.
+    ///
+    /// An ID missing from the result is idle at this snapshot, not proof that
+    /// a later event or permission was removed. Unknown states are not treated
+    /// as running.
+    pub async fn active_sessions(&self) -> Result<Vec<SessionId>, TransportError> {
+        let request = self.request("session.active", &[], &[])?;
+        let snapshot: ActiveSessions = self.send_json(request).await?;
+        let mut running = Vec::new();
+        for (id, state) in snapshot.data {
+            if state.kind == SessionActiveKind::Running {
+                if let Ok(session) = SessionId::try_new(&id) {
+                    running.push(session);
+                }
+            }
+        }
+        Ok(running)
+    }
+
+    /// Reads the active context messages since compaction for one session.
+    ///
+    /// This is not the canonical transcript and must never replace it.
+    pub async fn session_context(&self, key: &SessionKey) -> Result<Vec<Message>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.context",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let envelope: DataEnvelope<Vec<Message>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists shells currently running at one location.
+    pub async fn list_shells(&self, directory: &str) -> Result<Vec<ShellInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("shell.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<ShellInfo>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads the final status and exit information for one shell.
+    pub async fn get_shell(
+        &self,
+        shell_id: &str,
+        directory: &str,
+    ) -> Result<ShellInfo, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("shell.get", &[("id", shell_id)], &query)?;
+        let envelope: LocationEnvelope<ShellInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Requests cancellation of one known background job.
+    ///
+    /// This is a transition request, not shell removal or session interrupt. A
+    /// finished job may legitimately no-op. A lost acknowledgement is never
+    /// retried automatically.
+    pub async fn cancel_job(&self, job_id: &str) -> Result<(), TransportError> {
+        let request = self.request("experimental.job.cancel", &[("id", job_id)], &[])?;
+        self.send_empty(request).await
+    }
+
+    /// Lists the server-reported diff for one turn or turn range.
+    ///
+    /// `from` selects the user message whose turn starts the range. `None`
+    /// asks for the newest turn. `to` extends the range to a later turn.
+    pub async fn session_diff(
+        &self,
+        key: &SessionKey,
+        from: Option<&MessageId>,
+        to: Option<&MessageId>,
+        context: Option<u32>,
+    ) -> Result<Vec<FileDiff>, TransportError> {
+        self.ensure_session(key)?;
+        let mut query = Vec::new();
+        if let Some(from) = from {
+            query.push(("from", from.as_str().to_owned()));
+        }
+        if let Some(to) = to {
+            query.push(("to", to.as_str().to_owned()));
+        }
+        if let Some(context) = context {
+            query.push(("context", context.to_string()));
+        }
+        let request = self.request(
+            "session.diff",
+            &[("sessionID", key.session().as_str())],
+            &query,
+        )?;
+        let envelope: ItemsEnvelope<FileDiff> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Pages retained server output for one shell.
+    ///
+    /// `cursor` is an absolute byte offset. The returned `cursor` is the offset
+    /// after the last byte in `output`, so the caller can consume incrementally
+    /// without refetching the whole buffer. UTF-8 boundaries are the server's
+    /// responsibility; Sandcat treats the cursor as a byte count.
+    pub async fn shell_output(
+        &self,
+        key: &SessionKey,
+        directory: Option<&str>,
+        shell_id: &str,
+        cursor: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<ShellOutput, TransportError> {
+        self.ensure_session(key)?;
+        let mut query = Vec::new();
+        if let Some(directory) = directory.filter(|value| !value.is_empty()) {
+            query.push(("location[directory]", directory.to_owned()));
+        }
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        let request = self.request("shell.output", &[("id", shell_id)], &query)?;
+        let envelope: DataEnvelope<ShellOutput> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Removes one background shell. OpenCode kills a still-running command
+    /// (it reports one `shell.exited` with status `killed`, then
+    /// `shell.deleted`); an unknown id is not an error.
+    pub async fn remove_shell(
+        &self,
+        key: &SessionKey,
+        directory: Option<&str>,
+        shell_id: &str,
+    ) -> Result<(), TransportError> {
+        self.ensure_session(key)?;
+        let mut query = Vec::new();
+        if let Some(directory) = directory.filter(|value| !value.is_empty()) {
+            query.push(("location[directory]", directory.to_owned()));
+        }
+        let request = self.request("shell.remove", &[("id", shell_id)], &query)?;
+        self.send_empty(request).await
+    }
+
+    /// The model a session without an explicit choice would use here.
+    pub async fn default_model(
+        &self,
+        directory: &str,
+    ) -> Result<Option<ModelInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("model.default", &[], &query)?;
+        let envelope: DataEnvelope<Option<ModelInfo>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Fuzzy file and folder search under a location, on the server.
+    pub async fn find_files(
+        &self,
+        directory: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<FsEntry>, TransportError> {
+        let request = self.request(
+            "fs.find",
+            &[],
+            &[
+                ("location[directory]", directory.to_owned()),
+                ("query", query.to_owned()),
+                ("limit", limit.to_string()),
+            ],
+        )?;
+        let envelope: DataEnvelope<Vec<FsEntry>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists one explicitly requested remote directory.
+    ///
+    /// This never silently switches the session location or crawls outside the
+    /// requested path.
+    pub async fn list_files(
+        &self,
+        directory: &str,
+        path: &str,
+    ) -> Result<Vec<FsEntry>, TransportError> {
+        let query = [
+            ("location[directory]", directory.to_owned()),
+            ("path", path.to_owned()),
+        ];
+        let request = self.request("fs.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<FsEntry>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads a bounded byte preview of one remote file.
+    ///
+    /// The path is sent as explicit URL segments in the server's spelling; it
+    /// is never used to construct a client filesystem destination. An oversize
+    /// body is rejected before it is buffered.
+    pub async fn read_file(
+        &self,
+        directory: &str,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> Result<FileBytes, TransportError> {
+        if remote_path.is_empty() || remote_path.starts_with('/') || remote_path.contains("..") {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("InvalidRemotePath".into()),
+                message: "the remote path is not a relative path".into(),
+                retry_after_ms: None,
+            });
+        }
+        let mut url = self.endpoint.base().clone();
+        url.set_query(None);
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|()| TransportError::transport("cannot build a remote file URL"))?;
+            segments.pop_if_empty();
+            segments.push("api");
+            segments.push("fs");
+            segments.push("read");
+            for part in remote_path.split('/') {
+                if !part.is_empty() {
+                    segments.push(part);
+                }
+            }
+        }
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        let request = self.http.get(url).timeout(self.limits.request_timeout);
+        let request = match &self.credential {
+            Some(credential) => credential.apply(request),
+            None => request,
+        };
+        let response = request
+            .send()
+            .await
+            .map_err(|error| TransportError::from_reqwest(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
+            return Err(self.response_error(status, &bytes));
+        }
+        let budget = max_bytes.min(self.limits.max_json_bytes);
+        if response
+            .content_length()
+            .is_some_and(|length| length > budget as u64)
+        {
+            return Err(TransportError::response_too_large());
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = read_bounded(response, budget).await?;
+        Ok(FileBytes {
+            size: bytes.len(),
+            bytes,
+            content_type,
+        })
+    }
+
+    /// Lists read-only file references for composer suggestions.
+    pub async fn list_references(
+        &self,
+        directory: &str,
+    ) -> Result<Vec<ReferenceInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("reference.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<ReferenceInfo>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists display-safe automation metadata for one directory.
+    pub async fn list_automations(
+        &self,
+        directory: &str,
+    ) -> Result<Vec<AutomationSummary>, TransportError> {
+        let query = [("directory", directory.to_owned())];
+        let request = self.request("experimental.automation.list", &[], &query)?;
+        let envelope: DataEnvelope<Vec<AutomationSummary>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads one automation's display-safe metadata.
+    pub async fn automation(
+        &self,
+        automation_id: &str,
+    ) -> Result<AutomationSummary, TransportError> {
+        let request = self.request(
+            "experimental.automation.get",
+            &[("automationID", automation_id)],
+            &[],
+        )?;
+        let envelope: DataEnvelope<AutomationSummary> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Requests a pause transition and returns the authoritative new state.
+    pub async fn pause_automation(
+        &self,
+        automation_id: &str,
+    ) -> Result<AutomationSummary, TransportError> {
+        let request = self.request(
+            "experimental.automation.pause",
+            &[("automationID", automation_id)],
+            &[],
+        )?;
+        let envelope: DataEnvelope<AutomationSummary> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Requests a resume transition and returns the authoritative new state.
+    ///
+    /// A missed one-time schedule may execute on resume; the caller must
+    /// confirm that effect before invoking this method.
+    pub async fn resume_automation(
+        &self,
+        automation_id: &str,
+    ) -> Result<AutomationSummary, TransportError> {
+        let request = self.request(
+            "experimental.automation.resume",
+            &[("automationID", automation_id)],
+            &[],
+        )?;
+        let envelope: DataEnvelope<AutomationSummary> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Deletes one explicitly selected automation.
+    pub async fn delete_automation(&self, automation_id: &str) -> Result<(), TransportError> {
+        let request = self.request(
+            "experimental.automation.delete",
+            &[("automationID", automation_id)],
+            &[],
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Lists the agent catalog available at one location.
+    pub async fn list_agents(&self, directory: &str) -> Result<Vec<AgentInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("agent.list", &[], &query)?;
+        let envelope: AgentList = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists named OpenCode commands available at one location.
+    pub async fn list_commands(&self, directory: &str) -> Result<Vec<CommandInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("command.list", &[], &query)?;
+        let envelope: CommandList = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads a session's native goal through the plugin's read-only RPC.
+    ///
+    /// `Ok(None)` is the server saying there is no goal. A missing plugin or a
+    /// failed read is an error, never an absence.
+    pub async fn get_goal(
+        &self,
+        key: &SessionKey,
+        directory: &str,
+    ) -> Result<Option<GoalState>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "rpc.call",
+            &[("rpcID", GOAL_RPC_ID), ("method", "get")],
+            &[("location[directory]", directory.to_owned())],
+        )?;
+        let response: GoalGetResponse = self
+            .send_json(request.json(&json!({"input": {"sessionID": key.session().as_str()}})))
+            .await?;
+        Ok(response.output)
+    }
+
+    /// Moves blocking foreground tools into background observation.
+    pub async fn background_tools(&self, target: &OperationTarget) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.background",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Executes one named command. The request proves acceptance, not that the
+    /// resulting prompt has finished.
+    pub async fn run_command(
+        &self,
+        target: &OperationTarget,
+        name: &str,
+        text: &str,
+        files: &[PromptFileAttachment],
+        agents: &[PromptAgentAttachment],
+        delivery: Option<Delivery>,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let mut body = serde_json::Map::new();
+        body.insert("name".into(), json!(name));
+        body.insert("text".into(), json!(text));
+        if !files.is_empty() {
+            body.insert("files".into(), json!(files));
+        }
+        if !agents.is_empty() {
+            body.insert("agents".into(), json!(agents));
+        }
+        if let Some(delivery) = delivery {
+            body.insert("delivery".into(), json!(delivery));
+        }
+        let request = self.request(
+            "session.command",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&Value::Object(body))).await
+    }
+
+    /// Lists sessions visible to this server.
+    pub async fn list_sessions(
+        &self,
+        query: &SessionQuery,
+    ) -> Result<SessionsPage, TransportError> {
+        let pairs = query.pairs();
+        let request = self.request("session.list", &[], &pairs)?;
+        self.send_json(request).await
+    }
+
+    /// Creates a session at an explicit location.
+    ///
+    /// The response is the authoritative summary, including the server's
+    /// project and model choice. Creation is never retried here: a transport
+    /// failure leaves the outcome unknown and the caller lists sessions to
+    /// reconcile, exactly like prompt admission.
+    pub async fn create_session(&self, new: &NewSession) -> Result<SessionInfo, TransportError> {
+        let body = new_session_body(new);
+        let request = self.request("session.create", &[], &[])?;
+        let envelope: DataEnvelope<SessionInfo> = self.send_json(request.json(&body)).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads one authoritative session summary.
+    pub async fn get_session(&self, key: &SessionKey) -> Result<SessionInfo, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request("session.get", &[("sessionID", key.session().as_str())], &[])?;
+        let envelope: DataEnvelope<SessionInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Updates mutable session properties and returns the authoritative summary.
+    pub async fn update_session(
+        &self,
+        target: &OperationTarget,
+        title: Option<&str>,
+        archived: Option<bool>,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        if title.is_none() && archived.is_none() {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("EmptyUpdate".into()),
+                message: "session update has no fields".into(),
+                retry_after_ms: None,
+            });
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(title) = title {
+            body.insert("title".into(), json!(title));
+        }
+        if let Some(archived) = archived {
+            body.insert("archived".into(), json!(archived));
+        }
+        let request = self.request(
+            "session.update",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        // OpenCode v2.3 acknowledges an update with an empty body; older
+        // fixtures returned the updated session. The caller refreshes the
+        // catalog either way, so only the status is contractual.
+        self.send_empty(request.json(&Value::Object(body))).await
+    }
+
+    /// Deletes one session and its descendants, as the server defines.
+    pub async fn delete_session(&self, target: &OperationTarget) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.remove",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Forks one session before a message, or copies its full history.
+    pub async fn fork_session(
+        &self,
+        key: &SessionKey,
+        before: Option<&MessageId>,
+    ) -> Result<SessionInfo, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.fork",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let envelope: DataEnvelope<SessionInfo> = self
+            .send_json(request.json(&json!({ "before": before })))
+            .await?;
+        Ok(envelope.data)
+    }
+
+    /// Marks the idle transition observed by this viewer as viewed.
+    pub async fn mark_viewed(
+        &self,
+        target: &OperationTarget,
+        idle: f64,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.view",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "idle": idle })))
+            .await
+    }
+
+    /// Lists a session's messages.
+    pub async fn list_messages(
+        &self,
+        key: &SessionKey,
+        query: &MessageQuery,
+    ) -> Result<MessagePage, TransportError> {
+        self.ensure_session(key)?;
+        let pairs = query.pairs();
+        let request = self.request(
+            "session.message.list",
+            &[("sessionID", key.session().as_str())],
+            &pairs,
+        )?;
+        self.send_json(request).await
+    }
+
+    /// Read raw history rows for provider-boundary translation.
+    pub async fn list_raw_messages(
+        &self,
+        key: &SessionKey,
+        query: &MessageQuery,
+    ) -> Result<RawMessagePage, TransportError> {
+        self.ensure_session(key)?;
+        let pairs = query.pairs();
+        let request = self.request(
+            "session.message.list",
+            &[("sessionID", key.session().as_str())],
+            &pairs,
+        )?;
+        self.send_json(request).await
+    }
+
+    /// Fetches one message authoritatively.
+    pub async fn get_message(&self, key: &MessageKey) -> Result<Message, TransportError> {
+        self.ensure_session(key.session())?;
+        let request = self.request(
+            "session.message.get",
+            &[
+                ("sessionID", key.session().session().as_str()),
+                ("messageID", key.message().as_str()),
+            ],
+            &[],
+        )?;
+        let envelope: DataEnvelope<Message> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Fetch a raw row before provider decoding discards unknown fields.
+    pub async fn get_raw_message(&self, key: &MessageKey) -> Result<Value, TransportError> {
+        self.ensure_session(key.session())?;
+        let request = self.request(
+            "session.message.get",
+            &[
+                ("sessionID", key.session().session().as_str()),
+                ("messageID", key.message().as_str()),
+            ],
+            &[],
+        )?;
+        let envelope: DataEnvelope<Value> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Asks for a transient answer from the session's context.
+    ///
+    /// The route does not admit a turn or insert a message. Its token usage
+    /// and cost count toward the session, so callers must reconcile them with
+    /// usage events rather than adding them twice. A transport failure leaves
+    /// completion unknown; this method never retries the request.
+    pub async fn generate(
+        &self,
+        target: &OperationTarget,
+        prompt: &str,
+    ) -> Result<GeneratedText, TransportError> {
+        self.ensure_target(target)?;
+        if prompt.trim().is_empty() {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("EmptyPrompt".into()),
+                message: "prompt text is empty".into(),
+                retry_after_ms: None,
+            });
+        }
+        let request = self.request(
+            "session.generate",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        let response: GenerateResponse = self
+            .send_json(request.json(&json!({ "prompt": prompt })))
+            .await?;
+        Ok(response.data)
+    }
+
+    /// Durably admits a prompt.
+    ///
+    /// A transport failure here leaves admission unknown. The caller must
+    /// inspect the inbox/messages before retrying; this method never retries a
+    /// mutation (`PROJECT-RULES.md` 10).
+    pub async fn send_prompt(
+        &self,
+        target: &OperationTarget,
+        draft: &PromptDraft,
+    ) -> Result<InboxUser, TransportError> {
+        self.ensure_target(target)?;
+        if draft.text.trim().is_empty() {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("EmptyPrompt".into()),
+                message: "prompt text is empty".into(),
+                retry_after_ms: None,
+            });
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("text".into(), Value::String(draft.text.clone()));
+        if let Some(delivery) = draft.delivery {
+            body.insert("delivery".into(), json!(delivery));
+        }
+        if !draft.files.is_empty() {
+            let files = serde_json::to_value(&draft.files)
+                .map_err(|error| prompt_encoding_error("files", &error))?;
+            body.insert("files".into(), files);
+        }
+        if !draft.agents.is_empty() {
+            let agents = serde_json::to_value(&draft.agents)
+                .map_err(|error| prompt_encoding_error("agents", &error))?;
+            body.insert("agents".into(), agents);
+        }
+        if let Some(resume) = draft.resume {
+            body.insert("resume".into(), Value::Bool(resume));
+        }
+        let request = self.request(
+            "session.prompt",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        let envelope: DataEnvelope<InboxUser> = self.send_json(request.json(&body)).await?;
+        Ok(envelope.data)
+    }
+
+    /// Requests interruption of one session's active execution.
+    ///
+    /// The boolean only reports whether this server process owned an active
+    /// execution; it is not proof that an agent stopped.
+    pub async fn interrupt(&self, key: &SessionKey) -> Result<bool, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.interrupt",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let response: InterruptResponse = self.send_json(request).await?;
+        Ok(response.interrupted)
+    }
+
+    /// Lists pending permissions owned by one session.
+    pub async fn list_permissions(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Vec<PermissionRequest>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.permission.list",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let envelope: ItemsEnvelope<PermissionRequest> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Answers one permission request.
+    ///
+    /// The target is revalidated here before the request is formed. A `409`
+    /// means the request was already settled; callers refresh rather than
+    /// replaying the answer.
+    pub async fn reply_permission(
+        &self,
+        target: &OperationTarget,
+        request_id: &PermissionId,
+        reply: PermissionReply,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.permission.reply",
+            &[
+                ("sessionID", target.session().session().as_str()),
+                ("requestID", request_id.as_str()),
+            ],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "decision": reply })))
+            .await
+    }
+
+    /// Lists pending forms owned by one session.
+    pub async fn list_forms(&self, key: &SessionKey) -> Result<Vec<FormInfo>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.form.list",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let envelope: ItemsEnvelope<FormInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Submits a schema-valid form answer.
+    pub async fn reply_form(
+        &self,
+        target: &OperationTarget,
+        form_id: &identity::FormId,
+        answer: FormAnswer,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        refuse_global(target.session())?;
+        let request = self.request(
+            "session.form.reply",
+            &[
+                ("sessionID", target.session().session().as_str()),
+                ("formID", form_id.as_str()),
+            ],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "answer": answer })))
+            .await
+    }
+
+    /// Cancels one session-owned form, optionally saying why.
+    pub async fn cancel_form(
+        &self,
+        target: &OperationTarget,
+        form_id: &identity::FormId,
+        message: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        refuse_global(target.session())?;
+        let query: Vec<_> = message
+            .map(|message| ("message", message.to_owned()))
+            .into_iter()
+            .collect();
+        let request = self.request(
+            "session.form.cancel",
+            &[
+                ("sessionID", target.session().session().as_str()),
+                ("formID", form_id.as_str()),
+            ],
+            &query,
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Pending forms owned by a location rather than a session, such as an MCP
+    /// elicitation. The server files them under the session id `global`.
+    pub async fn list_location_forms(
+        &self,
+        directory: &str,
+    ) -> Result<Vec<FormInfo>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("form.list", &[], &query)?;
+        let envelope: DataEnvelope<Vec<FormInfo>> = self.send_json(request).await?;
+        Ok(envelope
+            .data
+            .into_iter()
+            .filter(|form| form.session_id.as_str() == GLOBAL_FORMS)
+            .collect())
+    }
+
+    /// Answers a location-owned form. The location header is what routes it.
+    pub async fn reply_location_form(
+        &self,
+        directory: &str,
+        form_id: &identity::FormId,
+        answer: FormAnswer,
+    ) -> Result<(), TransportError> {
+        let request = self.request(
+            "session.form.reply",
+            &[("sessionID", GLOBAL_FORMS), ("formID", form_id.as_str())],
+            &[],
+        )?;
+        let request = request.header(LOCATION_HEADER, encode_component(directory));
+        self.send_empty(request.json(&json!({ "answer": answer })))
+            .await
+    }
+
+    /// Cancels a location-owned form.
+    pub async fn cancel_location_form(
+        &self,
+        directory: &str,
+        form_id: &identity::FormId,
+    ) -> Result<(), TransportError> {
+        let request = self.request(
+            "session.form.cancel",
+            &[("sessionID", GLOBAL_FORMS), ("formID", form_id.as_str())],
+            &[],
+        )?;
+        self.send_empty(request.header(LOCATION_HEADER, encode_component(directory)))
+            .await
+    }
+
+    /// Lists not-yet-delivered inputs for one session, oldest first.
+    ///
+    /// OpenCode's inbox is an untagged union of user prompts and synthetic
+    /// entries. Only `user` entries can be promoted, edited or cancelled, so
+    /// other kinds are ignored rather than failing the whole read.
+    pub async fn list_inbox(&self, key: &SessionKey) -> Result<Vec<InboxUser>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.inbox.list",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let envelope: ItemsEnvelope<serde_json::Value> = self.send_json(request).await?;
+        let mut users = Vec::new();
+        for value in envelope.data {
+            if value.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+                continue;
+            }
+            let user = serde_json::from_value(value).map_err(|error| {
+                TransportError::decode(format!(
+                    "inbox user entry does not match the pinned v2 contract: {error}"
+                ))
+            })?;
+            users.push(user);
+        }
+        Ok(users)
+    }
+
+    /// Compaction requests still waiting in the session's inbox.
+    pub async fn pending_compactions(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Vec<InboxCompaction>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.inbox.list",
+            &[("sessionID", key.session().as_str())],
+            &[],
+        )?;
+        let envelope: ItemsEnvelope<serde_json::Value> = self.send_json(request).await?;
+        envelope
+            .data
+            .into_iter()
+            .filter(|value| {
+                value.get("type").and_then(serde_json::Value::as_str) == Some("compaction")
+            })
+            .map(|value| {
+                serde_json::from_value(value).map_err(|error| {
+                    TransportError::decode(format!(
+                        "inbox compaction entry does not match the pinned v2 contract: {error}"
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// Queues a compaction. The returned inbox item proves admission only.
+    ///
+    /// A transport failure leaves admission unknown; this method never retries.
+    pub async fn compact(
+        &self,
+        target: &OperationTarget,
+    ) -> Result<InboxCompaction, TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.compact",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        let envelope: DataEnvelope<InboxCompaction> =
+            self.send_json(request.json(&json!({}))).await?;
+        Ok(envelope.data)
+    }
+
+    /// Stages a revert to a user message. This restores files on the server
+    /// at once; it is not a preview.
+    pub async fn revert_stage(
+        &self,
+        target: &OperationTarget,
+        boundary: &MessageId,
+    ) -> Result<RevertState, TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.revert.stage",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        let envelope: DataEnvelope<RevertState> = self
+            .send_json(request.json(&json!({"messageID": boundary.as_str(), "files": true})))
+            .await?;
+        Ok(envelope.data)
+    }
+
+    /// Makes the staged boundary permanent.
+    pub async fn revert_commit(&self, target: &OperationTarget) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.revert.commit",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Cancels the staged revert. The server restores files again.
+    pub async fn revert_clear(&self, target: &OperationTarget) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.revert.clear",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Runs one shell command in the session's directory on the server.
+    pub async fn run_shell(
+        &self,
+        target: &OperationTarget,
+        command: &str,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.shell",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "command": command })))
+            .await
+    }
+
+    /// Background jobs of one session. Experimental on the server.
+    pub async fn list_jobs(&self, key: &SessionKey) -> Result<Vec<JobInfo>, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "experimental.job.list",
+            &[],
+            &[("sessionID", key.session().as_str().to_owned())],
+        )?;
+        let envelope: DataEnvelope<Vec<JobInfo>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Changes a pending inbox item's delivery mode.
+    ///
+    /// Steering wakes execution; the caller must re-read the authoritative
+    /// inbox afterwards rather than assuming the item was delivered.
+    pub async fn update_inbox_delivery(
+        &self,
+        target: &OperationTarget,
+        inbox_id: &MessageId,
+        delivery: Delivery,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.inbox.update",
+            &[
+                ("sessionID", target.session().session().as_str()),
+                ("inboxID", inbox_id.as_str()),
+            ],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "delivery": delivery })))
+            .await
+    }
+
+    /// Cancels an inbox item that has not been delivered.
+    pub async fn cancel_inbox(
+        &self,
+        target: &OperationTarget,
+        inbox_id: &MessageId,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.inbox.cancel",
+            &[
+                ("sessionID", target.session().session().as_str()),
+                ("inboxID", inbox_id.as_str()),
+            ],
+            &[],
+        )?;
+        self.send_empty(request).await
+    }
+
+    /// Switches the session's model using a server-advertised reference.
+    pub async fn switch_model(
+        &self,
+        target: &OperationTarget,
+        model: &ModelRef,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "session.switchModel",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "model": model })))
+            .await
+    }
+
+    /// Switches the session's agent.
+    pub async fn switch_agent(
+        &self,
+        target: &OperationTarget,
+        agent: &str,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        if agent.is_empty() {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("EmptyAgent".into()),
+                message: "agent id is empty".into(),
+                retry_after_ms: None,
+            });
+        }
+        let request = self.request(
+            "session.switchAgent",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&json!({ "agent": agent })))
+            .await
+    }
+
+    /// Subscribes to `/api/event`.
+    ///
+    /// Events arriving during disconnection are lost. The caller reconciles
+    /// after every reconnect or overflow.
+    pub async fn event_stream(&self) -> Result<EventStream, TransportError> {
+        let operation = Operation::find("event.subscribe").ok_or_else(|| {
+            TransportError::decode("event.subscribe is missing from the operation inventory")
+        })?;
+        let url = self
+            .endpoint
+            .request_url(operation.path, &[], &[])
+            .map_err(|error| TransportError::decode(error.to_string()))?;
+        let mut request = self.http.get(url);
+        if let Some(credential) = &self.credential {
+            request = credential.apply(request);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| TransportError::from_reqwest(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
+            return Err(self.response_error(status, &bytes));
+        }
+        let is_event_stream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if !is_event_stream {
+            return Err(TransportError::decode(
+                "event subscription did not return text/event-stream",
+            ));
+        }
+        Ok(EventStream {
+            response,
+            parser: SseParser::new(self.limits.sse_buffer_bytes, self.limits.sse_event_bytes),
+            pending: VecDeque::new(),
+            server: self.server,
+            epoch: self.epoch,
+        })
+    }
+
+    fn ensure_session(&self, key: &SessionKey) -> Result<(), TransportError> {
+        if key.server() != self.server {
+            return Err(TransportError::stale_target(format!(
+                "session {} belongs to a different server",
+                key.session()
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_target(&self, target: &OperationTarget) -> Result<(), TransportError> {
+        self.ensure_session(target.session())?;
+        if target.expected_connection() != self.epoch {
+            return Err(TransportError::stale_target(format!(
+                "target observed connection epoch {}, client owns {}",
+                target.expected_connection().get(),
+                self.epoch.get()
+            )));
+        }
+        Ok(())
+    }
+
+    fn request(
+        &self,
+        operation_id: &str,
+        params: &[(&str, &str)],
+        query: &[(&str, String)],
+    ) -> Result<RequestBuilder, TransportError> {
+        let operation = Operation::find(operation_id).ok_or_else(|| {
+            TransportError::decode(format!("{operation_id} is not in the operation inventory"))
+        })?;
+        let url = self
+            .endpoint
+            .request_url(operation.path, params, query)
+            .map_err(|error| TransportError::decode(error.to_string()))?;
+        let method = Method::from_bytes(operation.method.as_bytes())
+            .map_err(|error| TransportError::decode(error.to_string()))?;
+        let request = self
+            .http
+            .request(method, url)
+            .timeout(self.limits.request_timeout);
+        Ok(match &self.credential {
+            Some(credential) => credential.apply(request),
+            None => request,
+        })
+    }
+
+    async fn send_json<T>(&self, request: RequestBuilder) -> Result<T, TransportError>
+    where
+        T: DeserializeOwned,
+    {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| TransportError::from_reqwest(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
+            return Err(self.response_error(status, &bytes));
+        }
+        if let Some(length) = response.content_length() {
+            if length > self.limits.max_json_bytes as u64 {
+                return Err(TransportError::response_too_large());
+            }
+        }
+        let bytes = read_bounded(response, self.limits.max_json_bytes).await?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            TransportError::decode(format!(
+                "response body does not match the pinned v2 contract: {error}"
+            ))
+        })
+    }
+
+    async fn send_empty(&self, request: RequestBuilder) -> Result<(), TransportError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| TransportError::from_reqwest(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
+            return Err(self.response_error(status, &bytes));
+        }
+        // Drain at most the configured success budget; a server that sends an
+        // endless body to an empty response cannot consume memory without
+        // bound.
+        let _ = read_bounded(response, self.limits.max_json_bytes).await?;
+        Ok(())
+    }
+
+    fn response_error(&self, status: StatusCode, bytes: &[u8]) -> TransportError {
+        let wire: Option<WireError> = serde_json::from_slice(bytes).ok();
+        let tag = wire.as_ref().and_then(|error| error.tag.clone());
+        let message = crate::error::safe_server_message(tag.as_deref(), status.as_u16());
+        TransportError::from_response(status.as_u16(), tag, message)
+    }
+}
+
+/// Iterator-style SSE subscription handle.
+///
+/// This is intentionally pull-based: the runtime actor drains it into a
+/// bounded queue so a slow renderer cannot block the socket.
+pub struct EventStream {
+    response: Response,
+    parser: SseParser,
+    pending: VecDeque<SseEvent>,
+    server: ServerId,
+    epoch: ConnectionEpoch,
+}
+
+impl EventStream {
+    /// The owning server.
+    #[must_use]
+    pub const fn server(&self) -> ServerId {
+        self.server
+    }
+
+    /// The connection generation that owns this stream.
+    #[must_use]
+    pub const fn epoch(&self) -> ConnectionEpoch {
+        self.epoch
+    }
+
+    /// Produces the next decoded event.
+    ///
+    /// Returns `None` at clean end-of-stream. A decode error is returned but
+    /// the stream remains usable; callers should schedule reconciliation and
+    /// continue draining.
+    pub async fn next(&mut self) -> Option<Result<EventEnvelope, TransportError>> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(decode_envelope(&event));
+            }
+            match self.response.chunk().await {
+                Ok(Some(chunk)) => match self.parser.push(&chunk) {
+                    Ok(events) => self.pending.extend(events),
+                    Err(error) => {
+                        return Some(Err(TransportError::decode(format!(
+                            "event stream parse failure: {error}"
+                        ))));
+                    }
+                },
+                Ok(None) => return None,
+                Err(error) => return Some(Err(TransportError::from_reqwest(&error))),
+            }
+        }
+    }
+}
+
+/// Reads a response body up to `limit` bytes, failing while reading if the
+/// limit is crossed.
+async fn read_bounded(mut response: Response, limit: usize) -> Result<Vec<u8>, TransportError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| TransportError::from_reqwest(&error))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(TransportError::response_too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Reads a bounded error body. Oversize diagnostics are replaced by a status
+/// error rather than buffering the whole remote message.
+async fn read_error_body(
+    mut response: Response,
+    status: StatusCode,
+    limit: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| TransportError::from_reqwest(&error))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(TransportError::from_response(
+                status.as_u16(),
+                None,
+                "error response exceeded the diagnostic budget".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn decode_envelope(event: &SseEvent) -> Result<EventEnvelope, TransportError> {
+    serde_json::from_str(&event.data).map_err(|error| {
+        TransportError::decode(format!(
+            "event payload does not match the pinned v2 contract: {error}"
+        ))
+    })
+}
+
+#[derive(Deserialize)]
+struct DataEnvelope<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct ItemsEnvelope<T> {
+    data: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct InterruptResponse {
+    interrupted: bool,
+}
+
+/// Builds the `session.create` body without an explicit null variant.
+/// Maps an impossible prompt-section serialization failure to the wire error
+/// type instead of panicking.
+fn prompt_encoding_error(section: &str, error: &serde_json::Error) -> TransportError {
+    TransportError {
+        kind: ApiErrorKind::InvalidRequest,
+        status: None,
+        wire_tag: Some(format!("Prompt.{section}")),
+        message: format!("prompt {section} could not be encoded: {error}"),
+        retry_after_ms: None,
+    }
+}
+
+const GLOBAL_FORMS: &str = "global";
+const LOCATION_HEADER: &str = "x-opencode-directory";
+
+/// A location-owned form answered without its location could reach any.
+fn refuse_global(session: &SessionKey) -> Result<(), TransportError> {
+    if session.session().as_str() != GLOBAL_FORMS {
+        return Ok(());
+    }
+    Err(TransportError {
+        kind: ApiErrorKind::InvalidRequest,
+        status: None,
+        wire_tag: Some("GlobalFormWithoutLocation".into()),
+        message: "a location-owned form needs its location".into(),
+        retry_after_ms: None,
+    })
+}
+
+/// The server decodes this header as a URI component.
+fn encode_component(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn new_session_body(new: &NewSession) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "location".into(),
+        json!({ "directory": new.directory.as_str() }),
+    );
+    if let Some(agent) = &new.agent {
+        body.insert("agent".into(), Value::String(agent.clone()));
+    }
+    if let Some(model) = &new.model {
+        let mut reference = serde_json::Map::new();
+        reference.insert("id".into(), Value::String(model.id.clone()));
+        reference.insert(
+            "providerID".into(),
+            Value::String(model.provider_id.clone()),
+        );
+        if let Some(variant) = &model.variant {
+            reference.insert("variant".into(), Value::String(variant.clone()));
+        }
+        body.insert("model".into(), Value::Object(reference));
+    }
+    if let Some(title) = &new.title {
+        body.insert("title".into(), Value::String(title.clone()));
+    }
+    Value::Object(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use identity::BindingRevision;
+
+    fn client(server: ServerId, epoch: ConnectionEpoch) -> OpenCodeClient {
+        let endpoint = ServerEndpoint::parse(
+            "https://example.test",
+            crate::endpoint::TransportSecurity::TlsOnly,
+        )
+        .expect("endpoint");
+        OpenCodeClient::new(server, epoch, endpoint, None, ClientLimits::default()).expect("client")
+    }
+
+    fn session(server: ServerId) -> SessionKey {
+        SessionKey::new(server, SessionId::try_new("ses_1").expect("session"))
+    }
+
+    #[tokio::test]
+    async fn targets_from_another_server_are_rejected_before_network() {
+        let client = client(ServerId::new(), ConnectionEpoch::new(2));
+        let other = session(ServerId::new());
+        let target = OperationTarget::new(other, BindingRevision::new(1), ConnectionEpoch::new(2));
+
+        let error = client
+            .send_prompt(&target, &PromptDraft::default())
+            .await
+            .expect_err("cross-server target");
+
+        assert_eq!(error.wire_tag.as_deref(), Some("StaleTarget"));
+    }
+
+    #[tokio::test]
+    async fn a_global_form_is_never_answered_without_its_location() {
+        let server = ServerId::new();
+        let client = client(server, ConnectionEpoch::new(1));
+        let key = SessionKey::new(server, SessionId::try_new("global").expect("session"));
+        let target = OperationTarget::new(key, BindingRevision::new(1), ConnectionEpoch::new(1));
+        let form = identity::FormId::try_new("frm_1").expect("form");
+
+        let error = client
+            .cancel_form(&target, &form, None)
+            .await
+            .expect_err("no location");
+
+        assert_eq!(error.wire_tag.as_deref(), Some("GlobalFormWithoutLocation"));
+        assert_eq!(encode_component(r"C:\a b"), "C%3A%5Ca%20b");
+    }
+
+    #[tokio::test]
+    async fn targets_from_an_old_epoch_are_rejected_before_network() {
+        let server = ServerId::new();
+        let client = client(server, ConnectionEpoch::new(3));
+        let target = OperationTarget::new(
+            session(server),
+            BindingRevision::new(1),
+            ConnectionEpoch::new(2),
+        );
+
+        let error = client
+            .send_prompt(&target, &PromptDraft::default())
+            .await
+            .expect_err("old epoch");
+
+        assert_eq!(error.wire_tag.as_deref(), Some("StaleTarget"));
+    }
+
+    #[test]
+    fn session_queries_are_encoded_as_documented() {
+        let query = SessionQuery {
+            limit: Some(20),
+            order: Some(SessionOrder::Descending),
+            directory: Some(LocationKey::try_new("/srv/repo").expect("directory")),
+            parent: ParentFilter::Roots,
+            archived: Some(false),
+            ..SessionQuery::default()
+        };
+
+        let pairs = query.pairs();
+        assert!(pairs.contains(&("limit", "20".into())));
+        assert!(pairs.contains(&("order", "desc".into())));
+        assert!(pairs.contains(&("parentID", "null".into())));
+        assert!(pairs.contains(&("archived", "false".into())));
+    }
+
+    #[test]
+    fn a_message_cursor_replaces_the_order_it_was_issued_with() {
+        let query = MessageQuery {
+            limit: Some(50),
+            order: Some(SessionOrder::Descending),
+            cursor: Some("cursor-2".into()),
+            kind: None,
+        };
+
+        let pairs = query.pairs();
+        assert!(pairs.contains(&("limit", "50".into())));
+        assert!(pairs.contains(&("cursor", "cursor-2".into())));
+        assert!(
+            !pairs.iter().any(|(key, _)| *key == "order"),
+            "the server rejects order together with cursor: {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn remote_error_text_is_not_copied_into_diagnostics() {
+        let client = client(ServerId::new(), ConnectionEpoch::INITIAL);
+        let error = client.response_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"_tag":"UnknownError","message":"prompt fragment: my password is hunter2 and token sk_live_abc123"}"#,
+        );
+        assert_eq!(error.message, "server error");
+        assert!(!error.message.contains("prompt fragment"));
+        assert!(!error.message.contains("hunter2"));
+    }
+
+    #[test]
+    fn prompt_draft_serializes_optional_fields_only_when_set() {
+        let draft = PromptDraft {
+            text: "hello".into(),
+            ..PromptDraft::default()
+        };
+        let body = json!({ "text": draft.text, "delivery": draft.delivery, "files": draft.files });
+        let encoded = body.to_string();
+
+        assert!(encoded.contains("hello"));
+        assert!(!encoded.contains("resume"));
+    }
+
+    #[test]
+    fn new_session_omits_an_absent_model_variant() {
+        let new = NewSession {
+            agent: None,
+            directory: LocationKey::try_new("/srv/repo").expect("directory"),
+            model: Some(ModelRef {
+                id: "longcat-2.5-free".into(),
+                provider_id: "opencode-go".into(),
+                variant: None,
+            }),
+            title: None,
+        };
+        let body = new_session_body(&new);
+        let model = &body["model"];
+
+        assert_eq!(model["id"], "longcat-2.5-free");
+        assert_eq!(model["providerID"], "opencode-go");
+        // A live server rejects `"variant": null`; the key must be absent.
+        assert!(model.get("variant").is_none());
+        assert!(body.get("title").is_none());
+        assert_eq!(body["location"]["directory"], "/srv/repo");
+
+        let with_variant = NewSession {
+            agent: None,
+            model: Some(ModelRef {
+                variant: Some("high".into()),
+                ..new.model.expect("model")
+            }),
+            ..new
+        };
+        assert_eq!(new_session_body(&with_variant)["model"]["variant"], "high");
+    }
+}

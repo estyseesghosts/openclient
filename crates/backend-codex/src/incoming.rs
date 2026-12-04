@@ -1,0 +1,817 @@
+//! Notifications and server requests, translated in wire order.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness_api::BackendError;
+use harness_api::ContentUpdate;
+use harness_api::ConversationChange;
+use harness_api::ConversationEvent;
+use harness_api::DataValue;
+use harness_api::ErrorKind;
+use harness_api::ExecutionPhase;
+use harness_api::FormField;
+use harness_api::FormInfo;
+use harness_api::FormOption;
+use harness_api::HistoryRecord;
+use harness_api::PartTarget;
+use harness_api::PermissionReply;
+use harness_api::PermissionRequest;
+use harness_api::PlanStep;
+use harness_api::PlanStepStatus;
+use harness_api::ServerChange;
+use harness_api::ServerEvent;
+use harness_api::SessionStatus;
+use harness_api::TextKind;
+use harness_api::ToolTarget;
+use harness_api::Usage;
+use identity::FormId;
+use identity::PermissionId;
+use identity::SessionId;
+use identity::SessionKey;
+use serde_json::json;
+use serde_json::Value;
+
+use crate::items;
+use crate::rpc::Handler;
+use crate::state::Ask;
+use crate::state::Inner;
+use crate::state::OpenRequest;
+use crate::state::Shared;
+use crate::state::MAX_OPEN_REQUESTS;
+use crate::wire::Account;
+use crate::wire::ThreadStatus;
+use crate::wire::TokenCounts;
+use crate::wire::Turn;
+use crate::wire::TurnStatus;
+use crate::NEEDS_EXTERNAL_SETUP;
+
+/// Notifications that change nothing Sandcat shows.
+const IGNORED: [&str; 9] = [
+    "account/rateLimits/updated",
+    "deprecationNotice",
+    "item/commandExecution/terminalInteraction",
+    "item/fileChange/outputDelta",
+    "item/reasoning/summaryPartAdded",
+    "item/reasoning/textDelta",
+    "remoteControl/status/changed",
+    "thread/settings/updated",
+    "warning",
+];
+
+fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// The most plan steps kept.
+const MAX_PLAN_STEPS: usize = 100;
+
+fn plan(session: SessionId, params: &Value) -> Option<ServerChange> {
+    let steps = params
+        .get("plan")?
+        .as_array()?
+        .iter()
+        .take(MAX_PLAN_STEPS)
+        .filter_map(|step| {
+            let status = match string(step, "status")? {
+                "completed" => PlanStepStatus::Completed,
+                "inProgress" => PlanStepStatus::InProgress,
+                _ => PlanStepStatus::Pending,
+            };
+            Some(PlanStep {
+                text: items::bounded(string(step, "step")?.to_owned()),
+                status,
+            })
+        })
+        .collect();
+    Some(ServerChange::TurnPlan {
+        session,
+        turn: string(params, "turnId")?.to_owned(),
+        explanation: string(params, "explanation").map(|text| items::bounded(text.to_owned())),
+        steps,
+    })
+}
+
+fn change(change: ServerChange) -> ServerEvent {
+    ServerEvent {
+        created: None,
+        change,
+        content: None,
+    }
+}
+
+/// A transcript change for one item.
+fn content(
+    key: &SessionKey,
+    place: &items::Place,
+    streamed: bool,
+    update: ConversationChange,
+) -> Option<ServerEvent> {
+    let message = identity::MessageId::try_new(place.message.native()).ok()?;
+    Some(ServerEvent {
+        created: None,
+        change: ServerChange::Other,
+        content: Some(ContentUpdate {
+            session: key.session().clone(),
+            message,
+            streamed,
+            event: ConversationEvent::new(None, update)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }),
+    })
+}
+
+fn entry_update(
+    key: &SessionKey,
+    record: HistoryRecord,
+    wrap: fn(harness_api::ConversationEntry) -> ConversationChange,
+) -> Option<ServerEvent> {
+    let HistoryRecord::Entry(entry) = record else {
+        return None;
+    };
+    let place = items::Place {
+        item: entry.item().clone(),
+        message: entry.message()?.clone(),
+    };
+    content(key, &place, false, wrap(*entry))
+}
+
+fn text_delta(key: &SessionKey, params: &Value, kind: TextKind) -> Option<ServerEvent> {
+    let place = items::place(key, string(params, "turnId")?, string(params, "itemId")?)?;
+    let ordinal = params
+        .get("summaryIndex")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let target = PartTarget::new(place.item.clone(), Some(place.message.clone()), ordinal).ok()?;
+    let delta = string(params, "delta")?.to_owned();
+    content(
+        key,
+        &place,
+        true,
+        ConversationChange::TextDelta {
+            target,
+            kind,
+            delta,
+        },
+    )
+}
+
+fn tool_update(
+    key: &SessionKey,
+    params: &Value,
+    update: impl FnOnce(ToolTarget) -> Option<ConversationChange>,
+) -> Option<ServerEvent> {
+    let native = string(params, "itemId")?;
+    let place = items::place(key, string(params, "turnId")?, native)?;
+    let target =
+        ToolTarget::new(place.item.clone(), place.message.clone(), native.to_owned()).ok()?;
+    content(key, &place, true, update(target)?)
+}
+
+pub(crate) fn usage(counts: TokenCounts) -> Usage {
+    // Codex counts cached input inside input, and reasoning inside output.
+    let cached = counts.cached_input_tokens + counts.cache_write_input_tokens;
+    Usage {
+        input: counts.input_tokens.saturating_sub(cached) as f64,
+        output: counts
+            .output_tokens
+            .saturating_sub(counts.reasoning_output_tokens) as f64,
+        reasoning: counts.reasoning_output_tokens as f64,
+        cache_read: counts.cached_input_tokens as f64,
+        cache_write: counts.cache_write_input_tokens as f64,
+    }
+}
+
+impl Shared {
+    fn file_patch(inner: &mut Inner, key: &SessionKey, params: &Value) {
+        let (Some(turn), Some(id), Some(changes)) = (
+            string(params, "turnId"),
+            string(params, "itemId"),
+            params.get("changes").and_then(Value::as_array),
+        ) else {
+            return;
+        };
+        let slot = (key.session().to_string(), turn.to_owned(), id.to_owned());
+        let Some(paths) = inner.changing.get_mut(&slot) else {
+            return;
+        };
+        let raw = json!({
+            "type": "fileChange",
+            "id": id,
+            "status": "inProgress",
+            "changes": changes,
+        });
+        let Some(event) = items::item_record(key, turn, raw)
+            .and_then(|record| entry_update(key, record, ConversationChange::EntryReplaced))
+        else {
+            return;
+        };
+        *paths = changes
+            .iter()
+            .filter_map(|change| string(change, "path").map(str::to_owned))
+            .collect();
+        inner.emit(event);
+    }
+
+    fn item(&self, inner: &mut Inner, key: &SessionKey, params: &Value, completed: bool) {
+        let (Some(turn), Some(raw)) = (string(params, "turnId"), params.get("item")) else {
+            return;
+        };
+        let kind = string(raw, "type").unwrap_or_default();
+        let id = string(raw, "id").unwrap_or_default();
+        let slot = (key.session().to_string(), turn.to_owned(), id.to_owned());
+        if kind == "fileChange" {
+            if completed {
+                inner.changing.remove(&slot);
+            } else if let Some(changes) = raw.get("changes").and_then(Value::as_array) {
+                let paths = changes
+                    .iter()
+                    .filter_map(|change| string(change, "path").map(str::to_owned))
+                    .collect();
+                inner.changing.insert(slot, paths);
+            }
+        }
+        if kind == "contextCompaction" {
+            let session = key.session().clone();
+            inner.emit(change(if completed {
+                ServerChange::CompactionEnded { session }
+            } else {
+                ServerChange::CompactionStarted {
+                    session,
+                    input: None,
+                }
+            }));
+        }
+        let Some(record) = items::item_record(key, turn, raw.clone()) else {
+            return;
+        };
+        let wrap = if completed {
+            ConversationChange::EntryReplaced
+        } else {
+            ConversationChange::EntryStarted
+        };
+        if let Some(event) = entry_update(key, record, wrap) {
+            inner.emit(event);
+        }
+        let session = key.session().clone();
+        if matches!(kind, "commandExecution" | "mcpToolCall" | "dynamicToolCall") {
+            inner.emit(change(if completed {
+                ServerChange::ToolFinished { session }
+            } else {
+                ServerChange::ToolCalled { session }
+            }));
+        }
+    }
+
+    fn turn(&self, inner: &mut Inner, key: &SessionKey, params: &Value) {
+        let Some(turn) = params
+            .get("turn")
+            .and_then(|turn| serde_json::from_value::<Turn>(turn.clone()).ok())
+        else {
+            return;
+        };
+        let session = key.session().clone();
+        let thread = inner.thread(session.as_str());
+        thread.execution_revision += 1;
+        if turn.status == TurnStatus::InProgress {
+            if thread.finished.as_deref() == Some(turn.id.as_str()) {
+                return;
+            }
+            thread.status = Some(ThreadStatus::Active);
+            thread.active = Some(turn.id.clone());
+            thread.started = Some(turn.id);
+            inner.emit(change(ServerChange::SessionExecution {
+                session,
+                phase: ExecutionPhase::Started,
+            }));
+        } else {
+            let newer_turn = thread.active.as_deref().is_some_and(|id| id != turn.id);
+            if !newer_turn {
+                thread.active = None;
+                thread.status = Some(ThreadStatus::Idle);
+            }
+            thread.finished = Some(turn.id.clone());
+            thread.provisional = None;
+            inner.changing.retain(|(owner, active_turn, _), _| {
+                owner != session.as_str() || active_turn != &turn.id
+            });
+            let phase = match turn.status {
+                TurnStatus::Completed => ExecutionPhase::Succeeded,
+                TurnStatus::Interrupted => ExecutionPhase::Interrupted,
+                _ => ExecutionPhase::Failed,
+            };
+            if let Some(end) = items::turn_end(key, &turn) {
+                let record = HistoryRecord::Entry(Box::new(end));
+                if let Some(event) = entry_update(key, record, ConversationChange::EntryReplaced) {
+                    inner.emit(event);
+                }
+            }
+            if newer_turn {
+                return;
+            }
+            inner.emit(change(ServerChange::SessionExecution {
+                session: session.clone(),
+                phase,
+            }));
+            // Reconciles the transcript with what Codex stored.
+            inner.emit(change(ServerChange::SessionIdle { session }));
+        }
+        self.turns.send_modify(|count| *count += 1);
+    }
+
+    fn resolved(inner: &mut Inner, thread: &str, id: &Value) {
+        let Some(key) = inner
+            .requests
+            .iter()
+            .find(|(_, open)| open.thread == thread && &open.rpc == id)
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        let Some(open) = inner.requests.remove(&key) else {
+            return;
+        };
+        if let Some(resolution) = open.resolution {
+            let _ = resolution.send(());
+        }
+        let event = match open.ask {
+            Ask::Approval(request, _) | Ask::Grant(request, _) => ServerChange::PermissionReplied {
+                session: request.session_id,
+                request: request.id,
+            },
+            Ask::Questions(form) | Ask::Elicitation(form) => ServerChange::FormCancelled {
+                session: form.session_id,
+                form: form.id,
+            },
+        };
+        inner.emit(change(event));
+    }
+
+    /// Re-reads readiness after Codex reports an account change.
+    fn check_account(self: &Arc<Self>) {
+        let Some(rpc) = self.rpc.get().cloned() else {
+            return;
+        };
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let answer = rpc
+                .call(
+                    "account/read",
+                    json!({ "refreshToken": false }),
+                    Duration::from_secs(30),
+                )
+                .await;
+            let account = answer
+                .ok()
+                .and_then(|value| serde_json::from_value::<Account>(value).ok());
+            if account
+                .is_some_and(|account| account.requires_openai_auth && account.account.is_none())
+            {
+                shared.lock().close(BackendError::new(
+                    ErrorKind::Unauthorized,
+                    format!("{NEEDS_EXTERNAL_SETUP}: it is no longer signed in"),
+                ));
+            }
+        });
+    }
+
+    fn apply(&self, method: &str, params: &Value) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        if method == "serverRequest/resolved" {
+            if let (Some(thread), Some(id)) = (string(params, "threadId"), params.get("requestId"))
+            {
+                Self::resolved(inner, thread, id);
+            }
+            return;
+        }
+        let thread = string(params, "threadId")
+            .or_else(|| params.get("thread").and_then(|thread| string(thread, "id")));
+        let Some(session) = thread.and_then(|thread| SessionId::try_new(thread).ok()) else {
+            self.unknown(inner, method);
+            return;
+        };
+        let key = SessionKey::new(self.server, session.clone());
+        let event = match method {
+            "item/started" => return self.item(inner, &key, params, false),
+            "item/completed" => return self.item(inner, &key, params, true),
+            "item/fileChange/patchUpdated" => return Self::file_patch(inner, &key, params),
+            "turn/started" | "turn/completed" => return self.turn(inner, &key, params),
+            "item/agentMessage/delta" | "item/plan/delta" => {
+                if let Some(event) = text_delta(&key, params, TextKind::Answer) {
+                    inner.emit(event);
+                }
+                return;
+            }
+            "item/reasoning/summaryTextDelta" => {
+                if let Some(event) = text_delta(&key, params, TextKind::Reasoning) {
+                    inner.emit(event);
+                }
+                return;
+            }
+            "item/mcpToolCall/progress" => {
+                if let Some(event) = tool_update(&key, params, |target| {
+                    let message = items::bounded(string(params, "message")?.to_owned());
+                    Some(ConversationChange::ToolProgress {
+                        target,
+                        metadata: DataValue::Object(
+                            [("progress".to_owned(), DataValue::Text(message))].into(),
+                        ),
+                    })
+                }) {
+                    inner.emit(event);
+                }
+                return;
+            }
+            "item/commandExecution/outputDelta" => {
+                if let Some(event) = tool_update(&key, params, |target| {
+                    Some(ConversationChange::ToolOutputDelta {
+                        target,
+                        delta: items::bounded(string(params, "delta")?.to_owned()),
+                    })
+                }) {
+                    inner.emit(event);
+                }
+                return;
+            }
+            "turn/plan/updated" => match plan(session, params) {
+                Some(event) => event,
+                None => return,
+            },
+            "turn/diff/updated" => match (string(params, "turnId"), string(params, "diff")) {
+                (Some(turn), Some(diff)) => ServerChange::TurnDiff {
+                    session,
+                    turn: turn.to_owned(),
+                    diff: items::bounded(diff.to_owned()),
+                },
+                _ => return,
+            },
+            "thread/goal/updated" => {
+                let Some(goal) = params
+                    .get("goal")
+                    .and_then(|value| crate::goals::decode_update(session.as_str(), value).ok())
+                else {
+                    self.unknown(inner, method);
+                    return;
+                };
+                ServerChange::NativeGoalChanged {
+                    session,
+                    goal: Some(goal),
+                }
+            }
+            "thread/goal/cleared" => ServerChange::NativeGoalChanged {
+                session,
+                goal: None,
+            },
+            "thread/started" => ServerChange::SessionCreated,
+            "thread/status/changed" => {
+                let status = params
+                    .get("status")
+                    .and_then(|status| serde_json::from_value(status.clone()).ok());
+                let thread = inner.thread(session.as_str());
+                thread.execution_revision += 1;
+                thread.status = status;
+                let status = match status {
+                    Some(ThreadStatus::Active) => SessionStatus::Busy,
+                    Some(ThreadStatus::Idle) => {
+                        thread.active = None;
+                        SessionStatus::Idle
+                    }
+                    Some(ThreadStatus::NotLoaded) => {
+                        thread.loaded = false;
+                        thread.active = None;
+                        return;
+                    }
+                    _ => SessionStatus::Unknown,
+                };
+                ServerChange::SessionStatus { session, status }
+            }
+            "thread/closed" => {
+                let thread = inner.thread(session.as_str());
+                thread.execution_revision += 1;
+                thread.status = Some(ThreadStatus::NotLoaded);
+                thread.loaded = false;
+                thread.active = None;
+                return;
+            }
+            "thread/archived" | "thread/unarchived" => {
+                let archived = method == "thread/archived";
+                inner.thread(session.as_str()).archived = archived;
+                ServerChange::SessionArchived { session, archived }
+            }
+            "thread/deleted" => {
+                inner.threads.remove(session.as_str());
+                ServerChange::SessionDeleted { session }
+            }
+            "thread/name/updated" => match string(params, "threadName") {
+                Some(title) => ServerChange::SessionRenamed {
+                    session,
+                    title: title.to_owned(),
+                },
+                None => ServerChange::SessionCreated,
+            },
+            "thread/reverted" | "thread/compacted" => ServerChange::SessionIdle { session },
+            "thread/tokenUsage/updated" => {
+                let total = params
+                    .pointer("/tokenUsage/total")
+                    .and_then(|total| serde_json::from_value(total.clone()).ok());
+                if let Some(total) = total {
+                    inner.thread(session.as_str()).usage = Some(usage(total));
+                }
+                return;
+            }
+            "error" => {
+                if params.get("willRetry").and_then(Value::as_bool) != Some(true) {
+                    // The failed turn reports the same error.
+                    return;
+                }
+                let message = params
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex is retrying")
+                    .to_owned();
+                ServerChange::SessionStatus {
+                    session,
+                    status: SessionStatus::Retry {
+                        attempt: 0,
+                        message,
+                        next_ms: 0,
+                    },
+                }
+            }
+            _ => return self.unknown(inner, method),
+        };
+        inner.emit(change(event));
+    }
+
+    /// Reports each unrecognized method once, without its payload.
+    fn unknown(&self, inner: &mut Inner, method: &str) {
+        if IGNORED.contains(&method) || method == "account/updated" {
+            return;
+        }
+        if inner.unknown_methods.len() < 32 && inner.unknown_methods.insert(method.to_owned()) {
+            inner.emit(change(ServerChange::Unknown));
+        }
+    }
+
+    /// Holds one server request for a person, or refuses it.
+    fn open(&self, rpc: Value, method: &str, params: &Value) -> Option<()> {
+        let thread = string(params, "threadId")?;
+        let session = SessionId::try_new(thread).ok()?;
+        let mut inner = self.lock();
+        if inner.requests.len() >= MAX_OPEN_REQUESTS {
+            return None;
+        }
+        let id = inner.next_request_id(self.epoch);
+        let reason = string(params, "reason").map(str::to_owned);
+        let permission = |action: &str, resources: Vec<String>| {
+            Some(PermissionRequest {
+                id: PermissionId::try_new(&id).ok()?,
+                session_id: session.clone(),
+                action: action.to_owned(),
+                save: resources.clone(),
+                resources,
+                message: reason.clone(),
+                decisions: vec![
+                    PermissionReply::Once,
+                    PermissionReply::Always,
+                    PermissionReply::Reject,
+                ],
+            })
+        };
+        let ask = match method {
+            "item/commandExecution/requestApproval" => {
+                let mut resources: Vec<String> = string(params, "command")
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                if let Some(network) = params
+                    .get("networkApprovalContext")
+                    .filter(|v| !v.is_null())
+                {
+                    resources.push(format!("network: {network}"));
+                }
+                approval(permission("shell", resources)?, params)?
+            }
+            "item/fileChange/requestApproval" => {
+                let slot = (
+                    thread.to_owned(),
+                    string(params, "turnId")?.to_owned(),
+                    string(params, "itemId")?.to_owned(),
+                );
+                let mut resources = inner.changing.get(&slot).cloned().unwrap_or_default();
+                if let Some(root) = string(params, "grantRoot") {
+                    resources.push(format!("write access under {root}"));
+                }
+                approval(permission("edit", resources)?, params)?
+            }
+            "item/permissions/requestApproval" => {
+                let profile = params.get("permissions")?.clone();
+                let resources = profile
+                    .as_object()?
+                    .iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(name, value)| format!("{name}: {value}"))
+                    .collect();
+                Ask::Grant(permission("permissions", resources)?, profile)
+            }
+            "item/tool/requestUserInput" => Ask::Questions(questions(&id, &session, params)?),
+            "mcpServer/elicitation/request" => {
+                Ask::Elicitation(elicitation(&id, &session, params)?)
+            }
+            _ => return None,
+        };
+        let event = match &ask {
+            Ask::Approval(request, _) | Ask::Grant(request, _) => {
+                ServerChange::PermissionAsked(request.clone())
+            }
+            Ask::Questions(form) | Ask::Elicitation(form) => {
+                ServerChange::FormCreated(form.clone())
+            }
+        };
+        inner.requests.insert(
+            id,
+            OpenRequest {
+                rpc,
+                thread: thread.to_owned(),
+                ask,
+                resolution: None,
+            },
+        );
+        inner.emit(change(event));
+        Some(())
+    }
+}
+
+/// Narrows an approval to the decisions Codex offers. Offers Sandcat cannot
+/// express, such as policy amendments, are not shown. `None` refuses a request
+/// that offers nothing it can express.
+fn approval(mut request: PermissionRequest, params: &Value) -> Option<Ask> {
+    let Some(offered) = params.get("availableDecisions").and_then(Value::as_array) else {
+        return Some(Ask::Approval(request, "decline"));
+    };
+    let offers = |word: &str| offered.iter().any(|value| value.as_str() == Some(word));
+    // `cancel` also stops the turn; it rejects only when nothing gentler does.
+    let reject = ["decline", "cancel"].into_iter().find(|word| offers(word));
+    request.decisions.retain(|reply| match reply {
+        PermissionReply::Once => offers("accept"),
+        PermissionReply::Always => offers("acceptForSession"),
+        PermissionReply::Reject => reject.is_some(),
+    });
+    if request.decisions.is_empty() {
+        return None;
+    }
+    if !request.decisions.contains(&PermissionReply::Always) {
+        request.save.clear();
+    }
+    Some(Ask::Approval(request, reject.unwrap_or("decline")))
+}
+
+fn questions(id: &str, session: &SessionId, params: &Value) -> Option<FormInfo> {
+    let questions = params.get("questions")?.as_array()?;
+    let fields = questions
+        .iter()
+        .map(|question| {
+            let open = question.get("isOther").and_then(Value::as_bool) == Some(true);
+            let secret = question.get("isSecret").and_then(Value::as_bool) == Some(true);
+            let choices: Vec<FormOption> = question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    let label = string(option, "label")?.to_owned();
+                    Some(FormOption {
+                        value: label.clone(),
+                        label,
+                        description: string(option, "description").map(str::to_owned),
+                    })
+                })
+                .collect();
+            let mut description = string(question, "question").map(str::to_owned);
+            // A question allowing other answers stays free text, with the
+            // suggestions named in its description.
+            if open && !choices.is_empty() {
+                let labels: Vec<_> = choices.iter().map(|c| c.label.as_str()).collect();
+                let text = description.get_or_insert_with(String::new);
+                text.push_str(&format!(" (suggested: {})", labels.join(", ")));
+            }
+            Some(FormField {
+                key: string(question, "id")?.to_owned(),
+                // Sandcat has no protected entry field, so a secret question
+                // is one it cannot answer.
+                kind: if secret { "secret" } else { "string" }.to_owned(),
+                title: string(question, "header").map(str::to_owned),
+                description,
+                required: true,
+                hidden: false,
+                options: if open { Vec::new() } else { choices },
+                multiline: false,
+                when: Vec::new(),
+                default: None,
+                custom: false,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(FormInfo {
+        id: FormId::try_new(id).ok()?,
+        session_id: session.clone(),
+        title: "Codex has a question".to_owned(),
+        fields,
+    })
+}
+
+fn elicitation(id: &str, session: &SessionId, params: &Value) -> Option<FormInfo> {
+    // A URL elicitation needs a browser flow Sandcat does not run.
+    let schema = params.get("requestedSchema")?;
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let option = |value: &Value| {
+        let value = value.as_str()?.to_owned();
+        Some(FormOption {
+            label: value.clone(),
+            value,
+            description: None,
+        })
+    };
+    let fields = schema
+        .get("properties")?
+        .as_object()?
+        .iter()
+        .map(|(key, field)| {
+            let many = field.pointer("/items/enum").and_then(Value::as_array);
+            let one = field.get("enum").and_then(Value::as_array);
+            let kind = match string(field, "type") {
+                Some("string") => "string",
+                Some("number") => "number",
+                Some("integer") => "integer",
+                Some("boolean") => "boolean",
+                Some("array") if many.is_some() => "multiselect",
+                _ => "unsupported",
+            };
+            FormField {
+                key: key.clone(),
+                kind: kind.to_owned(),
+                title: string(field, "title").map(str::to_owned),
+                description: string(field, "description").map(str::to_owned),
+                required: required.contains(&key.as_str()),
+                hidden: false,
+                options: many
+                    .or(one)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(option)
+                    .collect(),
+                multiline: false,
+                when: Vec::new(),
+                default: None,
+                custom: false,
+            }
+        })
+        .collect();
+    let server = string(params, "serverName")?;
+    let message = string(params, "message").unwrap_or_default();
+    Some(FormInfo {
+        id: FormId::try_new(id).ok()?,
+        session_id: session.clone(),
+        title: format!("{server}: {message}"),
+        fields,
+    })
+}
+
+/// The handler the reader task calls.
+pub(crate) struct Incoming(pub Arc<Shared>);
+
+impl Handler for Incoming {
+    fn notification(&self, method: &str, params: Value) {
+        if method == "account/updated" {
+            self.0.lock().emit(change(ServerChange::AccountChanged));
+            self.0.check_account();
+        }
+        self.0.apply(method, &params);
+    }
+
+    fn request(&self, id: Value, method: &str, params: Value) -> Option<Result<Value, Value>> {
+        match self.0.open(id, method, &params) {
+            Some(()) => None,
+            // An error is never an approval.
+            None => Some(Err(json!({
+                "code": -32601,
+                "message": format!("Sandcat does not support {method}"),
+            }))),
+        }
+    }
+
+    fn closed(&self, reason: &str) {
+        self.0
+            .lock()
+            .close(BackendError::new(ErrorKind::Transport, reason));
+        self.0.turns.send_modify(|count| *count += 1);
+    }
+}

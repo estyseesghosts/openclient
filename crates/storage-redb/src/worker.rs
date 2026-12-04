@@ -1,0 +1,1516 @@
+//! The single writer for the profile database.
+//!
+//! All redb calls run on one task in arrival order. Session and message cache
+//! records are coalesced by key and committed together; profile, draft, view
+//! state and preference writes flush the pending cache batch first and reply
+//! only after their own commit. A cache write is therefore allowed to be lost
+//! when the process is killed, but a critical write that returned success is
+//! durable.
+//!
+//! The command channel is bounded by count. Pending records are also bounded by
+//! estimated encoded bytes, so a burst of large tool output cannot grow the
+//! batch without limit.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+
+use crate::batch::StoreBatch;
+use crate::queue::QueueChange;
+use crate::queue::QueueRecord;
+use crate::queue::QueueRefusal;
+use crate::record::CachePut;
+use crate::record::DraftRecord;
+use crate::record::MessageRecord;
+use crate::record::PlanRecord;
+use crate::record::PlanWrite;
+use crate::record::ServerProfile;
+use crate::record::SessionRecord;
+use crate::record::SubmissionRecord;
+use crate::record::ViewStateRecord;
+use crate::StorageError;
+use crate::Store;
+
+/// Limits and timers for the storage worker.
+#[derive(Clone, Debug)]
+pub struct StorageConfig {
+    /// Maximum commands waiting in the channel.
+    pub queue_capacity: usize,
+    /// How long a pending cache batch may wait for more records.
+    pub flush_interval: Duration,
+    /// Flush when this many records are pending.
+    pub batch_max_records: usize,
+    /// Flush when the estimated pending size reaches this many bytes.
+    pub batch_max_bytes: u64,
+    /// Retained cache budget in bytes. `0` disables automatic eviction.
+    pub max_cache_bytes: u64,
+    /// How often the worker checks the cache budget even without new writes.
+    pub cache_budget_interval: Duration,
+}
+
+/// One initial try plus two bounded retries.
+const COMMIT_ATTEMPTS: usize = 3;
+/// Backoff after the first and second failed attempt.
+const COMMIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(25), Duration::from_millis(100)];
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 64,
+            flush_interval: Duration::from_millis(50),
+            batch_max_records: 128,
+            batch_max_bytes: 1024 * 1024,
+            max_cache_bytes: 512 * 1024 * 1024,
+            cache_budget_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Counters reported by the worker.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorkerStats {
+    /// Completed write transactions.
+    pub commits: u64,
+    /// Session records written by batches.
+    pub sessions_written: u64,
+    /// Message records written by batches.
+    pub messages_written: u64,
+    /// Pending records replaced before they were written.
+    pub coalesced: u64,
+    /// Pending records dropped because a newer revision was already queued.
+    pub stale_dropped: u64,
+    /// Critical writes committed.
+    pub critical_writes: u64,
+    /// Estimated bytes currently pending.
+    pub pending_bytes: u64,
+    /// Cached payload bytes removed by automatic budget checks.
+    pub cache_evicted_bytes: u64,
+}
+
+/// Health of the single writer.
+///
+/// `healthy` is false after a commit or critical-write failure and becomes true
+/// again only after a successful durable operation. Pending records are kept
+/// while unhealthy; they are never reported as committed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkerHealth {
+    /// Whether the last durable operation succeeded.
+    pub healthy: bool,
+    /// Failures since the last success.
+    pub consecutive_failures: u32,
+    /// Total failed commit/critical attempts.
+    pub failed_operations: u64,
+    /// Safe diagnostic from the last failure.
+    pub last_error: Option<String>,
+    /// Records still waiting for a successful commit.
+    pub pending_records: usize,
+    /// Estimated pending payload bytes.
+    pub pending_bytes: u64,
+}
+
+/// A cloneable handle to the storage worker.
+#[derive(Clone)]
+pub struct StorageHandle {
+    commands: mpsc::Sender<Command>,
+    draft_revision: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for StorageHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StorageHandle")
+    }
+}
+
+impl StorageHandle {
+    /// Queues a session cache record.
+    pub async fn cache_session(
+        &self,
+        server: ServerId,
+        record: SessionRecord,
+    ) -> Result<(), StorageError> {
+        let session =
+            SessionId::try_new(record.session_id.clone()).map_err(|_| StorageError::Invalid {
+                field: "session_id",
+            })?;
+        self.send(Command::CacheSession {
+            server,
+            session,
+            record,
+        })
+        .await
+    }
+
+    /// Queues a message cache record without waiting for a queue slot.
+    ///
+    /// A full queue drops the cache write rather than delaying a streaming UI.
+    pub fn try_cache_message(
+        &self,
+        server: ServerId,
+        session: SessionId,
+        record: MessageRecord,
+    ) -> Result<(), StorageError> {
+        if record.session_id != session.as_str() {
+            return Err(StorageError::Invalid {
+                field: "session_id",
+            });
+        }
+        self.commands
+            .try_send(Command::CacheMessage {
+                server,
+                session,
+                record,
+            })
+            .map_err(|_| StorageError::Worker("cache queue is full or closed".into()))
+    }
+
+    /// Writes a profile and waits for its commit.
+    pub async fn write_profile(
+        &self,
+        server: ServerId,
+        profile: ServerProfile,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::WriteProfile {
+            server,
+            profile: Box::new(profile),
+            reply,
+        })
+        .await
+    }
+
+    /// Issues the next draft revision.
+    ///
+    /// Take it when the content changes, not when the write runs: that is what
+    /// lets the store reject a write that was delayed past a newer one.
+    /// Revisions stay increasing across restarts without using the clock.
+    #[must_use]
+    pub fn next_draft_revision(&self) -> u64 {
+        self.draft_revision.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Writes a draft and waits for its commit.
+    ///
+    /// [`CachePut::Stale`] means a newer revision is already stored.
+    pub async fn write_draft(
+        &self,
+        server: ServerId,
+        scope: String,
+        draft: DraftRecord,
+    ) -> Result<CachePut, StorageError> {
+        self.request(|reply| Command::WriteDraft {
+            server,
+            scope,
+            draft,
+            reply,
+        })
+        .await
+    }
+
+    /// Reads a draft without changing it.
+    ///
+    /// Reads go through the worker because redb refuses a second database
+    /// handle over the same file in one process.
+    pub async fn read_draft(
+        &self,
+        server: ServerId,
+        scope: String,
+    ) -> Result<Option<DraftRecord>, StorageError> {
+        self.request(|reply| Command::ReadDraft {
+            server,
+            scope,
+            reply,
+        })
+        .await
+    }
+
+    /// Removes a draft as of `revision` and waits for its commit.
+    pub async fn remove_draft(
+        &self,
+        server: ServerId,
+        scope: String,
+        revision: u64,
+    ) -> Result<CachePut, StorageError> {
+        self.request(|reply| Command::RemoveDraft {
+            server,
+            scope,
+            revision,
+            reply,
+        })
+        .await
+    }
+
+    /// Records a sent prompt and retires the unsent draft it came from.
+    pub async fn submit_draft(
+        &self,
+        server: ServerId,
+        scope: String,
+        submission: SubmissionRecord,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::SubmitDraft {
+            server,
+            scope,
+            submission: Box::new(submission),
+            reply,
+        })
+        .await
+    }
+
+    /// Forgets one submission the server proved it accepted.
+    pub async fn settle_submission(
+        &self,
+        server: ServerId,
+        scope: String,
+        revision: u64,
+        operation: u64,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::SettleSubmission {
+            server,
+            scope,
+            revision,
+            operation,
+            reply,
+        })
+        .await
+    }
+
+    /// Turns an unsettled submission back into the unsent draft.
+    ///
+    /// Returns [`CachePut::Stale`], keeping the submission, when newer unsent
+    /// content is stored.
+    pub async fn recover_submission(
+        &self,
+        server: ServerId,
+        scope: String,
+        revision: u64,
+        operation: u64,
+        draft: DraftRecord,
+    ) -> Result<CachePut, StorageError> {
+        self.request(|reply| Command::RecoverSubmission {
+            server,
+            scope,
+            revision,
+            operation,
+            draft,
+            reply,
+        })
+        .await
+    }
+
+    /// Discards everything composed for a deleted session.
+    pub async fn discard_session_drafts(
+        &self,
+        server: ServerId,
+        scope: String,
+        revision: u64,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::DiscardSessionDrafts {
+            server,
+            scope,
+            revision,
+            reply,
+        })
+        .await
+    }
+
+    /// Accepted prompts of one project, oldest first.
+    pub async fn read_history(
+        &self,
+        server: ServerId,
+        project: String,
+    ) -> Result<Vec<String>, StorageError> {
+        self.request(|reply| Command::ReadHistory {
+            server,
+            project,
+            reply,
+        })
+        .await
+    }
+
+    /// Appends an accepted prompt and returns the stored entries.
+    pub async fn append_history(
+        &self,
+        server: ServerId,
+        project: String,
+        text: String,
+    ) -> Result<Vec<String>, StorageError> {
+        self.request(|reply| Command::AppendHistory {
+            server,
+            project,
+            text,
+            reply,
+        })
+        .await
+    }
+
+    /// Reads one session's plan document.
+    pub async fn read_plan(
+        &self,
+        server: ServerId,
+        session: SessionId,
+    ) -> Result<Option<PlanRecord>, StorageError> {
+        self.request(|reply| Command::ReadPlan {
+            server,
+            session,
+            reply,
+        })
+        .await
+    }
+
+    /// Compare-and-swap write of a plan document.
+    pub async fn write_plan(
+        &self,
+        server: ServerId,
+        session: SessionId,
+        expected: u64,
+        body: String,
+    ) -> Result<PlanWrite, StorageError> {
+        self.request(|reply| Command::WritePlan {
+            server,
+            session,
+            expected,
+            body,
+            reply,
+        })
+        .await
+    }
+
+    /// Removes the plan of a deleted session.
+    pub async fn remove_plan(
+        &self,
+        server: ServerId,
+        session: SessionId,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::RemovePlan {
+            server,
+            session,
+            reply,
+        })
+        .await
+    }
+
+    /// Applies a queue transition, or reads the queue when there is none.
+    pub async fn update_queue(
+        &self,
+        server: ServerId,
+        session: SessionId,
+        change: Option<QueueChange>,
+    ) -> Result<(QueueRecord, Result<(), QueueRefusal>), StorageError> {
+        self.request(|reply| Command::UpdateQueue {
+            server,
+            session,
+            change,
+            reply,
+        })
+        .await
+    }
+
+    /// Commits an exact queue recall and its destination draft together.
+    pub async fn recall_queued_prompt(
+        &self,
+        session: SessionKey,
+        scope: String,
+        id: u64,
+        entry_revision: u64,
+    ) -> Result<crate::QueueRecall, StorageError> {
+        let draft_revision = self.next_draft_revision();
+        self.request(|reply| Command::RecallQueue {
+            session,
+            scope,
+            id,
+            entry_revision,
+            draft_revision,
+            reply,
+        })
+        .await
+    }
+
+    /// Unsettled submissions for one scope, oldest first.
+    pub async fn read_submissions(
+        &self,
+        server: ServerId,
+        scope: String,
+    ) -> Result<Vec<SubmissionRecord>, StorageError> {
+        self.request(|reply| Command::ReadSubmissions {
+            server,
+            scope,
+            reply,
+        })
+        .await
+    }
+
+    /// Writes per-window reading state and waits for its commit.
+    pub async fn write_view_state(
+        &self,
+        installation: String,
+        server: ServerId,
+        session: SessionId,
+        window: String,
+        state: ViewStateRecord,
+    ) -> Result<(), StorageError> {
+        self.request(|reply| Command::WriteViewState {
+            installation,
+            server,
+            session,
+            window,
+            state,
+            reply,
+        })
+        .await
+    }
+
+    /// Reads a preference string.
+    pub async fn read_preference(&self, name: String) -> Result<Option<String>, StorageError> {
+        self.request(|reply| Command::ReadPreference { name, reply })
+            .await
+    }
+
+    /// Writes a preference and waits for its commit.
+    pub async fn write_preference(&self, name: String, value: String) -> Result<(), StorageError> {
+        self.request(|reply| Command::WritePreference { name, value, reply })
+            .await
+    }
+
+    /// Merges a change into one preference atomically; see
+    /// [`Store::update_preference`].
+    pub async fn update_preference(
+        &self,
+        name: String,
+        update: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Result<Option<String>, StorageError> {
+        let update: PreferenceUpdate = Box::new(update);
+        self.request(|reply| Command::UpdatePreference {
+            name,
+            update,
+            reply,
+        })
+        .await
+    }
+
+    /// Commits pending cache records and returns the counters.
+    pub async fn flush(&self) -> Result<WorkerStats, StorageError> {
+        self.request(|reply| Command::Flush { reply }).await
+    }
+
+    /// Returns counters without forcing a commit.
+    pub async fn stats(&self) -> Result<WorkerStats, StorageError> {
+        self.request(|reply| Command::Stats { reply }).await
+    }
+
+    /// Reports writer health, including uncommitted records after a failure.
+    pub async fn health(&self) -> Result<WorkerHealth, StorageError> {
+        self.request(|reply| Command::Health { reply }).await
+    }
+
+    /// Highest durable message revision for one session.
+    pub async fn latest_message_revision(
+        &self,
+        server: ServerId,
+        session: SessionId,
+    ) -> Result<u64, StorageError> {
+        self.request(|reply| Command::LatestMessageRevision {
+            server,
+            session,
+            reply,
+        })
+        .await
+    }
+
+    /// Injects commit failures for deterministic tests.
+    ///
+    /// This is a test hook, not product configuration. Every injected failure
+    /// follows the same restore-and-record path as a real commit error.
+    #[doc(hidden)]
+    pub async fn inject_commit_failures(&self, count: u32) -> Result<(), StorageError> {
+        self.request(|reply| Command::InjectCommitFailures { count, reply })
+            .await
+    }
+
+    /// Returns retained cache bytes after committing pending records.
+    pub async fn cache_bytes(&self) -> Result<u64, StorageError> {
+        self.request(|reply| Command::CacheBytes { reply }).await
+    }
+
+    /// Clears cached messages after committing pending records.
+    pub async fn clear_cache(&self) -> Result<(), StorageError> {
+        self.request(|reply| Command::ClearCache { reply }).await
+    }
+
+    /// Enforces a byte budget after committing pending records.
+    pub async fn enforce_cache_budget(&self, max_bytes: u64) -> Result<u64, StorageError> {
+        self.request(|reply| Command::EnforceCacheBudget { max_bytes, reply })
+            .await
+    }
+
+    async fn send(&self, command: Command) -> Result<(), StorageError> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| StorageError::Worker("worker stopped".into()))
+    }
+
+    async fn request<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Result<T, StorageError> {
+        let (reply, response) = oneshot::channel();
+        self.send(make(reply)).await?;
+        response
+            .await
+            .map_err(|_| StorageError::Worker("worker stopped before replying".into()))?
+    }
+}
+
+/// The worker plus its shutdown handle.
+pub struct StorageWorker {
+    handle: StorageHandle,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StorageWorker {
+    /// Opens the database and starts the writer task.
+    pub fn spawn(path: impl AsRef<Path>, config: StorageConfig) -> Result<Self, StorageError> {
+        let store = Arc::new(Store::open(path.as_ref())?);
+        // The high half counts openings of this database, so every revision
+        // issued now is above every revision issued by an earlier run.
+        let first_revision = store.begin_draft_epoch()? << 32;
+        let (commands, receiver) = mpsc::channel(config.queue_capacity.max(1));
+        let metrics = Arc::new(Metrics::default());
+        let join = tokio::spawn(run(store, receiver, config, Arc::clone(&metrics)));
+        Ok(Self {
+            handle: StorageHandle {
+                commands,
+                draft_revision: Arc::new(AtomicU64::new(first_revision)),
+            },
+            join: Some(join),
+        })
+    }
+
+    /// A handle for runtime and UI writers.
+    #[must_use]
+    pub fn handle(&self) -> StorageHandle {
+        self.handle.clone()
+    }
+
+    /// Commits everything pending, stops the worker and waits for it.
+    pub async fn shutdown(mut self) -> Result<WorkerStats, StorageError> {
+        let (reply, response) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::Shutdown { reply: Some(reply) })
+            .await
+            .map_err(|_| StorageError::Worker("worker already stopped".into()))?;
+        let stats = response
+            .await
+            .map_err(|_| StorageError::Worker("worker stopped before shutdown".into()))??;
+        if let Some(join) = self.join.take() {
+            join.await
+                .map_err(|error| StorageError::Worker(format!("worker task failed: {error}")))?;
+        }
+        Ok(stats)
+    }
+}
+
+impl Drop for StorageWorker {
+    fn drop(&mut self) {
+        let _ = self
+            .handle
+            .commands
+            .try_send(Command::Shutdown { reply: None });
+    }
+}
+
+type Reply<T> = oneshot::Sender<Result<T, StorageError>>;
+
+#[allow(clippy::large_enum_variant)]
+/// A read-modify-write of one preference, run inside its transaction.
+type PreferenceUpdate = Box<dyn FnOnce(Option<String>) -> Option<String> + Send>;
+
+enum Command {
+    CacheSession {
+        server: ServerId,
+        session: SessionId,
+        record: SessionRecord,
+    },
+    CacheMessage {
+        server: ServerId,
+        session: SessionId,
+        record: MessageRecord,
+    },
+    WriteProfile {
+        server: ServerId,
+        profile: Box<ServerProfile>,
+        reply: Reply<()>,
+    },
+    WriteDraft {
+        server: ServerId,
+        scope: String,
+        draft: DraftRecord,
+        reply: Reply<CachePut>,
+    },
+    RemoveDraft {
+        server: ServerId,
+        scope: String,
+        revision: u64,
+        reply: Reply<CachePut>,
+    },
+    SubmitDraft {
+        server: ServerId,
+        scope: String,
+        submission: Box<SubmissionRecord>,
+        reply: Reply<()>,
+    },
+    SettleSubmission {
+        server: ServerId,
+        scope: String,
+        revision: u64,
+        operation: u64,
+        reply: Reply<()>,
+    },
+    RecoverSubmission {
+        server: ServerId,
+        scope: String,
+        revision: u64,
+        operation: u64,
+        draft: DraftRecord,
+        reply: Reply<CachePut>,
+    },
+    DiscardSessionDrafts {
+        server: ServerId,
+        scope: String,
+        revision: u64,
+        reply: Reply<()>,
+    },
+    ReadSubmissions {
+        server: ServerId,
+        scope: String,
+        reply: Reply<Vec<SubmissionRecord>>,
+    },
+    ReadDraft {
+        server: ServerId,
+        scope: String,
+        reply: Reply<Option<DraftRecord>>,
+    },
+    WriteViewState {
+        installation: String,
+        server: ServerId,
+        session: SessionId,
+        window: String,
+        state: ViewStateRecord,
+        reply: Reply<()>,
+    },
+    ReadPreference {
+        name: String,
+        reply: Reply<Option<String>>,
+    },
+    WritePreference {
+        name: String,
+        value: String,
+        reply: Reply<()>,
+    },
+    UpdatePreference {
+        name: String,
+        update: PreferenceUpdate,
+        reply: Reply<Option<String>>,
+    },
+    ReadHistory {
+        server: ServerId,
+        project: String,
+        reply: Reply<Vec<String>>,
+    },
+    AppendHistory {
+        server: ServerId,
+        project: String,
+        text: String,
+        reply: Reply<Vec<String>>,
+    },
+    UpdateQueue {
+        server: ServerId,
+        session: SessionId,
+        change: Option<QueueChange>,
+        reply: Reply<(QueueRecord, Result<(), QueueRefusal>)>,
+    },
+    RecallQueue {
+        session: SessionKey,
+        scope: String,
+        id: u64,
+        entry_revision: u64,
+        draft_revision: u64,
+        reply: Reply<crate::QueueRecall>,
+    },
+    ReadPlan {
+        server: ServerId,
+        session: SessionId,
+        reply: Reply<Option<PlanRecord>>,
+    },
+    WritePlan {
+        server: ServerId,
+        session: SessionId,
+        expected: u64,
+        body: String,
+        reply: Reply<PlanWrite>,
+    },
+    RemovePlan {
+        server: ServerId,
+        session: SessionId,
+        reply: Reply<()>,
+    },
+    Flush {
+        reply: Reply<WorkerStats>,
+    },
+    Stats {
+        reply: Reply<WorkerStats>,
+    },
+    Health {
+        reply: Reply<WorkerHealth>,
+    },
+    LatestMessageRevision {
+        server: ServerId,
+        session: SessionId,
+        reply: Reply<u64>,
+    },
+    #[doc(hidden)]
+    InjectCommitFailures {
+        count: u32,
+        reply: Reply<()>,
+    },
+    CacheBytes {
+        reply: Reply<u64>,
+    },
+    ClearCache {
+        reply: Reply<()>,
+    },
+    EnforceCacheBudget {
+        max_bytes: u64,
+        reply: Reply<u64>,
+    },
+    Shutdown {
+        reply: Option<Reply<WorkerStats>>,
+    },
+}
+
+#[derive(Default)]
+struct Metrics {
+    commits: AtomicU64,
+    sessions_written: AtomicU64,
+    messages_written: AtomicU64,
+    coalesced: AtomicU64,
+    stale_dropped: AtomicU64,
+    critical_writes: AtomicU64,
+    pending_bytes: AtomicU64,
+    cache_evicted_bytes: AtomicU64,
+    commit_failures: AtomicU64,
+    consecutive_failures: AtomicU32,
+    healthy: AtomicBool,
+    last_error: Mutex<Option<String>>,
+    injected_failures: AtomicU32,
+    pending_records: AtomicU64,
+}
+
+impl Metrics {
+    fn snapshot(&self) -> WorkerStats {
+        WorkerStats {
+            commits: self.commits.load(Ordering::Relaxed),
+            sessions_written: self.sessions_written.load(Ordering::Relaxed),
+            messages_written: self.messages_written.load(Ordering::Relaxed),
+            coalesced: self.coalesced.load(Ordering::Relaxed),
+            stale_dropped: self.stale_dropped.load(Ordering::Relaxed),
+            critical_writes: self.critical_writes.load(Ordering::Relaxed),
+            pending_bytes: self.pending_bytes.load(Ordering::Relaxed),
+            cache_evicted_bytes: self.cache_evicted_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn health(&self) -> WorkerHealth {
+        WorkerHealth {
+            healthy: self.healthy.load(Ordering::Relaxed),
+            consecutive_failures: self.consecutive_failures.load(Ordering::Relaxed),
+            failed_operations: self.commit_failures.load(Ordering::Relaxed),
+            last_error: self.last_error.lock().ok().and_then(|error| error.clone()),
+            pending_records: usize::try_from(self.pending_records.load(Ordering::Relaxed))
+                .unwrap_or(usize::MAX),
+            pending_bytes: self.pending_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_success(&self) {
+        self.healthy.store(true, Ordering::Relaxed);
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        if let Ok(mut error) = self.last_error.lock() {
+            *error = None;
+        }
+    }
+
+    fn record_failure(&self, error: &StorageError) {
+        self.healthy.store(false, Ordering::Relaxed);
+        self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
+        self.commit_failures.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = Some(error.to_string());
+        }
+    }
+
+    /// Consumes one injected failure, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn take_injected_failure(&self) -> bool {
+        let mut current = self.injected_failures.load(Ordering::Relaxed);
+        while current > 0 {
+            match self.injected_failures.compare_exchange(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    sessions: BTreeMap<(ServerId, SessionId), (SessionRecord, u64)>,
+    messages: BTreeMap<(ServerId, SessionId, String), (MessageRecord, u64)>,
+    bytes: u64,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.messages.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.sessions.len() + self.messages.len()
+    }
+
+    fn push_session(
+        &mut self,
+        server: ServerId,
+        session: SessionId,
+        record: SessionRecord,
+        metrics: &Metrics,
+    ) {
+        let size = estimate(&record);
+        let key = (server, session);
+        if let Some((existing, old_size)) = self.sessions.get(&key) {
+            if existing.revision > record.revision {
+                metrics.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.bytes = self.bytes.saturating_sub(*old_size);
+            metrics.coalesced.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.sessions.insert(key, (record, size));
+        metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
+        metrics
+            .pending_records
+            .store(self.len() as u64, Ordering::Relaxed);
+    }
+
+    fn push_message(
+        &mut self,
+        server: ServerId,
+        session: SessionId,
+        record: MessageRecord,
+        metrics: &Metrics,
+    ) {
+        let size = estimate(&record);
+        let key = (server, session, record.message_id.clone());
+        if let Some((existing, old_size)) = self.messages.get(&key) {
+            if existing.revision > record.revision {
+                metrics.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.bytes = self.bytes.saturating_sub(*old_size);
+            metrics.coalesced.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.messages.insert(key, (record, size));
+        metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
+        metrics
+            .pending_records
+            .store(self.len() as u64, Ordering::Relaxed);
+    }
+
+    fn take_batch(&mut self, metrics: &Metrics) -> StoreBatch {
+        let mut batch = StoreBatch::new();
+        for ((server, _), (record, _)) in std::mem::take(&mut self.sessions) {
+            batch.push_session(server, record);
+        }
+        for ((server, session, _), (record, _)) in std::mem::take(&mut self.messages) {
+            batch.push_message(server, session, record);
+        }
+        self.bytes = 0;
+        metrics.pending_bytes.store(0, Ordering::Relaxed);
+        metrics.pending_records.store(0, Ordering::Relaxed);
+        batch
+    }
+
+    /// Returns a failed batch to the queue without double-counting coalesces.
+    fn restore(&mut self, batch: StoreBatch, metrics: &Metrics) {
+        let (sessions, messages) = batch.into_parts();
+        for (server, record) in sessions {
+            let Ok(session) = SessionId::try_new(record.session_id.clone()) else {
+                continue;
+            };
+            let size = estimate(&record);
+            self.bytes = self.bytes.saturating_add(size);
+            self.sessions.insert((server, session), (record, size));
+        }
+        for (server, session, record) in messages {
+            let size = estimate(&record);
+            self.bytes = self.bytes.saturating_add(size);
+            self.messages
+                .insert((server, session, record.message_id.clone()), (record, size));
+        }
+        metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
+        metrics
+            .pending_records
+            .store(self.len() as u64, Ordering::Relaxed);
+    }
+}
+
+fn estimate<T: serde::Serialize>(value: &T) -> u64 {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len() as u64)
+}
+
+async fn run(
+    store: Arc<Store>,
+    mut receiver: mpsc::Receiver<Command>,
+    config: StorageConfig,
+    metrics: Arc<Metrics>,
+) {
+    let mut pending = Pending::default();
+    // `interval` fires its first tick immediately, which would flush the very
+    // first queued record instead of letting it coalesce. Starting one full
+    // interval out makes the interval mean "how long a batch may wait".
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + config.flush_interval,
+        config.flush_interval,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Budget checks are independent of cache writes; a quiet app must still
+    // shed old payloads after the cache grew in an earlier burst.
+    let mut budget_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + config.cache_budget_interval,
+        config.cache_budget_interval,
+    );
+    budget_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            command = receiver.recv() => {
+                let Some(command) = command else {
+                    let _ = flush(&store, &mut pending, &metrics).await;
+                    break;
+                };
+                if handle(command, &store, &mut pending, &config, &metrics).await {
+                    break;
+                }
+            }
+            _ = ticker.tick(), if !pending.is_empty() => {
+                let wrote = flush(&store, &mut pending, &metrics).await;
+                if matches!(wrote, Ok(true)) {
+                    let _ = enforce_budget(&store, &config, &metrics).await;
+                }
+            }
+            _ = budget_ticker.tick(), if config.max_cache_bytes > 0 => {
+                let _ = enforce_budget(&store, &config, &metrics).await;
+            }
+        }
+    }
+}
+
+async fn handle(
+    command: Command,
+    store: &Arc<Store>,
+    pending: &mut Pending,
+    config: &StorageConfig,
+    metrics: &Metrics,
+) -> bool {
+    match command {
+        Command::CacheSession {
+            server,
+            session,
+            record,
+        } => {
+            pending.push_session(server, session, record, metrics);
+            maybe_flush(store, pending, config, metrics).await;
+        }
+        Command::CacheMessage {
+            server,
+            session,
+            record,
+        } => {
+            pending.push_message(server, session, record, metrics);
+            maybe_flush(store, pending, config, metrics).await;
+        }
+        Command::WriteProfile {
+            server,
+            profile,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.put_profile(server, &profile)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::WriteDraft {
+            server,
+            scope,
+            draft,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.put_draft(server, &scope, &draft)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::RemoveDraft {
+            server,
+            scope,
+            revision,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.remove_draft(server, &scope, revision)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::SubmitDraft {
+            server,
+            scope,
+            submission,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.submit_draft(server, &scope, &submission)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::SettleSubmission {
+            server,
+            scope,
+            revision,
+            operation,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.settle_submission(server, &scope, revision, operation)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::RecoverSubmission {
+            server,
+            scope,
+            revision,
+            operation,
+            draft,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.recover_submission(server, &scope, revision, operation, &draft)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::DiscardSessionDrafts {
+            server,
+            scope,
+            revision,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.discard_session_drafts(server, &scope, revision)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::ReadHistory {
+            server,
+            project,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.history(server, &project)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::AppendHistory {
+            server,
+            project,
+            text,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.append_history(server, &project, &text)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::UpdateQueue {
+            server,
+            session,
+            change,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.update_queue(server, &session, change)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::RecallQueue {
+            session,
+            scope,
+            id,
+            entry_revision,
+            draft_revision,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.recall_queued_prompt(&session, &scope, id, entry_revision, draft_revision)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::ReadPlan {
+            server,
+            session,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.plan(server, &session)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::WritePlan {
+            server,
+            session,
+            expected,
+            body,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.put_plan(server, &session, expected, &body)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::RemovePlan {
+            server,
+            session,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.remove_plan(server, &session)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::ReadSubmissions {
+            server,
+            scope,
+            reply,
+        } => {
+            let result = blocking(store, move |store| store.submissions(server, &scope)).await;
+            let _ = reply.send(result);
+        }
+        Command::ReadDraft {
+            server,
+            scope,
+            reply,
+        } => {
+            let result = blocking(store, move |store| store.draft(server, &scope)).await;
+            let _ = reply.send(result);
+        }
+        Command::WriteViewState {
+            installation,
+            server,
+            session,
+            window,
+            state,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.put_view_state(&installation, server, &session, &window, &state)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::ReadPreference { name, reply } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.preference(&name)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::WritePreference { name, value, reply } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.put_preference(&name, &value)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::UpdatePreference {
+            name,
+            update,
+            reply,
+        } => {
+            let result = critical(store, pending, metrics, move |store| {
+                store.update_preference(&name, update)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::Flush { reply } => {
+            let result = async {
+                let wrote = flush(store, pending, metrics).await?;
+                if wrote {
+                    enforce_budget(store, config, metrics).await?;
+                }
+                Ok(metrics.snapshot())
+            }
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::Stats { reply } => {
+            let _ = reply.send(Ok(metrics.snapshot()));
+        }
+        Command::Health { reply } => {
+            let _ = reply.send(Ok(metrics.health()));
+        }
+        Command::LatestMessageRevision {
+            server,
+            session,
+            reply,
+        } => {
+            let result = blocking(store, move |store| {
+                store.latest_message_revision(server, &session)
+            })
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::InjectCommitFailures { count, reply } => {
+            metrics.injected_failures.store(count, Ordering::Relaxed);
+            let _ = reply.send(Ok(()));
+        }
+        Command::CacheBytes { reply } => {
+            let result = async {
+                flush(store, pending, metrics).await?;
+                blocking(store, |store| store.cache_bytes()).await
+            }
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::ClearCache { reply } => {
+            let result = async {
+                flush(store, pending, metrics).await?;
+                blocking(store, |store| store.clear_cache()).await
+            }
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::EnforceCacheBudget { max_bytes, reply } => {
+            let result = async {
+                flush(store, pending, metrics).await?;
+                blocking(store, move |store| store.enforce_cache_budget(max_bytes)).await
+            }
+            .await;
+            let _ = reply.send(result);
+        }
+        Command::Shutdown { reply } => {
+            let result = flush(store, pending, metrics)
+                .await
+                .map(|_| metrics.snapshot());
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+async fn maybe_flush(
+    store: &Arc<Store>,
+    pending: &mut Pending,
+    config: &StorageConfig,
+    metrics: &Metrics,
+) {
+    if pending.len() >= config.batch_max_records || pending.bytes >= config.batch_max_bytes {
+        let wrote = flush(store, pending, metrics).await;
+        if matches!(wrote, Ok(true)) {
+            let _ = enforce_budget(store, config, metrics).await;
+        }
+    }
+}
+
+/// Trims cached payloads to the configured byte budget.
+///
+/// Drafts, profiles, view state and preferences live in separate tables and
+/// are never candidates. `0` disables the check. The return value is the
+/// number of bytes removed, so callers can report it without a second scan.
+async fn enforce_budget(
+    store: &Arc<Store>,
+    config: &StorageConfig,
+    metrics: &Metrics,
+) -> Result<u64, StorageError> {
+    if config.max_cache_bytes == 0 {
+        return Ok(0);
+    }
+    let max = config.max_cache_bytes;
+    let before = blocking(store, |store| store.cache_bytes()).await?;
+    if before <= max {
+        return Ok(0);
+    }
+    let after = blocking(store, move |store| store.enforce_cache_budget(max)).await?;
+    let evicted = before.saturating_sub(after);
+    metrics
+        .cache_evicted_bytes
+        .fetch_add(evicted, Ordering::Relaxed);
+    Ok(evicted)
+}
+
+async fn critical<F, T>(
+    store: &Arc<Store>,
+    pending: &mut Pending,
+    metrics: &Metrics,
+    work: F,
+) -> Result<T, StorageError>
+where
+    F: FnOnce(&Store) -> Result<T, StorageError> + Send + 'static,
+    T: Send + 'static,
+{
+    let _ = flush(store, pending, metrics).await?;
+    if metrics.take_injected_failure() {
+        let error = StorageError::Worker("injected critical write failure".into());
+        metrics.record_failure(&error);
+        return Err(error);
+    }
+    let result = blocking(store, work).await;
+    match &result {
+        Ok(_) => {
+            metrics.critical_writes.fetch_add(1, Ordering::Relaxed);
+            metrics.record_success();
+        }
+        Err(error) => metrics.record_failure(error),
+    }
+    result
+}
+
+async fn flush(
+    store: &Arc<Store>,
+    pending: &mut Pending,
+    metrics: &Metrics,
+) -> Result<bool, StorageError> {
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let batch = pending.take_batch(metrics);
+    let mut last_error = None;
+    for attempt in 0..COMMIT_ATTEMPTS {
+        if metrics.take_injected_failure() {
+            last_error = Some(StorageError::Worker("injected commit failure".into()));
+        } else {
+            let attempt_batch = batch.clone();
+            match blocking(store, move |store| store.commit_batch(&attempt_batch)).await {
+                Ok(outcome) => {
+                    metrics.commits.fetch_add(1, Ordering::Relaxed);
+                    let wrote_messages = outcome
+                        .messages()
+                        .contains(&crate::record::CachePut::Written);
+                    metrics.sessions_written.fetch_add(
+                        outcome
+                            .sessions()
+                            .iter()
+                            .filter(|outcome| **outcome == crate::record::CachePut::Written)
+                            .count() as u64,
+                        Ordering::Relaxed,
+                    );
+                    metrics.messages_written.fetch_add(
+                        outcome
+                            .messages()
+                            .iter()
+                            .filter(|outcome| **outcome == crate::record::CachePut::Written)
+                            .count() as u64,
+                        Ordering::Relaxed,
+                    );
+                    metrics.record_success();
+                    return Ok(wrote_messages);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if let Some(delay) = COMMIT_RETRY_DELAYS.get(attempt) {
+            tokio::time::sleep(*delay).await;
+        }
+    }
+    let error = last_error.unwrap_or_else(|| StorageError::Worker("commit failed".into()));
+    pending.restore(batch, metrics);
+    metrics.record_failure(&error);
+    Err(error)
+}
+
+async fn blocking<T, F>(store: &Arc<Store>, work: F) -> Result<T, StorageError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, StorageError> + Send + 'static,
+{
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || work(&store))
+        .await
+        .map_err(|error| StorageError::Worker(format!("blocking task failed: {error}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_command_queue_rejects_a_cache_write() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let handle = StorageHandle {
+            commands: commands.clone(),
+            draft_revision: Arc::default(),
+        };
+        let (reply, _response) = oneshot::channel::<Result<WorkerStats, StorageError>>();
+        commands
+            .try_send(Command::Stats { reply })
+            .expect("queue should accept one command");
+        let record = MessageRecord {
+            message_id: "msg_1".into(),
+            session_id: "ses_1".into(),
+            order_ms: 1,
+            payload: serde_json::json!({"id": "msg_1"}),
+            revision: 1,
+            observed_ms: 1,
+        };
+        let error = handle
+            .try_cache_message(
+                ServerId::new(),
+                SessionId::try_new("ses_1").expect("session id"),
+                record,
+            )
+            .expect_err("a full queue must not be reported as enqueued");
+        assert!(matches!(error, StorageError::Worker(_)));
+        let _ = receiver.try_recv();
+    }
+}

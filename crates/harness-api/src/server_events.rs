@@ -1,0 +1,321 @@
+//! The harness-neutral live event stream a supervisor consumes.
+//!
+//! One `ServerEvent` is one native event. An adapter decodes its own wire
+//! format; the supervisor only decides what to re-read and what to apply.
+
+use identity::FormId;
+use identity::MessageId;
+use identity::PermissionId;
+use identity::ProjectId;
+use identity::SessionId;
+
+use crate::conversation::ConversationEvent;
+use crate::interactions::FormInfo;
+use crate::interactions::PermissionRequest;
+use crate::session_values::Delivery;
+use crate::session_values::GoalState;
+use crate::session_values::RevertState;
+
+/// Server-reported activity of one session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionStatus {
+    /// No active execution.
+    Idle,
+    /// The server is running the session.
+    Busy,
+    /// The server will retry after a provider failure.
+    Retry {
+        /// Attempt number.
+        attempt: u64,
+        /// Human-readable reason.
+        message: String,
+        /// Millisecond timestamp of the next attempt.
+        next_ms: u64,
+    },
+    /// A status this build does not interpret.
+    Unknown,
+}
+
+/// A step in an execution's lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionPhase {
+    /// Execution began.
+    Started,
+    /// Execution succeeded.
+    Succeeded,
+    /// Execution failed.
+    Failed,
+    /// Execution was interrupted.
+    Interrupted,
+}
+
+/// Transcript content carried by an event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentUpdate {
+    /// Owning session.
+    pub session: SessionId,
+    /// Owning message.
+    pub message: MessageId,
+    /// Whether this is a streamed fragment, which changes no usage figure.
+    pub streamed: bool,
+    /// The translated change. An error means the owner must re-read history;
+    /// it is reported only for a session the client knows.
+    pub event: Result<Option<ConversationEvent>, String>,
+}
+
+/// What an event means for client state other than transcript content.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerChange {
+    /// A session asked for a permission.
+    PermissionAsked(PermissionRequest),
+    /// A permission request was answered.
+    PermissionReplied {
+        /// Owning session.
+        session: SessionId,
+        /// Answered request.
+        request: PermissionId,
+    },
+    /// A session asked a form.
+    FormCreated(FormInfo),
+    /// A form of a session was answered.
+    FormReplied {
+        /// Owning session.
+        session: SessionId,
+        /// Answered form.
+        form: FormId,
+    },
+    /// A form of a session was cancelled.
+    FormCancelled {
+        /// Owning session.
+        session: SessionId,
+        /// Cancelled form.
+        form: FormId,
+    },
+    /// Forms owned by a location rather than a session changed. The event does
+    /// not name the location, so every known location is listed again.
+    LocationFormsChanged {
+        /// Whether a form appeared, which proves the server reports them live.
+        created: bool,
+    },
+    /// An input entered a session's server queue.
+    InboxEnqueued {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A queued input was delivered to the transcript.
+    InboxDelivered {
+        /// Owning session.
+        session: SessionId,
+        /// Delivered input, whose message reuses the identity.
+        input: MessageId,
+    },
+    /// A queued input was cancelled.
+    InboxCancelled {
+        /// Owning session.
+        session: SessionId,
+        /// Cancelled input.
+        input: MessageId,
+    },
+    /// A queued input changed delivery mode.
+    InboxDeliveryChanged {
+        /// Owning session.
+        session: SessionId,
+        /// Changed input.
+        input: MessageId,
+        /// New mode, or `None` for one this build does not interpret.
+        delivery: Option<Delivery>,
+    },
+    /// A rewind was staged.
+    RevertStaged {
+        /// Owning session.
+        session: SessionId,
+        /// Staged state.
+        revert: RevertState,
+    },
+    /// A staged rewind was cleared.
+    RevertCleared {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A staged rewind was committed.
+    RevertCommitted {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A shell started or ended.
+    ShellChanged {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A session's goal changed or was cleared.
+    GoalChanged {
+        /// Owning session.
+        session: SessionId,
+        /// New goal.
+        goal: Option<GoalState>,
+    },
+    /// A session's token-accounted goal changed or was cleared.
+    NativeGoalChanged {
+        session: SessionId,
+        goal: Option<crate::NativeGoal>,
+    },
+    /// A compaction began.
+    CompactionStarted {
+        /// Owning session.
+        session: SessionId,
+        /// Queued input it came from, when requested.
+        input: Option<MessageId>,
+    },
+    /// A compaction replaced the context.
+    CompactionEnded {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A compaction failed.
+    CompactionFailed {
+        /// Owning session.
+        session: SessionId,
+        /// Server reason.
+        reason: String,
+        /// Queued input it came from, when requested.
+        input: Option<MessageId>,
+    },
+    /// A session's activity was reported.
+    SessionStatus {
+        /// Owning session.
+        session: SessionId,
+        /// Reported activity.
+        status: SessionStatus,
+    },
+    /// A session's execution lifecycle advanced.
+    SessionExecution {
+        /// Owning session.
+        session: SessionId,
+        /// Reached phase.
+        phase: ExecutionPhase,
+    },
+    /// A session was created.
+    SessionCreated,
+    /// A session moved to another project or directory.
+    SessionMoved {
+        /// Moved session.
+        session: SessionId,
+        /// New project.
+        project: ProjectId,
+        /// New directory, in the harness's spelling.
+        directory: String,
+    },
+    /// A session was deleted.
+    SessionDeleted {
+        /// Deleted session.
+        session: SessionId,
+    },
+    /// A session was archived or restored.
+    SessionArchived {
+        /// Owning session.
+        session: SessionId,
+        /// Whether it is now archived.
+        archived: bool,
+    },
+    /// A session was renamed.
+    SessionRenamed {
+        /// Owning session.
+        session: SessionId,
+        /// New title.
+        title: String,
+    },
+    /// A session's turn ended.
+    SessionIdle {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A tool was called, which can start a background job.
+    ToolCalled {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// A tool finished, which can end a background job.
+    ToolFinished {
+        /// Owning session.
+        session: SessionId,
+    },
+    /// The plan of one turn, replacing any earlier one.
+    TurnPlan {
+        /// Owning session.
+        session: SessionId,
+        /// Turn the plan belongs to.
+        turn: String,
+        /// Why the plan changed, when said.
+        explanation: Option<String>,
+        /// Steps in order.
+        steps: Vec<PlanStep>,
+    },
+    /// The file changes of one turn so far, replacing any earlier snapshot.
+    TurnDiff {
+        /// Owning session.
+        session: SessionId,
+        /// Turn the changes belong to.
+        turn: String,
+        /// Unified diff text, possibly truncated.
+        diff: String,
+    },
+    /// The account the server acts under changed.
+    AccountChanged,
+    /// Server state changed broadly enough to re-read it.
+    Reload,
+    /// A known event kind whose payload did not decode.
+    Undecodable(String),
+    /// An event kind the adapter does not recognize.
+    Unknown,
+    /// Nothing beyond any transcript content.
+    Other,
+}
+
+/// One live event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEvent {
+    /// Server timestamp in milliseconds, when provided.
+    pub created: Option<f64>,
+    /// State the event changes.
+    pub change: ServerChange,
+    /// Transcript content the event carries.
+    pub content: Option<ContentUpdate>,
+}
+
+impl ServerEvent {
+    /// The session whose canonical messages may have changed without this
+    /// event carrying them.
+    #[must_use]
+    pub const fn history_hint(&self) -> Option<&SessionId> {
+        match &self.change {
+            ServerChange::InboxDelivered { session, .. }
+            | ServerChange::SessionIdle { session }
+            | ServerChange::ShellChanged { session }
+            | ServerChange::CompactionStarted { session, .. }
+            | ServerChange::CompactionEnded { session }
+            | ServerChange::CompactionFailed { session, .. }
+            | ServerChange::RevertCommitted { session } => Some(session),
+            _ => None,
+        }
+    }
+}
+
+/// Where one plan step stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanStepStatus {
+    /// Not started.
+    Pending,
+    /// Being worked on.
+    InProgress,
+    /// Done.
+    Completed,
+}
+
+/// One step of a turn's plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanStep {
+    /// What the step is.
+    pub text: String,
+    /// Where it stands.
+    pub status: PlanStepStatus,
+}

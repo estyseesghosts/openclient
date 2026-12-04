@@ -1,0 +1,748 @@
+//! Provider-neutral conversation data. Adapter boundaries retain provider values;
+//! this module does not decode transport payloads or reconcile a transcript.
+
+use std::collections::BTreeMap;
+
+use identity::SessionKey;
+use serde::Deserialize;
+use serde::Deserializer;
+use serde::Serialize;
+
+use crate::identity::ItemId;
+use crate::identity::MessageId;
+use crate::identity::NativeEventId;
+use crate::identity::TurnId;
+
+/// A neutral tree for opaque provider data, such as tool input or attachments.
+/// Consumers must not treat its fields as an application-level protocol.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum DataValue {
+    Null,
+    Boolean(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    Text(String),
+    Sequence(Vec<Self>),
+    Object(BTreeMap<String, Self>),
+}
+
+/// A bounded diagnostic excerpt, not a transcript message.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Diagnostic {
+    kind: String,
+    excerpt: String,
+    truncated: bool,
+}
+
+impl Diagnostic {
+    /// Maximum UTF-8 bytes retained for each diagnostic field.
+    pub const MAX_FIELD_BYTES: usize = 4096;
+
+    /// Rejects oversized input; callers choose and mark a truncated excerpt.
+    pub fn new(kind: String, excerpt: String, truncated: bool) -> Result<Self, DiagnosticTooLarge> {
+        if kind.len() > Self::MAX_FIELD_BYTES || excerpt.len() > Self::MAX_FIELD_BYTES {
+            return Err(DiagnosticTooLarge);
+        }
+        Ok(Self {
+            kind,
+            excerpt,
+            truncated,
+        })
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    #[must_use]
+    pub fn excerpt(&self) -> &str {
+        &self.excerpt
+    }
+    #[must_use]
+    pub const fn truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+/// An adapter supplied more diagnostic data than the configured limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiagnosticTooLarge;
+
+impl std::fmt::Display for DiagnosticTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("diagnostic exceeds the field limit")
+    }
+}
+impl std::error::Error for DiagnosticTooLarge {}
+
+impl<'de> Deserialize<'de> for Diagnostic {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            kind: String,
+            excerpt: String,
+            truncated: bool,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::new(fields.kind, fields.excerpt, fields.truncated).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Original provider timestamps, in milliseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ConversationTime {
+    pub created: Option<f64>,
+    pub first_token: Option<f64>,
+    pub streamed: Option<f64>,
+    pub completed: Option<f64>,
+    pub ran: Option<f64>,
+}
+
+/// An error attached to content, distinct from admission or transport failure.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ContentError {
+    pub kind: String,
+    pub message: String,
+    pub status: Option<u16>,
+    pub response_body: Option<String>,
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Usage {
+    pub input: f64,
+    pub output: f64,
+    pub reasoning: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+/// Provider identifiers here retain all source spellings, including empty ones.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ObservedModel {
+    pub provider: String,
+    pub model: String,
+    pub variant: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ShellOutput {
+    pub text: String,
+    pub cursor: u64,
+    pub size: u64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ShellStatus {
+    Running,
+    Exited,
+    Timeout,
+    Killed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Error,
+    Unknown,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CompactionStatus {
+    Running,
+    Completed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CompactionReason {
+    Auto,
+    Manual,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum TurnOutcome {
+    Succeeded,
+    Failed,
+    Interrupted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ToolContent {
+    Text(String),
+    File {
+        uri: String,
+        mime: String,
+        name: Option<String>,
+    },
+    Unknown(Option<Diagnostic>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ToolState {
+    Streaming {
+        input: String,
+    },
+    Running {
+        input: DataValue,
+        metadata: DataValue,
+    },
+    Completed {
+        input: DataValue,
+        content: Vec<ToolContent>,
+        metadata: DataValue,
+    },
+    Error {
+        input: DataValue,
+        error: ContentError,
+        content: Vec<ToolContent>,
+        metadata: DataValue,
+    },
+    Unknown(Option<Diagnostic>),
+}
+
+/// The tool id is scoped to its containing message, not globally unique.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub executed: bool,
+    pub state: ToolState,
+    pub time: ConversationTime,
+}
+
+/// Vector order is native part order; no sorting by content kind is permitted.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ContentPart {
+    Text(String),
+    Reasoning {
+        text: String,
+        created: Option<f64>,
+        completed: Option<f64>,
+    },
+    Tool(Box<ToolCall>),
+    Unknown(Option<Diagnostic>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AssistantContent {
+    pub agent: Option<String>,
+    pub model: Option<ObservedModel>,
+    pub parts: Vec<ContentPart>,
+    pub finish: Option<FinishReason>,
+    pub raw_finish: Option<String>,
+    pub error: Option<ContentError>,
+    pub cost: Option<f64>,
+    pub usage: Option<Usage>,
+}
+
+/// Details of a native context compaction.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CompactionContent {
+    pub status: CompactionStatus,
+    pub reason: CompactionReason,
+    pub summary: Option<String>,
+    pub error: Option<ContentError>,
+    pub cost: Option<f64>,
+    pub usage: Option<Usage>,
+    pub extra: BTreeMap<String, DataValue>,
+}
+
+/// Semantic entry payload, including non-visible markers and inspectable unknowns.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum EntryContent {
+    User {
+        text: String,
+        attachments: Vec<DataValue>,
+    },
+    Synthetic {
+        text: String,
+        description: Option<String>,
+    },
+    System {
+        text: String,
+        description: Option<String>,
+    },
+    Skill {
+        id: String,
+        name: String,
+        text: String,
+    },
+    Shell {
+        id: String,
+        command: String,
+        status: ShellStatus,
+        exit: Option<DataValue>,
+        output: Option<ShellOutput>,
+    },
+    Assistant(Box<AssistantContent>),
+    Compaction(Box<CompactionContent>),
+    Idle {
+        outcome: TurnOutcome,
+        error: Option<ContentError>,
+    },
+    AgentSelected {
+        agent: String,
+        previous: Option<String>,
+    },
+    ModelSelected,
+    LocationSwitched,
+    Unknown(Diagnostic),
+}
+
+/// Item identity is session-qualified and optionally turn-qualified. A native
+/// message identity is retained when the harness exposes one.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ConversationEntry {
+    item: ItemId,
+    message: Option<MessageId>,
+    pub time: ConversationTime,
+    pub content: EntryContent,
+}
+
+impl ConversationEntry {
+    /// Reject a message from a different session than the item.
+    pub fn new(
+        item: ItemId,
+        message: Option<MessageId>,
+        time: ConversationTime,
+        content: EntryContent,
+    ) -> Result<Self, ForeignMessage> {
+        if message
+            .as_ref()
+            .is_some_and(|message| message.session() != item.session())
+        {
+            return Err(ForeignMessage);
+        }
+        Ok(Self {
+            item,
+            message,
+            time,
+            content,
+        })
+    }
+    #[must_use]
+    pub const fn item(&self) -> &ItemId {
+        &self.item
+    }
+    #[must_use]
+    pub const fn message(&self) -> Option<&MessageId> {
+        self.message.as_ref()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignMessage;
+impl std::fmt::Display for ForeignMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("message belongs to another session")
+    }
+}
+impl std::error::Error for ForeignMessage {}
+
+impl<'de> Deserialize<'de> for ConversationEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            item: ItemId,
+            message: Option<MessageId>,
+            time: ConversationTime,
+            content: EntryContent,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::new(fields.item, fields.message, fields.time, fields.content)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A native part position belongs to the named item, not to a global transcript.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PartTarget {
+    item: ItemId,
+    message: Option<MessageId>,
+    ordinal: u64,
+}
+
+impl PartTarget {
+    pub fn new(
+        item: ItemId,
+        message: Option<MessageId>,
+        ordinal: u64,
+    ) -> Result<Self, ForeignMessage> {
+        if message
+            .as_ref()
+            .is_some_and(|message| message.session() != item.session())
+        {
+            return Err(ForeignMessage);
+        }
+        Ok(Self {
+            item,
+            message,
+            ordinal,
+        })
+    }
+    #[must_use]
+    pub const fn item(&self) -> &ItemId {
+        &self.item
+    }
+    #[must_use]
+    pub const fn message(&self) -> Option<&MessageId> {
+        self.message.as_ref()
+    }
+    #[must_use]
+    pub const fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+}
+
+impl<'de> Deserialize<'de> for PartTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            item: ItemId,
+            message: Option<MessageId>,
+            ordinal: u64,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::new(fields.item, fields.message, fields.ordinal).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum TextKind {
+    Answer,
+    Reasoning,
+}
+
+/// Native tool IDs are unique only within a message.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ToolTarget {
+    item: ItemId,
+    message: MessageId,
+    native: String,
+}
+
+impl ToolTarget {
+    pub fn new(item: ItemId, message: MessageId, native: String) -> Result<Self, ForeignMessage> {
+        if message.session() != item.session() {
+            return Err(ForeignMessage);
+        }
+        Ok(Self {
+            item,
+            message,
+            native,
+        })
+    }
+    #[must_use]
+    pub const fn item(&self) -> &ItemId {
+        &self.item
+    }
+    #[must_use]
+    pub const fn message(&self) -> &MessageId {
+        &self.message
+    }
+    #[must_use]
+    pub fn native(&self) -> &str {
+        &self.native
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            item: ItemId,
+            message: MessageId,
+            native: String,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::new(fields.item, fields.message, fields.native).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Typed changes are reconciled by a store; final text replaces accumulated text.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ConversationChange {
+    TurnStarted(TurnId),
+    EntryStarted(ConversationEntry),
+    EntryReplaced(ConversationEntry),
+    EntryRemoved(ItemId),
+    TextStarted {
+        target: PartTarget,
+        kind: TextKind,
+    },
+    TextDelta {
+        target: PartTarget,
+        kind: TextKind,
+        delta: String,
+    },
+    TextFinalized {
+        target: PartTarget,
+        kind: TextKind,
+        text: String,
+    },
+    ToolInputStarted {
+        target: ToolTarget,
+        name: String,
+    },
+    ToolInputDelta {
+        target: ToolTarget,
+        delta: String,
+    },
+    ToolInputFinalized {
+        target: ToolTarget,
+        text: String,
+    },
+    ToolCalled {
+        target: ToolTarget,
+        input: DataValue,
+        executed: bool,
+    },
+    ToolProgress {
+        target: ToolTarget,
+        metadata: DataValue,
+    },
+    /// Output from a running tool. Its terminal result supplies canonical output.
+    ToolOutputDelta {
+        target: ToolTarget,
+        delta: String,
+    },
+    ToolSucceeded {
+        target: ToolTarget,
+        content: Vec<ToolContent>,
+        executed: bool,
+    },
+    ToolFailed {
+        target: ToolTarget,
+        error: ContentError,
+        content: Vec<ToolContent>,
+        executed: bool,
+    },
+    ToolReplaced {
+        target: PartTarget,
+        tool: Box<ToolCall>,
+    },
+    Diagnostic(Diagnostic),
+}
+
+/// Deduplication identity remains separate from domain revisions and read tickets.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ConversationEvent {
+    native_event: Option<NativeEventId>,
+    change: ConversationChange,
+}
+
+impl ConversationChange {
+    /// The transcript entry this change edits, where it names one. Tool
+    /// lifecycle changes address their entry through the message instead.
+    #[must_use]
+    pub fn item(&self) -> Option<&ItemId> {
+        match self {
+            Self::EntryStarted(entry) | Self::EntryReplaced(entry) => Some(entry.item()),
+            Self::EntryRemoved(id) => Some(id),
+            Self::TextStarted { target, .. }
+            | Self::TextDelta { target, .. }
+            | Self::TextFinalized { target, .. }
+            | Self::ToolReplaced { target, .. } => Some(&target.item),
+            _ => None,
+        }
+    }
+
+    fn session(&self) -> Option<&SessionKey> {
+        match self {
+            Self::TurnStarted(id) => Some(id.session()),
+            Self::EntryStarted(entry) | Self::EntryReplaced(entry) => Some(entry.item().session()),
+            Self::EntryRemoved(id) => Some(id.session()),
+            Self::TextStarted { target, .. }
+            | Self::TextDelta { target, .. }
+            | Self::TextFinalized { target, .. }
+            | Self::ToolReplaced { target, .. } => Some(target.item.session()),
+            Self::ToolInputStarted { target, .. }
+            | Self::ToolInputDelta { target, .. }
+            | Self::ToolInputFinalized { target, .. }
+            | Self::ToolCalled { target, .. }
+            | Self::ToolProgress { target, .. }
+            | Self::ToolOutputDelta { target, .. }
+            | Self::ToolSucceeded { target, .. }
+            | Self::ToolFailed { target, .. } => Some(target.message.session()),
+            Self::Diagnostic(_) => None,
+        }
+    }
+}
+
+impl ConversationEvent {
+    /// Reject mismatched deduplication and target identities.
+    pub fn new(
+        native_event: Option<NativeEventId>,
+        change: ConversationChange,
+    ) -> Result<Self, ForeignEvent> {
+        if let (Some(event), Some(session)) = (&native_event, change.session()) {
+            if event.session() != session {
+                return Err(ForeignEvent);
+            }
+        }
+        Ok(Self {
+            native_event,
+            change,
+        })
+    }
+
+    #[must_use]
+    pub const fn native_event(&self) -> Option<&NativeEventId> {
+        self.native_event.as_ref()
+    }
+
+    #[must_use]
+    pub const fn change(&self) -> &ConversationChange {
+        &self.change
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignEvent;
+impl std::fmt::Display for ForeignEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("event belongs to another session")
+    }
+}
+impl std::error::Error for ForeignEvent {}
+
+impl<'de> Deserialize<'de> for ConversationEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            native_event: Option<NativeEventId>,
+            change: ConversationChange,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::new(fields.native_event, fields.change).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::*;
+
+    fn session() -> SessionKey {
+        SessionKey::new(ServerId::new(), SessionId::try_new("same").unwrap())
+    }
+
+    #[test]
+    fn boxed_compaction_preserves_existing_serialized_shape() {
+        let saved = serde_json::json!({
+            "Compaction": {
+                "status": "Completed",
+                "reason": "Manual",
+                "summary": "summary",
+                "error": null,
+                "cost": null,
+                "usage": null,
+                "extra": {}
+            }
+        });
+        let content: EntryContent = serde_json::from_value(saved.clone()).unwrap();
+        assert!(
+            matches!(&content, EntryContent::Compaction(value) if value.summary.as_deref() == Some("summary"))
+        );
+        assert_eq!(serde_json::to_value(content).unwrap(), saved);
+        assert!(
+            std::mem::size_of::<EntryContent>() < std::mem::size_of::<CompactionContent>(),
+            "ordinary entries should not reserve space for a full compaction"
+        );
+    }
+
+    #[test]
+    fn entry_preserves_order_and_rejects_cross_session_message() {
+        let first = session();
+        let item = ItemId::try_new(first.clone(), None, "native").unwrap();
+        let message = MessageId::try_new(first, "message").unwrap();
+        let content = EntryContent::Assistant(Box::new(AssistantContent {
+            agent: None,
+            model: None,
+            parts: vec![
+                ContentPart::Reasoning {
+                    text: "why".into(),
+                    created: Some(1.5),
+                    completed: None,
+                },
+                ContentPart::Text("answer".into()),
+            ],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        }));
+        let entry = ConversationEntry::new(
+            item.clone(),
+            Some(message),
+            ConversationTime::default(),
+            content.clone(),
+        )
+        .unwrap();
+        let encoded = serde_json::to_string(&entry).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConversationEntry>(&encoded).unwrap(),
+            entry
+        );
+        let other = MessageId::try_new(session(), "message").unwrap();
+        assert!(ConversationEntry::new(
+            item.clone(),
+            Some(other.clone()),
+            ConversationTime::default(),
+            content.clone()
+        )
+        .is_err());
+        let value = serde_json::json!({"item": item, "message": other, "time": ConversationTime::default(), "content": content});
+        assert!(serde_json::from_value::<ConversationEntry>(value).is_err());
+    }
+
+    #[test]
+    fn diagnostic_bounds_are_enforced_on_read_and_construction() {
+        let oversized = "x".repeat(Diagnostic::MAX_FIELD_BYTES + 1);
+        assert!(Diagnostic::new("future".into(), oversized.clone(), true).is_err());
+        let raw = serde_json::json!({"kind":"future", "excerpt":oversized, "truncated":true});
+        assert!(serde_json::from_value::<Diagnostic>(raw).is_err());
+        let valid = Diagnostic::new("future".into(), "excerpt".into(), true).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Diagnostic>(&serde_json::to_string(&valid).unwrap()).unwrap(),
+            valid
+        );
+    }
+
+    #[test]
+    fn event_scope_is_checked_during_construction_and_deserialization() {
+        let event_id = NativeEventId::try_new(session(), "event").unwrap();
+        let item = ItemId::try_new(session(), None, "item").unwrap();
+        let change = ConversationChange::EntryRemoved(item);
+        assert!(ConversationEvent::new(Some(event_id.clone()), change.clone()).is_err());
+        let raw = serde_json::json!({"native_event": event_id, "change": change});
+        assert!(serde_json::from_value::<ConversationEvent>(raw).is_err());
+    }
+
+    #[test]
+    fn opaque_data_preserves_numeric_kinds_and_nested_values() {
+        let value = DataValue::Sequence(vec![
+            DataValue::Signed(-1),
+            DataValue::Unsigned(u64::MAX),
+            DataValue::Float(1.25),
+            DataValue::Object(BTreeMap::from([("key".into(), DataValue::Boolean(true))])),
+        ]);
+        let encoded = serde_json::to_string(&value).unwrap();
+        assert_eq!(serde_json::from_str::<DataValue>(&encoded).unwrap(), value);
+    }
+}

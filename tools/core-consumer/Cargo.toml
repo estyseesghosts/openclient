@@ -1,0 +1,30 @@
+[package]
+name = "core-consumer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless proof that the shared Sandcat crates are consumable without a renderer."
+
+[lints]
+workspace = true
+
+[dependencies]
+backend-opencode.workspace = true
+client-core.workspace = true
+fake-opencode.workspace = true
+harness-api.workspace = true
+identity.workspace = true
+interactions.workspace = true
+presentation.workspace = true
+protocol-v2.workspace = true
+runtime.workspace = true
+serde_json.workspace = true
+storage-redb.workspace = true
+tokio.workspace = true
+transport.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,49 @@
+﻿# core-consumer dependency evidence (cleanup-4 Task 13)
+
+Generated with `cargo tree -p core-consumer -e normal --locked --depth 1` on
+Windows, November 27, 2026.
+
+## Direct public dependencies (depth 1)
+
+```text
+core-consumer v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\tools\core-consumer)
+├── client-core v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\client-core)
+├── fake-opencode v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\tools\fake-server)
+├── identity v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\identity)
+├── interactions v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\interactions)
+├── presentation v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\presentation)
+├── protocol-v2 v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\protocol-v2)
+├── runtime v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\runtime)
+├── serde_json v1.0.154
+├── storage-redb v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\storage-redb)
+├── tokio v1.54.1
+└── transport v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\transport)
+```
+
+## Forbidden renderer search
+
+Command:
+
+```sh
+cargo tree -p core-consumer -e normal --locked | Select-String -Pattern 'gpui|silvestris|makepad|ratatui|apps/desktop'
+```
+
+Result: no matches.
+
+## Production dependency set for a future Margarita-rs
+
+Margarita-rs needs the shared non-renderer stack only:
+
+```text
+client-core
+identity
+interactions
+presentation
+protocol-v2
+runtime
+storage-redb
+transport
+```
+
+`fake-opencode` is a test-only dependency of the conformance consumer. The
+desktop application, GPUI, Silvestris, Makepad and Ratatui are not required.

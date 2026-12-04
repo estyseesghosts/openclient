@@ -1,0 +1,138 @@
+# Codex in the portable core
+
+`backend-codex` joins the Codex daemon already running on this machine through
+its control socket, `app-server-control/app-server-control.sock` under
+`CODEX_HOME` (default `~/.codex`), where each message is one WebSocket text
+frame. No Codex program is run. It never starts, stops or updates a daemon; with none running the
+profile is disconnected. It can still drive a private `codex app-server` over
+stdio, which no stored profile uses yet. Releases `0.166.0`, `0.168.0`,
+`0.173.0` and the exact `0.173.0-alpha.4.1` preview are accepted through
+explicit profiles. The 0.173 comparison found only additive optional fields
+and unused methods on the surface this adapter sends. Fixtures, recorded from
+0.168.0, are in `fixtures/codex`; the 0.173 delta is in
+`fixtures/codex/0.173.0-alpha.4.1.md`.
+
+The daemon is shared with other Codex clients. The live check in
+`backend-codex/tests/live_daemon.rs` only lists sessions.
+
+## Profile and readiness
+
+Shared consumers can enumerate both harnesses with
+`profiles::registered_profiles`. Each entry exposes a stable
+`ConnectionIdentity` with its registered harness. Pass that identity to
+`profiles::registered_connector` to prepare an attachment and use
+`profiles::select_server` to persist the selected server ID. Connector
+preparation can report a missing profile or a Codex configuration that needs
+external setup. A configured connector still needs to establish a connection,
+read account state, and reconcile the selected session.
+
+When a resumed thread reports active status, the adapter reads its latest
+turn before attempting a steer or interrupt. A busy thread without a known turn
+refuses both operations. An execution notification received during the resume
+read takes precedence over the read result.
+[Codex 0.168.0 thread protocol](https://github.com/openai/codex/blob/rust-v0.168.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)
+
+`profiles::add_codex_profile` stores a name, an optional working directory and
+non-secret environment variables; a `CODEX_HOME` there selects the socket.
+`codex_daemon_running` only checks that the default socket accepts a
+connection.
+
+Codex owns its account and configuration. Sandcat has no login, token or
+provider setup. A connection is ready when the version matches and Codex does
+not require a sign-in it lacks; otherwise it reports that Codex needs external
+setup. An account change stops every client queue, and a sign-out ends the
+connection. Closing a connection closes its socket, or the child it started.
+
+## Requests from Codex
+
+A permission or form reply remains pending until Codex emits
+`serverRequest/resolved` for the same thread and wire request ID. If the
+connection drops or confirmation times out, the outcome is unknown and the
+adapter keeps the reply reserved for that request on the current connection.
+
+Approvals offer only the decisions Codex listed. Unknown server requests are
+answered with an unsupported error. URL-mode MCP elicitation is refused.
+
+## Client queue
+
+The portable `DraftScope::recall_local_queue_entry` operation transfers an
+undispatched entry into the captured reader's draft. Storage commits the text,
+file references, and queue removal together. An occupied draft, newer draft
+removal, stale entry revision, or dispatch claim leaves the queue unchanged.
+The supervisor publishes the committed queue before returning the recalled
+draft. The operation validates the captured session binding and can complete
+after the reader navigates to another session.
+
+Codex has no server queue, so `ServerHandle::queue` keeps one per session in
+local storage. Servers with their own inbox refuse it.
+
+- A request is acknowledged after its commit.
+- An entry is marked as being sent, on disk, before it is sent. A claim found
+  later is unknown and is never sent again; a person reviews and removes it.
+- It sends one entry only when the session is idle, nothing waits on a person
+  and the turn of the previous entry ended successfully.
+- A failure, interrupt, restart, reconnect or account change stops it until a
+  person resumes.
+- Only text and `file:` references are queued. Inline attachments and agent
+  mentions are refused. Editing drops mention spans.
+- Limits: 20 pending entries, 256 KiB of text and 16 files each.
+- An accepted entry keeps the message identity that Codex history reports.
+
+## Plans and changes
+
+`ServerSnapshot::turn_work` holds the latest plan and unified diff of one turn
+from live events. Codex does not keep them in history, so they are absent after
+a reconnect. A diff describes file changes; nothing here applies or undoes it.
+
+## Permission policy
+
+`ServerHandle::permission_policy` reads Codex's own `config/read` at a location
+and returns its reported approval policy and sandbox mode as typed
+`harness_api::PermissionPolicy`. This is inspection only: it never changes the
+harness configuration, widens an approval or substitutes a default. A policy
+Codex does not report, or one this build does not know, is
+`ApprovalPolicy::Unknown` or `SandboxPolicy::Unknown`, never the permissive
+choice. OpenCode reports no approval policy through this contract, so its
+result is an explicit unsupported error.
+
+## Native goals
+
+The 0.168.0 adapter advertises `Feature::Goals`. Use
+`ServerHandle::change_native_goal` with a captured `OperationTarget` for explicit
+set, pause, resume or clear actions. Observe readback and progress in
+`ServerSnapshot::goal`. The goal includes token budget, tokens used, elapsed
+time and the server-reported lifecycle state. A newer notification takes
+precedence over an older read or action reply for that session. The fake
+app-server exercises these exchanges. Live goal mutations have yet to be verified.
+
+## Revert and usage
+
+`ServerHandle::revert_history` drops one turn and all later ones. Files are not
+changed, so confirm with `client_core::PendingHistoryRevert` and say so. It is
+not OpenCode's staged rewind, which Codex does not offer. The resident
+transcript is discarded and read again, and the client queue stops.
+
+`ServerHandle::usage_limits` returns only the windows Codex reports. A provider
+without account limits returns none or an error. No cost is derived from tokens.
+
+Codex 0.168.0 exposes `Feature::NativeReview`. Confirm the selected changes
+before calling `ServerHandle::start_confirmed_review` on the captured session.
+The target can be the working tree, a base branch or a commit. Successful
+admission starts an inline review turn. Observe completion through execution
+events. Live review has yet to be verified.
+
+## Not offered
+
+Agents, server commands, shell, staged rewind, session diffs, background jobs,
+MCP status, read receipts, side questions and location forms. Commands that
+need one of these are refused and keep the draft.
+
+## Input and models
+
+A typed `@` reference stays as the person wrote it. A reference without a text
+span is appended as a quoted path, decoded from its `file:` URI, for Codex to
+read under its own sandbox. Inline images are sent as images; other inline data
+is refused. Codex, not Sandcat, refuses an image a model cannot take.
+
+A chosen model and effort apply from the next turn. A running turn keeps its
+own; Sandcat never substitutes another model.

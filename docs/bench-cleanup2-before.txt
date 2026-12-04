@@ -1,0 +1,117 @@
+﻿# Machine: AMD Ryzen AI MAX+ 395 w/ Radeon 8060S, 16 cores / 32 logical. OS: Windows 11 Pro 10.0.26300 x86_64. Rust 1.98.1, release profile, 64 iterations per workload. Command: cargo run --release -p sandcat-bench --locked.
+{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 64,
+      "max_ns": 27136700,
+      "min_ns": 9911800,
+      "name": "projection_refresh_10k",
+      "p50_ns": 13466700,
+      "p95_ns": 18792100,
+      "p99_ns": 27136700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1206500,
+      "min_ns": 39300,
+      "name": "coding_refresh_100",
+      "p50_ns": 95500,
+      "p95_ns": 118800,
+      "p99_ns": 1206500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 9900100,
+      "min_ns": 561000,
+      "name": "coding_refresh_1k",
+      "p50_ns": 884400,
+      "p95_ns": 1292500,
+      "p99_ns": 9900100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 115264600,
+      "min_ns": 29389000,
+      "name": "coding_refresh_10k",
+      "p50_ns": 36001300,
+      "p95_ns": 39233800,
+      "p99_ns": 115264600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 54100,
+      "min_ns": 20400,
+      "name": "session_index_100",
+      "p50_ns": 21100,
+      "p95_ns": 24800,
+      "p99_ns": 54100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 363700,
+      "min_ns": 195100,
+      "name": "session_index_1k",
+      "p50_ns": 199000,
+      "p95_ns": 210700,
+      "p99_ns": 363700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 5160900,
+      "min_ns": 2598400,
+      "name": "session_index_10k",
+      "p50_ns": 3902300,
+      "p95_ns": 4604200,
+      "p99_ns": 5160900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 154100,
+      "min_ns": 32200,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 35000,
+      "p95_ns": 42200,
+      "p99_ns": 154100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1753200,
+      "min_ns": 527700,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 1276000,
+      "p95_ns": 1356800,
+      "p99_ns": 1753200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 3636600,
+      "min_ns": 1142100,
+      "name": "redact_settings_1k",
+      "p50_ns": 2538900,
+      "p95_ns": 3209100,
+      "p99_ns": 3636600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 84966200,
+      "min_ns": 61154900,
+      "name": "streamed_delta_10k",
+      "p50_ns": 72547600,
+      "p95_ns": 80267900,
+      "p99_ns": 84966200
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "streamed_delta_work": {
+    "canonical_items_traversed": 2272000,
+    "changed_rows_returned": 64,
+    "presentation_rows_rebuilt": 128,
+    "projected_changes": 64,
+    "projected_messages_recomputed": 64
+  },
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}

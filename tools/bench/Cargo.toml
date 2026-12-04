@@ -1,0 +1,33 @@
+[package]
+name = "sandcat-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Deterministic headless benchmarks for transcript, projection and redaction paths."
+
+[lints]
+workspace = true
+
+[features]
+# Counts heap allocations per workload. Timings from such a build are not
+# comparable with an ordinary one.
+heap = ["dep:dhat"]
+
+[dependencies]
+dhat = { version = "0.3.3", optional = true }
+backend-opencode.workspace = true
+client-core.workspace = true
+conversations.workspace = true
+design-tokens.workspace = true
+diagnostics.workspace = true
+fake-opencode.workspace = true
+harness-api.workspace = true
+identity.workspace = true
+presentation.workspace = true
+projection.workspace = true
+runtime.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+transport.workspace = true

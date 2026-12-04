@@ -1,0 +1,737 @@
+use super::*;
+use harness_api::{
+    AssistantContent, ContentPart, ConversationChange, ConversationEntry, ConversationEvent,
+    ConversationTime, DataValue, EntryContent, ItemId, MessageId, NativeEventId, PartTarget,
+    TextKind, ToolContent, ToolState, ToolTarget,
+};
+use identity::{ServerId, SessionId, SessionKey};
+
+fn session() -> SessionKey {
+    SessionKey::new(ServerId::new(), SessionId::try_new("ses_1").unwrap())
+}
+fn item(session: &SessionKey, id: &str) -> ItemId {
+    ItemId::try_new(session.clone(), None, id).unwrap()
+}
+fn message(session: &SessionKey, id: &str) -> MessageId {
+    MessageId::try_new(session.clone(), id).unwrap()
+}
+fn entry(session: &SessionKey, id: &str, content: EntryContent) -> ConversationEntry {
+    ConversationEntry::new(
+        item(session, id),
+        Some(message(session, id)),
+        ConversationTime {
+            created: Some(1.0),
+            ..ConversationTime::default()
+        },
+        content,
+    )
+    .unwrap()
+}
+fn user(session: &SessionKey, id: &str, text: &str) -> ConversationEntry {
+    entry(
+        session,
+        id,
+        EntryContent::User {
+            text: text.into(),
+            attachments: Vec::new(),
+        },
+    )
+}
+fn assistant(session: &SessionKey, id: &str, text: &str) -> ConversationEntry {
+    entry(
+        session,
+        id,
+        EntryContent::Assistant(Box::new(AssistantContent {
+            agent: None,
+            model: None,
+            parts: vec![ContentPart::Text(text.into())],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        })),
+    )
+}
+fn target(session: &SessionKey, ordinal: u64) -> PartTarget {
+    PartTarget::new(
+        item(session, "msg_1"),
+        Some(message(session, "msg_1")),
+        ordinal,
+    )
+    .unwrap()
+}
+fn event(session: &SessionKey, id: &str, change: ConversationChange) -> ConversationEvent {
+    ConversationEvent::new(
+        Some(NativeEventId::try_new(session.clone(), id).unwrap()),
+        change,
+    )
+    .unwrap()
+}
+fn delta(session: &SessionKey, id: &str, ordinal: u64, value: &str) -> ConversationEvent {
+    event(
+        session,
+        id,
+        ConversationChange::TextDelta {
+            target: target(session, ordinal),
+            kind: TextKind::Answer,
+            delta: value.into(),
+        },
+    )
+}
+fn assistant_text(store: &ConversationStore) -> Option<&str> {
+    let EntryContent::Assistant(assistant) =
+        &store.message(&item(store.session(), "msg_1"))?.content
+    else {
+        return None;
+    };
+    let ContentPart::Text(text) = assistant.parts.first()? else {
+        return None;
+    };
+    Some(text)
+}
+
+#[test]
+fn duplicate_event_ids_are_idempotent() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let e = delta(&s, "evt_a", 0, "hello");
+    assert!(matches!(
+        store.apply_event(&e),
+        Ok(EventOutcome::Changed { .. })
+    ));
+    assert_eq!(
+        store.apply_event(&e),
+        Ok(EventOutcome::Ignored(IgnoreReason::Duplicate))
+    );
+    assert_eq!(assistant_text(&store), Some("hello"));
+}
+#[test]
+fn equal_snapshot_does_not_duplicate_or_replace_rows() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let page = vec![user(&s, "msg_0", "hello"), assistant(&s, "msg_1", "answer")];
+    assert_eq!(
+        store
+            .apply_snapshot(store.snapshot_ticket(), page.clone())
+            .unwrap(),
+        SnapshotOutcome::Applied
+    );
+    let revision = store.revision();
+    assert_eq!(
+        store.apply_snapshot(store.snapshot_ticket(), page).unwrap(),
+        SnapshotOutcome::Applied
+    );
+    assert_eq!(store.messages().count(), 2);
+    assert_eq!(store.revision(), revision);
+}
+#[test]
+fn tail_reconciliation_keeps_previously_loaded_older_pages() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let tail = assistant(&s, "msg_tail", "tail");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![tail.clone()])
+        .unwrap();
+    assert_eq!(
+        store
+            .prepend_history(
+                store.snapshot_ticket(),
+                vec![assistant(&s, "msg_older", "older")]
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .apply_snapshot(store.snapshot_ticket(), vec![tail])
+            .unwrap(),
+        SnapshotOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .messages()
+            .map(|e| e.item().native())
+            .collect::<Vec<_>>(),
+        ["msg_older", "msg_tail"]
+    );
+}
+#[test]
+fn retained_byte_estimate_updates_when_a_streamed_message_changes() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![assistant(&s, "msg_1", "first")],
+        )
+        .unwrap();
+    let before = store.estimated_retained_bytes();
+    store.apply_event(&delta(&s, "evt", 0, " longer")).unwrap();
+    let after = store.estimated_retained_bytes();
+    assert!(after > before);
+    assert_eq!(store.estimated_retained_bytes(), after);
+}
+#[test]
+fn prepending_older_history_skips_boundary_duplicates() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![user(&s, "current", "q"), assistant(&s, "answer", "a")],
+        )
+        .unwrap();
+    let older = vec![user(&s, "old_q", "q"), assistant(&s, "old_a", "a")];
+    assert_eq!(
+        store
+            .prepend_history(store.snapshot_ticket(), older.clone())
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .prepend_history(store.snapshot_ticket(), older)
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.messages().count(), 4);
+}
+#[test]
+fn a_delivered_message_lands_ahead_of_rows_that_streamed_meanwhile() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![user(&s, "first", "first")])
+        .unwrap();
+    let anchor = store.last_message_id();
+    store
+        .apply_event(&delta(&s, "delta", 0, "streaming"))
+        .unwrap();
+    let delivered = user(&s, "delivered", "delivered");
+    assert!(store
+        .insert_authoritative(store.snapshot_ticket(), delivered.clone(), anchor.as_ref())
+        .unwrap());
+    assert!(!store
+        .insert_authoritative(store.snapshot_ticket(), delivered, anchor.as_ref())
+        .unwrap());
+    assert_eq!(
+        store
+            .messages()
+            .map(|e| e.item().native())
+            .collect::<Vec<_>>(),
+        ["first", "delivered", "msg_1"]
+    );
+}
+#[test]
+fn a_delivered_message_appends_when_its_anchor_is_gone() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![user(&s, "first", "first")])
+        .unwrap();
+    assert!(store
+        .insert_authoritative(
+            store.snapshot_ticket(),
+            user(&s, "delivered", "delivered"),
+            None
+        )
+        .unwrap());
+    assert_eq!(store.last_message_id().unwrap().native(), "delivered");
+}
+#[test]
+fn an_identical_newer_local_row_does_not_require_reconciliation() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let first = user(&s, "first", "first");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![first.clone()])
+        .unwrap();
+    let ticket = store.snapshot_ticket();
+    let delivered = user(&s, "delivered", "mine");
+    let anchor = store.last_message_id();
+    store
+        .insert_authoritative(store.snapshot_ticket(), delivered.clone(), anchor.as_ref())
+        .unwrap();
+    assert_eq!(
+        store
+            .apply_snapshot(ticket, vec![first, delivered])
+            .unwrap(),
+        SnapshotOutcome::Applied
+    );
+    assert!(!store.requires_reconciliation());
+}
+#[test]
+fn a_delta_to_an_existing_row_is_newer_than_a_stale_page() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let page = vec![user(&s, "q", "q"), assistant(&s, "msg_1", "answer")];
+    store
+        .apply_snapshot(store.snapshot_ticket(), page.clone())
+        .unwrap();
+    let ticket = store.snapshot_ticket();
+    store.apply_event(&delta(&s, "delta", 0, " more")).unwrap();
+    assert_eq!(
+        store.apply_snapshot(ticket, page).unwrap(),
+        SnapshotOutcome::MergedWithNewerLocalState
+    );
+    assert_eq!(assistant_text(&store), Some("answer more"));
+    assert!(store.requires_reconciliation());
+}
+#[test]
+fn delayed_snapshot_cannot_overwrite_newer_streamed_text() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let ticket = store.snapshot_ticket();
+    store.apply_event(&delta(&s, "delta", 0, "newer")).unwrap();
+    assert_eq!(
+        store
+            .apply_snapshot(
+                ticket,
+                vec![user(&s, "q", "hello"), assistant(&s, "msg_1", "older")]
+            )
+            .unwrap(),
+        SnapshotOutcome::MergedWithNewerLocalState
+    );
+    assert_eq!(assistant_text(&store), Some("newer"));
+}
+#[test]
+fn events_from_another_session_are_rejected() {
+    let s = session();
+    let other = session();
+    let mut store = ConversationStore::new(s);
+    assert!(matches!(
+        store.apply_event(&delta(&other, "wrong", 0, "wrong")),
+        Err(ConversationError::WrongSession { .. })
+    ));
+    assert_eq!(store.messages().count(), 0);
+}
+#[test]
+fn authoritative_end_replaces_partial_text() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&delta(&s, "start", 0, "partial"))
+        .unwrap();
+    let end = event(
+        &s,
+        "end",
+        ConversationChange::TextFinalized {
+            target: target(&s, 0),
+            kind: TextKind::Answer,
+            text: "authoritative".into(),
+        },
+    );
+    store.apply_event(&end).unwrap();
+    assert_eq!(assistant_text(&store), Some("authoritative"));
+}
+#[test]
+fn usage_revision_tracks_reported_tokens_but_skips_text_deltas() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let before = store.usage_revision();
+    store
+        .apply_event(&delta(&s, "text", 0, "answer"))
+        .expect("text delta applies");
+    assert_eq!(store.usage_revision(), before);
+    assert!(store.revision() > before);
+
+    let mut changed = store
+        .message(&item(&s, "msg_1"))
+        .expect("streamed entry")
+        .clone();
+    let EntryContent::Assistant(content) = &mut changed.content else {
+        panic!("expected an assistant entry");
+    };
+    content.usage = Some(harness_api::Usage {
+        input: 23.0,
+        ..harness_api::Usage::default()
+    });
+    store
+        .apply_event(&event(
+            &s,
+            "tokens",
+            ConversationChange::EntryReplaced(changed),
+        ))
+        .expect("usage-only replacement applies");
+    assert!(store.usage_revision() > before);
+    assert_eq!(assistant_text(&store), Some("answer"));
+}
+
+#[test]
+fn tool_lifecycle_is_applied_in_order() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call_1".into()).unwrap();
+    for (id, change) in [
+        (
+            "start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "bash".into(),
+            },
+        ),
+        (
+            "input",
+            ConversationChange::ToolInputDelta {
+                target: target.clone(),
+                delta: "args".into(),
+            },
+        ),
+        (
+            "running",
+            ConversationChange::ToolCalled {
+                target: target.clone(),
+                input: DataValue::Text("args".into()),
+                executed: true,
+            },
+        ),
+        (
+            "output",
+            ConversationChange::ToolOutputDelta {
+                target: target.clone(),
+                delta: "running preview".into(),
+            },
+        ),
+        (
+            "done",
+            ConversationChange::ToolSucceeded {
+                target: target.clone(),
+                content: vec![ToolContent::Text("file".into())],
+                executed: true,
+            },
+        ),
+        (
+            "late-output",
+            ConversationChange::ToolOutputDelta {
+                target,
+                delta: "late output".into(),
+            },
+        ),
+    ] {
+        store.apply_event(&event(&s, id, change)).unwrap();
+    }
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant")
+    };
+    let ContentPart::Tool(tool) = &assistant.parts[0] else {
+        panic!("tool")
+    };
+    assert!(tool.executed);
+    assert!(matches!(
+        &tool.state,
+        ToolState::Completed { content, .. } if content == &[ToolContent::Text("file".into())]
+    ));
+}
+#[test]
+fn huge_ordinals_are_rejected_without_filling_content() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store.apply_event(&delta(&s, "seed", 0, "hi")).unwrap();
+    assert!(matches!(
+        store.apply_event(&delta(&s, "huge", u64::MAX, "x")),
+        Err(ConversationError::OrdinalTooLarge)
+    ));
+    assert!(matches!(
+        store.apply_event(&delta(&s, "limit", MAX_PARTS_PER_MESSAGE as u64, "x")),
+        Err(ConversationError::OrdinalTooLarge)
+    ));
+}
+#[test]
+fn a_bounded_sparse_gap_is_tolerated_but_a_large_one_is_not() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store.apply_event(&delta(&s, "seed", 0, "hi")).unwrap();
+    store
+        .apply_event(&delta(&s, "ok", (1 + MAX_PART_GAP) as u64, "late"))
+        .unwrap();
+    assert!(matches!(
+        store.apply_event(&delta(
+            &s,
+            "bad",
+            (1 + MAX_PARTS_PER_MESSAGE / 2) as u64,
+            "bad"
+        )),
+        Err(ConversationError::SparsePartGap { .. })
+    ));
+}
+#[test]
+fn the_change_log_reports_each_mutation_once() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let e = delta(&s, "log", 0, "hello");
+    store.apply_event(&e).unwrap();
+    let changes = store.drain_changes();
+    assert_eq!(changes.updated, vec![item(&s, "msg_1")]);
+    assert!(changes.moved.is_empty());
+    assert!(!changes.full_rebuild);
+    store.apply_event(&e).unwrap();
+    assert!(store.drain_changes().is_empty());
+}
+#[test]
+fn a_snapshot_requests_a_full_rebuild_only_when_it_changes_the_store() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let page = vec![assistant(&s, "msg_1", "hello")];
+    store
+        .apply_snapshot(store.snapshot_ticket(), page.clone())
+        .unwrap();
+    assert!(store.drain_changes().full_rebuild);
+    store.apply_snapshot(store.snapshot_ticket(), page).unwrap();
+    assert!(store.drain_changes().is_empty());
+}
+#[test]
+fn prepending_history_marks_new_messages_and_moves_existing_ones() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![assistant(&s, "msg_1", "tail")],
+        )
+        .unwrap();
+    store.drain_changes();
+    assert_eq!(
+        store
+            .prepend_history(store.snapshot_ticket(), vec![user(&s, "older", "older")])
+            .unwrap(),
+        1
+    );
+    let changes = store.drain_changes();
+    assert_eq!(changes.updated, vec![item(&s, "older")]);
+    assert_eq!(changes.moved, vec![item(&s, "msg_1")]);
+}
+#[test]
+fn foreign_snapshot_is_rejected_before_mutation() {
+    let s = session();
+    let other = session();
+    let mut store = ConversationStore::new(s.clone());
+    let page = vec![user(&s, "one", "one"), user(&other, "two", "two")];
+    assert!(matches!(
+        store.apply_snapshot(store.snapshot_ticket(), page),
+        Err(ConversationError::WrongSession { .. })
+    ));
+    assert_eq!(store.messages().count(), 0);
+    assert_eq!(store.revision(), ConversationRevision::INITIAL);
+}
+
+#[test]
+fn removal_invalidates_indexes_and_marks_projection_rebuild() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![assistant(&s, "msg_1", "answer")],
+        )
+        .unwrap();
+    store.drain_changes();
+    let remove = event(
+        &s,
+        "remove",
+        ConversationChange::EntryRemoved(item(&s, "msg_1")),
+    );
+    store.apply_event(&remove).unwrap();
+    assert!(store.message(&item(&s, "msg_1")).is_none());
+    assert!(store.drain_changes().full_rebuild);
+}
+
+#[test]
+fn tool_completion_before_input_finalization_does_not_lose_output() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call".into()).unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "tool".into(),
+            },
+        ))
+        .unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "done",
+            ConversationChange::ToolSucceeded {
+                target: target.clone(),
+                content: vec![ToolContent::Text("done".into())],
+                executed: true,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        store.apply_event(&event(
+            &s,
+            "late",
+            ConversationChange::ToolInputFinalized {
+                target,
+                text: "late".into()
+            }
+        )),
+        Err(ConversationError::ToolStateOutOfOrder { .. })
+    ));
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant")
+    };
+    assert!(
+        matches!(&assistant.parts[0],ContentPart::Tool(tool) if matches!(&tool.state,ToolState::Completed { content, .. } if content == &vec![ToolContent::Text("done".into())]))
+    );
+}
+
+#[test]
+fn independently_identified_items_in_one_turn_do_not_collide() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let turn = harness_api::TurnId::try_new(s.clone(), "turn").unwrap();
+    let first = ItemId::try_new(s.clone(), Some(turn.clone()), "a").unwrap();
+    let second = ItemId::try_new(s.clone(), Some(turn), "b").unwrap();
+    let first_target = PartTarget::new(first.clone(), None, 0).unwrap();
+    let second_target = PartTarget::new(second.clone(), None, 0).unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "a",
+            ConversationChange::TextDelta {
+                target: first_target,
+                kind: TextKind::Answer,
+                delta: "one".into(),
+            },
+        ))
+        .unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "b",
+            ConversationChange::TextDelta {
+                target: second_target,
+                kind: TextKind::Answer,
+                delta: "two".into(),
+            },
+        ))
+        .unwrap();
+    assert_ne!(store.message(&first), store.message(&second));
+    assert_eq!(store.messages().count(), 2);
+}
+
+#[test]
+fn a_stale_snapshot_cannot_resurrect_a_removed_item() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let row = assistant(&s, "msg_1", "answer");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![row.clone()])
+        .unwrap();
+    let stale = store.snapshot_ticket();
+    store
+        .apply_event(&event(
+            &s,
+            "remove",
+            ConversationChange::EntryRemoved(item(&s, "msg_1")),
+        ))
+        .unwrap();
+    assert_eq!(
+        store.apply_snapshot(stale, vec![row]).unwrap(),
+        SnapshotOutcome::MergedWithNewerLocalState
+    );
+    assert!(store.message(&item(&s, "msg_1")).is_none());
+    assert!(store.requires_reconciliation());
+}
+
+#[test]
+fn expired_removal_history_rejects_old_tickets() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let stale = store.snapshot_ticket();
+    for index in 0..4097 {
+        let id = item(&s, &format!("item_{index}"));
+        let remove = event(
+            &s,
+            &format!("event_{index}"),
+            ConversationChange::EntryRemoved(id),
+        );
+        store.apply_event(&remove).unwrap();
+    }
+    assert_eq!(
+        store.apply_snapshot(stale, Vec::new()),
+        Err(ConversationError::StaleSnapshot)
+    );
+    assert!(store.requires_reconciliation());
+}
+
+#[test]
+fn delayed_older_page_and_single_fetch_cannot_restore_removed_item() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let row = assistant(&s, "msg_1", "answer");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![row.clone()])
+        .unwrap();
+    let old_page = store.snapshot_ticket();
+    let old_fetch = store.snapshot_ticket();
+    store
+        .apply_event(&event(
+            &s,
+            "remove",
+            ConversationChange::EntryRemoved(item(&s, "msg_1")),
+        ))
+        .unwrap();
+    assert_eq!(
+        store.prepend_history(old_page, vec![row.clone()]).unwrap(),
+        0
+    );
+    assert!(!store.insert_authoritative(old_fetch, row, None).unwrap());
+    assert!(store.message(&item(&s, "msg_1")).is_none());
+    assert!(store.requires_reconciliation());
+}
+
+#[test]
+fn delayed_single_fetch_does_not_overwrite_newer_streamed_content() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let old = assistant(&s, "msg_1", "old");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![old.clone()])
+        .unwrap();
+    let fetch = store.snapshot_ticket();
+    store.apply_event(&delta(&s, "delta", 0, " new")).unwrap();
+    assert!(!store.insert_authoritative(fetch, old, None).unwrap());
+    assert_eq!(assistant_text(&store), Some("old new"));
+    assert!(store.requires_reconciliation());
+}
+
+#[test]
+fn diagnostics_and_deduplication_histories_are_bounded_and_accounted() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let initial_bytes = store.estimated_retained_bytes();
+    for index in 0..256 {
+        let diagnostic =
+            harness_api::Diagnostic::new("future".into(), format!("payload-{index:04}"), false)
+                .unwrap();
+        let unknown =
+            ConversationEvent::new(None, ConversationChange::Diagnostic(diagnostic)).unwrap();
+        store.apply_event(&unknown).unwrap();
+    }
+    assert_eq!(store.diagnostics().count(), 128);
+    assert!(store.estimated_retained_bytes() > initial_bytes);
+    for index in 0..5000 {
+        let id = item(&s, &format!("item_{index:04}"));
+        let remove = event(
+            &s,
+            &format!("event_{index:04}"),
+            ConversationChange::EntryRemoved(id),
+        );
+        store.apply_event(&remove).unwrap();
+        store.drain_changes();
+    }
+    assert_eq!(store.seen_events.len(), 4096);
+    assert_eq!(store.seen_set.len(), 4096);
+    assert_eq!(store.removal_order.len(), 4096);
+    assert_eq!(store.removed.len(), 4096);
+    assert_ne!(store.estimated_retained_bytes(), usize::MAX);
+}

@@ -1,0 +1,19 @@
+[package]
+name = "conversations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Canonical conversation state and incremental reconciliation."
+
+[lints]
+workspace = true
+
+[dependencies]
+identity.workspace = true
+harness-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+

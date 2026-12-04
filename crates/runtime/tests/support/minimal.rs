@@ -1,0 +1,146 @@
+//! An adapter offering only sessions and turns, shared by contract tests.
+
+use harness_api::BackendError;
+use harness_api::BackendInfo;
+use harness_api::Connection;
+use harness_api::Connector;
+use harness_api::EventSource;
+use harness_api::HistoryPage;
+use harness_api::HistoryQuery;
+use harness_api::HistoryRecord;
+use harness_api::NewSession;
+use harness_api::NextEvent;
+use harness_api::Pending;
+use harness_api::PromptDraft;
+use harness_api::SessionBackend;
+use harness_api::SessionFilter;
+use harness_api::SessionPage;
+use harness_api::SessionRecord;
+use identity::ConnectionEpoch;
+use identity::MessageKey;
+use identity::OperationTarget;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+/// The prompts a minimal adapter was asked to send.
+pub type Sent = Arc<Mutex<Vec<String>>>;
+
+#[derive(Debug)]
+pub struct Minimal {
+    pub sent: Sent,
+}
+
+impl Connector for Minimal {
+    fn connect(
+        &self,
+        _server: ServerId,
+        _epoch: ConnectionEpoch,
+    ) -> Result<Arc<dyn Connection>, BackendError> {
+        Ok(Arc::new(MinimalConnection {
+            sent: Arc::clone(&self.sent),
+        }))
+    }
+}
+
+struct MinimalConnection {
+    sent: Sent,
+}
+
+/// A stream that stays open and never reports anything.
+struct Silent;
+
+impl EventSource for Silent {
+    fn next(&mut self) -> NextEvent<'_> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn ready<'a, T: Send + 'a>(value: Result<T, BackendError>) -> Pending<'a, T> {
+    Box::pin(async move { value })
+}
+
+fn record() -> SessionRecord {
+    SessionRecord {
+        id: SessionId::try_new("ses_shared").expect("session id"),
+        parent: None,
+        project: identity::ProjectId::try_new("prj_minimal").expect("project id"),
+        agent: None,
+        model: None,
+        cost: 0.0,
+        tokens: harness_api::Usage::default(),
+        outcome: None,
+        title: Some("minimal".into()),
+        directory: "/work".into(),
+        revert: None,
+        busy_ms: None,
+        idle_ms: Some(1.0),
+        updated_ms: 1.0,
+        viewed: false,
+        archived: false,
+    }
+}
+
+impl SessionBackend for MinimalConnection {
+    fn info(&self) -> Pending<'_, BackendInfo> {
+        ready(Ok(BackendInfo {
+            version: "minimal-1".into(),
+        }))
+    }
+    fn events(&self) -> Pending<'_, Box<dyn EventSource>> {
+        ready(Ok(Box::new(Silent) as Box<dyn EventSource>))
+    }
+    fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage> {
+        ready(Ok(SessionPage {
+            sessions: if filter.parent.is_none() {
+                vec![record()]
+            } else {
+                Vec::new()
+            },
+            next: None,
+        }))
+    }
+    fn session<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, SessionRecord> {
+        ready(Ok(record()))
+    }
+    fn create_session<'a>(&'a self, _new: &'a NewSession) -> Pending<'a, SessionRecord> {
+        ready(Err(BackendError::unsupported("creating sessions")))
+    }
+    fn history<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _query: &'a HistoryQuery,
+    ) -> Pending<'a, HistoryPage> {
+        ready(Ok(HistoryPage {
+            records: Vec::new(),
+            next: None,
+        }))
+    }
+    fn message<'a>(&'a self, _message: &'a MessageKey) -> Pending<'a, HistoryRecord> {
+        ready(Err(BackendError::unsupported("reading one message")))
+    }
+    fn send_prompt<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        draft: &'a PromptDraft,
+    ) -> Pending<'a, harness_api::InboxUser> {
+        self.sent.lock().expect("sent").push(draft.text.clone());
+        ready(Ok(harness_api::InboxUser {
+            id: identity::MessageId::try_new("msg_minimal").expect("message id"),
+            session_id: target.session().session().clone(),
+            time: harness_api::InboxTime { created: 2.0 },
+            payload: harness_api::InboxUserPayload {
+                text: draft.text.clone(),
+                files: Vec::new(),
+            },
+            delivery: harness_api::Delivery::Queue,
+        }))
+    }
+    fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+        ready(Ok(false))
+    }
+}
+
+impl Connection for MinimalConnection {}

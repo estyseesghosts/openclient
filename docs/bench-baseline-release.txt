@@ -1,0 +1,82 @@
+﻿cargo :     Finished `release` profile [optimized] target(s) in 1.59s
+At line:1 char:52
++ ... ff\sandcat; cargo run --release --bin sandcat-bench > docs/bench-base ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 1.59s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running `target\release\sandcat-bench.exe`
+{
+  "schema_version": 1,
+  "workload": "headless deterministic core paths; renderer frame timing not measured",
+  "rust_version": "1.98",
+  "os": "windows",
+  "arch": "x86_64",
+  "build_profile": "release",
+  "benchmarks": [
+    {
+      "name": "projection_refresh_10k",
+      "iterations": 64,
+      "min_ns": 5235800,
+      "p50_ns": 7670100,
+      "p95_ns": 10150100,
+      "p99_ns": 24195500,
+      "max_ns": 24195500
+    },
+    {
+      "name": "coding_refresh_100",
+      "iterations": 64,
+      "min_ns": 60300,
+      "p50_ns": 63800,
+      "p95_ns": 88300,
+      "p99_ns": 628200,
+      "max_ns": 628200
+    },
+    {
+      "name": "coding_refresh_1k",
+      "iterations": 64,
+      "min_ns": 511600,
+      "p50_ns": 852900,
+      "p95_ns": 1176500,
+      "p99_ns": 7424800,
+      "max_ns": 7424800
+    },
+    {
+      "name": "coding_refresh_10k",
+      "iterations": 64,
+      "min_ns": 22488800,
+      "p50_ns": 29547800,
+      "p95_ns": 38785600,
+      "p99_ns": 96510200,
+      "max_ns": 96510200
+    },
+    {
+      "name": "conformance_replay_with_faults",
+      "iterations": 64,
+      "min_ns": 22100,
+      "p50_ns": 22800,
+      "p95_ns": 50900,
+      "p99_ns": 122000,
+      "max_ns": 122000
+    },
+    {
+      "name": "viewport_anchor_10k",
+      "iterations": 64,
+      "min_ns": 514100,
+      "p50_ns": 1320200,
+      "p95_ns": 2156500,
+      "p99_ns": 2304800,
+      "max_ns": 2304800
+    },
+    {
+      "name": "redact_settings_1k",
+      "iterations": 64,
+      "min_ns": 1902100,
+      "p50_ns": 3324100,
+      "p95_ns": 3591000,
+      "p99_ns": 3947300,
+      "max_ns": 3947300
+    }
+  ]
+}
+

@@ -1,0 +1,1012 @@
+{
+  "count": 201,
+  "operations": [
+    {
+      "method": "GET",
+      "operationId": "agent.get",
+      "path": "/api/agent/{agentID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "agent.list",
+      "path": "/api/agent"
+    },
+    {
+      "method": "GET",
+      "operationId": "command.list",
+      "path": "/api/command"
+    },
+    {
+      "method": "GET",
+      "operationId": "config.get",
+      "path": "/api/config"
+    },
+    {
+      "method": "GET",
+      "operationId": "config.shells",
+      "path": "/api/config/shell"
+    },
+    {
+      "method": "POST",
+      "operationId": "credential.activate",
+      "path": "/api/credential/{credentialID}/activate"
+    },
+    {
+      "method": "POST",
+      "operationId": "credential.create",
+      "path": "/api/credential"
+    },
+    {
+      "method": "GET",
+      "operationId": "credential.list",
+      "path": "/api/credential"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "credential.remove",
+      "path": "/api/credential/{credentialID}"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "credential.update",
+      "path": "/api/credential/{credentialID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "debug.heapDump",
+      "path": "/api/debug/heap-dump"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "debug.location.evict",
+      "path": "/api/debug/location"
+    },
+    {
+      "method": "GET",
+      "operationId": "debug.location.list",
+      "path": "/api/debug/location"
+    },
+    {
+      "method": "GET",
+      "operationId": "event.subscribe",
+      "path": "/api/event"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.artifacts.create",
+      "path": "/api/experimental/artifacts"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.artifacts.delete",
+      "path": "/api/experimental/artifacts/{artifactID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.artifacts.get",
+      "path": "/api/experimental/artifacts/{artifactID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.artifacts.list",
+      "path": "/api/experimental/artifacts"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.artifacts.providers",
+      "path": "/api/experimental/artifacts/providers"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "experimental.artifacts.update",
+      "path": "/api/experimental/artifacts/{artifactID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.artifacts.view",
+      "path": "/api/experimental/artifacts/{artifactID}/view/*"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.automation.create",
+      "path": "/api/experimental/automation"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.automation.delete",
+      "path": "/api/experimental/automation/{automationID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.automation.get",
+      "path": "/api/experimental/automation/{automationID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.automation.list",
+      "path": "/api/experimental/automation"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.automation.pause",
+      "path": "/api/experimental/automation/{automationID}/pause"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.automation.resume",
+      "path": "/api/experimental/automation/{automationID}/resume"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.blob.content",
+      "path": "/api/experimental/blob/{blobID}/content"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.blob.create",
+      "path": "/api/experimental/blob"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.blob.get",
+      "path": "/api/experimental/blob/{blobID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.blob.list",
+      "path": "/api/experimental/blob"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.blob.remove",
+      "path": "/api/experimental/blob/{blobID}"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "experimental.blob.update",
+      "path": "/api/experimental/blob/{blobID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.browser.tunnel",
+      "path": "/api/experimental/browser/tunnel"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "experimental.config.update",
+      "path": "/api/experimental/config"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.flag.get",
+      "path": "/api/experimental/flag"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.fs.unwatch",
+      "path": "/api/experimental/fs/watch"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.fs.watch",
+      "path": "/api/experimental/fs/watch"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.fs.write",
+      "path": "/api/experimental/fs/write"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.generate.decisions",
+      "path": "/api/experimental/generate/decisions"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.generate.image",
+      "path": "/api/experimental/generate/image"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.generate.text",
+      "path": "/api/experimental/generate/text"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.generate.textLegacy",
+      "path": "/api/experimental/generate"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.generate.video.create",
+      "path": "/api/experimental/generate/video"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.generate.video.get",
+      "path": "/api/experimental/generate/video/{id}"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.integration.wellknown.add",
+      "path": "/api/experimental/integration/wellknown"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.job.cancel",
+      "path": "/api/experimental/job/{id}/cancel"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.job.list",
+      "path": "/api/experimental/job"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.machine.add",
+      "path": "/api/experimental/machine"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.machine.link",
+      "path": "/api/experimental/machine/link"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.machine.list",
+      "path": "/api/experimental/machine"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.machine.remove",
+      "path": "/api/experimental/machine/{name}"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.machine.update",
+      "path": "/api/experimental/machine/{name}/update"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.mcp.add",
+      "path": "/api/experimental/mcp/{server}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.mcp.client",
+      "path": "/api/experimental/client-mcp"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.mcp.client.token",
+      "path": "/api/experimental/client-mcp/token"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.mcp.connect",
+      "path": "/api/experimental/mcp/{server}/connect"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.mcp.disconnect",
+      "path": "/api/experimental/mcp/{server}/disconnect"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.mcp.remove",
+      "path": "/api/experimental/mcp/{server}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.media.get",
+      "path": "/api/experimental/media/{hash}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.migration.v1.status",
+      "path": "/api/experimental/migration/v1"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.persistentPty.connect",
+      "path": "/api/experimental/persistent-pty/{ptyID}/connect"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.persistentPty.connectToken",
+      "path": "/api/experimental/persistent-pty/{ptyID}/connect-token"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.persistentPty.create",
+      "path": "/api/experimental/session/{sessionID}/terminal"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.persistentPty.get",
+      "path": "/api/experimental/persistent-pty/{ptyID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.persistentPty.handoff",
+      "path": "/api/experimental/persistent-pty/handoff"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.persistentPty.list",
+      "path": "/api/experimental/session/{sessionID}/terminal"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.persistentPty.read",
+      "path": "/api/experimental/session/{sessionID}/terminal/read"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.persistentPty.remove",
+      "path": "/api/experimental/persistent-pty/{ptyID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.persistentPty.shutdown",
+      "path": "/api/experimental/persistent-pty/shutdown"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.persistentPty.snapshot",
+      "path": "/api/experimental/persistent-pty/{ptyID}/snapshot"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.persistentPty.update",
+      "path": "/api/experimental/persistent-pty/{ptyID}"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.push.device.register",
+      "path": "/api/experimental/push/device/{deviceID}"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.push.device.remove",
+      "path": "/api/experimental/push/device/{deviceID}"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.push.device.session.remove",
+      "path": "/api/experimental/push/device/{deviceID}/session/{sessionID}"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.push.device.session.set",
+      "path": "/api/experimental/push/device/{deviceID}/session/{sessionID}"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "experimental.push.device.update",
+      "path": "/api/experimental/push/device/{deviceID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.push.get",
+      "path": "/api/experimental/push"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.push.session.remove",
+      "path": "/api/experimental/push/session/{sessionID}"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.push.session.set",
+      "path": "/api/experimental/push/session/{sessionID}"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.push.settings.set",
+      "path": "/api/experimental/push/settings"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.export",
+      "path": "/api/experimental/session/{sessionID}/export"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.session.import",
+      "path": "/api/experimental/session/import"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.instructions.entry.list",
+      "path": "/api/experimental/session/{sessionID}/instructions/entries"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.session.instructions.entry.put",
+      "path": "/api/experimental/session/{sessionID}/instructions/entries/{key}"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.session.instructions.entry.remove",
+      "path": "/api/experimental/session/{sessionID}/instructions/entries/{key}"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.log",
+      "path": "/api/experimental/session/{sessionID}/log"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.session.skill",
+      "path": "/api/experimental/session/{sessionID}/skill"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.stats",
+      "path": "/api/experimental/session/stats"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.session.wait",
+      "path": "/api/experimental/session/{sessionID}/wait"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.skill.file",
+      "path": "/api/experimental/skill/{skillID}/file/*"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.space.reset",
+      "path": "/api/experimental/space/reset"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.space.subscribe",
+      "path": "/api/experimental/space/subscribe"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.space.sync",
+      "path": "/api/experimental/space/sync"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.space.unsubscribe",
+      "path": "/api/experimental/space/unsubscribe"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.space.write",
+      "path": "/api/experimental/space/write"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.usage.limits",
+      "path": "/api/experimental/usage/limits"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.voice.models",
+      "path": "/api/experimental/voice/models"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.voice.session",
+      "path": "/api/experimental/voice/session"
+    },
+    {
+      "method": "GET",
+      "operationId": "form.list",
+      "path": "/api/form"
+    },
+    {
+      "method": "GET",
+      "operationId": "fs.find",
+      "path": "/api/fs/find"
+    },
+    {
+      "method": "GET",
+      "operationId": "fs.list",
+      "path": "/api/fs/list"
+    },
+    {
+      "method": "GET",
+      "operationId": "fs.read",
+      "path": "/api/fs/read/*"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "integration.command.cancel",
+      "path": "/api/integration/{integrationID}/connect/command/{attemptID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "integration.command.connect",
+      "path": "/api/integration/{integrationID}/connect/command"
+    },
+    {
+      "method": "GET",
+      "operationId": "integration.command.status",
+      "path": "/api/integration/{integrationID}/connect/command/{attemptID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "integration.connect.external",
+      "path": "/api/integration/{integrationID}/connect/external"
+    },
+    {
+      "method": "POST",
+      "operationId": "integration.connect.key",
+      "path": "/api/integration/{integrationID}/connect/key"
+    },
+    {
+      "method": "GET",
+      "operationId": "integration.get",
+      "path": "/api/integration/{integrationID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "integration.list",
+      "path": "/api/integration"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "integration.oauth.cancel",
+      "path": "/api/integration/{integrationID}/connect/oauth/{attemptID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "integration.oauth.complete",
+      "path": "/api/integration/{integrationID}/connect/oauth/{attemptID}/complete"
+    },
+    {
+      "method": "POST",
+      "operationId": "integration.oauth.connect",
+      "path": "/api/integration/{integrationID}/connect/oauth"
+    },
+    {
+      "method": "GET",
+      "operationId": "integration.oauth.status",
+      "path": "/api/integration/{integrationID}/connect/oauth/{attemptID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "location.get",
+      "path": "/api/location"
+    },
+    {
+      "method": "POST",
+      "operationId": "location.reload",
+      "path": "/api/location/reload"
+    },
+    {
+      "method": "GET",
+      "operationId": "mcp.list",
+      "path": "/api/mcp"
+    },
+    {
+      "method": "GET",
+      "operationId": "mcp.resource.catalog",
+      "path": "/api/mcp/resource"
+    },
+    {
+      "method": "GET",
+      "operationId": "model.default",
+      "path": "/api/model/default"
+    },
+    {
+      "method": "GET",
+      "operationId": "model.list",
+      "path": "/api/model"
+    },
+    {
+      "method": "GET",
+      "operationId": "permission.request.list",
+      "path": "/api/permission/request"
+    },
+    {
+      "method": "GET",
+      "operationId": "permission.saved.list",
+      "path": "/api/permission/saved"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "permission.saved.remove",
+      "path": "/api/permission/saved/{id}"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "permission.saved.update",
+      "path": "/api/permission/saved/{id}"
+    },
+    {
+      "method": "POST",
+      "operationId": "plugin.check",
+      "path": "/api/plugin/check"
+    },
+    {
+      "method": "GET",
+      "operationId": "plugin.gui",
+      "path": "/api/plugin/gui"
+    },
+    {
+      "method": "GET",
+      "operationId": "plugin.list",
+      "path": "/api/plugin"
+    },
+    {
+      "method": "POST",
+      "operationId": "plugin.update",
+      "path": "/api/plugin/update"
+    },
+    {
+      "method": "GET",
+      "operationId": "project.list",
+      "path": "/api/project"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "project.update",
+      "path": "/api/project/{projectID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "provider.get",
+      "path": "/api/provider/{providerID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "provider.list",
+      "path": "/api/provider"
+    },
+    {
+      "method": "GET",
+      "operationId": "pty.connect",
+      "path": "/api/pty/{ptyID}/connect"
+    },
+    {
+      "method": "POST",
+      "operationId": "pty.connect.token",
+      "path": "/api/pty/{ptyID}/connect-token"
+    },
+    {
+      "method": "POST",
+      "operationId": "pty.create",
+      "path": "/api/pty"
+    },
+    {
+      "method": "GET",
+      "operationId": "pty.get",
+      "path": "/api/pty/{ptyID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "pty.list",
+      "path": "/api/pty"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "pty.remove",
+      "path": "/api/pty/{ptyID}"
+    },
+    {
+      "method": "PUT",
+      "operationId": "pty.update",
+      "path": "/api/pty/{ptyID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "reference.list",
+      "path": "/api/reference"
+    },
+    {
+      "method": "POST",
+      "operationId": "rpc.call",
+      "path": "/api/rpc/{rpcID}/{method}"
+    },
+    {
+      "method": "GET",
+      "operationId": "server.connect",
+      "path": "/auth/connect/{code}"
+    },
+    {
+      "method": "GET",
+      "operationId": "server.info",
+      "path": "/api/info"
+    },
+    {
+      "method": "POST",
+      "operationId": "server.pair",
+      "path": "/api/pair"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.active",
+      "path": "/api/session/active"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.background",
+      "path": "/api/session/{sessionID}/background"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.command",
+      "path": "/api/session/{sessionID}/command"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.compact",
+      "path": "/api/session/{sessionID}/compact"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.context",
+      "path": "/api/session/{sessionID}/context"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.create",
+      "path": "/api/session"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.diff",
+      "path": "/api/session/{sessionID}/diff"
+    },
+    {
+      "method": "PUT",
+      "operationId": "session.environment",
+      "path": "/api/session/{sessionID}/environment"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.fork",
+      "path": "/api/session/{sessionID}/fork"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "session.form.cancel",
+      "path": "/api/session/{sessionID}/form/{formID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.form.create",
+      "path": "/api/session/{sessionID}/form"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.form.get",
+      "path": "/api/session/{sessionID}/form/{formID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.form.list",
+      "path": "/api/session/{sessionID}/form"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.form.reply",
+      "path": "/api/session/{sessionID}/form/{formID}/reply"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.generate",
+      "path": "/api/session/{sessionID}/generate"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.get",
+      "path": "/api/session/{sessionID}"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "session.inbox.cancel",
+      "path": "/api/session/{sessionID}/inbox/{inboxID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.inbox.list",
+      "path": "/api/session/{sessionID}/inbox"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "session.inbox.update",
+      "path": "/api/session/{sessionID}/inbox/{inboxID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.interrupt",
+      "path": "/api/session/{sessionID}/interrupt"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.list",
+      "path": "/api/session"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.message.get",
+      "path": "/api/session/{sessionID}/message/{messageID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.message.list",
+      "path": "/api/session/{sessionID}/message"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.move",
+      "path": "/api/session/{sessionID}/move"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.permission.create",
+      "path": "/api/session/{sessionID}/permission"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.permission.get",
+      "path": "/api/session/{sessionID}/permission/{requestID}"
+    },
+    {
+      "method": "GET",
+      "operationId": "session.permission.list",
+      "path": "/api/session/{sessionID}/permission"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.permission.reply",
+      "path": "/api/session/{sessionID}/permission/{requestID}/reply"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.prompt",
+      "path": "/api/session/{sessionID}/prompt"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "session.remove",
+      "path": "/api/session/{sessionID}"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "session.revert.clear",
+      "path": "/api/session/{sessionID}/revert"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.revert.commit",
+      "path": "/api/session/{sessionID}/revert/commit"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.revert.stage",
+      "path": "/api/session/{sessionID}/revert/stage"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.shell",
+      "path": "/api/session/{sessionID}/shell"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.switchAgent",
+      "path": "/api/session/{sessionID}/agent"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.switchModel",
+      "path": "/api/session/{sessionID}/model"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.synthetic",
+      "path": "/api/session/{sessionID}/synthetic"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "session.update",
+      "path": "/api/session/{sessionID}"
+    },
+    {
+      "method": "POST",
+      "operationId": "session.view",
+      "path": "/api/session/{sessionID}/view"
+    },
+    {
+      "method": "POST",
+      "operationId": "shell.create",
+      "path": "/api/shell"
+    },
+    {
+      "method": "GET",
+      "operationId": "shell.get",
+      "path": "/api/shell/{id}"
+    },
+    {
+      "method": "GET",
+      "operationId": "shell.list",
+      "path": "/api/shell"
+    },
+    {
+      "method": "GET",
+      "operationId": "shell.output",
+      "path": "/api/shell/{id}/output"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "shell.remove",
+      "path": "/api/shell/{id}"
+    },
+    {
+      "method": "GET",
+      "operationId": "skill.list",
+      "path": "/api/skill"
+    },
+    {
+      "method": "GET",
+      "operationId": "vcs.base",
+      "path": "/api/vcs/base"
+    },
+    {
+      "method": "GET",
+      "operationId": "vcs.branch.list",
+      "path": "/api/vcs/branch"
+    },
+    {
+      "method": "GET",
+      "operationId": "vcs.diff",
+      "path": "/api/vcs/diff"
+    },
+    {
+      "method": "GET",
+      "operationId": "vcs.get",
+      "path": "/api/vcs"
+    },
+    {
+      "method": "POST",
+      "operationId": "vcs.init",
+      "path": "/api/vcs/init"
+    },
+    {
+      "method": "GET",
+      "operationId": "vcs.status",
+      "path": "/api/vcs/status"
+    },
+    {
+      "method": "GET",
+      "operationId": "websearch.providers",
+      "path": "/api/websearch/provider"
+    },
+    {
+      "method": "POST",
+      "operationId": "websearch.query",
+      "path": "/api/websearch"
+    },
+    {
+      "method": "POST",
+      "operationId": "worktree.create",
+      "path": "/api/worktree"
+    },
+    {
+      "method": "GET",
+      "operationId": "worktree.list",
+      "path": "/api/worktree"
+    },
+    {
+      "method": "POST",
+      "operationId": "worktree.refresh",
+      "path": "/api/worktree/refresh"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "worktree.remove",
+      "path": "/api/worktree"
+    }
+  ],
+  "sha256": "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797",
+  "source": "openapi.json"
+}

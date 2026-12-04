@@ -1,0 +1,840 @@
+//! Conversation history loading, older pages and session reloads.
+
+use super::{
+    Actor, CallerSettlement, Completion, ConnectionEpoch, Input, OlderHistoryFlight, RequestId,
+};
+use crate::commands::HistoryOutcome;
+use crate::commands::HistoryRefreshOutcome;
+use conversations::SnapshotOutcome;
+use harness_api::BackendError;
+use harness_api::Connection;
+use harness_api::HistoryQuery;
+use harness_api::PageOrder;
+use identity::OperationTarget;
+use identity::SessionKey;
+use projection::Projection;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+
+const MAX_HISTORY_RETRIES: u8 = 3;
+const MAX_HISTORY_CURSOR_BYTES: usize = 4096;
+
+fn valid_history_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= MAX_HISTORY_CURSOR_BYTES
+        && !cursor.chars().any(char::is_control)
+}
+
+/// Whether two published row sequences represent the same visible transcript.
+///
+/// A fresh projection rebuilds every `Arc`, so pointer identity is too strict
+/// after a full reload. The stable item id and content revision are what
+/// presentation observes, so an identical re-fetch keeps the existing rows and
+/// does not bump the transcript revision.
+fn same_transcript(left: &projection::TranscriptRows, right: &projection::TranscriptRows) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| a.id == b.id && a.content_rev == b.content_rev)
+}
+
+/// Message-page sizes, largest first, when a JSON body crosses the transport
+/// budget.
+///
+/// A page read is idempotent, so narrowing it is safe. The first page that fits
+/// wins and its cursor drives `LoadOlderHistory`. A single message larger than
+/// the budget still fails instead of being truncated.
+const HISTORY_PAGE_LIMITS: [u32; 8] = [200, 100, 50, 25, 10, 5, 2, 1];
+
+/// One message read.
+pub(super) struct MessagePageRead {
+    history: harness_api::DecodedHistory,
+    next: Option<String>,
+}
+
+impl MessagePageRead {
+    /// Whether the server has rows past this page in the cursor's direction.
+    /// Adapters report a cursor only when more rows may exist.
+    fn has_more(&self) -> bool {
+        self.next.is_some()
+    }
+}
+
+async fn list_message_page_bounded(
+    client: Arc<dyn Connection>,
+    session: SessionKey,
+    cursor: Option<String>,
+) -> Result<MessagePageRead, BackendError> {
+    let mut oversize = None;
+    for limit in HISTORY_PAGE_LIMITS {
+        let query = HistoryQuery {
+            limit: Some(limit),
+            order: Some(PageOrder::Descending),
+            cursor: cursor.clone(),
+        };
+        match client.history(&session, &query).await {
+            Ok(page) => {
+                let history = page.records.into_iter().collect();
+                return Ok(MessagePageRead {
+                    history,
+                    next: page.next,
+                });
+            }
+            Err(error) if error.too_large => oversize = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(oversize.unwrap_or_else(|| BackendError::decode("history page could not be read")))
+}
+
+impl Actor {
+    pub(super) async fn load_session(
+        &mut self,
+        key: SessionKey,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        if key.server() != self.config.server {
+            self.connection.last_error =
+                Some("refused a session belonging to another server".into());
+            self.publish();
+            return;
+        }
+        let same_session = self.conversation.view().is_some_and(|view| view.key == key);
+        if !same_session {
+            // Conversation data is bound to its owning session. The previous
+            // detailed view is retained under its qualified key; never relabel
+            // it or discard session-owned shell polling for the new key.
+            self.clear_background_intent();
+        }
+        let seed = if same_session {
+            self.conversation
+                .view()
+                .map_or(0, |view| view.cache_sequence)
+        } else {
+            0
+        };
+        self.sessions.active_key = Some(key.clone());
+        // Opening a view changes its read lifetime, not the authoritative
+        // project/location binding captured by operation targets.
+        let epoch = self.connection.epoch;
+        let binding = self.binding_for(&key);
+        let view = self.conversation.acquire(key.clone(), epoch, binding);
+        let view_generation = view.generation;
+        if self.ledger.is_dirty(&key) {
+            view.history_error = Some("missed session events; history needs reconciliation".into());
+        }
+        self.ledger.mark_materialized(&key);
+        view.persisted_messages.clear();
+        view.enqueued_messages.clear();
+        view.committed_messages.clear();
+        view.cache_sequence = seed;
+        self.publish_inbox();
+
+        if let Some(storage) = self.storage.clone() {
+            match storage
+                .latest_message_revision(key.server(), key.session().clone())
+                .await
+            {
+                Ok(latest) => {
+                    if let Some(view) = self
+                        .conversation
+                        .view_for_mut(&key)
+                        .filter(|view| view.generation == view_generation)
+                    {
+                        view.cache_sequence = seed.max(latest);
+                    }
+                }
+                Err(error) => {
+                    self.connection.last_error =
+                        Some(format!("could not read the cache sequence: {error}"));
+                }
+            }
+        }
+        if let Some(location) = self
+            .sessions
+            .all
+            .iter()
+            .find(|summary| summary.key == key)
+            .map(|summary| summary.location.clone())
+        {
+            self.refresh_models(location.clone());
+            self.refresh_agents(location.clone());
+            self.refresh_commands(location);
+        }
+        self.reload_active(inputs).await;
+        self.publish();
+    }
+
+    pub(super) async fn reload_active(&mut self, _inputs: &mut mpsc::Receiver<Input>) {
+        let Some(key) = self.sessions.active_key.clone() else {
+            self.conversation.release();
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let binding = self.binding_for(&key);
+        self.conversation.acquire(key.clone(), epoch, binding);
+        self.ledger.mark_materialized(&key);
+
+        let Some(client) = self.connection.client.clone() else {
+            // Offline. Keep the same session's last successful conversation,
+            // but publish nothing for a session that has never been loaded.
+            return;
+        };
+
+        self.request_inbox(client.clone(), key.clone());
+        self.request_goal(key.clone());
+        self.request_jobs(key.clone());
+        self.request_history_tail(key);
+    }
+
+    pub(super) fn request_history_tail(&mut self, session: SessionKey) {
+        if self.requests.history_tails.contains_key(&session) {
+            self.requests.history_dirty.insert(session);
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            return;
+        };
+        let Some(view) = self.conversation.view_for(&session) else {
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let binding = self.binding_for(&session);
+        let generation = view.generation;
+        let ticket = view.store.snapshot_ticket();
+        let id = self.next_request();
+        self.requests.history_tails.insert(session.clone(), id);
+        let request_session = session;
+        self.spawn_bulk_request(id, async move {
+            let result = list_message_page_bounded(client, request_session.clone(), None).await;
+            Completion::HistoryTail {
+                epoch,
+                binding,
+                session: request_session,
+                generation,
+                ticket,
+                result,
+            }
+        });
+    }
+
+    /// Refresh one already resident view without changing the selected route.
+    pub(super) fn refresh_session_history(
+        &mut self,
+        target: &OperationTarget,
+    ) -> HistoryRefreshOutcome {
+        if let Some(block) = self.action_block(target) {
+            return match block {
+                super::ActionBlock::ForeignServer => HistoryRefreshOutcome::ForeignServer,
+                super::ActionBlock::UnknownSession => HistoryRefreshOutcome::UnknownSession,
+                super::ActionBlock::StaleTarget => HistoryRefreshOutcome::StaleTarget,
+                super::ActionBlock::Offline | super::ActionBlock::Unsupported => {
+                    HistoryRefreshOutcome::Offline
+                }
+            };
+        }
+        let Some(view) = self.conversation.view_for(target.session()) else {
+            return HistoryRefreshOutcome::NotResident;
+        };
+        if view.binding != target.expected_binding() || view.epoch != target.expected_connection() {
+            return HistoryRefreshOutcome::StaleTarget;
+        }
+        self.request_history_tail(target.session().clone());
+        HistoryRefreshOutcome::Scheduled
+    }
+
+    fn schedule_history_retry(
+        &mut self,
+        session: SessionKey,
+        epoch: ConnectionEpoch,
+        binding: identity::BindingRevision,
+        generation: identity::ViewGeneration,
+        attempt: u8,
+    ) {
+        let delay_ms =
+            250u64.saturating_mul(2u64.saturating_pow(u32::from(attempt.saturating_sub(1))));
+        let id = self.next_request();
+        self.requests
+            .history_retry_attempts
+            .insert(session.clone(), attempt);
+        self.requests.history_tails.insert(session.clone(), id);
+        self.spawn_internal_request(id, async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            Completion::HistoryRetry {
+                epoch,
+                binding,
+                session,
+                generation,
+                attempt,
+            }
+        });
+    }
+
+    fn schedule_older_history_retry(
+        &mut self,
+        session: SessionKey,
+        epoch: ConnectionEpoch,
+        binding: identity::BindingRevision,
+        generation: identity::ViewGeneration,
+        cursor: String,
+        attempt: u8,
+    ) {
+        let delay_ms =
+            250u64.saturating_mul(2u64.saturating_pow(u32::from(attempt.saturating_sub(1))));
+        let id = self.next_request();
+        if let Some(flight) = self.requests.history_older.get_mut(&session) {
+            flight.request = id;
+            flight.retries = attempt;
+        }
+        self.spawn_internal_request(id, async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            Completion::HistoryOlderRetry {
+                epoch,
+                binding,
+                session,
+                generation,
+                cursor,
+                attempt,
+            }
+        });
+    }
+
+    /// Loads one older page of the active conversation.
+    pub(super) fn load_older(
+        &mut self,
+        target: OperationTarget,
+        completion: oneshot::Sender<HistoryOutcome>,
+    ) {
+        let unavailable = |reason: &str| HistoryOutcome::Unavailable {
+            reason: reason.into(),
+        };
+        if target.session().server() != self.config.server {
+            let _ = completion.send(unavailable("history target belongs to another server"));
+            return;
+        }
+        let Some(view) = self.conversation.view_for(target.session()) else {
+            let _ = completion.send(unavailable("history target is not materialized"));
+            return;
+        };
+        if target.expected_connection() != self.connection.epoch
+            || target.expected_binding() != self.binding_for(target.session())
+            || view.binding != target.expected_binding()
+        {
+            let _ = completion.send(unavailable("history target is stale; reselect the session"));
+            return;
+        }
+        if view.history_complete {
+            let _ = completion.send(HistoryOutcome::Exhausted);
+            return;
+        }
+        let Some(cursor) = view.history_cursor.clone() else {
+            let _ = completion.send(unavailable("no older history cursor"));
+            return;
+        };
+        if !valid_history_cursor(&cursor) {
+            let _ = completion.send(unavailable("history cursor is malformed"));
+            return;
+        }
+        let generation = view.generation;
+        let ticket = view.store.snapshot_ticket();
+        let binding = target.expected_binding();
+        if let Some(flight) = self.requests.history_older.get_mut(target.session()) {
+            if flight.cursor == cursor {
+                flight.waiters.push(completion);
+            } else {
+                let _ =
+                    completion.send(unavailable("a different history cursor is already loading"));
+            }
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(unavailable("server is offline"));
+            return;
+        };
+        let id = self.next_request();
+        self.requests.history_older.insert(
+            target.session().clone(),
+            OlderHistoryFlight {
+                request: id,
+                cursor: cursor.clone(),
+                completion: None,
+                waiters: Vec::new(),
+                retries: 0,
+            },
+        );
+        let epoch = self.connection.epoch;
+        let session = target.session().clone();
+        let request_cursor = cursor.clone();
+        let mut settle = CallerSettlement::new(
+            completion,
+            HistoryOutcome::Unavailable {
+                reason: "the history page was cancelled before dispatch".into(),
+            },
+            HistoryOutcome::Unavailable {
+                reason: "connection changed before the history page was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = list_message_page_bounded(client, session.clone(), Some(cursor)).await;
+            let completion = settle.take_sender();
+            Completion::HistoryOlder {
+                epoch,
+                binding,
+                session,
+                generation,
+                cursor: request_cursor,
+                ticket,
+                completion: Some(completion),
+                result,
+            }
+        });
+    }
+
+    /// Applies a history completion and keeps the active transcript coherent.
+    pub(super) fn complete_history(
+        &mut self,
+        id: RequestId,
+        completion: Completion,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        match completion {
+            Completion::HistoryTail {
+                epoch,
+                binding,
+                session,
+                generation,
+                ticket,
+                result,
+            } => {
+                if self.requests.history_tails.get(&session) != Some(&id) {
+                    return;
+                }
+                let materialized = self
+                    .conversation
+                    .view_for(&session)
+                    .is_some_and(|view| view.generation == generation && view.binding == binding);
+                if epoch != self.connection.epoch
+                    || binding != self.binding_for(&session)
+                    || !materialized
+                {
+                    self.requests.history_tails.remove(&session);
+                    if self.requests.history_dirty.remove(&session) {
+                        self.request_history_tail(session);
+                    }
+                    return;
+                }
+                self.absorb_queued_events(inputs);
+                self.requests.history_tails.remove(&session);
+                let mut retryable_failure = false;
+                let mut history_succeeded = false;
+                match result {
+                    Ok(read) => {
+                        history_succeeded = true;
+                        self.requests.history_retry_attempts.remove(&session);
+                        let more = read.has_more();
+                        let next = read.next.clone();
+                        let cursor_valid = next.as_deref().is_none_or(valid_history_cursor);
+                        let mut history = read.history;
+                        history.entries.reverse();
+                        let mcp_names: Vec<String> = self
+                            .catalogs
+                            .mcp_servers
+                            .iter()
+                            .filter(|server| server.status.is_connected())
+                            .map(|server| server.name.clone())
+                            .collect();
+                        let mut projection = None;
+                        let mut already_loaded = false;
+                        if let Some(view) = self.conversation.view_for_mut(&session) {
+                            already_loaded = view.history_loaded;
+                            view.store.record_diagnostics(history.diagnostics);
+                            match view.store.apply_snapshot(ticket, history.entries) {
+                                Ok(SnapshotOutcome::Applied) => {}
+                                Ok(SnapshotOutcome::MergedWithNewerLocalState) => {
+                                    self.connection.last_error = Some(
+                                        "authoritative page was older than observed events".into(),
+                                    );
+                                }
+                                Err(error) => {
+                                    self.connection.last_error =
+                                        Some(format!("history page rejected: {error}"));
+                                    self.requests.history_dirty.insert(session.clone());
+                                }
+                            }
+                            let mut built = Projection::new(session.clone());
+                            built.set_mcp_servers(mcp_names.iter().map(String::as_str));
+                            built.refresh(&view.store);
+                            projection = Some(built);
+                        }
+                        if let Some(projection) = projection {
+                            let next_items =
+                                projection::TranscriptRows::from_items(projection.items());
+                            if let Some(view) = self.conversation.view_for_mut(&session) {
+                                if !same_transcript(&view.items, &next_items) {
+                                    view.items = next_items;
+                                }
+                                view.projection = Some(projection);
+                                if !already_loaded {
+                                    view.history_cursor = next.filter(|_| more && cursor_valid);
+                                    view.history_complete = !more || !cursor_valid;
+                                }
+                                view.history_loaded = true;
+                                view.history_error = if !cursor_valid {
+                                    Some("server returned a malformed history cursor".into())
+                                } else if self.requests.history_dirty.contains(&session) {
+                                    Some("history changed during reconciliation".into())
+                                } else {
+                                    None
+                                };
+                            }
+                            self.ledger.mark_materialized(&session);
+                            if !self.requests.history_dirty.contains(&session) {
+                                self.ledger.clear_dirty(&session);
+                            }
+                            self.persist_messages_for(&session);
+                        }
+                        // Reconciliation can prove the run ended even if the
+                        // idle event was missed; a finished run has no next
+                        // shell to background.
+                        if !self
+                            .sessions
+                            .all
+                            .iter()
+                            .any(|summary| summary.key == session && summary.busy)
+                        {
+                            self.clear_background_intent();
+                        }
+                    }
+                    Err(error) => {
+                        // A failed request is not an empty page. A session that
+                        // never loaded stays hidden; a loaded one keeps its
+                        // last successful transcript.
+                        self.connection.last_error = Some(error.message.clone());
+                        if let Some(view) = self.conversation.view_for_mut(&session) {
+                            view.history_error = Some(error.message.clone());
+                        }
+                        retryable_failure = error.kind.retryable_read();
+                    }
+                }
+                if retryable_failure {
+                    let attempt = self
+                        .requests
+                        .history_retry_attempts
+                        .get(&session)
+                        .copied()
+                        .unwrap_or_default();
+                    if attempt < MAX_HISTORY_RETRIES {
+                        self.schedule_history_retry(
+                            session.clone(),
+                            epoch,
+                            binding,
+                            generation,
+                            attempt + 1,
+                        );
+                    } else {
+                        self.requests.history_retry_attempts.remove(&session);
+                    }
+                } else if !history_succeeded {
+                    self.requests.history_retry_attempts.remove(&session);
+                }
+                if let Some(client) = self.connection.client.clone() {
+                    self.spawn_pending(client, session.clone());
+                }
+                self.publish();
+                if !self.requests.history_tails.contains_key(&session)
+                    && self.requests.history_dirty.remove(&session)
+                {
+                    self.request_history_tail(session);
+                }
+            }
+            Completion::HistoryRetry {
+                epoch,
+                binding,
+                session,
+                generation,
+                attempt,
+            } => {
+                if self.requests.history_tails.get(&session) != Some(&id) {
+                    return;
+                }
+                self.requests.history_tails.remove(&session);
+                let current = self
+                    .conversation
+                    .view_for(&session)
+                    .is_some_and(|view| view.generation == generation && view.binding == binding);
+                if epoch == self.connection.epoch
+                    && binding == self.binding_for(&session)
+                    && current
+                    && self.requests.history_retry_attempts.get(&session) == Some(&attempt)
+                {
+                    // This next tail is the reconciliation for all dirty
+                    // hints observed before it starts. New events arriving
+                    // after the request is installed will set the hint again.
+                    self.requests.history_dirty.remove(&session);
+                    self.request_history_tail(session);
+                } else if self.requests.history_dirty.remove(&session) {
+                    self.request_history_tail(session);
+                }
+            }
+            Completion::HistoryOlderRetry {
+                epoch,
+                binding,
+                session,
+                generation,
+                cursor,
+                attempt,
+            } => {
+                let Some(flight) = self.requests.history_older.get(&session) else {
+                    return;
+                };
+                if flight.request != id || flight.cursor != cursor || flight.retries != attempt {
+                    return;
+                }
+                let materialized = self.conversation.view_for(&session).is_some_and(|view| {
+                    view.generation == generation
+                        && view.binding == binding
+                        && view.history_cursor.as_ref() == Some(&cursor)
+                });
+                if epoch != self.connection.epoch
+                    || binding != self.binding_for(&session)
+                    || !materialized
+                {
+                    let flight = self
+                        .requests
+                        .history_older
+                        .remove(&session)
+                        .expect("validated older history flight");
+                    let outcome = HistoryOutcome::Unavailable {
+                        reason: "history target changed".into(),
+                    };
+                    if let Some(completion) = flight.completion {
+                        let _ = completion.send(outcome.clone());
+                    }
+                    for waiter in flight.waiters {
+                        let _ = waiter.send(outcome.clone());
+                    }
+                    return;
+                }
+                let Some(client) = self.connection.client.clone() else {
+                    let flight = self
+                        .requests
+                        .history_older
+                        .remove(&session)
+                        .expect("validated older history flight");
+                    let outcome = HistoryOutcome::Unavailable {
+                        reason: "server is offline".into(),
+                    };
+                    if let Some(completion) = flight.completion {
+                        let _ = completion.send(outcome.clone());
+                    }
+                    for waiter in flight.waiters {
+                        let _ = waiter.send(outcome.clone());
+                    }
+                    return;
+                };
+                let Some(ticket) = self
+                    .conversation
+                    .view_for(&session)
+                    .map(|view| view.store.snapshot_ticket())
+                else {
+                    return;
+                };
+                let request_id = self.next_request();
+                if let Some(flight) = self.requests.history_older.get_mut(&session) {
+                    flight.request = request_id;
+                }
+                self.spawn_bulk_request(request_id, async move {
+                    let result =
+                        list_message_page_bounded(client, session.clone(), Some(cursor.clone()))
+                            .await;
+                    Completion::HistoryOlder {
+                        epoch,
+                        binding,
+                        session,
+                        generation,
+                        cursor,
+                        ticket,
+                        completion: None,
+                        result,
+                    }
+                });
+            }
+            Completion::HistoryOlder {
+                epoch,
+                binding,
+                session,
+                generation,
+                cursor,
+                ticket,
+                completion,
+                result,
+            } => {
+                let Some(flight) = self.requests.history_older.get(&session) else {
+                    return;
+                };
+                if flight.request != id {
+                    return;
+                }
+                let materialized = self.conversation.view_for(&session).is_some_and(|view| {
+                    view.generation == generation
+                        && view.binding == binding
+                        && view.history_cursor.as_ref() == Some(&cursor)
+                });
+                if epoch != self.connection.epoch
+                    || binding != self.binding_for(&session)
+                    || !materialized
+                {
+                    let Some(flight) = self.requests.history_older.remove(&session) else {
+                        return;
+                    };
+                    let outcome = HistoryOutcome::Unavailable {
+                        reason: "history target changed".into(),
+                    };
+                    if let Some(completion) = completion.or(flight.completion) {
+                        let _ = completion.send(outcome.clone());
+                    }
+                    for waiter in flight.waiters {
+                        let _ = waiter.send(outcome.clone());
+                    }
+                    return;
+                }
+                self.absorb_queued_events(inputs);
+                let Some(flight) = self.requests.history_older.remove(&session) else {
+                    if let Some(completion) = completion {
+                        let _ = completion.send(HistoryOutcome::Unavailable {
+                            reason: "history request was cancelled".into(),
+                        });
+                    }
+                    return;
+                };
+                let waiters = flight.waiters;
+                let mut completion = completion.or(flight.completion);
+                let outcome = match result {
+                    Ok(read) => {
+                        let more = read.has_more();
+                        let next = read.next.clone();
+                        let next_is_valid = next.as_deref().is_none_or(valid_history_cursor);
+                        let cursor_repeated = next.as_ref() == Some(&cursor);
+                        if !next_is_valid || cursor_repeated {
+                            let reason = if cursor_repeated {
+                                "server repeated the history cursor"
+                            } else {
+                                "server returned a malformed history cursor"
+                            };
+                            if let Some(view) = self.conversation.view_for_mut(&session) {
+                                view.history_cursor = None;
+                                view.history_complete = true;
+                                view.history_error = Some(reason.into());
+                            }
+                            self.connection.last_error = Some(reason.into());
+                            HistoryOutcome::Unavailable {
+                                reason: reason.into(),
+                            }
+                        } else {
+                            let mut history = read.history;
+                            history.entries.reverse();
+                            let mut added = 0;
+                            let mut rejected = None;
+                            let mut next_items = None;
+                            if let Some(view) = self.conversation.view_for_mut(&session) {
+                                view.store.record_diagnostics(history.diagnostics);
+                                match view.store.prepend_history(ticket, history.entries) {
+                                    Ok(count) => {
+                                        added = count;
+                                        view.history_cursor = next.filter(|_| more);
+                                        view.history_complete = !more;
+                                        view.history_error = None;
+                                    }
+                                    Err(error) => {
+                                        // Keep the cursor so the page can be asked again.
+                                        view.history_error = Some(error.to_string());
+                                        rejected = Some(error.to_string());
+                                    }
+                                }
+                                if let Some(projection) = view.projection.as_mut() {
+                                    let changes = view.store.drain_changes();
+                                    projection.refresh_changes(&view.store, &changes);
+                                    next_items = Some(projection::TranscriptRows::reconcile(
+                                        &view.items,
+                                        projection.items(),
+                                    ));
+                                }
+                            }
+                            if let (Some(view), Some(next_items)) =
+                                (self.conversation.view_for_mut(&session), next_items)
+                            {
+                                if !same_transcript(&view.items, &next_items) {
+                                    view.items = next_items;
+                                }
+                            }
+                            let complete = self
+                                .conversation
+                                .view_for(&session)
+                                .is_some_and(|view| view.history_complete);
+                            match rejected {
+                                Some(reason) => HistoryOutcome::Unavailable { reason },
+                                None => HistoryOutcome::Loaded {
+                                    added,
+                                    more: !complete,
+                                },
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.connection.last_error = Some(error.message.clone());
+                        if let Some(view) = self.conversation.view_for_mut(&session) {
+                            view.history_error = Some(error.message.clone());
+                        }
+                        if error.kind.retryable_read() && flight.retries < MAX_HISTORY_RETRIES {
+                            let attempt = flight.retries + 1;
+                            if self.connection.client.is_some() {
+                                if let Some(completion) = completion.take() {
+                                    self.requests.history_older.insert(
+                                        session.clone(),
+                                        OlderHistoryFlight {
+                                            request: id,
+                                            cursor: cursor.clone(),
+                                            completion: Some(completion),
+                                            waiters,
+                                            retries: flight.retries,
+                                        },
+                                    );
+                                    self.schedule_older_history_retry(
+                                        session.clone(),
+                                        epoch,
+                                        binding,
+                                        generation,
+                                        cursor.clone(),
+                                        attempt,
+                                    );
+                                    self.publish();
+                                    return;
+                                }
+                            }
+                        }
+                        HistoryOutcome::Unavailable {
+                            reason: error.message,
+                        }
+                    }
+                };
+                self.publish();
+                if let Some(completion) = completion {
+                    let _ = completion.send(outcome.clone());
+                }
+                for waiter in waiters {
+                    let _ = waiter.send(outcome.clone());
+                }
+                if !self.requests.history_tails.contains_key(&session)
+                    && self.requests.history_dirty.remove(&session)
+                {
+                    self.request_history_tail(session);
+                }
+            }
+            _ => unreachable!("complete_history received another completion"),
+        }
+    }
+}

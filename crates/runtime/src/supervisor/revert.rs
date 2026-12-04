@@ -1,0 +1,279 @@
+//! Staged reverts: stage, commit and clear.
+//!
+//! `stage` is a mutation: the server restores files before anything is
+//! committed. A request whose result is unknown is never sent again; the
+//! session is re-read instead, and further steps stay blocked until a read
+//! has shown what the server holds.
+
+use std::collections::HashMap;
+
+use harness_api::BackendError;
+use harness_api::RevertState;
+use identity::OperationTarget;
+use identity::SessionKey;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+
+use super::requests::CallerSettlement;
+use super::Actor;
+use super::Completion;
+use super::Input;
+use crate::commands::CommandOutcome;
+use crate::commands::RevertAction;
+use crate::snapshot::RevertPhase;
+use crate::snapshot::SessionActivity;
+
+/// Requests in flight or needing attention, by session.
+#[derive(Debug, Default)]
+pub(super) struct Reverts {
+    sessions: HashMap<SessionKey, RevertPhase>,
+}
+
+impl Reverts {
+    pub(super) fn phase(&self, session: &SessionKey) -> Option<RevertPhase> {
+        self.sessions.get(session).cloned()
+    }
+
+    pub(super) fn forget(&mut self, session: &SessionKey) {
+        self.sessions.remove(session);
+    }
+
+    fn in_flight(&self, session: &SessionKey) -> bool {
+        matches!(
+            self.sessions.get(session),
+            Some(RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing)
+        )
+    }
+
+    /// A fresh session list shows what the server holds, so a settled doubt or
+    /// failure no longer applies.
+    pub(super) fn reconciled(&mut self) {
+        self.sessions.retain(|_, phase| {
+            matches!(
+                phase,
+                RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing
+            )
+        });
+    }
+}
+
+impl Actor {
+    /// Why this step may not be sent now.
+    fn revert_refusal(&self, session: &SessionKey, action: &RevertAction) -> Option<&'static str> {
+        if self.reverts.in_flight(session) {
+            return Some("A revert step is already in progress.");
+        }
+        if matches!(
+            self.reverts.phase(session),
+            Some(RevertPhase::Unknown { .. })
+        ) {
+            return Some("The last revert step is unconfirmed. Refresh before continuing.");
+        }
+        let Some(summary) = self
+            .sessions
+            .all
+            .iter()
+            .find(|summary| &summary.key == session)
+        else {
+            return Some("The session is not available.");
+        };
+        match action {
+            RevertAction::Stage { .. } if summary.activity != SessionActivity::Idle => {
+                Some("Wait until the session is idle before staging a revert.")
+            }
+            RevertAction::Commit { boundary } => match &summary.revert {
+                None => Some("No revert is staged."),
+                Some(staged) if &staged.message_id != boundary => {
+                    Some("The staged boundary changed. Review it again.")
+                }
+                Some(_) if summary.activity != SessionActivity::Idle => {
+                    Some("Wait until the session is idle before committing.")
+                }
+                Some(_) => None,
+            },
+            RevertAction::Clear if summary.revert.is_none() => Some("No revert is staged."),
+            RevertAction::Stage { .. } | RevertAction::Clear => None,
+        }
+    }
+
+    pub(super) fn revert(
+        &mut self,
+        target: OperationTarget,
+        action: RevertAction,
+        completion: oneshot::Sender<CommandOutcome>,
+    ) {
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::Rewind) {
+            let _ = completion.send(CommandOutcome::Stale {
+                reason: block.message().to_owned(),
+            });
+            return;
+        }
+        let session = target.session().clone();
+        if let Some(reason) = self.revert_refusal(&session, &action) {
+            let _ = completion.send(CommandOutcome::NotAdmitted {
+                reason: reason.into(),
+            });
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(CommandOutcome::Rejected {
+                reason: "offline; nothing was sent".into(),
+            });
+            return;
+        };
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(CommandOutcome::LocalOverload {
+                reason: "the local control queue is full; nothing was sent".into(),
+            });
+            return;
+        };
+        let phase = match &action {
+            RevertAction::Stage { .. } => RevertPhase::Staging,
+            RevertAction::Commit { .. } => RevertPhase::Committing,
+            RevertAction::Clear => RevertPhase::Clearing,
+        };
+        self.reverts.sessions.insert(session.clone(), phase);
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            CommandOutcome::NotAdmitted {
+                reason: "the revert step was cancelled before dispatch".into(),
+            },
+            CommandOutcome::Unknown {
+                reason: "connection changed before the revert step was known".into(),
+            },
+        );
+        self.spawn_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = match &action {
+                RevertAction::Stage { boundary } => {
+                    client.rewind().stage(&target, boundary).await.map(Some)
+                }
+                RevertAction::Commit { .. } => client.rewind().commit(&target).await.map(|()| None),
+                RevertAction::Clear => client.rewind().clear(&target).await.map(|()| None),
+            };
+            Completion::Revert {
+                epoch,
+                session,
+                action,
+                completion: settle.take_sender(),
+                result,
+            }
+        });
+        self.publish();
+    }
+
+    fn set_staged(&mut self, session: &SessionKey, staged: Option<RevertState>) {
+        if let Some(summary) = self
+            .sessions
+            .all
+            .iter_mut()
+            .find(|summary| &summary.key == session)
+        {
+            summary.revert = staged;
+        }
+    }
+
+    /// Replaces the staged state with what a direct read returns.
+    async fn reread_revert(&mut self, session: &SessionKey) -> bool {
+        let Some(client) = self.connection.client.clone() else {
+            return false;
+        };
+        match client.session(session).await {
+            Ok(info) => {
+                self.set_staged(session, info.revert);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(super) async fn complete_revert(
+        &mut self,
+        completion: Completion,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        let Completion::Revert {
+            epoch,
+            session,
+            action,
+            completion,
+            result,
+        } = completion
+        else {
+            unreachable!("complete_revert received another completion");
+        };
+        let outcome = if epoch != self.connection.epoch {
+            let reason = "connection changed before the revert step was known".to_owned();
+            self.reverts.sessions.insert(
+                session,
+                RevertPhase::Unknown {
+                    reason: reason.clone(),
+                },
+            );
+            CommandOutcome::Unknown { reason }
+        } else {
+            match result {
+                Ok(staged) => {
+                    self.reverts.forget(&session);
+                    self.set_staged(&session, staged);
+                    if matches!(action, RevertAction::Commit { .. }) {
+                        self.reload_active(inputs).await;
+                    }
+                    CommandOutcome::Succeeded
+                }
+                Err(error) => self.revert_failed(session, &error).await,
+            }
+        };
+        self.publish();
+        let _ = completion.send(outcome);
+    }
+
+    async fn revert_failed(&mut self, session: SessionKey, error: &BackendError) -> CommandOutcome {
+        // The server may have restored some files before failing, so a server
+        // error is as uncertain as a lost reply.
+        let uncertain =
+            error.kind.admission_unknown() || error.status.is_some_and(|status| status >= 500);
+        if uncertain {
+            let reason = format!(
+                "The result is unknown ({}). Files may have changed.",
+                error.message
+            );
+            self.reverts.sessions.insert(
+                session.clone(),
+                RevertPhase::Unknown {
+                    reason: reason.clone(),
+                },
+            );
+            self.reread_revert(&session).await;
+            CommandOutcome::Unknown { reason }
+        } else {
+            self.reverts.sessions.insert(
+                session,
+                RevertPhase::Failed {
+                    reason: error.message.clone(),
+                },
+            );
+            CommandOutcome::Rejected {
+                reason: error.message.clone(),
+            }
+        }
+    }
+
+    /// Applies `session.revert.*` to the session it names.
+    pub(super) async fn apply_revert_event(
+        &mut self,
+        session: &identity::SessionId,
+        staged: Option<RevertState>,
+        committed: bool,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        let key = SessionKey::new(self.config.server, session.clone());
+        self.set_staged(&key, staged);
+        if committed && self.conversation.view().is_some_and(|view| view.key == key) {
+            self.reload_active(inputs).await;
+        }
+        self.publish();
+    }
+}

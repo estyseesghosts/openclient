@@ -1,0 +1,38 @@
+{
+  "source_url": "https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/protocol/openapi.json",
+  "fetched_from_checkout": "HTTPS raw fetch of the commit resolved from the upstream v2.4.4 tag",
+  "fetch_date": "2026-12-03",
+  "upstream_commit": "5b84793faccfc258d866080ae3d9bdc3586c6ae9",
+  "upstream_commit_date": "not asserted",
+  "upstream_package": "@opencode/protocol",
+  "upstream_package_version": "2.4.4",
+  "openapi_version": "3.1.0",
+  "sha256": "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797",
+  "bytes": 1029544,
+  "operation_count": 201,
+  "license": "MIT",
+  "redaction": "None. The schema is public protocol metadata and contains no credentials or user content.",
+  "retained": {
+    "v2.3.0": {
+      "fixture": "openapi-v2.3.0.json",
+      "upstream_commit": "a0fdbf9b91ed2cf8bfd778ccec340285403eddc2",
+      "upstream_package_version": "2.3.0",
+      "sha256": "6b6151fb1da1bf75cb9a60e0c242007cb5a8061f6ef26a690526fdf56a4bbd90",
+      "bytes": 933038,
+      "operation_count": 173
+    },
+    "v2.4.3": {
+      "fixture": "openapi-v2.4.3.json",
+      "upstream_commit": "4e517ca4987fd57daffef1b47dd16c31c165b114",
+      "upstream_package_version": "2.4.3",
+      "sha256": "bc555d388c3f484b42544a012652fdd915fba1b00309881570ae176f09b1e6da",
+      "bytes": 1001266,
+      "operation_count": 195
+    }
+  },
+  "notes": [
+    "The document title is opencode HttpApi and its info.version is 0.0.1. The package version records the upstream release.",
+    "openapi.json is the active pin. Standalone v2.4.3 and v2.3.0 fixtures retain their original bytes.",
+    "v2.4.4 preserves 195 v2.4.3 operation IDs and adds six experimental blob and machine operations."
+  ]
+}

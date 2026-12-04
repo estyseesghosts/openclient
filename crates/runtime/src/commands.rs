@@ -1,0 +1,1054 @@
+//! Commands accepted by a server supervisor.
+
+use harness_api::Delivery;
+use harness_api::FormAnswer;
+use harness_api::InboxUser;
+use harness_api::ModelRef;
+use harness_api::PermissionReply;
+use harness_api::PromptAgentAttachment;
+use harness_api::PromptDraft;
+use harness_api::PromptFileAttachment;
+use identity::MessageId;
+use identity::OperationTarget;
+use identity::SessionKey;
+use interactions::FormKey;
+use interactions::PermissionKey;
+use std::path::PathBuf;
+use tokio::sync::oneshot;
+
+use crate::export::ExportFormat;
+use crate::export::ExportOutcome;
+
+/// Identity of one prompt submission attempt.
+///
+/// The desktop uses it to ignore a completion that arrives after the reader
+/// has moved to another session or started a newer submission.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SubmissionId(u64);
+
+impl SubmissionId {
+    /// Builds an identifier from the supervisor's monotonic counter.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Raw counter value, for logs and tests.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SubmissionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "submission-{}", self.0)
+    }
+}
+
+/// What the server proved about a prompt submission.
+///
+/// A channel send is not admission. `Accepted` means OpenCode returned a
+/// durable inbox record, which is carried so presentation can show the reader
+/// their own prompt immediately. `NotAdmitted` means the request provably never
+/// took effect. `Unknown` means the outcome cannot be decided locally and the
+/// caller must reconcile against authoritative state instead of resending.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubmissionOutcome {
+    /// The server accepted the prompt and returned its durable inbox record.
+    Accepted {
+        /// Attempt identity.
+        submission: SubmissionId,
+        /// Server-owned inbox item, including its authoritative identity.
+        inbox: InboxUser,
+    },
+    /// The request provably did not reach a durable inbox.
+    NotAdmitted {
+        /// Attempt identity.
+        submission: SubmissionId,
+        /// Why the prompt was not admitted.
+        reason: String,
+    },
+    /// The request may or may not have been admitted.
+    Unknown {
+        /// Attempt identity.
+        submission: SubmissionId,
+        /// Diagnostic, safe to display.
+        reason: String,
+    },
+}
+
+impl SubmissionOutcome {
+    /// Attempt identity, whatever the outcome.
+    #[must_use]
+    pub const fn submission(&self) -> SubmissionId {
+        match self {
+            Self::Accepted { submission, .. }
+            | Self::NotAdmitted { submission, .. }
+            | Self::Unknown { submission, .. } => *submission,
+        }
+    }
+
+    /// The accepted inbox record, when admission was proved.
+    #[must_use]
+    pub fn accepted_inbox(&self) -> Option<&InboxUser> {
+        match self {
+            Self::Accepted { inbox, .. } => Some(inbox),
+            Self::NotAdmitted { .. } | Self::Unknown { .. } => None,
+        }
+    }
+
+    /// Whether the draft may be discarded.
+    #[must_use]
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+}
+
+/// What the server proved about one read-receipt request.
+///
+/// A receipt names the idle transition the reader actually saw. It never
+/// marks a newer idle state as read simply because an older view succeeded.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkViewedOutcome {
+    /// The receipt was accepted for the named idle transition.
+    Recorded,
+    /// The session's connection or idle transition changed after the receipt
+    /// was prepared.
+    Stale,
+    /// The request was refused before it could take effect.
+    Rejected,
+    /// The request may have reached the server, but the result was lost.
+    Unknown,
+}
+
+/// What the server proved about one explicit job-cancel request.
+///
+/// A `204` means the request was accepted; a finished job may legitimately
+/// no-op. This is never reported as a shell stop or a session interrupt.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobCancelOutcome {
+    /// The server accepted the cancel request.
+    Accepted,
+    /// The server refused the request before any effect.
+    Rejected {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The request may have reached the server but the result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The captured target or connection was no longer current.
+    Stale {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// What the server proved about one transient side question.
+///
+/// A successful answer is not a conversation message and never inserts one.
+/// Its usage is authoritative for session accounting; a caller must reconcile
+/// it with usage events instead of adding it twice.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum SideQuestionOutcome {
+    /// The server returned a transient answer.
+    Answered {
+        /// Ephemeral answer text.
+        text: String,
+        /// Token usage counted toward the session.
+        tokens: harness_api::Usage,
+        /// Cost in US dollars.
+        cost: f64,
+    },
+    /// A local rule refused the request before dispatch.
+    Refused {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The request may have reached the server, but its result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The captured target or connection was no longer current.
+    Stale {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// What the server proved about one named-command run.
+///
+/// The wire operation is distinct from a prompt, but its local admission rules
+/// are not: only `Succeeded` may dispose of the originating draft, and a lost
+/// acknowledgement is `Unknown`, never a rejection. A `Stale` result means the
+/// runtime refused the captured target before dispatch; nothing reached the
+/// server.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandOutcome {
+    /// The server accepted and completed the command request.
+    Succeeded,
+    /// The request provably did not take effect.
+    Rejected {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The runtime refused the request before dispatch.
+    NotAdmitted {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The local control queue was full; nothing reached the server.
+    LocalOverload {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The request may have reached the server, but its result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The captured target was no longer current, so nothing was sent.
+    Stale {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+impl CommandOutcome {
+    /// Whether the server proved the command ran.
+    #[must_use]
+    pub const fn is_succeeded(&self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    /// Whether the outcome is indeterminate and authoritative reconciliation
+    /// is required instead of a retry.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
+/// What the server proved about one session creation.
+///
+/// A timeout is not a rejection: the session may exist without the client
+/// having received its identity. `Unknown` therefore instructs the caller to
+/// use the reconciled catalog rather than retry blindly.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CreateSessionOutcome {
+    /// The server returned the new qualified session.
+    Created {
+        /// New session on the originating server.
+        session: SessionKey,
+    },
+    /// The server refused creation.
+    Rejected {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// Creation may have succeeded; the current catalog has been reconciled.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The connection was replaced before the result could be known.
+    Stale {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The local control queue was full; nothing reached the server.
+    LocalOverload {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Result of loading one older history page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HistoryOutcome {
+    /// The page was merged.
+    Loaded {
+        /// Newly inserted messages (boundary duplicates are skipped).
+        added: usize,
+        /// Whether another older page exists.
+        more: bool,
+    },
+    /// The server has no older page; the transcript already starts at the
+    /// first message.
+    Exhausted,
+    /// No page could be loaded.
+    Unavailable {
+        /// Why the request was refused.
+        reason: String,
+    },
+}
+
+/// Admission of a request to refresh one resident session's history tail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryRefreshOutcome {
+    /// The read was scheduled, or a follow-up was requested for an existing read.
+    /// Its result is published through the session view subscription.
+    Scheduled,
+    /// The target names another server.
+    ForeignServer,
+    /// The session is absent from this server's catalog.
+    UnknownSession,
+    /// The connection or session binding changed after the target was captured.
+    StaleTarget,
+    /// The server is offline.
+    Offline,
+    /// The session has no resident view; acquire a subscription first.
+    NotResident,
+}
+
+/// Result of a full-content inspection request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InspectionOutcome {
+    /// Unbounded canonical text for the requested row.
+    Content {
+        /// The row the content belongs to.
+        item: projection::TranscriptItemId,
+        /// The server's bytes exactly, never annotated.
+        text: String,
+        /// How much of the source `text` holds.
+        source: projection::copy::SourceCompleteness,
+        /// Bytes the server retains for this source, when it reports them.
+        retained_bytes: Option<u64>,
+    },
+    /// The row has no full-content contract or is no longer loaded.
+    Unavailable {
+        /// Why the request was refused.
+        reason: String,
+    },
+}
+
+/// Result of loading the active session's durable inbox.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InboxOutcome {
+    /// Authoritative not-yet-delivered user inputs, oldest first.
+    Loaded {
+        /// Server-reported items.
+        items: Vec<InboxUser>,
+    },
+    /// A read for this exact connection and binding was already in flight.
+    /// Nothing new was dispatched and no older result was presented as current.
+    Loading,
+    /// The inbox could not be read; the last published list stays visible.
+    Unavailable {
+        /// Why the request failed.
+        reason: String,
+    },
+}
+
+/// Result of changing or cancelling one inbox item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InboxMutationOutcome {
+    /// The server accepted the mutation.
+    Succeeded,
+    /// The server rejected or the request never completed.
+    Failed {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The request may have been applied, but its result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The local control queue was full; nothing reached the server.
+    LocalOverload {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Why an interaction reply could not be applied.
+///
+/// This is a semantic classification produced by the runtime from validation
+/// and transport results. Presentation must never infer these states by
+/// matching HTTP status codes or diagnostic strings.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InteractionReplyStale {
+    /// The interaction is no longer pending (already settled or cancelled).
+    NotFound,
+    /// The cached interaction came from a replaced connection generation.
+    StaleConnection,
+    /// The target's epoch or binding no longer matched.
+    StaleTarget,
+    /// The interaction belongs to another server or session.
+    WrongSession,
+    /// A second answer was attempted before the first resolved.
+    AlreadyAnswering,
+    /// A newer instance replaced the request while the reply was in flight.
+    Replaced,
+}
+
+/// What the server proved about one pending-interaction reply.
+///
+/// Both permission and form replies return this. The runtime remains the owner
+/// of epoch/binding/request validation; presentation only disposes editor state
+/// from this typed result or the authoritative pending-interaction snapshot.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InteractionReplyOutcome {
+    /// The server accepted the answer (or the request was already settled); the
+    /// request is no longer actionable.
+    Settled,
+    /// The target, request or key was stale. A stale reply never closes or
+    /// modifies a newer form that reused the same upstream identifier.
+    Stale {
+        /// Structured stale reason.
+        reason: InteractionReplyStale,
+    },
+    /// The request could not be attempted because the server is unavailable.
+    Unavailable {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The server rejected the answer with a safe structured reason.
+    Rejected {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The reply may have reached the server, but its result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The local urgent queue was full; nothing reached the server.
+    LocalOverload {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Result of reading one shell output page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShellOutputOutcome {
+    /// One page of retained output at the requested byte cursor.
+    Loaded {
+        /// Server page, preserving `output`, `cursor`, `size` and `truncated`.
+        output: harness_api::ShellOutput,
+    },
+    /// The page could not be read; nothing is fabricated locally.
+    Unavailable {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Result of one server-reported session diff request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiffOutcome {
+    /// Changed files for the requested turn or range.
+    Loaded {
+        /// Server-reported files in server order.
+        files: Vec<harness_api::FileDiff>,
+    },
+    /// The diff could not be read; nothing is fabricated locally.
+    Unavailable {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Result of reading one session's parent link from the server.
+///
+/// Every answer that carries evidence names the connection it was read on, so
+/// a cache can discard it when the connection is replaced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ParentLookup {
+    /// The server returned the session.
+    Found {
+        /// Connection the read completed on.
+        epoch: identity::ConnectionEpoch,
+        /// The session's parent, or `None` for a root session.
+        parent: Option<identity::SessionId>,
+    },
+    /// The server reported that the session does not exist.
+    Missing {
+        /// Connection the read completed on.
+        epoch: identity::ConnectionEpoch,
+    },
+    /// The session belongs to another server.
+    ForeignServer,
+    /// No connection is available.
+    Offline,
+    /// The connection was replaced while the read was in flight.
+    Replaced,
+    /// The read failed; this is not evidence either way.
+    Failed {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Result of listing one parent session's children.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChildrenOutcome {
+    /// Authoritative child summaries.
+    Loaded {
+        /// Children in server order.
+        children: Vec<crate::snapshot::SessionSummary>,
+    },
+    /// The list could not be read.
+    Unavailable {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// Result of a session lifecycle mutation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionMutationOutcome {
+    /// The server accepted the mutation.
+    Succeeded,
+    /// A fork returned the new server-owned session.
+    Forked {
+        /// Qualified new session.
+        session: SessionKey,
+    },
+    /// The mutation may have been applied but its result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The server rejected or the request never took effect.
+    Failed {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The local control queue was full; nothing reached the server.
+    LocalOverload {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+/// One step of a revert.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RevertAction {
+    /// Restore files to before this user message, reversibly.
+    Stage {
+        /// The user message.
+        boundary: identity::MessageId,
+    },
+    /// Make the staged boundary permanent.
+    Commit {
+        /// The boundary the reader was shown.
+        boundary: identity::MessageId,
+    },
+    /// Cancel the staged revert.
+    Clear,
+}
+
+/// One request against a client-owned queue.
+#[derive(Clone, Debug)]
+pub enum QueueRequest {
+    /// Load it.
+    Read,
+    /// Add a prompt. Acknowledged only once it is stored.
+    Enqueue(harness_api::PromptDraft),
+    /// Replace the text of an undispatched entry.
+    Edit {
+        /// Entry.
+        id: u64,
+        /// Revision being edited.
+        revision: u64,
+        /// New text.
+        text: String,
+    },
+    /// Drop an entry that is not being sent.
+    Remove {
+        /// Entry.
+        id: u64,
+        /// Revision seen.
+        revision: u64,
+    },
+    /// Cancels an undelivered selection, retaining acknowledged history.
+    CancelPending { id: u64, revision: u64 },
+    /// Reorder undispatched entries.
+    Move {
+        /// Entry.
+        id: u64,
+        /// Towards the front.
+        earlier: bool,
+    },
+    /// Reorder only at the observed durable queue revision.
+    MoveAtRevision {
+        id: u64,
+        queue_revision: u64,
+        earlier: bool,
+    },
+    /// Let a stopped queue send again.
+    Resume,
+}
+
+/// Result of recalling an entry from a client-owned queue.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum QueueRecallOutcome {
+    /// The draft and queue removal were committed together.
+    Recalled(storage_redb::DraftRecord),
+    /// The storage transaction refused the recall.
+    Refused(storage_redb::QueueRefusal),
+    /// The operation could not be completed locally.
+    Unavailable(String),
+}
+
+/// A UI-to-runtime command. Every conversation mutation carries a target
+/// captured from the snapshot the user acted on.
+#[derive(Debug)]
+pub enum ServerCommand {
+    /// Replace endpoint and credential, then reconnect under the same server.
+    ReplaceConnection {
+        /// New connection material from the local lifecycle manager.
+        spec: crate::ConnectionSpec,
+    },
+    /// Re-fetch the session list and pending interactions.
+    Refresh,
+    /// Open a session and fetch its authoritative page.
+    OpenSession(SessionKey),
+    /// Subscribe to one resident session without changing the selected route.
+    SubscribeSession {
+        /// Qualified identity to acquire.
+        session: SessionKey,
+        /// The returned receiver owns a lease until all receivers are dropped.
+        completion: oneshot::Sender<
+            Result<
+                tokio::sync::watch::Receiver<std::sync::Arc<crate::SessionViewSnapshot>>,
+                crate::SessionViewError,
+            >,
+        >,
+    },
+    /// Create a session in one explicit project location.
+    CreateSession {
+        /// Agent to start with.
+        agent: Option<String>,
+        /// Connection generation that selected the server location.
+        expected_connection: identity::ConnectionEpoch,
+        /// Server location spelling.
+        directory: identity::LocationKey,
+        /// Optional model pin.
+        model: Option<ModelRef>,
+        /// Presentation title; the server may replace it.
+        title: Option<String>,
+        /// Completion channel carrying the typed creation outcome; a dropped
+        /// receiver is harmless.
+        completion: oneshot::Sender<CreateSessionOutcome>,
+    },
+    /// Read or change the client-owned queue of a server without its own.
+    Queue {
+        /// Session whose queue this is.
+        target: OperationTarget,
+        /// What to do.
+        request: QueueRequest,
+        /// The queue after a committed change, or why nothing changed.
+        completion: oneshot::Sender<Result<crate::ClientQueue, String>>,
+    },
+    /// Transfers an exact local queue entry into the captured reader's draft.
+    RecallLocalQueue {
+        /// Owning session and connection binding.
+        target: OperationTarget,
+        /// Draft scope for the reader and target session.
+        draft_scope: String,
+        /// Queue entry identity.
+        id: u64,
+        /// Captured entry revision.
+        revision: u64,
+        /// Durable result.
+        completion: oneshot::Sender<QueueRecallOutcome>,
+    },
+    /// Read the account's usage limits.
+    UsageLimits {
+        /// The limits, or why they are unavailable.
+        completion: oneshot::Sender<Result<Vec<harness_api::UsageLimit>, String>>,
+    },
+    /// Read the harness's effective permission policy at one location.
+    PermissionPolicy {
+        /// Location in the server's spelling.
+        directory: String,
+        /// The reported policy, or why it is unavailable.
+        completion: oneshot::Sender<Result<harness_api::PermissionPolicy, String>>,
+    },
+    /// Drop later turns from a conversation. Files are not changed.
+    RevertHistory {
+        /// Session to revert.
+        target: OperationTarget,
+        /// First message to drop, with its whole turn.
+        before: identity::MessageId,
+        /// What the server did.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Durably admit a prompt and report what the server proved.
+    SendPrompt {
+        /// Target captured by the composer.
+        target: OperationTarget,
+        /// Draft to admit.
+        draft: PromptDraft,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SubmissionOutcome>,
+    },
+    /// Records that one idle transition was actually presented to a reader.
+    MarkViewed {
+        /// Target captured before dispatch.
+        target: OperationTarget,
+        /// The idle transition the reader saw.
+        idle: f64,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<MarkViewedOutcome>,
+    },
+    /// Requests cancellation of one known background job.
+    CancelJob {
+        /// Target captured before dispatch.
+        target: OperationTarget,
+        /// Server-qualified job identity.
+        job_id: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<JobCancelOutcome>,
+    },
+    /// Asks a transient side question without admitting a turn.
+    SideQuestion {
+        /// Target captured before the request was dispatched.
+        target: OperationTarget,
+        /// Question text, already trimmed by the caller.
+        question: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SideQuestionOutcome>,
+    },
+    /// Reads the server's default model at a location.
+    DefaultModel {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Completion channel; `None` when the server does not say.
+        completion: oneshot::Sender<Option<harness_api::ModelInfo>>,
+    },
+    /// Searches the server's files under a location.
+    FindFiles {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Fuzzy query.
+        query: String,
+        /// Completion channel.
+        completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
+    },
+    /// Runs a shell command on the server.
+    Shell {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Command text without the leading `!`.
+        command: String,
+        /// Completion channel.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Stages, commits or clears a revert.
+    Revert {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// The step to perform.
+        action: RevertAction,
+        /// Completion channel.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Queue a compaction of the targeted session.
+    Compact {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Completion channel. `Succeeded` means the request was accepted,
+        /// not that compaction ran.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Changes a native goal on the captured session.
+    ChangeNativeGoal {
+        target: OperationTarget,
+        action: harness_api::NativeGoalAction,
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Starts a user-confirmed native review on the captured session.
+    StartNativeReview {
+        target: OperationTarget,
+        changes: harness_api::NativeReviewTarget,
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Request interruption of the targeted execution.
+    Interrupt {
+        /// Target captured by the UI.
+        target: OperationTarget,
+    },
+    /// Load one older page of the active conversation.
+    LoadOlderHistory {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<HistoryOutcome>,
+    },
+    /// Request an authoritative tail read for one resident session.
+    RefreshSessionHistory {
+        /// Captured session binding and connection generation.
+        target: OperationTarget,
+        /// Acknowledges scheduling or a local refusal, not read completion.
+        completion: oneshot::Sender<HistoryRefreshOutcome>,
+    },
+    /// Read the unbounded text for one tool or shell row.
+    InspectItem {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Stable qualified row identity.
+        item: projection::TranscriptItemId,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InspectionOutcome>,
+    },
+    /// Answer one permission.
+    ReplyPermission {
+        /// Qualified request.
+        key: PermissionKey,
+        /// Captured target.
+        target: OperationTarget,
+        /// Reply.
+        reply: PermissionReply,
+        /// Completion channel carrying the typed reply outcome; a dropped
+        /// receiver is harmless.
+        completion: oneshot::Sender<InteractionReplyOutcome>,
+    },
+    /// Answer one form.
+    ReplyForm {
+        /// Qualified form.
+        key: FormKey,
+        /// Captured target.
+        target: OperationTarget,
+        /// Validated answer.
+        answer: FormAnswer,
+        /// Completion channel carrying the typed reply outcome; a dropped
+        /// receiver is harmless.
+        completion: oneshot::Sender<InteractionReplyOutcome>,
+    },
+    /// Answer one form owned by a location.
+    ReplyLocationForm {
+        /// Qualified form.
+        key: ::interactions::LocationFormKey,
+        /// Captured target.
+        target: identity::LocationTarget,
+        /// Validated answer.
+        answer: FormAnswer,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InteractionReplyOutcome>,
+    },
+    /// Cancel one form owned by a location.
+    CancelLocationForm {
+        /// Qualified form.
+        key: ::interactions::LocationFormKey,
+        /// Captured target.
+        target: identity::LocationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InteractionReplyOutcome>,
+    },
+    /// Cancel one form owned by a session.
+    CancelForm {
+        /// Qualified form.
+        key: FormKey,
+        /// Captured target.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InteractionReplyOutcome>,
+    },
+    /// Load the active session's durable inbox.
+    LoadInbox {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InboxOutcome>,
+    },
+    /// Change one inbox item's delivery mode.
+    UpdateInboxDelivery {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Inbox item identity.
+        inbox_id: MessageId,
+        /// New delivery mode.
+        delivery: Delivery,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InboxMutationOutcome>,
+    },
+    /// Cancel one undelivered inbox item.
+    CancelInbox {
+        /// Target captured by the UI.
+        target: OperationTarget,
+        /// Inbox item identity.
+        inbox_id: MessageId,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<InboxMutationOutcome>,
+    },
+    /// Select the session's agent.
+    SwitchAgent {
+        /// Captured target.
+        target: OperationTarget,
+        /// Agent identifier from the server catalog.
+        agent: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
+    /// Select the session's model and optional variant.
+    SwitchModel {
+        /// Captured target.
+        target: OperationTarget,
+        /// Server-advertised model reference.
+        model: ModelRef,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
+    /// Read the server-reported diff for the open session.
+    SessionDiff {
+        /// Captured target.
+        target: OperationTarget,
+        /// User message that starts the range; `None` means the newest turn.
+        from: Option<MessageId>,
+        /// Later user message that ends the range.
+        to: Option<MessageId>,
+        /// Unchanged lines around each hunk.
+        context: Option<u32>,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<DiffOutcome>,
+    },
+    /// Kill and remove one server-owned background shell. A running command
+    /// ends as `killed`; an unknown shell is not an error.
+    RemoveShell {
+        /// Captured target; the supervisor resolves its location.
+        target: OperationTarget,
+        /// Server shell identifier.
+        shell_id: String,
+        /// Completion channel; `Err` carries the failure reason.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
+    /// Read one page of a server-owned shell's retained output.
+    ReadShellOutput {
+        /// Captured target; the supervisor resolves its location.
+        target: OperationTarget,
+        /// Server shell identifier, never bare across servers.
+        shell_id: String,
+        /// Absolute byte cursor; `None` starts at the beginning.
+        cursor: Option<u64>,
+        /// Maximum bytes to read.
+        limit: Option<u64>,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<ShellOutputOutcome>,
+    },
+    /// Export the captured session to a local file.
+    ExportSession {
+        /// Captured target.
+        target: OperationTarget,
+        /// Local destination, never a server path.
+        destination: PathBuf,
+        /// Output format.
+        format: ExportFormat,
+        /// Whether reasoning text is included in Markdown.
+        include_reasoning: bool,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<ExportOutcome>,
+    },
+    /// Load every catalog for one location without selecting a session there.
+    /// Results appear in `ServerSnapshot::location_catalogs`.
+    LoadCatalogs {
+        /// Location to read, compared exactly.
+        location: identity::LocationKey,
+    },
+    /// Read one session's authoritative parent link from the server.
+    SessionParent {
+        /// Qualified session whose parent is read.
+        session: SessionKey,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<ParentLookup>,
+    },
+    /// List one parent session's children.
+    ListChildren {
+        /// Qualified parent session.
+        parent: SessionKey,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<ChildrenOutcome>,
+    },
+    /// List children only if the captured parent binding is still current.
+    ListChildrenAt {
+        /// Captured parent and connection binding.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<ChildrenOutcome>,
+    },
+    /// Interrupt a child session without opening it.
+    InterruptChild {
+        /// Qualified child target with the current connection and binding.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
+    /// Rename one session.
+    RenameSession {
+        /// Captured target.
+        target: OperationTarget,
+        /// New title.
+        title: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Archive or unarchive one session.
+    ArchiveSession {
+        /// Captured target.
+        target: OperationTarget,
+        /// True to archive, false to restore.
+        archived: bool,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Delete one session, including server-cascaded descendants.
+    DeleteSession {
+        /// Captured target.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Fork one session before a message, or copy its full history.
+    ForkSession {
+        /// Qualified source target with the connection and binding this action
+        /// was captured under. It is revalidated before dispatch.
+        target: OperationTarget,
+        /// Message before which to fork; `None` copies full history.
+        before: Option<MessageId>,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Move blocking foreground tools into background observation.
+    BackgroundTools {
+        /// Captured target.
+        target: OperationTarget,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
+    /// Execute one named OpenCode command.
+    RunCommand {
+        /// Captured target.
+        target: OperationTarget,
+        /// Command name without the slash.
+        name: String,
+        /// Command argument text.
+        text: String,
+        /// Typed attachments.
+        files: Vec<PromptFileAttachment>,
+        /// Explicit agent mentions.
+        agents: Vec<PromptAgentAttachment>,
+        /// Delivery mode.
+        delivery: Option<Delivery>,
+        /// Completion channel carrying the typed command outcome; a dropped
+        /// receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Stop this supervisor and its event pump.
+    Shutdown,
+}

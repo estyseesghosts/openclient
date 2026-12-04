@@ -1,0 +1,164 @@
+//! Translation of prompt attachments, delivery, goals, diffs and rewinds.
+
+use harness_api as domain;
+use protocol_v2 as wire;
+
+/// Translates a reported delivery mode.
+#[must_use]
+pub const fn delivery(value: wire::Delivery) -> domain::Delivery {
+    match value {
+        wire::Delivery::Steer => domain::Delivery::Steer,
+        wire::Delivery::Queue => domain::Delivery::Queue,
+    }
+}
+
+/// The wire form of a delivery mode.
+#[must_use]
+pub const fn wire_delivery(value: domain::Delivery) -> wire::Delivery {
+    match value {
+        domain::Delivery::Steer => wire::Delivery::Steer,
+        domain::Delivery::Queue => wire::Delivery::Queue,
+    }
+}
+
+/// Translates one changed file.
+#[must_use]
+pub fn file_diff(value: &wire::FileDiff) -> domain::FileDiff {
+    domain::FileDiff {
+        file: value.file.clone(),
+        patch: value.patch.clone(),
+        additions: value.additions,
+        deletions: value.deletions,
+        status: match value.status {
+            wire::FileStatus::Added => domain::FileStatus::Added,
+            wire::FileStatus::Deleted => domain::FileStatus::Deleted,
+            wire::FileStatus::Modified => domain::FileStatus::Modified,
+            wire::FileStatus::Unknown => domain::FileStatus::Unknown,
+        },
+        more: value.more,
+    }
+}
+
+/// Translates a goal state.
+#[must_use]
+pub fn goal_state(value: &wire::GoalState) -> domain::GoalState {
+    domain::GoalState {
+        id: value.id.clone(),
+        objective: value.objective.clone(),
+        status: match value.status {
+            wire::GoalStatus::Active => domain::GoalStatus::Active,
+            wire::GoalStatus::Paused => domain::GoalStatus::Paused,
+            wire::GoalStatus::Complete => domain::GoalStatus::Complete,
+            wire::GoalStatus::Unknown => domain::GoalStatus::Unknown,
+        },
+        reason: value.reason.clone(),
+        rounds: value.rounds,
+        max_rounds: value.max_rounds,
+    }
+}
+
+/// Translates a staged rewind.
+#[must_use]
+pub fn revert_state(value: &wire::RevertState) -> domain::RevertState {
+    domain::RevertState {
+        message_id: value.message_id.clone(),
+        snapshot: value.snapshot.clone(),
+        files: value.files.iter().map(file_diff).collect(),
+    }
+}
+
+fn wire_mention(value: &domain::PromptMention) -> wire::PromptMention {
+    wire::PromptMention {
+        start: value.start,
+        end: value.end,
+        text: value.text.clone(),
+    }
+}
+
+/// The wire form of a file attachment.
+#[must_use]
+pub fn wire_file_attachment(value: &domain::PromptFileAttachment) -> wire::PromptFileAttachment {
+    wire::PromptFileAttachment {
+        uri: value.uri.clone(),
+        source: value.source.as_ref().map(|source| match source {
+            domain::PromptFileSource::Inline => wire::PromptFileSource::Inline,
+            domain::PromptFileSource::Uri { uri } => {
+                wire::PromptFileSource::Uri { uri: uri.clone() }
+            }
+        }),
+        name: value.name.clone(),
+        description: value.description.clone(),
+        mention: value.mention.as_ref().map(wire_mention),
+    }
+}
+
+/// The wire form of an agent mention.
+#[must_use]
+pub fn wire_agent_attachment(value: &domain::PromptAgentAttachment) -> wire::PromptAgentAttachment {
+    wire::PromptAgentAttachment {
+        name: value.name.clone(),
+        mention: value.mention.as_ref().map(wire_mention),
+    }
+}
+
+/// Translates a pending prompt.
+#[must_use]
+pub fn inbox_user(value: &wire::InboxUser) -> domain::InboxUser {
+    domain::InboxUser {
+        id: value.id.clone(),
+        session_id: value.session_id.clone(),
+        time: domain::InboxTime {
+            created: value.time.created,
+        },
+        payload: domain::InboxUserPayload {
+            text: value.payload.text.clone(),
+            files: value
+                .payload
+                .files
+                .iter()
+                .map(|file| domain::InboxFile {
+                    name: file
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                })
+                .collect(),
+        },
+        delivery: delivery(value.delivery),
+    }
+}
+
+/// Translates a queued compaction.
+#[must_use]
+pub fn inbox_compaction(value: &wire::InboxCompaction) -> domain::InboxCompaction {
+    domain::InboxCompaction {
+        id: value.id.clone(),
+        session_id: value.session_id.clone(),
+        time: domain::InboxTime {
+            created: value.time.created,
+        },
+        delivery: delivery(value.delivery),
+    }
+}
+
+/// Translates a session's last outcome.
+#[must_use]
+pub const fn session_outcome(value: wire::SessionOutcome) -> domain::SessionOutcome {
+    match value {
+        wire::SessionOutcome::Succeeded => domain::SessionOutcome::Succeeded,
+        wire::SessionOutcome::Failed => domain::SessionOutcome::Failed,
+        wire::SessionOutcome::Interrupted => domain::SessionOutcome::Interrupted,
+        wire::SessionOutcome::Unknown => domain::SessionOutcome::Unknown,
+    }
+}
+
+/// Translates retained shell output.
+#[must_use]
+pub fn shell_output(value: wire::ShellOutput) -> domain::ShellOutput {
+    domain::ShellOutput {
+        text: value.output,
+        cursor: value.cursor,
+        size: value.size,
+        truncated: value.truncated,
+    }
+}

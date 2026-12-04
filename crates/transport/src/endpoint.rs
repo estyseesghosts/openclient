@@ -1,0 +1,287 @@
+use std::fmt::Write;
+
+use thiserror::Error;
+use url::Url;
+
+/// Whether plaintext HTTP is permitted for this endpoint.
+///
+/// The decision belongs to the caller that established trust. A loopback URL
+/// alone is not evidence of a trusted local service (`PROJECT-RULES.md` 5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportSecurity {
+    /// Require TLS.
+    TlsOnly,
+    /// Plaintext is explicitly allowed by a trusted-local or test caller.
+    AllowPlaintext,
+}
+
+/// An immutable, structurally validated server base URL.
+///
+/// The URL may include a reverse-proxy path prefix. Requests are built from
+/// path segments so a leading slash can never discard that prefix
+/// (`docs/opencode/server-api.md`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerEndpoint {
+    base: Url,
+}
+
+impl ServerEndpoint {
+    /// Parses an endpoint and enforces transport policy.
+    ///
+    /// Embedded credentials, fragments and a base query are rejected. The
+    /// credential belongs in the secure store and is injected at request time,
+    /// never encoded in the URL.
+    pub fn parse(input: &str, security: TransportSecurity) -> Result<Self, EndpointError> {
+        let base = Url::parse(input).map_err(|error| EndpointError::InvalidUrl {
+            reason: error.to_string(),
+        })?;
+        if !base.username().is_empty() || base.password().is_some() {
+            return Err(EndpointError::EmbeddedCredentials);
+        }
+        if base.fragment().is_some() {
+            return Err(EndpointError::FragmentNotAllowed);
+        }
+        if base.query().is_some() {
+            return Err(EndpointError::QueryNotAllowed);
+        }
+        if base.host_str().is_none() {
+            return Err(EndpointError::MissingHost);
+        }
+        match base.scheme() {
+            "https" => {}
+            "http" if security == TransportSecurity::AllowPlaintext => {}
+            "http" => return Err(EndpointError::PlaintextNotAllowed),
+            other => {
+                return Err(EndpointError::UnsupportedScheme {
+                    scheme: other.to_string(),
+                });
+            }
+        }
+        Ok(Self { base })
+    }
+
+    /// Returns the base URL for diagnostics. It never contains a credential.
+    #[must_use]
+    pub const fn base(&self) -> &Url {
+        &self.base
+    }
+
+    /// Whether this endpoint uses plaintext HTTP.
+    #[must_use]
+    pub fn is_plaintext(&self) -> bool {
+        self.base.scheme() == "http"
+    }
+
+    /// Builds a request URL from an OpenAPI path template and query pairs.
+    ///
+    /// Every `{name}` placeholder must occupy a whole path segment. Values are
+    /// percent-encoded as segment content. Query values are encoded by `url`.
+    pub fn request_url(
+        &self,
+        path_template: &str,
+        params: &[(&str, &str)],
+        query: &[(&str, String)],
+    ) -> Result<Url, EndpointError> {
+        let mut url = self.base.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|()| EndpointError::CannotBeBase)?;
+            segments.pop_if_empty();
+            for segment in path_template.trim_start_matches('/').split('/') {
+                if segment.is_empty() {
+                    continue;
+                }
+                if let Some(name) = placeholder_name(segment) {
+                    let value = params
+                        .iter()
+                        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))
+                        .ok_or_else(|| EndpointError::MissingParameter {
+                            name: name.to_string(),
+                        })?;
+                    segments.push(value);
+                } else if segment.contains('{') || segment.contains('}') {
+                    return Err(EndpointError::UnsupportedPlaceholder {
+                        segment: segment.to_string(),
+                    });
+                } else {
+                    segments.push(segment);
+                }
+            }
+        }
+
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        Ok(url)
+    }
+}
+
+fn placeholder_name(segment: &str) -> Option<&str> {
+    segment
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .filter(|name| !name.is_empty() && !name.contains('{') && !name.contains('}'))
+}
+
+/// Endpoint construction failure.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum EndpointError {
+    /// The input was not a valid absolute URL.
+    #[error("invalid endpoint URL: {reason}")]
+    InvalidUrl {
+        /// Parser detail.
+        reason: String,
+    },
+    /// The URL embedded a username or password.
+    #[error("endpoint must not contain credentials")]
+    EmbeddedCredentials,
+    /// The URL contained a fragment.
+    #[error("endpoint must not contain a fragment")]
+    FragmentNotAllowed,
+    /// The URL contained a base query.
+    #[error("endpoint must not contain a query string")]
+    QueryNotAllowed,
+    /// The URL had no host.
+    #[error("endpoint must include a host")]
+    MissingHost,
+    /// The caller did not authorize plaintext HTTP.
+    #[error("plaintext HTTP is not allowed for this endpoint")]
+    PlaintextNotAllowed,
+    /// The scheme was neither HTTP nor HTTPS.
+    #[error("unsupported endpoint scheme {scheme}")]
+    UnsupportedScheme {
+        /// Offending scheme.
+        scheme: String,
+    },
+    /// The URL cannot accept path segments (for example `mailto:`).
+    #[error("endpoint cannot carry an HTTP path")]
+    CannotBeBase,
+    /// A path placeholder had no supplied value.
+    #[error("missing path parameter {name}")]
+    MissingParameter {
+        /// Placeholder name.
+        name: String,
+    },
+    /// A placeholder was not a whole segment.
+    #[error("unsupported path placeholder in segment {segment}")]
+    UnsupportedPlaceholder {
+        /// Offending segment.
+        segment: String,
+    },
+}
+
+/// Percent-encodes a path segment for cases where a caller needs a query value
+/// representation; segment encoding itself is delegated to `url`.
+#[must_use]
+pub fn encode_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn https(input: &str) -> ServerEndpoint {
+        ServerEndpoint::parse(input, TransportSecurity::TlsOnly).expect("valid endpoint")
+    }
+
+    #[test]
+    fn prefix_is_preserved_with_and_without_trailing_slash() {
+        for base in ["https://host/prefix", "https://host/prefix/"] {
+            let url = https(base)
+                .request_url("/api/info", &[], &[])
+                .expect("build url");
+            assert_eq!(url.as_str(), "https://host/prefix/api/info");
+        }
+    }
+
+    #[test]
+    fn root_base_produces_a_single_slash() {
+        let url = https("https://host")
+            .request_url("/api/session/{sessionID}", &[("sessionID", "ses_1")], &[])
+            .expect("build url");
+
+        assert_eq!(url.as_str(), "https://host/api/session/ses_1");
+    }
+
+    #[test]
+    fn path_values_are_encoded_as_segments() {
+        let url = https("https://host")
+            .request_url(
+                "/api/session/{sessionID}",
+                &[("sessionID", "ses/1?x=#")],
+                &[],
+            )
+            .expect("build url");
+
+        assert_eq!(
+            url.path(),
+            "/api/session/ses%2F1%3Fx=%23",
+            "actual path: {}",
+            url.path()
+        );
+    }
+
+    #[test]
+    fn query_values_are_encoded() {
+        let url = https("https://host")
+            .request_url(
+                "/api/session",
+                &[],
+                &[("directory", "/srv/a b".to_string())],
+            )
+            .expect("build url");
+
+        assert_eq!(url.query(), Some("directory=%2Fsrv%2Fa+b"));
+    }
+
+    #[test]
+    fn unsafe_url_shapes_are_rejected() {
+        assert_eq!(
+            ServerEndpoint::parse("https://user:pass@host", TransportSecurity::TlsOnly),
+            Err(EndpointError::EmbeddedCredentials)
+        );
+        assert_eq!(
+            ServerEndpoint::parse("https://host/#frag", TransportSecurity::TlsOnly),
+            Err(EndpointError::FragmentNotAllowed)
+        );
+        assert_eq!(
+            ServerEndpoint::parse("http://host", TransportSecurity::TlsOnly),
+            Err(EndpointError::PlaintextNotAllowed)
+        );
+        assert!(ServerEndpoint::parse("http://host", TransportSecurity::AllowPlaintext).is_ok());
+        assert!(matches!(
+            ServerEndpoint::parse("ftp://host", TransportSecurity::TlsOnly),
+            Err(EndpointError::UnsupportedScheme { .. })
+        ));
+    }
+
+    #[test]
+    fn missing_or_partial_placeholders_are_rejected() {
+        let endpoint = https("https://host");
+
+        assert!(matches!(
+            endpoint.request_url("/api/session/{sessionID}", &[], &[]),
+            Err(EndpointError::MissingParameter { .. })
+        ));
+        assert!(matches!(
+            endpoint.request_url("/api/prefix-{sessionID}/x", &[("sessionID", "ses_1")], &[]),
+            Err(EndpointError::UnsupportedPlaceholder { .. })
+        ));
+    }
+}

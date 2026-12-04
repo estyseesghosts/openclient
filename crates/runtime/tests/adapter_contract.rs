@@ -1,0 +1,162 @@
+//! The supervisor against its adapter contract: an adapter that offers only
+//! sessions and turns, running beside two OpenCode servers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness_api::Connector;
+use harness_api::PromptDraft;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use minimal::Minimal;
+use minimal::Sent;
+use runtime::Capability;
+use runtime::CommandOutcome;
+use runtime::ConnectionSpec;
+use runtime::ConnectionStatus;
+use runtime::Feature;
+use runtime::ServerHandle;
+use runtime::ServerSnapshot;
+use runtime::SupervisorConfig;
+
+#[path = "support/minimal.rs"]
+mod minimal;
+
+fn config(server: ServerId, connector: Arc<dyn Connector>) -> SupervisorConfig {
+    SupervisorConfig {
+        server,
+        connection: ConnectionSpec { connector },
+        initial_session: Some(key(server)),
+        storage: None,
+        residency: runtime::ResidencyBudget::default(),
+    }
+}
+
+fn key(server: ServerId) -> SessionKey {
+    SessionKey::new(
+        server,
+        SessionId::try_new("ses_shared").expect("session id"),
+    )
+}
+
+async fn ready_snapshot(handle: &ServerHandle) -> Arc<ServerSnapshot> {
+    let mut updates = handle.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = updates.borrow_and_update().clone();
+            if snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some() {
+                return snapshot;
+            }
+            updates.changed().await.expect("supervisor stopped");
+        }
+    })
+    .await
+    .expect("ready snapshot")
+}
+
+async fn opencode(title: &str) -> (fake_opencode::FakeServer, ServerHandle, ServerId) {
+    let fake = fake_opencode::FakeServer::start(fake_opencode::server::FakeConfig {
+        password: Some("test-password".into()),
+        sessions: vec![serde_json::json!({
+            "id": "ses_shared",
+            "projectID": "prj_shared",
+            "title": title,
+            "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1, "updated": 1},
+            "location": {"directory": "/work"}
+        })],
+        ..fake_opencode::server::FakeConfig::default()
+    })
+    .await
+    .expect("fake server");
+    let server = ServerId::new();
+    let connector = backend_opencode::OpenCodeConnector::shared(
+        transport::ServerEndpoint::parse(
+            &fake.base_url(),
+            transport::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint"),
+        Some(transport::Credential::Basic {
+            username: "opencode".into(),
+            password: transport::SecretString::new("test-password"),
+        }),
+        transport::ClientLimits::default(),
+    );
+    let handle = runtime::spawn(config(server, connector));
+    (fake, handle, server)
+}
+
+#[tokio::test]
+async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
+    let (_first_fake, first, first_server) = opencode("first").await;
+    let (_second_fake, second, second_server) = opencode("second").await;
+    let sent = Sent::default();
+    let minimal_server = ServerId::new();
+    let minimal = runtime::spawn(config(
+        minimal_server,
+        Arc::new(Minimal {
+            sent: Arc::clone(&sent),
+        }),
+    ));
+
+    let first_ready = ready_snapshot(&first).await;
+    let second_ready = ready_snapshot(&second).await;
+    let minimal_ready = ready_snapshot(&minimal).await;
+
+    // Identical native IDs stay on their own server.
+    for (snapshot, server, title) in [
+        (&first_ready, first_server, "first"),
+        (&second_ready, second_server, "second"),
+        (&minimal_ready, minimal_server, "minimal"),
+    ] {
+        assert_eq!(snapshot.sessions.len(), 1);
+        assert_eq!(snapshot.sessions[0].key, key(server));
+        assert_eq!(snapshot.sessions[0].title, title);
+    }
+    assert_ne!(
+        first_ready.capabilities.state(Feature::Compaction),
+        Capability::Unsupported
+    );
+    for feature in harness_api::FEATURES {
+        assert_eq!(
+            minimal_ready.capabilities.state(feature),
+            Capability::Unsupported,
+            "{feature:?}"
+        );
+    }
+
+    // A target belongs to the server that issued it.
+    let target = minimal.action_target(&key(minimal_server)).expect("target");
+    assert!(matches!(
+        first.compact(target.clone()).await.expect("outcome"),
+        CommandOutcome::Stale { .. }
+    ));
+
+    // An absent feature is refused with its reason, never reported as success.
+    for outcome in [
+        minimal.compact(target.clone()).await.expect("outcome"),
+        minimal
+            .run_shell(target.clone(), "echo".into())
+            .await
+            .expect("outcome"),
+    ] {
+        let text = format!("{outcome:?}");
+        assert!(!matches!(outcome, CommandOutcome::Succeeded), "{text}");
+        assert!(text.contains("does not support"), "{text}");
+    }
+
+    // The turn contract still works, and only reaches its own adapter.
+    let outcome = minimal
+        .submit_prompt(
+            target,
+            PromptDraft {
+                text: "hello".into(),
+                ..PromptDraft::default()
+            },
+        )
+        .await
+        .expect("submission");
+    assert_eq!(*sent.lock().expect("sent"), ["hello"], "{outcome:?}");
+}

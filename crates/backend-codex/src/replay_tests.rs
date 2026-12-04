@@ -1,0 +1,253 @@
+//! Recorded 0.168.0 exchanges replayed through the live path. What it shows
+//! must equal what the same completed items give as stored history.
+
+use std::sync::Arc;
+
+use harness_api::ConversationChange;
+use harness_api::ConversationEntry;
+use harness_api::DataValue;
+use harness_api::HistoryRecord;
+use harness_api::TextKind;
+use identity::ConnectionEpoch;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use serde_json::json;
+use serde_json::Value;
+
+use crate::incoming::Incoming;
+use crate::items;
+use crate::rpc::Handler;
+use crate::state::Shared;
+use crate::wire::Turn;
+
+const TRACES: [(&str, &str); 4] = [
+    (
+        "conversation",
+        include_str!("../../../fixtures/codex/traces/conversation.jsonl"),
+    ),
+    (
+        "reasoning",
+        include_str!("../../../fixtures/codex/traces/reasoning.jsonl"),
+    ),
+    (
+        "approval-command",
+        include_str!("../../../fixtures/codex/traces/approval-command.jsonl"),
+    ),
+    (
+        "approval-file-change",
+        include_str!("../../../fixtures/codex/traces/approval-file-change.jsonl"),
+    ),
+];
+
+fn upsert(entries: &mut Vec<ConversationEntry>, entry: ConversationEntry) {
+    match entries.iter_mut().find(|old| old.item() == entry.item()) {
+        Some(old) => *old = entry,
+        None => entries.push(entry),
+    }
+}
+
+fn keep(entries: &mut Vec<ConversationEntry>, record: Option<HistoryRecord>) {
+    if let Some(HistoryRecord::Entry(entry)) = record {
+        upsert(entries, *entry);
+    }
+}
+
+#[test]
+fn mcp_progress_qualifies_reused_items_by_turn() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    for turn in ["first-turn", "second-turn"] {
+        incoming.notification(
+            "item/mcpToolCall/progress",
+            json!({
+                "threadId": "thread",
+                "turnId": turn,
+                "itemId": "same-item",
+                "message": "Reading records",
+            }),
+        );
+        let event = events
+            .try_recv()
+            .expect("progress notification")
+            .expect("valid event");
+        let content = event.content.expect("transcript update");
+        assert_eq!(content.message.as_str(), format!("{turn}:same-item"));
+        let change = content.event.expect("valid update").expect("typed update");
+        let ConversationChange::ToolProgress { target, metadata } = change.change() else {
+            panic!("expected tool progress");
+        };
+        assert_eq!(target.native(), "same-item");
+        assert_eq!(
+            metadata,
+            &DataValue::Object(
+                [("progress".into(), DataValue::Text("Reading records".into()))].into(),
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_patch_update_after_item_completion_cannot_replace_the_final_entry() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    let initial = json!({
+        "threadId": "thread",
+        "turnId": "turn",
+        "item": { "type": "fileChange", "id": "edit", "status": "inProgress", "changes": [] }
+    });
+    let update = json!({
+        "threadId": "thread",
+        "turnId": "turn",
+        "itemId": "edit",
+        "changes": [{ "path": "example.txt", "kind": { "type": "add" }, "diff": "contents" }]
+    });
+    incoming.notification("item/started", initial.clone());
+    incoming.notification("item/fileChange/patchUpdated", update.clone());
+    let mut final_item = initial;
+    final_item["item"]["status"] = json!("completed");
+    final_item["item"]["changes"] = update["changes"].clone();
+    incoming.notification("item/completed", final_item);
+    incoming.notification("item/fileChange/patchUpdated", update);
+
+    let mut content = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(update) = event.expect("valid event").content {
+            content.push(
+                update
+                    .event
+                    .expect("decodable update")
+                    .expect("typed event"),
+            );
+        }
+    }
+    let [_, live, final_event] = content.as_slice() else {
+        panic!("expected start, live patch, and completion");
+    };
+    assert!(matches!(
+        live.change(),
+        ConversationChange::EntryReplaced(_)
+    ));
+    assert!(matches!(
+        final_event.change(),
+        ConversationChange::EntryReplaced(_)
+    ));
+    assert_ne!(live, final_event);
+}
+
+#[test]
+fn recorded_traces_stream_to_their_history() {
+    for (name, trace) in TRACES {
+        let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+        let shared = Arc::new(shared);
+        let incoming = Incoming(Arc::clone(&shared));
+        let mut live = Vec::new();
+        let mut stored = Vec::new();
+        let mut answers = String::new();
+        for line in trace.lines() {
+            let line: Value = serde_json::from_str(line).unwrap();
+            let message = &line["message"];
+            let Some(method) = message["method"].as_str() else {
+                continue;
+            };
+            if line["from"] != "server" || message.get("id").is_some() {
+                continue;
+            }
+            let params = message["params"].clone();
+            incoming.notification(method, params.clone());
+            if let Some(thread) = params["threadId"].as_str() {
+                let id = SessionId::try_new(thread).unwrap();
+                let key = SessionKey::new(shared.server, id);
+                if method == "item/completed" {
+                    let turn = params["turnId"].as_str().unwrap();
+                    let item = params["item"].clone();
+                    keep(&mut stored, items::item_record(&key, turn, item));
+                }
+                if method == "turn/completed" {
+                    let turn: Turn = serde_json::from_value(params["turn"].clone()).unwrap();
+                    let end = items::turn_end(&key, &turn);
+                    keep(
+                        &mut stored,
+                        end.map(|end| HistoryRecord::Entry(Box::new(end))),
+                    );
+                }
+            }
+            while let Ok(event) = events.try_recv() {
+                let Some(update) = event.unwrap().content else {
+                    continue;
+                };
+                match update.event.unwrap().unwrap().change() {
+                    ConversationChange::EntryStarted(entry)
+                    | ConversationChange::EntryReplaced(entry) => {
+                        upsert(&mut live, entry.clone());
+                    }
+                    ConversationChange::TextDelta {
+                        kind: TextKind::Answer,
+                        delta,
+                        ..
+                    } => answers.push_str(delta),
+                    _ => {}
+                }
+            }
+        }
+        assert!(!stored.is_empty(), "{name}");
+        assert_eq!(live, stored, "{name}");
+        // Every streamed fragment ends up in the stored text.
+        let text = format!(
+            "{:?}",
+            stored.iter().map(|e| &e.content).collect::<Vec<_>>()
+        );
+        let quoted = format!("{answers:?}");
+        assert!(text.contains(quoted.trim_matches('"')), "{name}: {quoted}");
+    }
+}
+
+/// `cargo test -p backend-codex --release -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_100_text_deltas() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    let params = serde_json::json!({
+        "threadId": "thread", "turnId": "turn", "itemId": "msg", "delta": " token",
+    });
+    let mut samples: Vec<_> = (0..200)
+        .map(|_| {
+            let batch = vec![params.clone(); 100];
+            let started = std::time::Instant::now();
+            for params in batch {
+                incoming.notification("item/agentMessage/delta", params);
+                events.try_recv().unwrap().unwrap();
+            }
+            started.elapsed()
+        })
+        .collect();
+    samples.sort();
+    println!("p50 {:?}, p95 {:?}", samples[100], samples[190]);
+}
+
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_10k_item_history() {
+    let id = SessionId::try_new("thread").unwrap();
+    let key = SessionKey::new(ServerId::new(), id);
+    let turns: Vec<Turn> = (0..1_000)
+        .map(|turn| {
+            let items: Vec<Value> = (0..10)
+                .map(|item| {
+                    serde_json::json!({"type": "agentMessage", "id": format!("m{item}"),
+                        "text": "A line of an answer long enough to wrap once."})
+                })
+                .collect();
+            let raw = serde_json::json!({"id": format!("t{turn}"),
+                "status": "completed", "items": items});
+            serde_json::from_value(raw).unwrap()
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let records: usize = turns
+        .into_iter()
+        .map(|turn| items::turn_records(&key, turn).len())
+        .sum();
+    println!("{records} records in {:?}", started.elapsed());
+}

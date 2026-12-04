@@ -1,0 +1,180 @@
+//! Model catalog wire types.
+//!
+//! `GET /api/model` returns the chat models available at one location. The
+//! client keeps only the fields needed to turn an assistant message's
+//! `ModelRef` into its human-readable name; the catalog is presentation data,
+//! not identity.
+
+use serde::Deserialize;
+use serde::Serialize;
+
+/// One model entry from `GET /api/model`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ModelInfo {
+    /// Upstream model identifier. The server sends both `modelID` and `id`;
+    /// they are kept as separate optional fields so either spelling decodes.
+    #[serde(rename = "modelID", default)]
+    pub model_id: Option<String>,
+    /// Alternate identifier spelling.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Provider identifier.
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    /// Human-readable display name, when the provider supplied one.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Model category; the session catalog only uses `chat`.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    /// Whether the provider currently enables this model.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Canonical provider identifier, when supplied.
+    #[serde(default)]
+    pub canonical: Option<String>,
+    /// Selectable effort/thinking variants.
+    #[serde(default)]
+    pub variants: Vec<ModelVariant>,
+    /// Provider-declared token limits, when supplied.
+    #[serde(default)]
+    pub limit: Option<ModelLimit>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// One selectable model variant.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelVariant {
+    /// Variant identifier passed back in `ModelRef.variant`.
+    pub id: String,
+}
+
+/// Token limits reported for one model.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelLimit {
+    /// Context-window tokens.
+    #[serde(default)]
+    pub context: Option<u64>,
+    /// Maximum input tokens.
+    #[serde(default)]
+    pub input: Option<u64>,
+    /// Maximum output tokens.
+    #[serde(default)]
+    pub output: Option<u64>,
+}
+
+impl ModelInfo {
+    /// The model identifier, preferring `modelID` and falling back to `id`.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        self.model_id
+            .as_deref()
+            .or(self.id.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// `GET /api/model` response body.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ModelList {
+    /// Catalog entries at the requested location.
+    pub data: Vec<ModelInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelList;
+
+    #[test]
+    fn the_live_dual_id_shape_decodes_and_keeps_the_display_name() {
+        let raw = r#"{
+            "location": {"directory": "C:\\Users\\terezi\\workdir"},
+            "data": [{
+                "id": "hy4-flash-free",
+                "modelID": "hy4-flash-free",
+                "providerID": "opencode-go",
+                "name": "Hy4 flash Free",
+                "type": "chat"
+            }]
+        }"#;
+        let list: ModelList = serde_json::from_str(raw).expect("catalog");
+        assert_eq!(list.data[0].model_id(), "hy4-flash-free");
+        assert_eq!(list.data[0].name.as_deref(), Some("Hy4 flash Free"));
+    }
+
+    #[test]
+    fn an_id_only_entry_still_has_a_model_id() {
+        let raw = r#"{"data":[{"id":"legacy","providerID":"p"}]}"#;
+        let list: ModelList = serde_json::from_str(raw).expect("catalog");
+        assert_eq!(list.data[0].model_id(), "legacy");
+        assert!(list.data[0].name.is_none());
+        assert!(list.data[0].enabled, "missing enabled defaults to usable");
+        assert!(list.data[0].variants.is_empty());
+        assert!(list.data[0].limit.is_none());
+    }
+
+    #[test]
+    fn variants_and_limits_decode_for_the_effort_picker() {
+        let raw = r#"{"data":[{
+            "id":"m","providerID":"p","enabled":true,
+            "variants":[{"id":"fast"},{"id":"deep"}],
+            "limit":{"context":200000,"output":8192}
+        }]}"#;
+        let list: ModelList = serde_json::from_str(raw).expect("catalog");
+        assert_eq!(list.data[0].variants[1].id, "deep");
+        let limit = list.data[0].limit.expect("limit");
+        assert_eq!(limit.context, Some(200_000));
+        assert_eq!(limit.output, Some(8192));
+    }
+}
+
+/// Why a catalog does not offer a model reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelUnavailable {
+    /// The location's model catalog has not loaded, so nothing is known.
+    CatalogNotLoaded,
+    /// The catalog does not list it.
+    Unknown,
+    /// Listed, but disabled.
+    Disabled,
+    /// The model exists, but not with this variant.
+    UnknownVariant(String),
+}
+
+impl std::fmt::Display for ModelUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CatalogNotLoaded => formatter.write_str("the model list has not loaded"),
+            Self::Unknown => formatter.write_str("the server does not offer it"),
+            Self::Disabled => formatter.write_str("it is disabled on the server"),
+            Self::UnknownVariant(variant) => write!(formatter, "it has no variant {variant}"),
+        }
+    }
+}
+
+/// Checks a model and variant against the catalog of the location it will be
+/// used in. `None` means that catalog has not loaded, which never passes, so
+/// a billable request never goes out with a model nobody confirmed. A variant
+/// is checked against the model it is paired with, never dropped.
+pub fn check_model(
+    model: &crate::ModelRef,
+    catalog: Option<&[ModelInfo]>,
+) -> Result<(), ModelUnavailable> {
+    let catalog = catalog.ok_or(ModelUnavailable::CatalogNotLoaded)?;
+    let listed = catalog
+        .iter()
+        .find(|entry| entry.provider_id == model.provider_id && entry.model_id() == model.id)
+        .ok_or(ModelUnavailable::Unknown)?;
+    if !listed.enabled {
+        return Err(ModelUnavailable::Disabled);
+    }
+    match &model.variant {
+        Some(variant) if !listed.variants.iter().any(|known| &known.id == variant) => {
+            Err(ModelUnavailable::UnknownVariant(variant.clone()))
+        }
+        _ => Ok(()),
+    }
+}

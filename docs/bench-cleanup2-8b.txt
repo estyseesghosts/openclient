@@ -1,0 +1,150 @@
+﻿# Machine: AMD Ryzen AI MAX+ 395 w/ Radeon 8060S, 16 cores / 32 logical. OS: Windows 11 Pro 10.0.26300 x86_64. Rust 1.98.1, release profile, 64 iterations per workload. Command: cargo run --release -p sandcat-bench --locked.
+#
+# After the one-pass run merge (8b): merge_tool_run_1k p50 1.46 ms, p95 1.63 ms
+# (before: p50 396.84 ms, p95 415.14 ms). Other workloads stay within noise:
+# streamed_delta_10k 74.59 ms (before 82.27), projection_refresh_10k 16.79 ms
+# (before 13.90, p95 21.32 vs 24.71), coding_refresh_10k 35.38 ms p50 with p95
+# 38.84 (before 30.04 / 35.80).
+{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 64,
+      "max_ns": 23497600,
+      "min_ns": 11448000,
+      "name": "projection_refresh_10k",
+      "p50_ns": 16788700,
+      "p95_ns": 21322100,
+      "p99_ns": 23497600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 732800,
+      "min_ns": 67500,
+      "name": "coding_refresh_100",
+      "p50_ns": 96900,
+      "p95_ns": 123400,
+      "p99_ns": 732800
+    },
+    {
+      "iterations": 64,
+      "max_ns": 8749900,
+      "min_ns": 735900,
+      "name": "coding_refresh_1k",
+      "p50_ns": 1191900,
+      "p95_ns": 1286600,
+      "p99_ns": 8749900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 118709100,
+      "min_ns": 29827700,
+      "name": "coding_refresh_10k",
+      "p50_ns": 35378100,
+      "p95_ns": 38843300,
+      "p99_ns": 118709100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 34600,
+      "min_ns": 9200,
+      "name": "session_index_100",
+      "p50_ns": 11900,
+      "p95_ns": 13200,
+      "p99_ns": 34600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 399200,
+      "min_ns": 88300,
+      "name": "session_index_1k",
+      "p50_ns": 214700,
+      "p95_ns": 246500,
+      "p99_ns": 399200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 5129500,
+      "min_ns": 1391300,
+      "name": "session_index_10k",
+      "p50_ns": 3845800,
+      "p95_ns": 4679600,
+      "p99_ns": 5129500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 128300,
+      "min_ns": 22700,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 35300,
+      "p95_ns": 46400,
+      "p99_ns": 128300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 2425700,
+      "min_ns": 1057900,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 1340100,
+      "p95_ns": 2264300,
+      "p99_ns": 2425700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 4172500,
+      "min_ns": 1610400,
+      "name": "redact_settings_1k",
+      "p50_ns": 2926000,
+      "p95_ns": 3338300,
+      "p99_ns": 4172500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 81215400,
+      "min_ns": 62295600,
+      "name": "streamed_delta_10k",
+      "p50_ns": 74586600,
+      "p95_ns": 80020100,
+      "p99_ns": 81215400
+    },
+    {
+      "iterations": 64,
+      "max_ns": 36800400,
+      "min_ns": 28069400,
+      "name": "streamed_refresh_only_10k",
+      "p50_ns": 31609200,
+      "p95_ns": 34144100,
+      "p99_ns": 36800400
+    },
+    {
+      "iterations": 64,
+      "max_ns": 353300,
+      "min_ns": 295900,
+      "name": "streamed_items_copy_10k",
+      "p50_ns": 326300,
+      "p95_ns": 350000,
+      "p99_ns": 353300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1839300,
+      "min_ns": 669700,
+      "name": "merge_tool_run_1k",
+      "p50_ns": 1460700,
+      "p95_ns": 1634800,
+      "p99_ns": 1839300
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "streamed_delta_work": {
+    "canonical_items_traversed": 2272000,
+    "changed_rows_returned": 64,
+    "presentation_rows_rebuilt": 128,
+    "projected_changes": 64,
+    "projected_messages_recomputed": 64
+  },
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}

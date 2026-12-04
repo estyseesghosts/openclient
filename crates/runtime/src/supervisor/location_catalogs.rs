@@ -1,0 +1,225 @@
+//! Model, agent, command and MCP catalogs, cached per location.
+//!
+//! OpenCode answers each catalog for one directory, and two projects on the
+//! same server can differ. Every read, in-flight marker and failure is kept
+//! per location so a background session's catalog is never the displayed
+//! session's by accident. The cache is bounded; the least recently used
+//! location without a request in flight is dropped first.
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use harness_api::AgentInfo;
+use harness_api::CommandInfo;
+use harness_api::McpServerInfo;
+use harness_api::ModelInfo;
+
+use crate::snapshot::CatalogStatus;
+use crate::snapshot::CatalogView;
+use crate::snapshot::LocationCatalog;
+
+/// Most locations whose catalogs are retained at once.
+pub(super) const MAX_CACHED_LOCATIONS: usize = 16;
+
+/// One catalog for one location.
+#[derive(Debug)]
+pub(super) struct Slot<T> {
+    pub(super) status: CatalogStatus,
+    pub(super) items: Arc<[T]>,
+    pub(super) in_flight: bool,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self {
+            status: CatalogStatus::Unloaded,
+            items: Arc::from(Vec::new()),
+            in_flight: false,
+        }
+    }
+}
+
+impl<T> Slot<T> {
+    /// Marks a read as started. Previously loaded items stay visible but the
+    /// status no longer claims they are current.
+    pub(super) fn begin(&mut self) {
+        self.in_flight = true;
+        self.status = CatalogStatus::Loading;
+    }
+
+    /// Applies one read. A failure keeps the last loaded items.
+    pub(super) fn finish(&mut self, result: Result<Vec<T>, String>) {
+        self.in_flight = false;
+        match result {
+            Ok(items) => {
+                self.items = Arc::from(items);
+                self.status = CatalogStatus::Loaded;
+            }
+            Err(message) => self.status = CatalogStatus::Failed { message },
+        }
+    }
+
+    fn view(&self) -> CatalogView<T> {
+        CatalogView {
+            status: self.status.clone(),
+            items: self.items.clone(),
+        }
+    }
+
+    fn forget_connection(&mut self) {
+        self.in_flight = false;
+        self.status = CatalogStatus::Unloaded;
+    }
+}
+
+/// All catalogs for one location.
+#[derive(Debug, Default)]
+pub(super) struct Entry {
+    pub(super) models: Slot<ModelInfo>,
+    pub(super) agents: Slot<AgentInfo>,
+    pub(super) commands: Slot<CommandInfo>,
+    pub(super) mcp: Slot<McpServerInfo>,
+}
+
+impl Entry {
+    fn in_flight(&self) -> bool {
+        self.models.in_flight
+            || self.agents.in_flight
+            || self.commands.in_flight
+            || self.mcp.in_flight
+    }
+}
+
+/// Bounded per-location catalog cache.
+///
+/// Invariant: `order` holds exactly the keys of `entries`, most recently used
+/// at the back. `changed` is set by every mutation that alters a published
+/// view and cleared when the views are rebuilt.
+#[derive(Debug, Default)]
+pub(super) struct LocationCatalogs {
+    entries: HashMap<String, Entry>,
+    order: VecDeque<String>,
+    changed: bool,
+}
+
+impl LocationCatalogs {
+    /// The entry for `location`, created if absent and marked recently used.
+    /// Creating one may evict the least recently used idle location.
+    pub(super) fn entry(&mut self, location: &str) -> &mut Entry {
+        self.changed = true;
+        if self.entries.contains_key(location) {
+            self.order.retain(|known| known != location);
+        } else {
+            self.entries.insert(location.to_owned(), Entry::default());
+        }
+        self.order.push_back(location.to_owned());
+        while self.entries.len() > MAX_CACHED_LOCATIONS {
+            let Some(index) = self
+                .order
+                .iter()
+                .position(|known| known != location && !self.entries[known].in_flight())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.order.remove(index) {
+                self.entries.remove(&evicted);
+            }
+        }
+        self.entries
+            .get_mut(location)
+            .expect("the entry was inserted above")
+    }
+
+    /// The entry for `location`, if cached.
+    pub(super) fn get(&self, location: &str) -> Option<&Entry> {
+        self.entries.get(location)
+    }
+
+    /// Treats every catalog as unread after the connection was replaced. Items
+    /// stay as display hints, but nothing is `Loaded` until it is read again.
+    pub(super) fn forget_connection(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.models.forget_connection();
+            entry.agents.forget_connection();
+            entry.commands.forget_connection();
+            entry.mcp.forget_connection();
+        }
+        self.changed = true;
+    }
+
+    /// Rebuilds the published views when something changed.
+    pub(super) fn take_views(&mut self) -> Option<Arc<[LocationCatalog]>> {
+        if !self.changed {
+            return None;
+        }
+        self.changed = false;
+        let views: Vec<LocationCatalog> = self
+            .order
+            .iter()
+            .filter_map(|location| {
+                let entry = self.entries.get(location)?;
+                let key = identity::LocationKey::try_new(location.clone()).ok()?;
+                Some(LocationCatalog {
+                    location: key,
+                    models: entry.models.view(),
+                    agents: entry.agents.view(),
+                    commands: entry.commands.view(),
+                    mcp_servers: entry.mcp.view(),
+                })
+            })
+            .collect();
+        Some(Arc::from(views))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocationCatalogs;
+    use super::MAX_CACHED_LOCATIONS;
+    use crate::snapshot::CatalogStatus;
+
+    #[test]
+    fn a_failed_read_keeps_loaded_items_and_reports_failure() {
+        let mut cache = LocationCatalogs::default();
+        let slot = &mut cache.entry("/a").commands;
+        slot.begin();
+        slot.finish(Ok(vec![]));
+        assert_eq!(slot.status, CatalogStatus::Loaded);
+        slot.begin();
+        slot.finish(Err("boom".into()));
+        assert_eq!(
+            slot.status,
+            CatalogStatus::Failed {
+                message: "boom".into()
+            }
+        );
+    }
+
+    #[test]
+    fn eviction_spares_the_requested_and_in_flight_locations() {
+        let mut cache = LocationCatalogs::default();
+        cache.entry("/busy").models.begin();
+        for index in 0..MAX_CACHED_LOCATIONS + 4 {
+            cache.entry(&format!("/idle/{index}"));
+        }
+        assert!(
+            cache.get("/busy").is_some(),
+            "in-flight reads are never orphaned"
+        );
+        assert!(
+            cache.get("/idle/0").is_none(),
+            "the oldest idle location goes first"
+        );
+        assert!(cache
+            .get(&format!("/idle/{}", MAX_CACHED_LOCATIONS + 3))
+            .is_some());
+    }
+
+    #[test]
+    fn identical_text_with_different_separators_is_a_different_location() {
+        let mut cache = LocationCatalogs::default();
+        cache.entry("C:\\repo").models.begin();
+        assert!(cache.get("C:/repo").is_none(), "paths are compared exactly");
+    }
+}

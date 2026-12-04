@@ -1,0 +1,2408 @@
+//! Portable transcript presentation state.
+//!
+//! The canonical projector stays the source of truth for messages, tool
+//! boundaries and identity. This module builds the *rows a reader sees*:
+//! ordinary content, compact routine summaries, change summaries, running work
+//! and shells. Presentation rows own stable identities derived from their first
+//! canonical source, so growing a group refreshes one row instead of replacing
+//! the list.
+//!
+//! Rows, their content revisions, expansion and inspector state change on
+//! their own schedule. This module owns them and returns a semantic
+//! [`ListPlan`]; a renderer translates that plan into its own list operations
+//! and keeps only the framework list state and scroll offsets that need a real
+//! viewport.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt;
+
+use identity::SessionKey;
+use projection::DiffPreview;
+use projection::ExpansionSet;
+use projection::ItemKind;
+use projection::ItemStatus;
+use projection::ToolCategory;
+use projection::ToolChild;
+use projection::TranscriptItem;
+use projection::TranscriptItemId;
+use runtime::ActiveConversation;
+use runtime::ShellOutputView;
+
+/// Full text loaded for one selected tool or shell row.
+#[derive(Clone, Debug)]
+pub struct InspectedItem {
+    /// Row identity this text belongs to.
+    pub id: TranscriptItemId,
+    /// Unbounded canonical text.
+    pub text: String,
+}
+
+/// Selection and lazy inspection for the transcript inspector.
+#[derive(Debug, Default)]
+pub struct InspectorState {
+    selected: Option<TranscriptItemId>,
+    item: Option<InspectedItem>,
+    generation: u64,
+    error: Option<String>,
+}
+
+impl InspectorState {
+    /// Selects a row and starts a new inspection generation.
+    ///
+    /// Returns the generation a completion must carry to be applied.
+    pub fn select(&mut self, id: TranscriptItemId) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.selected = Some(id);
+        self.item = None;
+        self.error = None;
+        self.generation
+    }
+
+    /// Clears the selection and invalidates in-flight completions.
+    pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.selected = None;
+        self.item = None;
+        self.error = None;
+    }
+
+    /// Whether a completion still belongs to the current selection.
+    #[must_use]
+    pub fn is_current(&self, requested: &TranscriptItemId, generation: u64) -> bool {
+        generation == self.generation && self.selected.as_ref() == Some(requested)
+    }
+
+    /// Stores loaded text for the current selection.
+    pub fn complete(&mut self, id: TranscriptItemId, text: String) {
+        self.item = Some(InspectedItem { id, text });
+        self.error = None;
+    }
+
+    /// Records why the selected row could not be loaded.
+    pub fn fail(&mut self, reason: String) {
+        self.item = None;
+        self.error = Some(reason);
+    }
+
+    /// Selected row, if any.
+    #[must_use]
+    pub fn selected(&self) -> Option<&TranscriptItemId> {
+        self.selected.as_ref()
+    }
+
+    /// Loaded text for one row, if it is the selected one.
+    #[must_use]
+    pub fn text_for(&self, id: &TranscriptItemId) -> Option<&str> {
+        self.item
+            .as_ref()
+            .filter(|item| &item.id == id)
+            .map(|item| item.text.as_str())
+    }
+
+    /// Last inspection error, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+/// How the GPUI list must be updated to match the semantic rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListPlan {
+    /// Nothing changed.
+    None,
+    /// The session changed or rows were rearranged: reset to this length.
+    Reset {
+        /// Number of rows to mount.
+        len: usize,
+        /// Whether the previous session's reading anchor should be restored.
+        restore: bool,
+    },
+    /// Rows were appended at the end and no existing row changed.
+    Append {
+        /// Number of new rows.
+        count: usize,
+    },
+    /// Older rows were prepended at the start and no existing row changed.
+    Prepend {
+        /// Number of new rows.
+        count: usize,
+    },
+    /// Existing rows changed content and must be remeasured.
+    Refresh {
+        /// Row indices to splice one-for-one.
+        rows: Vec<usize>,
+    },
+    /// Rows moved at either edge *and* existing rows changed. The list can
+    /// still splice instead of rebuilding everything.
+    Splice {
+        /// Rows added at the start.
+        prepend: usize,
+        /// Rows added at the end.
+        append: usize,
+        /// Changed row indices in the new list.
+        refresh: Vec<usize>,
+    },
+    /// Replace a bounded range and remeasure retained rows whose content changed.
+    Replace {
+        /// First index of the old range.
+        start: usize,
+        /// Number of old rows removed.
+        removed: usize,
+        /// Number of new rows inserted.
+        inserted: usize,
+        /// Changed retained row indices in the new list.
+        refresh: Vec<usize>,
+    },
+}
+
+/// What one presentation row represents.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PresentationKind {
+    /// One canonical message or marker.
+    Content,
+    /// Compact summary of routine successful activity.
+    Routine,
+    /// Compact summary of edits.
+    Change,
+    /// One separately visible activity call (delegation, failure, running).
+    Activity,
+    /// One server-owned shell message.
+    Shell,
+}
+
+impl PresentationKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Content => "content",
+            Self::Routine => "routine",
+            Self::Change => "change",
+            Self::Activity => "activity",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+/// Stable presentation-row identity.
+///
+/// It is derived from the presentation kind and the first canonical item the
+/// row represents. Vector position, timestamps and the last child are never
+/// part of the identity.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PresentationId(String);
+
+impl PresentationId {
+    fn new(kind: PresentationKind, first: &TranscriptItemId) -> Self {
+        Self(format!("{}:{}", kind.label(), first.as_str()))
+    }
+}
+
+impl fmt::Display for PresentationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// One edit inside a change row.
+#[derive(Clone, Debug)]
+pub struct ChangeEntry {
+    /// Canonical child identity. Context commands act on this child.
+    pub id: TranscriptItemId,
+    /// Normalized path, when the edit exposed one.
+    pub path: Option<String>,
+    /// Safe per-edit `+N −M` counts, when a patch was recoverable.
+    pub counts: Option<String>,
+    /// Bounded unified diff for this edit.
+    pub diff: Option<DiffPreview>,
+}
+
+/// One running child inside the activity box. It never becomes a second
+/// top-level row: its label is part of the box's content revision only.
+#[derive(Clone, Debug)]
+pub struct RunningActivity {
+    pub id: TranscriptItemId,
+    pub category: ToolCategory,
+    pub label: String,
+}
+
+/// One failed child inside the activity box. Failure is a first-class visible
+/// state, not a category summary that can hide behind a successful edit.
+#[derive(Clone, Debug)]
+pub struct ActivityFailure {
+    pub id: TranscriptItemId,
+    pub category: ToolCategory,
+    pub label: String,
+    /// Bounded last useful line from the failure body, when one exists.
+    pub detail: String,
+}
+
+/// The bounded scannable state inside one activity box.
+///
+/// Each vector is already bounded at projection time; `*_count` preserves the
+/// true total so the renderer can show `+N` without inventing names.
+#[derive(Clone, Debug, Default)]
+pub struct ActivityBurst {
+    /// Useful basenames from successful file-touching work.
+    pub files: Vec<String>,
+    pub file_count: usize,
+    /// One or two bounded command descriptions.
+    pub commands: Vec<String>,
+    pub command_count: usize,
+    /// Successful edits with their bounded diff previews.
+    pub changes: Vec<ChangeEntry>,
+    /// Live routine work, kept inside this box.
+    pub running: Vec<RunningActivity>,
+    /// Failed work, explicit and adjacent to the settled summaries.
+    pub failures: Vec<ActivityFailure>,
+}
+
+/// Names shown at once in a compact live/failure line. The count still shows
+/// the true total.
+const ACTIVITY_VISIBLE_NAMES: usize = 3;
+
+/// One row the desktop transcript can render.
+#[derive(Clone, Debug)]
+pub struct PresentationRow {
+    /// Stable identity for the list and expansion state.
+    pub id: PresentationId,
+    /// What this row represents.
+    pub kind: PresentationKind,
+    /// Content fingerprint over everything this row displays.
+    pub content_rev: u64,
+    /// Canonical items and children this row represents.
+    pub sources: Vec<TranscriptItemId>,
+    /// Canonical item for content, shell and legacy activity rows.
+    pub item: Option<TranscriptItemId>,
+    /// Summary or label shown in the collapsed header.
+    pub heading: String,
+    /// Aggregate status.
+    pub status: ItemStatus,
+    /// Tool children for a routine or single activity row.
+    pub children: Vec<ToolChild>,
+    /// Edit entries for a change row.
+    pub changes: Vec<ChangeEntry>,
+    /// Compact activity-burst categories, present only on `Routine` rows.
+    pub burst: Option<ActivityBurst>,
+    /// Safe group totals, only when every edit is unique and has a patch.
+    pub totals: Option<(usize, usize)>,
+    /// Newest complete lines for a running shell (at most three).
+    pub shell_tail: Vec<String>,
+    /// Whether a running shell has no output yet.
+    pub shell_waiting: bool,
+    /// Whether the retained shell output is truncated.
+    pub shell_truncated: bool,
+}
+
+impl PresentationRow {
+    /// Whether the row is the compact activity family.
+    #[must_use]
+    pub fn is_activity(&self) -> bool {
+        matches!(
+            self.kind,
+            PresentationKind::Routine
+                | PresentationKind::Change
+                | PresentationKind::Activity
+                | PresentationKind::Shell
+        )
+    }
+
+    /// First canonical source used as the stable reading anchor.
+    #[must_use]
+    pub fn first_source(&self) -> Option<&TranscriptItemId> {
+        self.sources.first()
+    }
+}
+
+/// Rows, expansion and inspector state for the open conversation.
+#[derive(Debug)]
+pub struct TranscriptState {
+    session: Option<SessionKey>,
+    rows: Vec<std::sync::Arc<PresentationRow>>,
+    ids: Vec<PresentationId>,
+    revs: Vec<u64>,
+    expanded: ExpansionSet,
+    /// Rows the reader explicitly closed.
+    collapsed: HashSet<TranscriptItemId>,
+    /// Running shell rows that default to open.
+    auto_expanded: HashSet<TranscriptItemId>,
+    inspector: InspectorState,
+    /// Canonical identities present in the retained rows.
+    ///
+    /// Updated with the retained prefix rather than rebuilt from every item on
+    /// a tail delta, so expansion retention stays proportional to changed rows.
+    sources: HashSet<TranscriptItemId>,
+    /// Canonical identity/revision of the last applied conversation.
+    ///
+    /// A streamed delta normally changes only the tail, so the stable prefix of
+    /// presentation rows can be retained instead of rebuilding the whole
+    /// transcript. `content_rev` already fingerprints every child and status
+    /// the row builder observes, so it is the cache key directly. This is
+    /// derived state and is cleared with the session.
+    item_cache: Vec<(TranscriptItemId, u64)>,
+    /// Presentation mode used to build the cached rows.
+    detailed_cache: bool,
+    /// Whether live shell tails participated in the cached rows.
+    shells_cached: bool,
+    /// Presentation rows built by the most recent apply, for work accounting.
+    last_rebuilt_rows: usize,
+}
+
+/// Cheap signature of everything the row builder observes about an item.
+///
+/// `content_rev` is an FNV fingerprint of the item's prose, tool children,
+/// status and model, so it already catches real child changes. The remaining
+/// fields are folded in directly without walking every child, because a row's
+/// layout also depends on its kind, status, shell id and child count.
+fn item_signature(item: &TranscriptItem) -> u64 {
+    use std::hash::Hash;
+    use std::hash::Hasher;
+
+    fn status_code(status: ItemStatus) -> u8 {
+        match status {
+            ItemStatus::None => 0,
+            ItemStatus::Running => 1,
+            ItemStatus::Completed => 2,
+            ItemStatus::Failed => 3,
+            ItemStatus::Marker => 4,
+        }
+    }
+
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    item.content_rev.hash(&mut hash);
+    item.kind.hash(&mut hash);
+    status_code(item.status).hash(&mut hash);
+    item.shell_id.hash(&mut hash);
+    item.children.len().hash(&mut hash);
+    // Child status changes affect grouping without always moving a fixture's
+    // content revision. Fold only the numeric status, never child strings.
+    let mut child_statuses = 0_u64;
+    for child in &item.children {
+        child_statuses = child_statuses
+            .wrapping_mul(31)
+            .wrapping_add(u64::from(status_code(child.status)));
+    }
+    child_statuses.hash(&mut hash);
+    hash.finish()
+}
+
+/// A retained row prefix plus the canonical index where rebuilding resumes.
+#[derive(Clone, Copy)]
+struct IncrementalCut {
+    row: usize,
+    item: usize,
+}
+
+impl Default for TranscriptState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TranscriptState {
+    /// Creates empty transcript presentation state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            session: None,
+            rows: Vec::new(),
+            ids: Vec::new(),
+            revs: Vec::new(),
+            expanded: ExpansionSet::new(),
+            collapsed: HashSet::new(),
+            auto_expanded: HashSet::new(),
+            inspector: InspectorState::default(),
+            sources: HashSet::new(),
+            item_cache: Vec::new(),
+            detailed_cache: false,
+            shells_cached: false,
+            last_rebuilt_rows: 0,
+        }
+    }
+
+    /// Shell rows still running in the applied conversation.
+    ///
+    /// Maintained with the rows each apply replaces, so reading it does not
+    /// scan the transcript. These are exactly the rows opened automatically.
+    #[must_use]
+    pub fn running_shells(&self) -> usize {
+        self.auto_expanded.len()
+    }
+
+    /// Owning session of the current rows.
+    #[must_use]
+    pub fn session(&self) -> Option<&SessionKey> {
+        self.session.as_ref()
+    }
+
+    /// Current row identities in transcript order.
+    #[must_use]
+    pub fn ids(&self) -> &[PresentationId] {
+        &self.ids
+    }
+
+    /// One presentation row by list index.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<&std::sync::Arc<PresentationRow>> {
+        self.rows.get(index)
+    }
+
+    /// Canonical source for a row, used as the viewport anchor.
+    #[must_use]
+    pub fn canonical_for_row(&self, index: usize) -> Option<TranscriptItemId> {
+        self.rows
+            .get(index)
+            .and_then(|row| row.first_source().cloned())
+    }
+
+    /// Whether a canonical row or child is currently presented.
+    #[must_use]
+    pub fn is_expanded(&self, id: &TranscriptItemId) -> bool {
+        if self.collapsed.contains(id) {
+            return false;
+        }
+        self.expanded.contains(id) || self.auto_expanded.contains(id)
+    }
+
+    /// Inspector state.
+    #[must_use]
+    pub fn inspector(&self) -> &InspectorState {
+        &self.inspector
+    }
+
+    /// Mutable inspector state.
+    pub fn inspector_mut(&mut self) -> &mut InspectorState {
+        &mut self.inspector
+    }
+
+    /// Toggles one canonical row and returns its presentation index when it is
+    /// still present.
+    #[cfg(test)]
+    pub fn toggle(&mut self, id: &TranscriptItemId) -> Option<usize> {
+        let index = self.row_index_for(id)?;
+        self.toggle_expanded(id);
+        Some(index)
+    }
+
+    /// Toggles a row or a tool child nested inside a folded row.
+    ///
+    /// The explicit choice is remembered separately from the running default,
+    /// so a manual collapse survives the next output poll.
+    pub fn toggle_expanded(&mut self, id: &TranscriptItemId) {
+        if self.is_expanded(id) {
+            self.expanded.remove(id);
+            self.auto_expanded.remove(id);
+            self.collapsed.insert(id.clone());
+        } else {
+            self.collapsed.remove(id);
+            self.expanded.toggle(id);
+            if !self.expanded.contains(id) {
+                self.collapsed.insert(id.clone());
+            }
+        }
+    }
+
+    /// Presentation rows built by the most recent [`Self::apply`].
+    ///
+    /// Unlike `ids().len()`, this reports the work actually performed: a
+    /// tail-only streamed delta retains the stable prefix.
+    #[must_use]
+    pub fn rows_rebuilt_last(&self) -> usize {
+        self.last_rebuilt_rows
+    }
+
+    /// Row that owns `id`, including a child nested inside a folded row.
+    #[must_use]
+    pub fn row_index_for(&self, id: &TranscriptItemId) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.item.as_ref() == Some(id) || row.sources.iter().any(|item| item == id)
+        })
+    }
+
+    /// The three presentation products are deliberately different, not three
+    /// densities of one list:
+    ///
+    /// - **Compact** answers "what happened?" It groups routine successful
+    ///   work into one scannable activity burst between prose boundaries,
+    ///   names important paths and commands, and always separates failures,
+    ///   running work and delegation. Reasoning and system scaffolding are
+    ///   absent; they never split an investigation.
+    /// - **Detailed** answers "how did it happen?" It is a chronological work
+    ///   log with one stable row per canonical tool child and bounded evidence
+    ///   inline. It is never a raw protocol dump and never reuses Compact's
+    ///   category groups.
+    /// - **Inspector** answers "what exactly is this?" It keeps full retained
+    ///   output, subagent and shell state, and session/model/context details
+    ///   separate from the visible transcript. Its state is independently
+    ///   generation-guarded in `InspectorState`.
+    ///
+    /// Switching modes changes the presentation row set, not the canonical
+    /// conversation. `ListPlan` reconciliation stays the authority; every
+    /// grouped row carries all canonical sources it represents so search and
+    /// context targets survive the switch.
+    ///
+    /// Reconciles presentation rows with the published conversation.
+    ///
+    /// A session change clears expansion and the inspector, because the rows
+    /// belong to another conversation. A same-session update preserves both.
+    pub fn apply(
+        &mut self,
+        active: Option<&ActiveConversation>,
+        detailed: bool,
+        shell_outputs: &[ShellOutputView],
+    ) -> ListPlan {
+        let Some(active) = active else {
+            self.session = None;
+            self.rows.clear();
+            self.ids.clear();
+            self.revs.clear();
+            self.expanded.clear();
+            self.collapsed.clear();
+            self.auto_expanded.clear();
+            self.inspector.clear();
+            self.sources.clear();
+            self.item_cache.clear();
+            self.detailed_cache = detailed;
+            self.shells_cached = false;
+            self.last_rebuilt_rows = 0;
+            return ListPlan::Reset {
+                len: 0,
+                restore: false,
+            };
+        };
+        let cut = if self.session.as_ref() == Some(&active.key)
+            && self.detailed_cache == detailed
+            && shell_outputs.is_empty()
+            && !self.shells_cached
+        {
+            self.incremental_cut(active)
+        } else {
+            None
+        };
+        if let Some(cut) = cut {
+            let suffix = build_rows_from(active, detailed, shell_outputs, cut.item);
+            self.last_rebuilt_rows = suffix.len();
+
+            // Detach the replaced tail and account for it without touching the
+            // retained prefix.
+            let old_rows = self.rows.split_off(cut.row);
+            let old_ids = self.ids.split_off(cut.row);
+            let old_revs = self.revs.split_off(cut.row);
+            for row in &old_rows {
+                for source in &row.sources {
+                    self.sources.remove(source);
+                }
+                if row.kind == PresentationKind::Shell && row.status == ItemStatus::Running {
+                    if let Some(item) = &row.item {
+                        self.auto_expanded.remove(item);
+                    }
+                }
+            }
+
+            let new_ids: Vec<PresentationId> = suffix.iter().map(|row| row.id.clone()).collect();
+            let new_revs: Vec<u64> = suffix.iter().map(|row| row.content_rev).collect();
+            let plan = reconciliation_from(&old_ids, &old_revs, &new_ids, &new_revs, cut.row);
+
+            for row in &suffix {
+                self.sources.extend(row.sources.iter().cloned());
+                if row.kind == PresentationKind::Shell && row.status == ItemStatus::Running {
+                    if let Some(item) = &row.item {
+                        self.auto_expanded.insert(item.clone());
+                    }
+                }
+            }
+            self.rows.extend(suffix);
+            self.ids.extend(new_ids);
+            self.revs.extend(new_revs);
+            self.item_cache.truncate(cut.item);
+            self.item_cache.extend(
+                active
+                    .items
+                    .iter()
+                    .skip(cut.item)
+                    .map(|item| (item.id.clone(), item_signature(item))),
+            );
+            self.detailed_cache = detailed;
+            self.shells_cached = !shell_outputs.is_empty();
+            self.expanded.retain(|id| self.sources.contains(id));
+            self.collapsed.retain(|id| self.sources.contains(id));
+            return plan;
+        }
+
+        let rows = build_rows(active, detailed, shell_outputs);
+        self.last_rebuilt_rows = rows.len();
+        self.item_cache = active
+            .items
+            .iter()
+            .map(|item| (item.id.clone(), item_signature(item)))
+            .collect();
+        self.detailed_cache = detailed;
+        self.shells_cached = !shell_outputs.is_empty();
+        let new_ids: Vec<PresentationId> = rows.iter().map(|row| row.id.clone()).collect();
+        let new_revs: Vec<u64> = rows.iter().map(|row| row.content_rev).collect();
+        let sources = all_sources(active);
+
+        if self.session.as_ref() != Some(&active.key) {
+            self.session = Some(active.key.clone());
+            self.rows = rows;
+            self.ids = new_ids;
+            self.revs = new_revs;
+            self.sources = sources;
+            self.expanded.clear();
+            self.collapsed.clear();
+            self.auto_expanded.clear();
+            self.inspector.clear();
+            self.last_rebuilt_rows = self.rows.len();
+            self.rebuild_auto_expanded();
+            return ListPlan::Reset {
+                len: self.ids.len(),
+                restore: true,
+            };
+        }
+
+        let resulting = reconciliation(&self.ids, &self.revs, &new_ids, &new_revs);
+        self.rows = rows;
+        self.ids = new_ids;
+        self.revs = new_revs;
+        self.sources = sources;
+        self.expanded.retain(|id| self.sources.contains(id));
+        self.collapsed.retain(|id| self.sources.contains(id));
+        self.rebuild_auto_expanded();
+        resulting
+    }
+
+    /// Finds a safe canonical cut for a same-session update.
+    ///
+    /// Anything before the returned index is byte-identical to the previous
+    /// apply. The cut is widened backwards over a contiguous activity run so a
+    /// status change that merges or splits a burst cannot reuse a stale row.
+    fn incremental_cut(&self, active: &ActiveConversation) -> Option<IncrementalCut> {
+        if self.rows.is_empty() || self.item_cache.is_empty() {
+            return None;
+        }
+        let common = self.item_cache.len().min(active.items.len());
+        let mut first = 0;
+        while first < common
+            && self.item_cache[first].0 == active.items[first].id
+            && self.item_cache[first].1 == item_signature(&active.items[first])
+        {
+            first += 1;
+        }
+        if first == common && self.item_cache.len() == active.items.len() {
+            return Some(IncrementalCut {
+                row: self.rows.len(),
+                item: active.items.len(),
+            });
+        }
+
+        let (mut cut_row, cut_item) = if first < self.item_cache.len() {
+            let changed = &self.item_cache[first].0;
+            let row = self.rows.iter().position(|row| {
+                row.item.as_ref() == Some(changed) || row.sources.iter().any(|id| id == changed)
+            })?;
+            let item = self.rows[row]
+                .sources
+                .iter()
+                .chain(self.rows[row].item.iter())
+                .filter_map(|id| self.item_cache.iter().position(|(cached, _)| cached == id))
+                .min()?;
+            (row, item)
+        } else {
+            // Pure append: the new tail may join the final activity burst.
+            let last = self.rows.len() - 1;
+            if self.rows[last].is_activity() {
+                let item = self.rows[last]
+                    .sources
+                    .iter()
+                    .filter_map(|id| self.item_cache.iter().position(|(cached, _)| cached == id))
+                    .min()?;
+                (last, item)
+            } else {
+                (self.rows.len(), first)
+            }
+        };
+
+        while cut_row > 0 && self.rows[cut_row - 1].is_activity() {
+            cut_row -= 1;
+        }
+        if cut_row < self.rows.len() {
+            let item = self.rows[cut_row]
+                .sources
+                .iter()
+                .filter_map(|id| self.item_cache.iter().position(|(cached, _)| cached == id))
+                .min()
+                .unwrap_or(cut_item);
+            return Some(IncrementalCut { row: cut_row, item });
+        }
+        Some(IncrementalCut {
+            row: cut_row,
+            item: cut_item,
+        })
+    }
+
+    fn rebuild_auto_expanded(&mut self) {
+        let mut auto = HashSet::new();
+        for row in &self.rows {
+            if row.kind == PresentationKind::Shell && row.status == ItemStatus::Running {
+                if let Some(item) = &row.item {
+                    auto.insert(item.clone());
+                }
+            }
+        }
+        self.auto_expanded = auto;
+    }
+}
+
+/// Every canonical item and child identity currently present in the snapshot.
+fn all_sources(active: &ActiveConversation) -> HashSet<TranscriptItemId> {
+    let mut sources = HashSet::new();
+    for item in active.items.iter() {
+        sources.insert(item.id.clone());
+        for child in &item.children {
+            sources.insert(child.id.clone());
+        }
+    }
+    sources
+}
+
+/// Reconciles only the replaced suffix of an incremental apply.
+///
+/// The retained prefix is byte-identical, so a change at its boundary can be
+/// expressed using indices offset by the retained prefix.
+fn reconciliation_from(
+    old_ids: &[PresentationId],
+    old_revs: &[u64],
+    new_ids: &[PresentationId],
+    new_revs: &[u64],
+    prefix: usize,
+) -> ListPlan {
+    let new_len = prefix + new_ids.len();
+    if prefix == 0 {
+        return reconciliation(old_ids, old_revs, new_ids, new_revs);
+    }
+    match reconciliation(old_ids, old_revs, new_ids, new_revs) {
+        ListPlan::None => ListPlan::None,
+        ListPlan::Refresh { rows } => ListPlan::Refresh {
+            rows: rows.into_iter().map(|row| row + prefix).collect(),
+        },
+        ListPlan::Append { count } => ListPlan::Append { count },
+        ListPlan::Prepend { count } => ListPlan::Replace {
+            start: prefix,
+            removed: 0,
+            inserted: count,
+            refresh: Vec::new(),
+        },
+        ListPlan::Reset { .. } => ListPlan::Reset {
+            len: new_len,
+            restore: true,
+        },
+        ListPlan::Splice {
+            prepend: 0,
+            append,
+            refresh,
+        } => ListPlan::Splice {
+            prepend: 0,
+            append,
+            refresh: refresh.into_iter().map(|row| row + prefix).collect(),
+        },
+        ListPlan::Splice {
+            prepend,
+            append: 0,
+            refresh,
+        } => ListPlan::Replace {
+            start: prefix,
+            removed: 0,
+            inserted: prepend,
+            refresh: refresh.into_iter().map(|row| row + prefix).collect(),
+        },
+        ListPlan::Splice { .. } => ListPlan::Replace {
+            start: prefix,
+            removed: old_ids.len(),
+            inserted: new_ids.len(),
+            refresh: Vec::new(),
+        },
+        ListPlan::Replace {
+            start,
+            removed,
+            inserted,
+            refresh,
+        } => ListPlan::Replace {
+            start: start + prefix,
+            removed,
+            inserted,
+            refresh: refresh.into_iter().map(|row| row + prefix).collect(),
+        },
+    }
+}
+
+/// Computes the incremental list update for a same-session row set.
+fn reconciliation(
+    old_ids: &[PresentationId],
+    old_revs: &[u64],
+    new_ids: &[PresentationId],
+    new_revs: &[u64],
+) -> ListPlan {
+    if old_ids == new_ids {
+        let rows: Vec<usize> = old_revs
+            .iter()
+            .zip(new_revs.iter())
+            .enumerate()
+            .filter_map(|(index, (old, new))| (old != new).then_some(index))
+            .collect();
+        return if rows.is_empty() {
+            ListPlan::None
+        } else {
+            ListPlan::Refresh { rows }
+        };
+    }
+
+    let old_len = old_ids.len();
+    let new_len = new_ids.len();
+    if new_len > old_len && new_ids.starts_with(old_ids) {
+        let appended = new_len - old_len;
+        let refresh: Vec<usize> = old_revs
+            .iter()
+            .zip(new_revs.iter())
+            .enumerate()
+            .filter_map(|(index, (old, new))| (old != new).then_some(index))
+            .collect();
+        return if refresh.is_empty() {
+            ListPlan::Append { count: appended }
+        } else {
+            ListPlan::Splice {
+                prepend: 0,
+                append: appended,
+                refresh,
+            }
+        };
+    }
+    if new_len > old_len && new_ids.ends_with(old_ids) {
+        let prepended = new_len - old_len;
+        let refresh: Vec<usize> = old_revs
+            .iter()
+            .zip(new_revs[prepended..].iter())
+            .enumerate()
+            .filter_map(|(index, (old, new))| {
+                (old != new).then_some(index.saturating_add(prepended))
+            })
+            .collect();
+        return if refresh.is_empty() {
+            ListPlan::Prepend { count: prepended }
+        } else {
+            ListPlan::Splice {
+                prepend: prepended,
+                append: 0,
+                refresh,
+            }
+        };
+    }
+
+    let prefix = old_ids
+        .iter()
+        .zip(new_ids)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let suffix = old_ids[prefix..]
+        .iter()
+        .rev()
+        .zip(new_ids[prefix..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let removed = old_len - prefix - suffix;
+    let inserted = new_len - prefix - suffix;
+    let mut refresh = Vec::new();
+    for index in 0..prefix {
+        if old_revs[index] != new_revs[index] {
+            refresh.push(index);
+        }
+    }
+    for offset in 0..suffix {
+        let old_index = old_len - suffix + offset;
+        let new_index = new_len - suffix + offset;
+        if old_revs[old_index] != new_revs[new_index] {
+            refresh.push(new_index);
+        }
+    }
+    ListPlan::Replace {
+        start: prefix,
+        removed,
+        inserted,
+        refresh,
+    }
+}
+
+/// One shared grouping pass feeds both presentations. Only the content of an
+/// activity box changes between Compact and Detailed; its identity and its
+/// chronological position do not.
+fn build_rows(
+    active: &ActiveConversation,
+    detailed: bool,
+    shell_outputs: &[ShellOutputView],
+) -> Vec<std::sync::Arc<PresentationRow>> {
+    build_rows_from(active, detailed, shell_outputs, 0)
+}
+
+/// Builds presentation rows starting at one canonical index.
+///
+/// `start` is a row-grouping boundary established by [`TranscriptState`]:
+/// either zero, or the first canonical item of the trailing activity run whose
+/// content changed. Starting with empty grouping state is correct at such a
+/// boundary because the preceding row is prose.
+fn build_rows_from(
+    active: &ActiveConversation,
+    detailed: bool,
+    shell_outputs: &[ShellOutputView],
+    start: usize,
+) -> Vec<std::sync::Arc<PresentationRow>> {
+    let mut rows: Vec<PresentationRow> = Vec::new();
+    // Child -> owning canonical item. Built once per pass so flushing a burst
+    // never rescans every canonical item to discover a child's group.
+    let mut owners: HashMap<TranscriptItemId, TranscriptItemId> = HashMap::new();
+    for item in active.items.iter().skip(start) {
+        for child in &item.children {
+            owners.insert(child.id.clone(), item.id.clone());
+        }
+    }
+    // Parent identity is kept with each child so search and Inspector can
+    // still resolve the canonical tool group that produced the work.
+    let mut burst: Vec<(TranscriptItemId, ToolChild)> = Vec::new();
+    // Reasoning is subordinate. It is represented separately in Detailed but
+    // is buffered so it never splits an otherwise continuous activity burst.
+    let mut markers: Vec<PresentationRow> = Vec::new();
+
+    fn flush_markers(rows: &mut Vec<PresentationRow>, markers: &mut Vec<PresentationRow>) {
+        rows.append(markers);
+    }
+
+    fn flush_burst(
+        rows: &mut Vec<PresentationRow>,
+        markers: &mut Vec<PresentationRow>,
+        burst: &mut Vec<(TranscriptItemId, ToolChild)>,
+        owners: &HashMap<TranscriptItemId, TranscriptItemId>,
+        detailed: bool,
+    ) {
+        if burst.is_empty() {
+            return;
+        }
+        flush_markers(rows, markers);
+        // Deterministic source order: each child, then its parent, then the
+        // owning canonical group discovered through the one-pass lookup.
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        for (parent, child) in burst.iter() {
+            if seen.insert(child.id.clone()) {
+                sources.push(child.id.clone());
+            }
+            if seen.insert(parent.clone()) {
+                sources.push(parent.clone());
+            }
+        }
+        for (_, child) in burst.iter() {
+            if let Some(owner) = owners.get(&child.id) {
+                if seen.insert(owner.clone()) {
+                    sources.push(owner.clone());
+                }
+            }
+        }
+        // Move the children out of the burst instead of cloning them again;
+        // the row genuinely owns its rendered children.
+        let children: Vec<ToolChild> = std::mem::take(burst)
+            .into_iter()
+            .map(|(_, child)| child)
+            .collect();
+        let first = children[0].id.clone();
+        rows.push(activity_box_row(&first, sources, children, detailed));
+    }
+
+    for item in active.items.iter().skip(start) {
+        match item.kind {
+            ItemKind::Reasoning | ItemKind::System | ItemKind::Skill | ItemKind::Marker => {
+                if detailed {
+                    markers.push(content_row(item));
+                }
+            }
+            ItemKind::UserText | ItemKind::AssistantText | ItemKind::Compaction => {
+                flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
+                flush_markers(&mut rows, &mut markers);
+                rows.push(content_row(item));
+            }
+            ItemKind::Shell => {
+                flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
+                flush_markers(&mut rows, &mut markers);
+                rows.push(shell_row(item, shell_outputs));
+            }
+            ItemKind::ToolGroup | ItemKind::Tool => {
+                if item.children.is_empty() {
+                    flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
+                    flush_markers(&mut rows, &mut markers);
+                    rows.push(activity_row(item, Vec::new()));
+                    continue;
+                }
+                let mut used_parent = false;
+                for child in &item.children {
+                    if projection::classify(&child.name) == ToolCategory::Delegate {
+                        // Delegation is its own long-lived work stream.
+                        flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
+                        flush_markers(&mut rows, &mut markers);
+                        rows.push(activity_row_for_child(item, child, &mut used_parent));
+                    } else {
+                        // Completed, running and failed routine work all stay
+                        // in the same burst. Status changes content, never the
+                        // top-level presentation identity.
+                        burst.push((item.id.clone(), child.clone()));
+                    }
+                }
+            }
+        }
+    }
+    flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
+    flush_markers(&mut rows, &mut markers);
+    rows.into_iter().map(std::sync::Arc::new).collect()
+}
+
+fn content_row(item: &TranscriptItem) -> PresentationRow {
+    PresentationRow {
+        id: PresentationId::new(PresentationKind::Content, &item.id),
+        kind: PresentationKind::Content,
+        content_rev: rev(&[
+            item.id.as_str(),
+            &format!("{:?}", item.kind),
+            &item.content_rev.to_string(),
+        ]),
+        sources: vec![item.id.clone()],
+        item: Some(item.id.clone()),
+        heading: item.heading.clone(),
+        status: item.status,
+        children: Vec::new(),
+        changes: Vec::new(),
+        burst: None,
+        totals: None,
+        shell_tail: Vec::new(),
+        shell_waiting: false,
+        shell_truncated: false,
+    }
+}
+
+fn activity_row(item: &TranscriptItem, children: Vec<ToolChild>) -> PresentationRow {
+    let first = children
+        .first()
+        .map_or_else(|| item.id.clone(), |child| child.id.clone());
+    let heading = if children.len() == 1 {
+        children[0].label.clone()
+    } else {
+        item.heading.clone()
+    };
+    let status = if children.is_empty() {
+        item.status
+    } else if children
+        .iter()
+        .any(|child| child.status == ItemStatus::Running)
+    {
+        ItemStatus::Running
+    } else if children
+        .iter()
+        .any(|child| child.status == ItemStatus::Failed)
+    {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Completed
+    };
+    let mut material = vec![item.id.as_str().to_owned(), heading.clone()];
+    for child in &children {
+        push_child_material(&mut material, child);
+    }
+    let mut sources = vec![item.id.clone()];
+    sources.push(first.clone());
+    let mut seen: HashSet<TranscriptItemId> = sources.iter().cloned().collect();
+    for child in &children {
+        if seen.insert(child.id.clone()) {
+            sources.push(child.id.clone());
+        }
+    }
+    PresentationRow {
+        id: PresentationId::new(PresentationKind::Activity, &first),
+        kind: PresentationKind::Activity,
+        content_rev: rev_refs(&material),
+        sources,
+        item: Some(item.id.clone()),
+        heading,
+        status,
+        children,
+        changes: Vec::new(),
+        burst: None,
+        totals: None,
+        shell_tail: Vec::new(),
+        shell_waiting: false,
+        shell_truncated: false,
+    }
+}
+
+fn activity_row_for_child(
+    item: &TranscriptItem,
+    child: &ToolChild,
+    used_parent: &mut bool,
+) -> PresentationRow {
+    let mut row = activity_row(item, vec![child.clone()]);
+    // The presented row is the child, not the canonical group. Context and
+    // inspection must resolve to the child that was clicked.
+    row.item = None;
+    row.sources = vec![child.id.clone()];
+    if !*used_parent {
+        row.sources.push(item.id.clone());
+        *used_parent = true;
+    }
+    row
+}
+
+fn shell_row(item: &TranscriptItem, shell_outputs: &[ShellOutputView]) -> PresentationRow {
+    let live = item.shell_id.as_ref().and_then(|shell_id| {
+        shell_outputs
+            .iter()
+            .find(|view| view.session == item.session && &view.shell_id == shell_id)
+    });
+    let text = live.map_or(item.body.as_str(), |view| view.tail.as_str());
+    let lines = shell_tail_lines(text);
+    let running = item.status == ItemStatus::Running;
+    let waiting = running && lines.is_empty();
+    let truncated = live.is_some_and(|view| view.truncated) || item.truncated;
+    let mut material = vec![
+        item.id.as_str().to_owned(),
+        item.content_rev.to_string(),
+        format!("{:?}", item.status),
+        text.to_owned(),
+        truncated.to_string(),
+    ];
+    if let Some(view) = live {
+        material.push(view.cursor.to_string());
+        material.push(view.size.to_string());
+    }
+    PresentationRow {
+        id: PresentationId::new(PresentationKind::Shell, &item.id),
+        kind: PresentationKind::Shell,
+        content_rev: rev_refs(&material),
+        sources: vec![item.id.clone()],
+        item: Some(item.id.clone()),
+        heading: item.heading.clone(),
+        status: item.status,
+        children: Vec::new(),
+        changes: Vec::new(),
+        burst: None,
+        totals: None,
+        shell_tail: lines,
+        shell_waiting: waiting,
+        shell_truncated: truncated,
+    }
+}
+
+/// Builds the bounded category, live and failure summaries for one box.
+fn activity_burst(children: &[ToolChild]) -> ActivityBurst {
+    let mut burst = ActivityBurst::default();
+    for child in children {
+        if child.status == ItemStatus::Running {
+            if burst.running.len() < ACTIVITY_VISIBLE_NAMES {
+                burst.running.push(RunningActivity {
+                    id: child.id.clone(),
+                    category: projection::classify(&child.name),
+                    label: bounded(subject_of(&child.label), 56),
+                });
+            }
+            continue;
+        }
+        if child.status == ItemStatus::Failed {
+            if burst.failures.len() < ACTIVITY_VISIBLE_NAMES {
+                let detail = shell_tail_lines(&child.body)
+                    .into_iter()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map_or_else(|| bounded(&child.body, 56), |line| bounded(&line, 56));
+                burst.failures.push(ActivityFailure {
+                    id: child.id.clone(),
+                    category: projection::classify(&child.name),
+                    label: bounded(subject_of(&child.label), 56),
+                    detail,
+                });
+            }
+            continue;
+        }
+        match projection::classify(&child.name) {
+            ToolCategory::Read | ToolCategory::Web => {
+                burst.file_count += 1;
+                let name = basename(subject_of(&child.label));
+                if burst.files.len() < 3 && !name.is_empty() && !burst.files.contains(&name) {
+                    burst.files.push(name);
+                }
+            }
+            ToolCategory::Shell | ToolCategory::Code => {
+                burst.command_count += 1;
+                if burst.commands.len() < 2 {
+                    burst.commands.push(bounded(subject_of(&child.label), 56));
+                }
+            }
+            ToolCategory::Edit => burst.changes.push(change_entry(child)),
+            // Searches and other tools stay represented by their source ids;
+            // they do not contribute a named file or command line.
+            ToolCategory::Search | ToolCategory::Other | ToolCategory::Delegate => {}
+        }
+    }
+    burst
+}
+
+/// The single top-level activity box for one burst. Compact and Detailed both
+/// use this identity; only `detailed` and the child content revision differ.
+fn activity_box_row(
+    first: &TranscriptItemId,
+    sources: Vec<TranscriptItemId>,
+    children: Vec<ToolChild>,
+    detailed: bool,
+) -> PresentationRow {
+    let burst = activity_burst(&children);
+    let status = if !burst.running.is_empty() {
+        ItemStatus::Running
+    } else if !burst.failures.is_empty() {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Completed
+    };
+    let mut material = vec![if detailed { "detailed" } else { "compact" }.to_owned()];
+    for child in &children {
+        push_child_material(&mut material, child);
+    }
+    material.push(format!("{}", burst.file_count));
+    material.push(format!("{}", burst.command_count));
+    for entry in &burst.changes {
+        material.push(entry.id.as_str().to_owned());
+        material.push(entry.path.clone().unwrap_or_default());
+        material.push(entry.counts.clone().unwrap_or_default());
+    }
+    // Live and failed work changes this row's content revision, never its ID.
+    for running in &burst.running {
+        material.push(running.id.as_str().to_owned());
+        material.push(format!("{:?}", running.category));
+        material.push(running.label.clone());
+    }
+    for failure in &burst.failures {
+        material.push(failure.id.as_str().to_owned());
+        material.push(format!("{:?}", failure.category));
+        material.push(failure.label.clone());
+        material.push(failure.detail.clone());
+    }
+    PresentationRow {
+        id: PresentationId::new(PresentationKind::Routine, first),
+        kind: PresentationKind::Routine,
+        content_rev: rev_refs(&material),
+        sources,
+        item: None,
+        heading: "Activity".to_owned(),
+        status,
+        children,
+        changes: Vec::new(),
+        burst: Some(burst),
+        totals: None,
+        shell_tail: Vec::new(),
+        shell_waiting: false,
+        shell_truncated: false,
+    }
+}
+
+/// The part of a tool label after its category prefix, for example the path in
+/// `Read src/app.rs` or the command in `Shell cargo test`.
+fn subject_of(label: &str) -> &str {
+    label.split_once(' ').map_or(label, |(_, subject)| subject)
+}
+
+fn basename(subject: &str) -> String {
+    bounded(
+        subject
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .trim(),
+        28,
+    )
+}
+
+fn bounded(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    let mut shortened: String = text.chars().take(limit.saturating_sub(1)).collect();
+    shortened.push('\u{2026}');
+    shortened
+}
+
+fn change_entry(child: &ToolChild) -> ChangeEntry {
+    let path = child
+        .diff
+        .as_ref()
+        .and_then(|diff| diff.path.as_deref())
+        .or_else(|| {
+            child
+                .label
+                .strip_prefix("Edit ")
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+        })
+        .map(normalize_path);
+    ChangeEntry {
+        id: child.id.clone(),
+        path,
+        counts: child.diff.as_ref().map(DiffPreview::counts),
+        diff: child.diff.clone(),
+    }
+}
+
+/// Normalizes a path for unique-file counting only. It never rewrites what the
+/// row displays.
+fn normalize_path(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    while normalized.starts_with("./") {
+        normalized.drain(..2);
+    }
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
+    normalized
+}
+
+/// Newest complete lines for the fixed three-line live area.
+///
+/// Terminal cursor/title/OSC sequences are removed rather than interpreted;
+/// the transcript is not a terminal emulator.
+fn shell_tail_lines(text: &str) -> Vec<String> {
+    let text = sanitize_shell_text(text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let complete = text.ends_with('\n');
+    let mut lines: Vec<&str> = text.lines().collect();
+    if !complete && lines.len() > 1 {
+        lines.pop();
+    }
+    let start = lines.len().saturating_sub(3);
+    lines[start..]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
+fn sanitize_shell_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for byte in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&byte) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(byte) = chars.next() {
+                        if byte == '\u{7}' {
+                            break;
+                        }
+                        if byte == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) | None => {}
+            }
+            continue;
+        }
+        if character == '\n' || character == '\t' || !character.is_control() {
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn push_child_material(material: &mut Vec<String>, child: &ToolChild) {
+    material.push(child.id.as_str().to_owned());
+    material.push(child.label.clone());
+    material.push(format!("{:?}", child.status));
+    material.push(child.body.clone());
+    if let Some(diff) = &child.diff {
+        material.push(diff.counts());
+        for line in &diff.lines {
+            material.push(line.text.clone());
+        }
+    }
+}
+
+fn rev(parts: &[&str]) -> u64 {
+    rev_refs(
+        &parts
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn rev_refs(parts: &[String]) -> u64 {
+    // FNV-1a is intentionally local and deterministic; identities never use it.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use identity::OperationTarget;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use projection::DiffPreview;
+    use projection::ItemKind;
+    use projection::ItemStatus;
+    use projection::ToolChild;
+    use projection::TranscriptItem;
+    use projection::TranscriptItemId;
+    use runtime::ActiveConversation;
+
+    use super::ListPlan;
+    use super::PresentationKind;
+    use super::TranscriptState;
+
+    fn session(name: &str) -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new(name).expect("session id"),
+        )
+    }
+
+    fn row_item() -> harness_api::ItemId {
+        harness_api::ItemId::try_new(session("ses_a"), None, "row").expect("item")
+    }
+
+    fn item(id: &str, rev: u64) -> Arc<TranscriptItem> {
+        Arc::new(TranscriptItem {
+            id: TranscriptItemId::from_encoded(id),
+            session: session("ses_a"),
+            message: None,
+            item: row_item(),
+            kind: projection::ItemKind::AssistantText,
+            heading: String::new(),
+            body: format!("body {id}"),
+            status: projection::ItemStatus::None,
+            content_rev: rev,
+            truncated: false,
+            has_full_content: false,
+            shell_id: None,
+            model: None,
+            children: Vec::new(),
+            diff: None,
+            created_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            shell_end: None,
+        })
+    }
+
+    fn child(id: &str, name: &str, status: ItemStatus) -> ToolChild {
+        ToolChild {
+            id: TranscriptItemId::from_encoded(id),
+            name: name.into(),
+            label: format!("{name} {id}"),
+            status,
+            body: String::new(),
+            diff: None,
+            has_full_content: true,
+            truncated: false,
+        }
+    }
+
+    fn edit(id: &str, path: &str, additions: usize) -> ToolChild {
+        ToolChild {
+            id: TranscriptItemId::from_encoded(id),
+            name: "edit".into(),
+            label: format!("Edit {path}"),
+            status: ItemStatus::Completed,
+            body: String::new(),
+            diff: Some(DiffPreview {
+                path: Some(path.into()),
+                lines: Vec::new(),
+                additions,
+                deletions: 1,
+                hidden: 0,
+            }),
+            has_full_content: true,
+            truncated: false,
+        }
+    }
+
+    fn group(id: &str, children: Vec<ToolChild>) -> Arc<TranscriptItem> {
+        Arc::new(TranscriptItem {
+            id: TranscriptItemId::from_encoded(id),
+            session: session("ses_a"),
+            message: None,
+            item: row_item(),
+            kind: ItemKind::ToolGroup,
+            heading: "group".into(),
+            body: String::new(),
+            status: ItemStatus::Completed,
+            content_rev: 1,
+            truncated: false,
+            has_full_content: false,
+            shell_id: None,
+            model: None,
+            children,
+            diff: None,
+            created_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            shell_end: None,
+        })
+    }
+
+    fn reasoning(id: &str) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        value.kind = ItemKind::Reasoning;
+        Arc::new(value)
+    }
+
+    fn conversation(key: SessionKey, items: Vec<Arc<TranscriptItem>>) -> ActiveConversation {
+        ActiveConversation {
+            target: OperationTarget::new(
+                key.clone(),
+                identity::BindingRevision::INITIAL,
+                identity::ConnectionEpoch::INITIAL,
+            ),
+            key,
+            items: items.into(),
+            older_available: false,
+            usage: Default::default(),
+            responses: std::sync::Arc::default(),
+            requires_reconciliation: false,
+        }
+    }
+
+    fn kinds(state: &TranscriptState) -> Vec<PresentationKind> {
+        (0..state.ids().len())
+            .filter_map(|index| state.row(index).map(|row| row.kind))
+            .collect()
+    }
+
+    #[test]
+    fn a_session_switch_resets_rows_expansion_and_inspector() {
+        let first = session("ses_a");
+        let second = session("ses_b");
+        let mut state = TranscriptState::new();
+        let plan = state.apply(
+            Some(&conversation(
+                first,
+                vec![item("msg_a", 1), item("msg_b", 1)],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(
+            plan,
+            ListPlan::Reset {
+                len: 2,
+                restore: true
+            }
+        );
+        let row = TranscriptItemId::from_encoded("msg_a");
+        state.toggle(&row);
+        state.inspector_mut().select(row.clone());
+        assert!(state.is_expanded(&row));
+
+        let plan = state.apply(
+            Some(&conversation(second, vec![item("msg_c", 1)])),
+            false,
+            &[],
+        );
+        assert_eq!(
+            plan,
+            ListPlan::Reset {
+                len: 1,
+                restore: true
+            }
+        );
+        assert!(!state.is_expanded(&row));
+        assert!(state.inspector().selected().is_none());
+    }
+
+    #[test]
+    fn appended_and_prepended_rows_report_the_splice_size() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(key.clone(), vec![item("msg_b", 1)])),
+            false,
+            &[],
+        );
+
+        let plan = state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_b", 1), item("msg_c", 1)],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(plan, ListPlan::Append { count: 1 });
+
+        let plan = state.apply(
+            Some(&conversation(
+                key,
+                vec![item("msg_a", 1), item("msg_b", 1), item("msg_c", 1)],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(plan, ListPlan::Prepend { count: 1 });
+        assert_eq!(state.ids().len(), 3);
+    }
+
+    #[test]
+    fn a_streamed_delta_refreshes_only_the_changed_row() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), item("msg_b", 1)],
+            )),
+            false,
+            &[],
+        );
+
+        let plan = state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), item("msg_b", 2)],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
+        assert_eq!(
+            state.rows_rebuilt_last(),
+            1,
+            "a tail delta must not rebuild the stable prefix"
+        );
+
+        let plan = state.apply(
+            Some(&conversation(key, vec![item("msg_a", 1), item("msg_b", 2)])),
+            false,
+            &[],
+        );
+        assert_eq!(plan, ListPlan::None);
+        assert_eq!(state.rows_rebuilt_last(), 0, "a no-op rebuilds no rows");
+    }
+
+    #[test]
+    fn a_shrunk_transcript_removes_only_the_missing_row() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), item("msg_b", 1)],
+            )),
+            false,
+            &[],
+        );
+
+        let plan = state.apply(Some(&conversation(key, vec![item("msg_b", 1)])), false, &[]);
+        assert_eq!(
+            plan,
+            ListPlan::Replace {
+                start: 0,
+                removed: 1,
+                inserted: 0,
+                refresh: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_middle_insertion_retains_and_refreshes_surrounding_rows() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(key.clone(), vec![item("a", 1), item("c", 1)])),
+            false,
+            &[],
+        );
+        let plan = state.apply(
+            Some(&conversation(
+                key,
+                vec![item("a", 2), item("b", 1), item("c", 2)],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(
+            plan,
+            ListPlan::Replace {
+                start: 1,
+                removed: 0,
+                inserted: 1,
+                refresh: vec![0, 2],
+            }
+        );
+    }
+
+    #[test]
+    fn toggling_an_unknown_row_does_nothing() {
+        let mut state = TranscriptState::new();
+        assert_eq!(
+            state.toggle(&TranscriptItemId::from_encoded("missing")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_late_inspection_cannot_replace_a_newer_selection() {
+        let first = TranscriptItemId::from_encoded("first");
+        let second = TranscriptItemId::from_encoded("second");
+        let mut inspector = super::InspectorState::default();
+
+        let generation = inspector.select(first.clone());
+        assert!(inspector.is_current(&first, generation));
+        let newer = inspector.select(second.clone());
+        assert!(!inspector.is_current(&first, generation));
+        assert!(inspector.is_current(&second, newer));
+
+        inspector.complete(first.clone(), "stale".into());
+        assert!(inspector.text_for(&first).is_some());
+        assert!(inspector.text_for(&second).is_none());
+
+        inspector.clear();
+        assert!(!inspector.is_current(&first, generation));
+        assert!(inspector.selected().is_none());
+    }
+
+    #[test]
+    fn hidden_reasoning_does_not_split_one_compact_investigation() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        let plan = state.apply(
+            Some(&conversation(
+                key,
+                vec![
+                    group("g1", vec![child("c1", "read", ItemStatus::Completed)]),
+                    reasoning("r1"),
+                    group("g2", vec![child("c2", "grep", ItemStatus::Completed)]),
+                ],
+            )),
+            false,
+            &[],
+        );
+        assert!(matches!(plan, ListPlan::Reset { len: 1, .. }));
+        assert_eq!(kinds(&state), vec![PresentationKind::Routine]);
+        let burst = state
+            .row(0)
+            .and_then(|row| row.burst.as_ref())
+            .expect("burst");
+        assert_eq!(burst.file_count, 1);
+        assert_eq!(burst.files, vec!["c1"]);
+    }
+
+    #[test]
+    fn a_mixed_group_partitions_reads_edits_and_failures_in_order() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key,
+                vec![group(
+                    "g1",
+                    vec![
+                        child("r1", "read", ItemStatus::Completed),
+                        child("r2", "read", ItemStatus::Completed),
+                        edit("e1", "src/lib.rs", 3),
+                        child("s1", "grep", ItemStatus::Completed),
+                        child("x1", "bash", ItemStatus::Failed),
+                    ],
+                )],
+            )),
+            false,
+            &[],
+        );
+        // Reads, the edit, the search and the failure share one Activity box.
+        // Failure is an explicit live state inside it, not a second top-level
+        // row that can disappear when the status settles.
+        assert_eq!(kinds(&state), vec![PresentationKind::Routine]);
+        let burst = state
+            .row(0)
+            .and_then(|row| row.burst.as_ref())
+            .expect("burst");
+        assert_eq!(burst.file_count, 2);
+        assert_eq!(burst.files, vec!["r1", "r2"]);
+        assert_eq!(burst.changes.len(), 1);
+        assert_eq!(burst.changes[0].path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(burst.failures.len(), 1);
+        assert!(burst.failures[0].id.as_str().ends_with("x1"));
+        assert_eq!(state.row(0).map(|row| row.status), Some(ItemStatus::Failed));
+        assert!(state.row(0).is_some_and(|row| row
+            .sources
+            .iter()
+            .any(|source| source.as_str().ends_with("x1"))));
+    }
+
+    #[test]
+    fn repeated_edits_never_fabricate_a_net_diff() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key,
+                vec![group(
+                    "g1",
+                    vec![
+                        edit("e1", "src/lib.rs", 3),
+                        edit("e2", "src/lib.rs", 2),
+                        edit("e3", "ci.yml", 1),
+                    ],
+                )],
+            )),
+            false,
+            &[],
+        );
+        let row = state.row(0).expect("activity burst");
+        assert_eq!(row.kind, PresentationKind::Routine);
+        let burst = row.burst.as_ref().expect("burst");
+        assert_eq!(burst.changes.len(), 3);
+        let mut paths: Vec<&str> = burst
+            .changes
+            .iter()
+            .map(|entry| entry.path.as_deref().unwrap_or(""))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths, vec!["ci.yml", "src/lib.rs"]);
+        assert!(row.totals.is_none(), "repeated edits are not a net diff");
+    }
+
+    #[test]
+    fn unique_edits_stay_in_one_activity_burst_with_bounded_diffs() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key,
+                vec![group(
+                    "g1",
+                    vec![edit("e1", "src/lib.rs", 3), edit("e2", "ci.yml", 1)],
+                )],
+            )),
+            false,
+            &[],
+        );
+        let row = state.row(0).expect("activity burst");
+        assert_eq!(row.kind, PresentationKind::Routine);
+        let burst = row.burst.as_ref().expect("burst");
+        assert_eq!(burst.changes.len(), 2);
+        assert_eq!(burst.changes[0].counts.as_deref(), Some("+3 −1"));
+        assert_eq!(burst.changes[1].counts.as_deref(), Some("+1 −1"));
+        assert!(burst.changes.iter().all(|entry| entry.diff.is_some()));
+    }
+
+    #[test]
+    fn a_growing_group_refreshes_one_row_instead_of_resetting() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![
+                    item("msg_a", 1),
+                    group("g1", vec![child("r1", "read", ItemStatus::Completed)]),
+                ],
+            )),
+            false,
+            &[],
+        );
+        let before = state.ids().to_vec();
+        let plan = state.apply(
+            Some(&conversation(
+                key,
+                vec![
+                    item("msg_a", 1),
+                    group(
+                        "g1",
+                        vec![
+                            child("r1", "read", ItemStatus::Completed),
+                            child("r2", "read", ItemStatus::Completed),
+                        ],
+                    ),
+                ],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
+        assert_eq!(
+            state.ids(),
+            before,
+            "a new child never inserts a top-level row"
+        );
+        assert_eq!(state.ids().len(), 2);
+        let burst = state
+            .row(1)
+            .and_then(|row| row.burst.as_ref())
+            .expect("burst");
+        assert_eq!(burst.file_count, 2);
+        assert_eq!(burst.files, vec!["r1", "r2"]);
+    }
+
+    #[test]
+    fn a_running_shell_keeps_identity_across_output_revisions() {
+        let key = session("ses_a");
+        let mut shell = Arc::try_unwrap(item("msg_shell", 1)).expect("single owner");
+        shell.kind = ItemKind::Shell;
+        shell.status = ItemStatus::Running;
+        shell.heading = "cargo watch".into();
+        shell.shell_id = Some("sh_watch".into());
+        let shell_session = shell.session.clone();
+        let shell = Arc::new(shell);
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(key.clone(), vec![shell.clone()])),
+            false,
+            &[],
+        );
+        let id = state.ids()[0].clone();
+        let first = state.row(0).map(|row| row.content_rev);
+        assert!(state.is_expanded(&TranscriptItemId::from_encoded("msg_shell")));
+
+        let plan = state.apply(
+            Some(&conversation(key.clone(), vec![shell])),
+            false,
+            &[runtime::ShellOutputView {
+                session: shell_session,
+                shell_id: "sh_watch".into(),
+                tail: "one\ntwo\nthree\n".into(),
+                cursor: 14,
+                size: 14,
+                truncated: false,
+            }],
+        );
+        assert_eq!(state.ids()[0], id);
+        assert!(matches!(plan, ListPlan::Refresh { .. }));
+        assert_ne!(state.row(0).map(|row| row.content_rev), first);
+        assert_eq!(
+            state.row(0).map(|row| row.shell_tail.clone()),
+            Some(vec!["one".into(), "two".into(), "three".into()])
+        );
+
+        // A manual collapse survives the next output poll.
+        let shell_id = TranscriptItemId::from_encoded("msg_shell");
+        state.toggle_expanded(&shell_id);
+        assert!(!state.is_expanded(&shell_id));
+        state.apply(
+            Some(&conversation(
+                key,
+                vec![Arc::new(TranscriptItem {
+                    id: shell_id.clone(),
+                    session: session("ses_a"),
+                    message: None,
+                    item: row_item(),
+                    kind: ItemKind::Shell,
+                    heading: "cargo watch".into(),
+                    body: String::new(),
+                    status: ItemStatus::Running,
+                    content_rev: 2,
+                    truncated: false,
+                    has_full_content: true,
+                    shell_id: Some("sh_watch".into()),
+                    model: None,
+                    children: Vec::new(),
+                    diff: None,
+                    created_ms: None,
+                    duration_ms: None,
+                    exit_code: None,
+                    shell_end: None,
+                })],
+            )),
+            false,
+            &[],
+        );
+        assert!(!state.is_expanded(&shell_id));
+    }
+
+    #[test]
+    fn live_output_changes_only_the_shell_row() {
+        let key = session("ses_a");
+        let mut shell = Arc::try_unwrap(item("msg_shell", 1)).expect("single owner");
+        shell.kind = ItemKind::Shell;
+        shell.status = ItemStatus::Running;
+        shell.heading = "cargo watch".into();
+        shell.shell_id = Some("sh_watch".into());
+        let shell_session = shell.session.clone();
+        let shell = Arc::new(shell);
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), shell.clone()],
+            )),
+            false,
+            &[],
+        );
+        let plan = state.apply(
+            Some(&conversation(key, vec![item("msg_a", 1), shell])),
+            false,
+            &[runtime::ShellOutputView {
+                session: shell_session,
+                shell_id: "sh_watch".into(),
+                tail: "line\n".into(),
+                cursor: 5,
+                size: 5,
+                truncated: false,
+            }],
+        );
+        assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
+    }
+
+    #[test]
+    fn switching_verbosity_preserves_expansion_and_canonical_anchor() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), reasoning("r1"), item("msg_b", 1)],
+            )),
+            false,
+            &[],
+        );
+        let anchor = state
+            .canonical_for_row(1)
+            .expect("compact content row anchor");
+        let reason = TranscriptItemId::from_encoded("r1");
+        // Reasoning is hidden in Compact, so explain why the canonical source
+        // for row 1 is not reasoning; the anchor must still resolve after the
+        // mode switch.
+        assert_ne!(anchor, reason);
+        let index_before = state.row_index_for(&anchor).expect("anchor row");
+
+        let plan = state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), reasoning("r1"), item("msg_b", 1)],
+            )),
+            true,
+            &[],
+        );
+        assert!(matches!(plan, ListPlan::Replace { .. }));
+        assert_eq!(state.row_index_for(&anchor), Some(index_before + 1));
+        assert_eq!(kinds(&state).len(), 3);
+
+        let plan = state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![item("msg_a", 1), reasoning("r1"), item("msg_b", 1)],
+            )),
+            false,
+            &[],
+        );
+        assert!(matches!(plan, ListPlan::Replace { .. }));
+        assert_eq!(state.row_index_for(&anchor), Some(index_before));
+    }
+
+    #[test]
+    fn reconciliation_reconstructs_identical_presentation_ids() {
+        let session = projection::fixture_session();
+        let mut store = conversations::ConversationStore::new(session.clone());
+        store
+            .apply_snapshot(
+                store.snapshot_ticket(),
+                projection::fixture_messages().expect("fixture"),
+            )
+            .expect("same session");
+        let mut projected = projection::Projection::new(session.clone());
+        projected.refresh(&store);
+        let active = conversation(session, projected.items().to_vec());
+
+        let mut first = TranscriptState::new();
+        first.apply(Some(&active), false, &[]);
+        let mut second = TranscriptState::new();
+        second.apply(Some(&active), false, &[]);
+        assert_eq!(first.ids(), second.ids());
+        let first_revs: Vec<u64> = (0..first.ids().len())
+            .filter_map(|index| first.row(index).map(|row| row.content_rev))
+            .collect();
+        let second_revs: Vec<u64> = (0..second.ids().len())
+            .filter_map(|index| second.row(index).map(|row| row.content_rev))
+            .collect();
+        assert_eq!(first_revs, second_revs);
+    }
+
+    #[test]
+    fn desktop_replays_the_shared_fixture_in_canonical_order() {
+        let messages = projection::fixture_messages().expect("fixture decodes");
+        let trace = projection::replay(messages, &[]).expect("canonical replay");
+        assert_eq!(trace.shape, projection::expected_shape());
+        assert!(projection::conformance_errors(&trace).is_empty());
+
+        let faults = [
+            projection::PlaybackFault::Duplicate { index: 2, times: 3 },
+            projection::PlaybackFault::Reorder { from: 3, to: 0 },
+        ];
+        let repaired =
+            projection::replay(projection::fixture_messages().expect("fixture"), &faults)
+                .expect("reconciled replay");
+        assert_eq!(repaired, trace);
+    }
+
+    fn with_kind(value: Arc<TranscriptItem>, kind: ItemKind) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(value).expect("single owner");
+        value.kind = kind;
+        Arc::new(value)
+    }
+
+    /// One long turn: prose, reasoning, 8 tool children (reads, searches,
+    /// shell/code, two edits, delegation and a failure), and a server shell.
+    fn realistic_turn() -> Vec<Arc<TranscriptItem>> {
+        vec![
+            with_kind(item("u1", 1), ItemKind::UserText),
+            reasoning("r1"),
+            item("a1", 1),
+            group(
+                "g1",
+                vec![
+                    child("c1", "read", ItemStatus::Completed),
+                    child("c2", "grep", ItemStatus::Completed),
+                    child("c3", "bash", ItemStatus::Completed),
+                    child("c4", "execute", ItemStatus::Completed),
+                    edit("e1", "src/app.rs", 16),
+                    edit("e2", "crates/foo.rs", 4),
+                    child("d1", "task", ItemStatus::Completed),
+                    child("x1", "read", ItemStatus::Failed),
+                ],
+            ),
+            with_kind(item("s1", 1), ItemKind::Shell),
+        ]
+    }
+
+    fn project_turn(detailed: bool) -> TranscriptState {
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(session("ses_a"), realistic_turn())),
+            detailed,
+            &[],
+        );
+        state
+    }
+
+    #[test]
+    fn compact_reports_outcomes_without_reasoning_or_protocol_rows() {
+        let state = project_turn(false);
+        assert_eq!(
+            kinds(&state),
+            vec![
+                PresentationKind::Content,
+                PresentationKind::Content,
+                PresentationKind::Routine,
+                PresentationKind::Activity,
+                PresentationKind::Routine,
+                PresentationKind::Shell,
+            ]
+        );
+        // Reasoning is absent, and it did not split the burst.
+        assert!(state
+            .row_index_for(&TranscriptItemId::from_encoded("r1"))
+            .is_none());
+        let burst = state
+            .row(2)
+            .and_then(|row| row.burst.as_ref())
+            .expect("burst");
+        assert_eq!(burst.file_count, 1);
+        assert_eq!(burst.command_count, 2);
+        assert_eq!(burst.changes.len(), 2);
+        assert_eq!(burst.files, vec!["c1"]);
+        // The delegate is its own boundary; the trailing failure stays inside
+        // the next activity box instead of becoming a separate row.
+        assert_eq!(state.row(3).map(|row| row.children.len()), Some(1));
+        let trailing = state
+            .row(4)
+            .and_then(|row| row.burst.as_ref())
+            .expect("trailing burst");
+        assert_eq!(trailing.failures.len(), 1);
+        assert_eq!(state.row(4).map(|row| row.status), Some(ItemStatus::Failed));
+    }
+
+    #[test]
+    fn detailed_is_the_same_activity_box_with_ordered_children() {
+        let state = project_turn(true);
+        // Prose, reasoning, prose, Activity box, delegate, trailing box,
+        // server shell. No tool child is a top-level row.
+        assert_eq!(state.ids().len(), 7);
+        let boxes: Vec<_> = (0..state.ids().len())
+            .filter_map(|index| state.row(index))
+            .filter(|row| row.kind == PresentationKind::Routine)
+            .collect();
+        assert_eq!(boxes.len(), 2);
+        let row = boxes[0];
+        assert_eq!(row.children.len(), 6);
+        let expected = ["c1", "c2", "c3", "c4", "e1", "e2"];
+        for (position, child) in row.children.iter().enumerate() {
+            assert_eq!(child.id.as_str(), expected[position]);
+            assert!(
+                row.sources.iter().any(|source| source == &child.id),
+                "child {} is a source of the box",
+                child.id
+            );
+        }
+        assert_eq!(boxes[1].children.len(), 1);
+        assert_eq!(boxes[1].children[0].id.as_str(), "x1");
+        // Delegation stays its own semantic row; reasoning stays subordinate.
+        assert_eq!(
+            kinds(&state)
+                .into_iter()
+                .filter(|kind| *kind == PresentationKind::Activity)
+                .count(),
+            1
+        );
+        assert!(state
+            .row_index_for(&TranscriptItemId::from_encoded("r1"))
+            .is_some());
+    }
+
+    #[test]
+    fn running_work_stays_inside_the_box_and_completion_keeps_its_identity() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key.clone(),
+                vec![
+                    item("msg_a", 1),
+                    group(
+                        "g1",
+                        vec![
+                            child("r1", "read", ItemStatus::Completed),
+                            child("w1", "bash", ItemStatus::Running),
+                        ],
+                    ),
+                ],
+            )),
+            false,
+            &[],
+        );
+        let ids = state.ids().to_vec();
+        let running_rev = state.row(1).map(|row| row.content_rev);
+        let burst = state
+            .row(1)
+            .and_then(|row| row.burst.as_ref())
+            .expect("burst");
+        assert_eq!(burst.running.len(), 1);
+        assert_eq!(burst.running[0].id.as_str(), "w1");
+        assert_eq!(
+            state.row(1).map(|row| row.status),
+            Some(ItemStatus::Running)
+        );
+
+        let plan = state.apply(
+            Some(&conversation(
+                key,
+                vec![
+                    item("msg_a", 1),
+                    group(
+                        "g1",
+                        vec![
+                            child("r1", "read", ItemStatus::Completed),
+                            child("w1", "bash", ItemStatus::Completed),
+                        ],
+                    ),
+                ],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(
+            state.ids(),
+            ids,
+            "running to completed never changes the row set"
+        );
+        assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
+        assert_ne!(state.row(1).map(|row| row.content_rev), running_rev);
+        let burst = state
+            .row(1)
+            .and_then(|row| row.burst.as_ref())
+            .expect("burst");
+        assert!(burst.running.is_empty());
+        assert_eq!(burst.command_count, 1);
+    }
+
+    #[test]
+    fn an_assistant_reply_closes_the_burst_and_starts_the_next_one() {
+        let key = session("ses_a");
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(
+                key,
+                vec![
+                    item("msg_a", 1),
+                    group("g1", vec![child("c1", "read", ItemStatus::Completed)]),
+                    item("msg_b", 1),
+                    group("g2", vec![child("c2", "grep", ItemStatus::Completed)]),
+                ],
+            )),
+            false,
+            &[],
+        );
+        assert_eq!(
+            kinds(&state),
+            vec![
+                PresentationKind::Content,
+                PresentationKind::Routine,
+                PresentationKind::Content,
+                PresentationKind::Routine,
+            ]
+        );
+        assert_eq!(
+            state.row(1).map(|row| row.id.to_string()).as_deref(),
+            Some("routine:c1")
+        );
+        assert_eq!(
+            state.row(3).map(|row| row.id.to_string()).as_deref(),
+            Some("routine:c2")
+        );
+    }
+
+    #[test]
+    fn switching_modes_changes_the_presentation_set_not_the_conversation() {
+        let mut state = project_turn(false);
+        let key = state.session().expect("projected session").clone();
+        let compact_ids = state.ids().to_vec();
+        let anchor = TranscriptItemId::from_encoded("a1");
+        let anchor_before = state.row_index_for(&anchor).expect("compact anchor");
+
+        let plan = state.apply(
+            Some(&conversation(key.clone(), realistic_turn())),
+            true,
+            &[],
+        );
+        assert!(matches!(plan, ListPlan::Replace { .. }));
+        assert_ne!(
+            state.ids(),
+            compact_ids,
+            "mode switch is a semantic row change"
+        );
+        assert_eq!(state.row_index_for(&anchor), Some(anchor_before + 1));
+
+        state.apply(Some(&conversation(key, realistic_turn())), false, &[]);
+        assert_eq!(state.ids(), compact_ids, "Compact rows return unchanged");
+        assert_eq!(state.row_index_for(&anchor), Some(anchor_before));
+    }
+}

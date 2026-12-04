@@ -1,0 +1,96 @@
+//! Unverified build stubs for every non-Windows target.
+//!
+//! These targets expose the same application-facing surface as the Windows
+//! adapter, but no native credential store or local-service discovery has been
+//! implemented or tested. Every secret-store operation fails closed and
+//! discovery reports no installation, so a build cannot silently act as though
+//! it were Windows.
+//!
+//! This module exists to keep the workspace buildable and to make the
+//! unverified status explicit in code and diagnostics. It is not a product
+//! claim; see `sandcat/docs/release-checklist.md` for the native-testing gate.
+
+use crate::registration::{DiscoveredLocalService, RegistrationError};
+use crate::secret::{SecretRef, SecretStore, SecretStoreError, SecretString};
+
+/// Human-readable status for diagnostics, logs and release notes.
+pub const PLATFORM_STATUS: &str = "unverified build stub: native credential storage and \
+local-service discovery are not implemented or tested on this platform";
+/// A fail-closed stand-in for the Windows Credential Manager adapter.
+///
+/// `open()` always fails. The [`SecretStore`] implementation is present so the
+/// type can still be named by shared application code, but no instance can be
+/// constructed through the public API.
+pub struct UnverifiedSecretStore;
+
+impl UnverifiedSecretStore {
+    /// Refuses to open because this platform has no tested adapter.
+    pub fn open() -> Result<Self, SecretStoreError> {
+        Err(unsupported())
+    }
+}
+
+impl SecretStore for UnverifiedSecretStore {
+    fn put(&self, _reference: &SecretRef, _secret: &SecretString) -> Result<(), SecretStoreError> {
+        Err(unsupported())
+    }
+
+    fn get(&self, _reference: &SecretRef) -> Result<Option<SecretString>, SecretStoreError> {
+        Err(unsupported())
+    }
+
+    fn delete(&self, _reference: &SecretRef) -> Result<bool, SecretStoreError> {
+        Err(unsupported())
+    }
+}
+
+/// Reports that no local service adapter exists on this platform.
+///
+/// This is not an error: mobile and macOS builds simply have no trusted
+/// discovery path yet, and the caller must use manual pairing.
+pub fn discover_local_service() -> Result<Option<DiscoveredLocalService>, RegistrationError> {
+    Ok(None)
+}
+
+/// Refuses to open external URLs on unverified platforms.
+pub fn open_external_url(_url: &str) -> Result<(), String> {
+    Err(PLATFORM_STATUS.to_owned())
+}
+
+fn unsupported() -> SecretStoreError {
+    SecretStoreError::Unavailable {
+        reason: PLATFORM_STATUS.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discover_local_service;
+    use super::UnverifiedSecretStore;
+    use crate::secret::CredentialSlot;
+    use crate::secret::SecretRef;
+    use crate::secret::SecretStore;
+    use crate::secret::SecretString;
+
+    #[test]
+    fn the_stub_refuses_to_open_the_credential_store() {
+        assert!(UnverifiedSecretStore::open().is_err());
+    }
+
+    #[test]
+    fn discovery_reports_no_local_installation() {
+        let discovered = discover_local_service().expect("discovery is not an error");
+        assert!(discovered.is_none());
+    }
+
+    #[test]
+    fn the_store_never_accepts_or_returns_a_secret() {
+        let store = UnverifiedSecretStore;
+        let reference = SecretRef::for_server(identity::ServerId::new(), CredentialSlot::AuthToken);
+        assert!(store
+            .put(&reference, &SecretString::new("must-not-persist"))
+            .is_err());
+        assert!(store.get(&reference).is_err());
+        assert!(store.delete(&reference).is_err());
+    }
+}

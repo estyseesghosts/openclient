@@ -1,0 +1,1322 @@
+use identity::MessageId;
+use identity::PermissionId;
+use identity::ProjectId;
+use identity::SessionId;
+use identity::ToolCallId;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::compaction::CompactionReason;
+use crate::error::DecodeError;
+use crate::error::StructuredError;
+use crate::goal::GoalState;
+use crate::goal::GOAL_CHANGED_EVENT;
+use crate::interaction::FormAnswer;
+use crate::interaction::FormInfo;
+use crate::interaction::PermissionReply;
+use crate::interaction::PermissionRequest;
+use crate::location::LocationRef;
+use crate::message::ShellOutput;
+use crate::message::ToolContent;
+use crate::revert::RevertState;
+use crate::session::ModelRef;
+use crate::session::TokenUsage;
+use crate::shell::ShellInfo;
+
+/// Durable sequence metadata attached to some events.
+///
+/// Its presence is an optimization for the experimental log, not a
+/// durability guarantee for `/api/event`; missed events still require
+/// reconciliation (`docs/opencode/server-api.md`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DurableEventInfo {
+    /// Aggregate identity chosen by the server.
+    #[serde(rename = "aggregateID")]
+    pub aggregate_id: String,
+    /// Per-aggregate sequence number.
+    pub seq: u64,
+    /// Event version.
+    #[serde(default)]
+    pub version: serde_json::Value,
+}
+
+/// One `GET /api/event` frame.
+///
+/// The envelope is deliberately lossless: `data` stays raw so an unknown or
+/// malformed known event can be reported and reconciled without dropping the
+/// stream. Typed decoding is opt-in through [`EventEnvelope::decode`].
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EventEnvelope {
+    /// Server event identifier.
+    pub id: String,
+    /// Server timestamp, when provided.
+    #[serde(default)]
+    pub created: Option<f64>,
+    /// Event kind string, e.g. `session.text.delta`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Event location, when the event is location-scoped.
+    #[serde(default)]
+    pub location: Option<LocationRef>,
+    /// Durable sequence metadata, when provided.
+    #[serde(default)]
+    pub durable: Option<DurableEventInfo>,
+    /// Event metadata, retained for diagnostics.
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    /// Raw event payload.
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+impl EventEnvelope {
+    /// Decodes a known event family.
+    ///
+    /// Unknown kinds return [`DecodedEvent::Unknown`]. A kind this build knows
+    /// but whose payload does not match the pinned schema returns an error so
+    /// the caller can schedule an authoritative refresh instead of applying a
+    /// partial mutation.
+    pub fn decode(&self) -> Result<DecodedEvent, DecodeError> {
+        match self.kind.as_str() {
+            "server.connected" => Ok(DecodedEvent::ServerConnected),
+            "session.created" => {
+                let data: SessionCreatedData = self.data()?;
+                Ok(DecodedEvent::SessionCreated {
+                    session_id: data.session_id,
+                    project_id: data.project_id,
+                    location: data.location,
+                    parent_id: data.parent_id,
+                    title: data.title,
+                    agent: data.agent,
+                    model: data.model,
+                })
+            }
+            "session.moved" => {
+                let data: SessionMovedData = self.data()?;
+                Ok(DecodedEvent::SessionMoved {
+                    session_id: data.session_id,
+                    project_id: data.project_id,
+                    location: data.location,
+                    subpath: data.subpath,
+                })
+            }
+            "session.deleted" => Ok(DecodedEvent::SessionDeleted {
+                session_id: self.session_only()?,
+            }),
+            "session.archived" => Ok(DecodedEvent::SessionArchived {
+                session_id: self.session_only()?,
+            }),
+            "session.unarchived" => Ok(DecodedEvent::SessionUnarchived {
+                session_id: self.session_only()?,
+            }),
+            "session.renamed" => {
+                let data: SessionRenamedData = self.data()?;
+                Ok(DecodedEvent::SessionRenamed {
+                    session_id: data.session_id,
+                    title: data.title,
+                })
+            }
+            "session.idle" => Ok(DecodedEvent::SessionIdle {
+                session_id: self.session_only()?,
+            }),
+            "session.status" => {
+                let data: SessionStatusData = self.data()?;
+                Ok(DecodedEvent::SessionStatus {
+                    session_id: data.session_id,
+                    status: data.status,
+                })
+            }
+            "session.execution.started" => Ok(DecodedEvent::SessionExecution {
+                session_id: self.session_only()?,
+                phase: ExecutionPhase::Started,
+            }),
+            "session.execution.succeeded" => Ok(DecodedEvent::SessionExecution {
+                session_id: self.session_only()?,
+                phase: ExecutionPhase::Succeeded,
+            }),
+            "session.execution.failed" => Ok(DecodedEvent::SessionExecution {
+                session_id: self.session_only()?,
+                phase: ExecutionPhase::Failed,
+            }),
+            "session.execution.interrupted" => Ok(DecodedEvent::SessionExecution {
+                session_id: self.session_only()?,
+                phase: ExecutionPhase::Interrupted,
+            }),
+            "session.text.started" => {
+                let data: PartOrdinalData = self.data()?;
+                Ok(DecodedEvent::TextStarted {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    ordinal: data.ordinal,
+                })
+            }
+            "session.text.delta" => {
+                let data: TextDeltaData = self.data()?;
+                Ok(DecodedEvent::TextDelta {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    ordinal: data.ordinal,
+                    delta: data.delta,
+                })
+            }
+            "session.text.ended" => {
+                let data: TextEndedData = self.data()?;
+                Ok(DecodedEvent::TextEnded {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    ordinal: data.ordinal,
+                    text: data.text,
+                })
+            }
+            "session.reasoning.started" => {
+                let data: PartOrdinalData = self.data()?;
+                Ok(DecodedEvent::ReasoningStarted {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    ordinal: data.ordinal,
+                })
+            }
+            "session.reasoning.delta" => {
+                let data: TextDeltaData = self.data()?;
+                Ok(DecodedEvent::ReasoningDelta {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    ordinal: data.ordinal,
+                    delta: data.delta,
+                })
+            }
+            "session.reasoning.ended" => {
+                let data: TextEndedData = self.data()?;
+                Ok(DecodedEvent::ReasoningEnded {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    ordinal: data.ordinal,
+                    text: data.text,
+                })
+            }
+            "session.tool.input.started" => {
+                let data: ToolInputStartedData = self.data()?;
+                Ok(DecodedEvent::ToolInputStarted {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    name: data.name,
+                })
+            }
+            "session.tool.input.delta" => {
+                let data: ToolInputDeltaData = self.data()?;
+                Ok(DecodedEvent::ToolInputDelta {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    delta: data.delta,
+                })
+            }
+            "session.tool.input.ended" => {
+                let data: ToolInputEndedData = self.data()?;
+                Ok(DecodedEvent::ToolInputEnded {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    text: data.text,
+                })
+            }
+            "session.tool.called" => {
+                let data: ToolCalledData = self.data()?;
+                Ok(DecodedEvent::ToolCalled {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    input: data.input,
+                    executed: data.executed,
+                })
+            }
+            "session.tool.progress" => {
+                let data: ToolProgressData = self.data()?;
+                Ok(DecodedEvent::ToolProgress {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    metadata: data.metadata,
+                })
+            }
+            "session.tool.success" => {
+                let data: ToolSucceededData = self.data()?;
+                Ok(DecodedEvent::ToolSucceeded {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    content: data.content,
+                    executed: data.executed,
+                })
+            }
+            "session.tool.failed" => {
+                let data: ToolFailedData = self.data()?;
+                Ok(DecodedEvent::ToolFailed {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    tool_call_id: data.id,
+                    error: data.error,
+                    content: data.content,
+                    executed: data.executed,
+                })
+            }
+            "session.inbox.enqueued" => {
+                let data: InboxEnqueuedData = self.data()?;
+                Ok(DecodedEvent::InboxEnqueued {
+                    session_id: data.session_id,
+                    inbox_id: data.inbox_id,
+                    item: data.item,
+                })
+            }
+            "session.inbox.delivered" => {
+                let data: InboxIdData = self.data()?;
+                Ok(DecodedEvent::InboxDelivered {
+                    session_id: data.session_id,
+                    inbox_id: data.inbox_id,
+                })
+            }
+            "session.inbox.cancelled" => {
+                let data: InboxIdData = self.data()?;
+                Ok(DecodedEvent::InboxCancelled {
+                    session_id: data.session_id,
+                    inbox_id: data.inbox_id,
+                })
+            }
+            "session.inbox.delivery.changed" => {
+                let data: InboxDeliveryData = self.data()?;
+                Ok(DecodedEvent::InboxDeliveryChanged {
+                    session_id: data.session_id,
+                    inbox_id: data.inbox_id,
+                    delivery: data.delivery,
+                })
+            }
+            "permission.asked" => {
+                let request: PermissionRequest = self.data()?;
+                Ok(DecodedEvent::PermissionAsked { request })
+            }
+            "permission.replied" => {
+                let data: PermissionRepliedData = self.data()?;
+                Ok(DecodedEvent::PermissionReplied {
+                    session_id: data.session_id,
+                    request_id: data.request_id,
+                    reply: data.reply,
+                })
+            }
+            "form.created" => {
+                let data: FormCreatedData = self.data()?;
+                Ok(DecodedEvent::FormCreated { form: data.form })
+            }
+            "form.replied" => {
+                let data: FormRepliedData = self.data()?;
+                Ok(DecodedEvent::FormReplied {
+                    session_id: data.session_id,
+                    form_id: data.id,
+                    answer: data.answer,
+                })
+            }
+            "form.cancelled" => {
+                let data: FormCancelledData = self.data()?;
+                Ok(DecodedEvent::FormCancelled {
+                    session_id: data.session_id,
+                    form_id: data.id,
+                })
+            }
+            "session.compaction.started" => {
+                let data: CompactionStartedData = self.data()?;
+                Ok(DecodedEvent::CompactionStarted {
+                    session_id: data.session_id,
+                    reason: data.reason,
+                    input_id: data.input_id,
+                })
+            }
+            "session.compaction.delta" => {
+                let data: CompactionDeltaData = self.data()?;
+                Ok(DecodedEvent::CompactionDelta {
+                    session_id: data.session_id,
+                    text: data.text,
+                })
+            }
+            "session.compaction.ended" => {
+                let data: CompactionEndedData = self.data()?;
+                Ok(DecodedEvent::CompactionEnded {
+                    session_id: data.session_id,
+                    reason: data.reason,
+                    text: data.text,
+                    cost: data.cost,
+                    tokens: data.tokens,
+                })
+            }
+            "session.compaction.failed" => {
+                let data: CompactionFailedData = self.data()?;
+                Ok(DecodedEvent::CompactionFailed {
+                    session_id: data.session_id,
+                    reason: data.reason,
+                    error: data.error,
+                    input_id: data.input_id,
+                    cost: data.cost,
+                    tokens: data.tokens,
+                })
+            }
+            "session.shell.started" => {
+                let data: ShellStartedData = self.data()?;
+                Ok(DecodedEvent::ShellStarted {
+                    session_id: data.session_id,
+                    shell: data.shell,
+                })
+            }
+            "session.shell.ended" => {
+                let data: ShellEndedData = self.data()?;
+                Ok(DecodedEvent::ShellEnded {
+                    session_id: data.session_id,
+                    shell: data.shell,
+                    output: data.output,
+                })
+            }
+            "session.revert.staged" => {
+                let data: RevertStagedData = self.data()?;
+                Ok(DecodedEvent::RevertStaged {
+                    session_id: data.session_id,
+                    revert: data.revert,
+                })
+            }
+            "session.revert.cleared" => Ok(DecodedEvent::RevertCleared {
+                session_id: self.session_only()?,
+            }),
+            "session.revert.committed" => {
+                let data: RevertCommittedData = self.data()?;
+                Ok(DecodedEvent::RevertCommitted {
+                    session_id: data.session_id,
+                    to: data.to,
+                })
+            }
+            "session.usage.updated" => {
+                let data: UsageUpdatedData = self.data()?;
+                Ok(DecodedEvent::UsageUpdated {
+                    session_id: data.session_id,
+                    cost: data.cost,
+                    tokens: data.tokens,
+                })
+            }
+            GOAL_CHANGED_EVENT => {
+                let data: GoalChangedData = self.data()?;
+                Ok(DecodedEvent::GoalChanged {
+                    session_id: data.session_id,
+                    goal: data.goal,
+                })
+            }
+            "location.shutdown" => Ok(DecodedEvent::LocationShutdown),
+            "filesystem.changed" => Ok(DecodedEvent::FilesystemChanged),
+            _ => Ok(DecodedEvent::Unknown {
+                kind: self.kind.clone(),
+            }),
+        }
+    }
+
+    fn data<T>(&self) -> Result<T, DecodeError>
+    where
+        T: DeserializeOwned,
+    {
+        T::deserialize(&self.data).map_err(|error| DecodeError::Field {
+            field: self.kind.clone(),
+            reason: error.to_string(),
+        })
+    }
+
+    fn session_only(&self) -> Result<SessionId, DecodeError> {
+        self.data::<SessionOnlyData>().map(|data| data.session_id)
+    }
+}
+
+/// A decoded event this client understands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecodedEvent {
+    /// The initial event on a fresh SSE subscription.
+    ServerConnected,
+    /// A session was created at a location.
+    SessionCreated {
+        /// New session.
+        session_id: SessionId,
+        /// Project identifier.
+        project_id: ProjectId,
+        /// Location binding.
+        location: LocationRef,
+        /// Parent session for a subagent session.
+        parent_id: Option<SessionId>,
+        /// Initial title.
+        title: Option<String>,
+        /// Selected agent.
+        agent: Option<String>,
+        /// Selected model.
+        model: Option<ModelRef>,
+    },
+    /// A session moved to a new project/location binding.
+    SessionMoved {
+        /// Session identity, preserved across the move.
+        session_id: SessionId,
+        /// New project identifier.
+        project_id: ProjectId,
+        /// New location binding.
+        location: LocationRef,
+        /// New subpath.
+        subpath: Option<String>,
+    },
+    /// A session was deleted.
+    SessionDeleted {
+        /// Deleted session.
+        session_id: SessionId,
+    },
+    /// A session was archived.
+    SessionArchived {
+        /// Archived session.
+        session_id: SessionId,
+    },
+    /// A session was unarchived.
+    SessionUnarchived {
+        /// Unarchived session.
+        session_id: SessionId,
+    },
+    /// A session title changed.
+    SessionRenamed {
+        /// Session identity.
+        session_id: SessionId,
+        /// New title.
+        title: String,
+    },
+    /// The session's turn ended.
+    SessionIdle {
+        /// Session identity.
+        session_id: SessionId,
+    },
+    /// Session execution status changed.
+    SessionStatus {
+        /// Session identity.
+        session_id: SessionId,
+        /// New status.
+        status: SessionStatus,
+    },
+    /// Execution lifecycle changed.
+    SessionExecution {
+        /// Session identity.
+        session_id: SessionId,
+        /// Lifecycle phase.
+        phase: ExecutionPhase,
+    },
+    /// Assistant text part started.
+    TextStarted {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Content ordinal within the message.
+        ordinal: u64,
+    },
+    /// Assistant text delta.
+    TextDelta {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Content ordinal within the message.
+        ordinal: u64,
+        /// Incremental text.
+        delta: String,
+    },
+    /// Assistant text part ended with authoritative text.
+    TextEnded {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Content ordinal within the message.
+        ordinal: u64,
+        /// Authoritative full text for the part.
+        text: String,
+    },
+    /// Reasoning part started.
+    ReasoningStarted {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Content ordinal within the message.
+        ordinal: u64,
+    },
+    /// Reasoning delta.
+    ReasoningDelta {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Content ordinal within the message.
+        ordinal: u64,
+        /// Incremental text.
+        delta: String,
+    },
+    /// Reasoning part ended with authoritative text.
+    ReasoningEnded {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Content ordinal within the message.
+        ordinal: u64,
+        /// Authoritative full text for the part.
+        text: String,
+    },
+    /// Tool input started streaming.
+    ToolInputStarted {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Tool name.
+        name: String,
+    },
+    /// Tool input delta.
+    ToolInputDelta {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Incremental argument text.
+        delta: String,
+    },
+    /// Tool input ended with authoritative argument text.
+    ToolInputEnded {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Authoritative argument text.
+        text: String,
+    },
+    /// Tool was called with parsed arguments.
+    ToolCalled {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Parsed arguments.
+        input: serde_json::Value,
+        /// Whether the server executed it.
+        executed: bool,
+    },
+    /// Tool reported progress.
+    ToolProgress {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Progress metadata.
+        metadata: serde_json::Value,
+    },
+    /// Tool completed successfully.
+    ToolSucceeded {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Bounded result content.
+        content: Vec<ToolContent>,
+        /// Whether the server executed it.
+        executed: bool,
+    },
+    /// Tool failed.
+    ToolFailed {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Tool call identifier.
+        tool_call_id: ToolCallId,
+        /// Structured failure.
+        error: StructuredError,
+        /// Bounded result content.
+        content: Vec<ToolContent>,
+        /// Whether the server executed it.
+        executed: bool,
+    },
+    /// Durable input was enqueued.
+    InboxEnqueued {
+        /// Owning session.
+        session_id: SessionId,
+        /// Inbox item identifier.
+        inbox_id: MessageId,
+        /// Raw item, retained until authoritative reconciliation.
+        item: serde_json::Value,
+    },
+    /// Durable input was delivered.
+    InboxDelivered {
+        /// Owning session.
+        session_id: SessionId,
+        /// Inbox item identifier.
+        inbox_id: MessageId,
+    },
+    /// Durable input was cancelled.
+    InboxCancelled {
+        /// Owning session.
+        session_id: SessionId,
+        /// Inbox item identifier.
+        inbox_id: MessageId,
+    },
+    /// Durable input delivery mode changed.
+    InboxDeliveryChanged {
+        /// Owning session.
+        session_id: SessionId,
+        /// Inbox item identifier.
+        inbox_id: MessageId,
+        /// New delivery mode.
+        delivery: String,
+    },
+    /// A permission request was asked.
+    PermissionAsked {
+        /// Owning request.
+        request: PermissionRequest,
+    },
+    /// A permission request was answered elsewhere.
+    PermissionReplied {
+        /// Owning session.
+        session_id: SessionId,
+        /// Request identifier.
+        request_id: PermissionId,
+        /// Reply.
+        reply: PermissionReply,
+    },
+    /// A form was created.
+    FormCreated {
+        /// Owning form.
+        form: FormInfo,
+    },
+    /// A form was answered.
+    FormReplied {
+        /// Owning session.
+        session_id: SessionId,
+        /// Form identifier.
+        form_id: identity::FormId,
+        /// Answer body.
+        answer: FormAnswer,
+    },
+    /// A form was cancelled.
+    FormCancelled {
+        /// Owning session.
+        session_id: SessionId,
+        /// Form identifier.
+        form_id: identity::FormId,
+    },
+    /// A compaction began.
+    CompactionStarted {
+        /// Owning session.
+        session_id: SessionId,
+        /// What requested it.
+        reason: CompactionReason,
+        /// Inbox item it came from, when requested.
+        input_id: Option<MessageId>,
+    },
+    /// Summary text streamed. Ephemeral on the server.
+    CompactionDelta {
+        /// Owning session.
+        session_id: SessionId,
+        /// Incremental summary text.
+        text: String,
+    },
+    /// A compaction replaced the context.
+    CompactionEnded {
+        /// Owning session.
+        session_id: SessionId,
+        /// What requested it.
+        reason: CompactionReason,
+        /// Authoritative summary.
+        text: String,
+        /// Cost of the compaction request.
+        cost: Option<f64>,
+        /// Usage of the compaction request.
+        tokens: Option<TokenUsage>,
+    },
+    /// A compaction failed.
+    CompactionFailed {
+        /// Owning session.
+        session_id: SessionId,
+        /// What requested it.
+        reason: CompactionReason,
+        /// Server failure.
+        error: StructuredError,
+        /// Inbox item it came from, when requested.
+        input_id: Option<MessageId>,
+        /// Cost of the compaction request.
+        cost: Option<f64>,
+        /// Usage of the compaction request.
+        tokens: Option<TokenUsage>,
+    },
+    /// A session shell command started.
+    ShellStarted {
+        /// Owning session.
+        session_id: SessionId,
+        /// Process record.
+        shell: ShellInfo,
+    },
+    /// A session shell command ended.
+    ShellEnded {
+        /// Owning session.
+        session_id: SessionId,
+        /// Final process record.
+        shell: ShellInfo,
+        /// Bounded output.
+        output: ShellOutput,
+    },
+    /// A revert boundary was staged or moved.
+    RevertStaged {
+        /// Owning session.
+        session_id: SessionId,
+        /// Staged state.
+        revert: RevertState,
+    },
+    /// A staged revert was cleared.
+    RevertCleared {
+        /// Owning session.
+        session_id: SessionId,
+    },
+    /// A staged revert was committed.
+    RevertCommitted {
+        /// Owning session.
+        session_id: SessionId,
+        /// Committed boundary.
+        to: MessageId,
+    },
+    /// Lifetime session usage changed.
+    UsageUpdated {
+        /// Owning session.
+        session_id: SessionId,
+        /// Lifetime cost.
+        cost: f64,
+        /// Lifetime tokens.
+        tokens: TokenUsage,
+    },
+    /// The native goal changed.
+    GoalChanged {
+        /// Owning session.
+        session_id: SessionId,
+        /// New goal, or `None` when cleared.
+        goal: Option<GoalState>,
+    },
+    /// A server location shut down; affected state must be reconciled.
+    LocationShutdown,
+    /// Files changed on the server; caches may need invalidation.
+    FilesystemChanged,
+    /// A kind this build does not interpret. It is retained, never applied.
+    Unknown {
+        /// Server event kind.
+        kind: String,
+    },
+}
+
+/// Execution lifecycle phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionPhase {
+    /// Execution began.
+    Started,
+    /// Execution succeeded.
+    Succeeded,
+    /// Execution failed.
+    Failed,
+    /// Execution was interrupted.
+    Interrupted,
+}
+
+/// Session execution status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum SessionStatus {
+    /// No active execution.
+    Idle,
+    /// The server is running the session.
+    Busy,
+    /// The server will retry after a provider failure.
+    Retry {
+        /// Attempt number.
+        attempt: u64,
+        /// Human-readable reason.
+        message: String,
+        /// Millisecond timestamp of the next attempt.
+        next: u64,
+        /// Suggested recovery action.
+        #[serde(default)]
+        action: Option<serde_json::Value>,
+    },
+    /// A status family this build does not interpret.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionOnlyData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionCreatedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "projectID")]
+    project_id: ProjectId,
+    location: LocationRef,
+    #[serde(rename = "parentID", default)]
+    parent_id: Option<SessionId>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    model: Option<ModelRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionMovedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "projectID")]
+    project_id: ProjectId,
+    location: LocationRef,
+    #[serde(default)]
+    subpath: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionRenamedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionStatusData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    status: SessionStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartOrdinalData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    ordinal: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextDeltaData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    ordinal: u64,
+    delta: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextEndedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    ordinal: u64,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolInputStartedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolInputDeltaData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    delta: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolInputEndedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCalledData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    #[serde(default)]
+    input: serde_json::Value,
+    #[serde(default)]
+    executed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolProgressData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    #[serde(default)]
+    metadata: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolSucceededData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    #[serde(default)]
+    content: Vec<ToolContent>,
+    #[serde(default)]
+    executed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolFailedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    id: ToolCallId,
+    error: StructuredError,
+    #[serde(default)]
+    content: Vec<ToolContent>,
+    #[serde(default)]
+    executed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxEnqueuedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "inboxID")]
+    inbox_id: MessageId,
+    #[serde(default)]
+    item: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxIdData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "inboxID")]
+    inbox_id: MessageId,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxDeliveryData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "inboxID")]
+    inbox_id: MessageId,
+    delivery: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionRepliedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "requestID")]
+    request_id: PermissionId,
+    reply: PermissionReply,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormCreatedData {
+    form: FormInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormRepliedData {
+    id: identity::FormId,
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(default)]
+    answer: FormAnswer,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormCancelledData {
+    id: identity::FormId,
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+struct CompactionStartedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    reason: CompactionReason,
+    #[serde(rename = "inputID", default)]
+    input_id: Option<MessageId>,
+}
+
+#[derive(Deserialize)]
+struct CompactionDeltaData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct CompactionEndedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    reason: CompactionReason,
+    text: String,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    tokens: Option<TokenUsage>,
+}
+
+#[derive(Deserialize)]
+struct CompactionFailedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    reason: CompactionReason,
+    error: StructuredError,
+    #[serde(rename = "inputID", default)]
+    input_id: Option<MessageId>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    tokens: Option<TokenUsage>,
+}
+
+#[derive(Deserialize)]
+struct ShellStartedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    shell: ShellInfo,
+}
+
+#[derive(Deserialize)]
+struct ShellEndedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    shell: ShellInfo,
+    output: ShellOutput,
+}
+
+#[derive(Deserialize)]
+struct RevertStagedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    revert: RevertState,
+}
+
+#[derive(Deserialize)]
+struct RevertCommittedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    to: MessageId,
+}
+
+#[derive(Deserialize)]
+struct UsageUpdatedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    cost: f64,
+    tokens: TokenUsage,
+}
+
+#[derive(Deserialize)]
+struct GoalChangedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    // Required: a payload without `goal` must not read as "cleared".
+    #[serde(deserialize_with = "Option::deserialize")]
+    goal: Option<GoalState>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_revert_shell_and_goal_events_decode() {
+        let decoded = envelope(
+            "session.compaction.started",
+            serde_json::json!({"sessionID": "ses_1", "reason": "manual", "inputID": "msg_c"}),
+        )
+        .decode()
+        .expect("compaction started");
+        assert!(matches!(decoded, DecodedEvent::CompactionStarted { .. }));
+
+        let decoded = envelope(
+            "session.revert.committed",
+            serde_json::json!({"sessionID": "ses_1", "to": "msg_1"}),
+        )
+        .decode()
+        .expect("revert committed");
+        assert!(matches!(decoded, DecodedEvent::RevertCommitted { .. }));
+
+        let decoded = envelope(
+            "session.shell.ended",
+            serde_json::json!({
+                "sessionID": "ses_1",
+                "shell": {"id": "sh_1", "status": "exited", "command": "ls", "exit": 0},
+                "output": {"output": "a", "cursor": 1, "size": 1, "truncated": false}
+            }),
+        )
+        .decode()
+        .expect("shell ended");
+        assert!(matches!(decoded, DecodedEvent::ShellEnded { .. }));
+
+        let decoded = envelope(
+            "rpc.opencode.goal.changed",
+            serde_json::json!({"sessionID": "ses_1", "goal": null}),
+        )
+        .decode()
+        .expect("goal cleared");
+        assert!(matches!(
+            decoded,
+            DecodedEvent::GoalChanged { goal: None, .. }
+        ));
+    }
+
+    #[test]
+    fn incomplete_new_events_are_errors_not_defaults() {
+        for (kind, data) in [
+            (
+                "rpc.opencode.goal.changed",
+                serde_json::json!({"sessionID": "ses_1"}),
+            ),
+            (
+                "session.compaction.ended",
+                serde_json::json!({"sessionID": "ses_1"}),
+            ),
+            (
+                "session.revert.staged",
+                serde_json::json!({"sessionID": "ses_1"}),
+            ),
+            (
+                "session.usage.updated",
+                serde_json::json!({"sessionID": "ses_1"}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    envelope(kind, data).decode(),
+                    Err(DecodeError::Field { .. })
+                ),
+                "{kind} accepted an incomplete payload"
+            );
+        }
+    }
+
+    fn envelope(kind: &str, data: serde_json::Value) -> EventEnvelope {
+        EventEnvelope {
+            id: "evt_1".into(),
+            created: Some(1.0),
+            kind: kind.into(),
+            location: None,
+            durable: None,
+            metadata: None,
+            data,
+        }
+    }
+
+    #[test]
+    fn known_deltas_decode_and_unknown_kinds_are_retained() {
+        let decoded = envelope(
+            "session.text.delta",
+            serde_json::json!({
+                "sessionID": "ses_1",
+                "assistantMessageID": "msg_1",
+                "ordinal": 2,
+                "delta": "hello"
+            }),
+        )
+        .decode()
+        .expect("decode text delta");
+
+        assert_eq!(
+            decoded,
+            DecodedEvent::TextDelta {
+                session_id: SessionId::try_new("ses_1").expect("session"),
+                message_id: MessageId::try_new("msg_1").expect("message"),
+                ordinal: 2,
+                delta: "hello".into(),
+            }
+        );
+
+        let unknown = envelope("session.future.thing", serde_json::json!({}))
+            .decode()
+            .expect("decode unknown");
+        assert_eq!(
+            unknown,
+            DecodedEvent::Unknown {
+                kind: "session.future.thing".into()
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_known_events_are_errors_not_partial_mutations() {
+        let error = envelope("session.text.delta", serde_json::json!({"delta": "x"}))
+            .decode()
+            .expect_err("missing identifiers must fail");
+
+        assert!(matches!(error, DecodeError::Field { .. }));
+    }
+}

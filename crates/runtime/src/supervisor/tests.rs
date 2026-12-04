@@ -1,0 +1,267 @@
+use identity::BindingRevision;
+use identity::ConnectionEpoch;
+use identity::OperationTarget;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+
+use super::prompts::prompt_block;
+use super::prompts::PromptBlock;
+
+fn session(server: ServerId, name: &str) -> SessionKey {
+    SessionKey::new(server, SessionId::try_new(name).expect("session id"))
+}
+
+#[test]
+fn reply_outcomes_classify_stale_and_validation_errors() {
+    use crate::commands::InteractionReplyOutcome;
+    use crate::commands::InteractionReplyStale;
+
+    use super::interactions::reply_outcome_from_interaction_error;
+
+    assert_eq!(
+        reply_outcome_from_interaction_error(&::interactions::InteractionError::NotFound),
+        InteractionReplyOutcome::Stale {
+            reason: InteractionReplyStale::NotFound
+        }
+    );
+    assert_eq!(
+        reply_outcome_from_interaction_error(&::interactions::InteractionError::StaleTarget),
+        InteractionReplyOutcome::Stale {
+            reason: InteractionReplyStale::StaleTarget
+        }
+    );
+    assert_eq!(
+        reply_outcome_from_interaction_error(&::interactions::InteractionError::WrongSession),
+        InteractionReplyOutcome::Stale {
+            reason: InteractionReplyStale::WrongSession
+        }
+    );
+    assert!(matches!(
+        reply_outcome_from_interaction_error(&::interactions::InteractionError::MissingField {
+            key: "answer".into()
+        }),
+        InteractionReplyOutcome::Rejected { .. }
+    ));
+}
+
+#[test]
+fn transport_failures_are_unavailable_but_server_rejections_are_rejected() {
+    use crate::commands::InteractionReplyOutcome;
+
+    use super::interactions::classify_reply_transport_error;
+
+    let offline =
+        harness_api::BackendError::new(harness_api::ErrorKind::Transport, "connection reset");
+    assert!(matches!(
+        classify_reply_transport_error(&offline),
+        InteractionReplyOutcome::Unavailable { .. }
+    ));
+    let timeout = harness_api::BackendError {
+        kind: harness_api::ErrorKind::Timeout,
+        status: None,
+        message: "timed out".into(),
+        too_large: false,
+    };
+    assert!(matches!(
+        classify_reply_transport_error(&timeout),
+        InteractionReplyOutcome::Unavailable { .. }
+    ));
+    let rejected = harness_api::BackendError {
+        kind: harness_api::ErrorKind::InvalidRequest,
+        status: Some(422),
+        message: "bad field".into(),
+        too_large: false,
+    };
+    assert!(matches!(
+        classify_reply_transport_error(&rejected),
+        InteractionReplyOutcome::Rejected { .. }
+    ));
+    let unconfirmed = harness_api::BackendError::new(
+        harness_api::ErrorKind::Unknown,
+        "reply may have reached the server",
+    );
+    assert!(matches!(
+        classify_reply_transport_error(&unconfirmed),
+        InteractionReplyOutcome::Unknown { .. }
+    ));
+}
+
+#[test]
+fn replaced_instance_detects_a_newer_generation() {
+    use super::interactions::replaced_instance;
+
+    assert!(!replaced_instance(None, 3));
+    assert!(!replaced_instance(Some(3), 3));
+    assert!(replaced_instance(Some(4), 3));
+}
+
+#[test]
+fn foreign_targets_are_refused_before_other_checks() {
+    let server = ServerId::new();
+    let foreign = session(ServerId::new(), "ses_foreign");
+    let target = OperationTarget::new(foreign, BindingRevision::new(1), ConnectionEpoch::new(1));
+
+    assert_eq!(
+        prompt_block(
+            server,
+            true,
+            &target,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            false,
+            true
+        ),
+        Some(PromptBlock::ForeignServer)
+    );
+}
+
+#[test]
+fn a_deleted_session_is_refused_without_referring_to_the_open_conversation() {
+    let server = ServerId::new();
+    let target = OperationTarget::new(
+        session(server, "ses_deleted"),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(1),
+    );
+    assert_eq!(
+        prompt_block(
+            server,
+            false,
+            &target,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            false,
+            true
+        ),
+        Some(PromptBlock::UnknownSession)
+    );
+}
+
+#[test]
+fn stale_targets_and_reconciliation_are_distinct() {
+    let server = ServerId::new();
+    let active = session(server, "ses_a");
+    let stale = OperationTarget::new(
+        active.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(9),
+    );
+    assert_eq!(
+        prompt_block(
+            server,
+            true,
+            &stale,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            false,
+            true
+        ),
+        Some(PromptBlock::StaleTarget)
+    );
+
+    let current = OperationTarget::new(
+        active.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(1),
+    );
+    assert_eq!(
+        prompt_block(
+            server,
+            true,
+            &current,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            true,
+            true
+        ),
+        Some(PromptBlock::NeedsReconciliation)
+    );
+    assert_eq!(
+        prompt_block(
+            server,
+            true,
+            &current,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            false,
+            false
+        ),
+        Some(PromptBlock::Offline)
+    );
+    assert_eq!(
+        prompt_block(
+            server,
+            true,
+            &current,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            false,
+            true
+        ),
+        None
+    );
+}
+
+mod steer_background {
+    use std::collections::BTreeSet;
+
+    use super::super::ShellTransitionWatch;
+    fn running(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_shell_that_starts_after_arming_fires_once() {
+        let mut watch = ShellTransitionWatch::default();
+        watch.arm(running(&[]));
+        assert!(!watch.observe(&running(&[])));
+        assert!(watch.observe(&running(&["sh_1"])));
+        assert!(
+            !watch.observe(&running(&["sh_1"])),
+            "the same running shell must not fire twice"
+        );
+        assert!(
+            !watch.observe(&running(&["sh_1", "sh_2"])),
+            "a later shell is not backgrounded without another steer"
+        );
+    }
+
+    #[test]
+    fn a_shell_already_seen_does_not_fire_when_the_watch_arms() {
+        let mut watch = ShellTransitionWatch::default();
+        // after_steer_admitted only arms when nothing was blocking, but a
+        // stale projection must not turn an old shell into a new one.
+        watch.arm(running(&["sh_1"]));
+        assert!(!watch.observe(&running(&["sh_1"])));
+    }
+
+    #[test]
+    fn arming_replaces_a_baseline_observed_for_another_session() {
+        let mut watch = ShellTransitionWatch::default();
+        // Shell ids are only unique per session: A's `sh_1` is not B's.
+        watch.observe(&running(&["sh_1"]));
+        watch.arm(running(&[]));
+        assert!(
+            watch.observe(&running(&["sh_1"])),
+            "B's first shell fires even though A once ran a shell with that id"
+        );
+    }
+
+    #[test]
+    fn two_steers_share_one_one_shot_intent() {
+        let mut watch = ShellTransitionWatch::default();
+        watch.arm(running(&[]));
+        watch.arm(running(&[]));
+        assert!(watch.observe(&running(&["sh_1"])));
+        assert!(!watch.observe(&running(&["sh_2"])));
+    }
+
+    #[test]
+    fn disarming_on_idle_or_reconnect_clears_the_intent() {
+        let mut watch = ShellTransitionWatch::default();
+        watch.arm(running(&[]));
+        watch.disarm();
+        assert!(!watch.observe(&running(&["sh_late"])));
+    }
+}

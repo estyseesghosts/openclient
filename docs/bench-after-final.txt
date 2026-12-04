@@ -1,0 +1,124 @@
+﻿cargo :     Finished `release` profile [optimized] target(s) in 1.68s
+At line:1 char:88
++ ... TIONS='32'; cargo run --release --locked -p sandcat-bench 2>&1 | Out- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 1.68s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running `target\release\sandcat-bench.exe`
+{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 32,
+      "max_ns": 29868000,
+      "min_ns": 7210300,
+      "name": "projection_refresh_10k",
+      "p50_ns": 12026100,
+      "p95_ns": 17970500,
+      "p99_ns": 29868000
+    },
+    {
+      "iterations": 32,
+      "max_ns": 826300,
+      "min_ns": 93400,
+      "name": "coding_refresh_100",
+      "p50_ns": 101500,
+      "p95_ns": 122200,
+      "p99_ns": 826300
+    },
+    {
+      "iterations": 32,
+      "max_ns": 11145600,
+      "min_ns": 751800,
+      "name": "coding_refresh_1k",
+      "p50_ns": 1177500,
+      "p95_ns": 1872300,
+      "p99_ns": 11145600
+    },
+    {
+      "iterations": 32,
+      "max_ns": 116211800,
+      "min_ns": 22754400,
+      "name": "coding_refresh_10k",
+      "p50_ns": 31104900,
+      "p95_ns": 37620700,
+      "p99_ns": 116211800
+    },
+    {
+      "iterations": 32,
+      "max_ns": 49400,
+      "min_ns": 14400,
+      "name": "session_index_100",
+      "p50_ns": 15100,
+      "p95_ns": 17300,
+      "p99_ns": 49400
+    },
+    {
+      "iterations": 32,
+      "max_ns": 322800,
+      "min_ns": 85000,
+      "name": "session_index_1k",
+      "p50_ns": 103700,
+      "p95_ns": 169900,
+      "p99_ns": 322800
+    },
+    {
+      "iterations": 32,
+      "max_ns": 4244900,
+      "min_ns": 3140100,
+      "name": "session_index_10k",
+      "p50_ns": 3609800,
+      "p95_ns": 4110800,
+      "p99_ns": 4244900
+    },
+    {
+      "iterations": 32,
+      "max_ns": 158900,
+      "min_ns": 13300,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 14500,
+      "p95_ns": 60400,
+      "p99_ns": 158900
+    },
+    {
+      "iterations": 32,
+      "max_ns": 3035100,
+      "min_ns": 913900,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 2130500,
+      "p95_ns": 2817000,
+      "p99_ns": 3035100
+    },
+    {
+      "iterations": 32,
+      "max_ns": 4081300,
+      "min_ns": 1684300,
+      "name": "redact_settings_1k",
+      "p50_ns": 2222000,
+      "p95_ns": 3276000,
+      "p99_ns": 4081300
+    },
+    {
+      "iterations": 32,
+      "max_ns": 91218000,
+      "min_ns": 58138500,
+      "name": "streamed_delta_10k",
+      "p50_ns": 67820300,
+      "p95_ns": 78314000,
+      "p99_ns": 91218000
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "streamed_delta_work": {
+    "canonical_items_traversed": 1136000,
+    "changed_rows_returned": 32,
+    "presentation_rows_rebuilt": 64,
+    "projected_changes": 32,
+    "projected_messages_recomputed": 32
+  },
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}

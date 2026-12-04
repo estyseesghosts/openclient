@@ -1,0 +1,28 @@
+[package]
+name = "profiles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Resolves persisted server profiles into connection configurations."
+
+[lints]
+workspace = true
+
+[dependencies]
+harness-api.workspace = true
+backend-codex.workspace = true
+backend-opencode.workspace = true
+identity.workspace = true
+platform-api.workspace = true
+protocol-v2.workspace = true
+storage-redb.workspace = true
+thiserror.workspace = true
+transport.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+fake-opencode.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

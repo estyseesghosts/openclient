@@ -1,0 +1,23 @@
+[package]
+name = "projection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure semantic transcript projection with stable item identity."
+
+[lints]
+workspace = true
+
+[dependencies]
+conversations.workspace = true
+identity.workspace = true
+harness-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+protocol-v2.workspace = true
+backend-opencode.workspace = true

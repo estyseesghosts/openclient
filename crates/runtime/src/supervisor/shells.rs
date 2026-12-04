@@ -1,0 +1,656 @@
+//! Shell watching, polling and the published live tails.
+
+use super::session_view::SHELL_VIEW_READER;
+use super::{Actor, CallerSettlement, Completion, RequestId, SHELL_INSPECT_LIMIT};
+use crate::commands::ShellOutputOutcome;
+use crate::snapshot::ConnectionStatus;
+use crate::snapshot::ShellOutputView;
+use harness_api::EntryContent;
+use harness_api::ShellStatus;
+use identity::OperationTarget;
+use identity::SessionKey;
+use projection::ItemKind;
+use projection::ItemStatus;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+use tokio::sync::oneshot;
+
+/// Poll clock and bounded rolling tail for one watched shell.
+///
+/// The key is the qualified session plus the server shell id. State lives in
+/// the actor, never the window, so a render cannot start or duplicate polling.
+#[derive(Debug)]
+pub(super) struct ShellPoll {
+    /// Absolute byte cursor of already-consumed output.
+    cursor: u64,
+    /// Retained tail appended from successive pages.
+    tail: String,
+    /// Visible newest-line snapshot used for change detection.
+    visible: String,
+    /// Last `size` reported by the server.
+    size: u64,
+    /// Last `truncated` flag reported by the server.
+    truncated: bool,
+    /// Earliest time of the next attempt.
+    due: Instant,
+    /// Current backoff interval.
+    interval: Duration,
+}
+
+impl ShellPoll {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            tail: String::new(),
+            visible: String::new(),
+            size: 0,
+            truncated: false,
+            due: Instant::now(),
+            interval: Duration::from_millis(500),
+        }
+    }
+
+    /// Bytes allocated for the rolling tail and the separately retained view.
+    pub(super) fn estimated_payload_bytes(&self) -> usize {
+        self.tail.capacity().saturating_add(self.visible.capacity())
+    }
+}
+
+/// Poll interval while output is moving.
+const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum poll interval when the server reports no cursor movement.
+const SHELL_POLL_MAX_INTERVAL: Duration = Duration::from_millis(4_000);
+
+/// Bounded rolling tail retained for transcript presentation.
+const SHELL_TAIL_BYTES: usize = 8_192;
+
+/// Live poll page size.
+const SHELL_POLL_LIMIT: u64 = 16 * 1024;
+
+/// Most shells polled at once across every observed session. Further running
+/// shells wait for a slot; none is polled per render.
+const MAX_WATCHED_SHELLS: usize = 16;
+
+/// Trims a rolling tail at a UTF-8 boundary.
+fn bound_shell_tail(tail: &mut String) {
+    if tail.len() <= SHELL_TAIL_BYTES {
+        return;
+    }
+    let mut start = tail.len() - SHELL_TAIL_BYTES;
+    while start < tail.len() && !tail.is_char_boundary(start) {
+        start += 1;
+    }
+    tail.drain(..start);
+}
+
+/// Newest complete lines used for the fixed-height live area.
+///
+/// An incomplete trailing line is not shown once at least one complete line
+/// exists, so partial writes cannot make the block look finished.
+fn visible_shell_tail(tail: &str) -> String {
+    let complete = tail.ends_with('\n');
+    let mut lines: Vec<&str> = tail.lines().collect();
+    if !complete && lines.len() > 1 {
+        lines.pop();
+    }
+    let start = lines.len().saturating_sub(3);
+    lines[start..].join("\n")
+}
+
+/// Identity of one blocking foreground item, or `None` for rows that must not
+/// count (subagents, completed tools, prose).
+///
+/// Server shell rows and running bash/exec tool rows are the blocking work
+/// `session.background` moves. Subagent sessions are deliberately excluded:
+/// OpenCode already treats them as background work.
+fn blocking_foreground_key(item: &projection::TranscriptItem) -> Option<String> {
+    if item.status != ItemStatus::Running {
+        return None;
+    }
+    match item.kind {
+        ItemKind::Shell => Some(
+            item.shell_id
+                .clone()
+                .unwrap_or_else(|| item.id.as_str().to_owned()),
+        ),
+        ItemKind::Tool
+            if ["bash", "shell", "exec", "command", "terminal"]
+                .iter()
+                .any(|name| item.heading.eq_ignore_ascii_case(name)) =>
+        {
+            Some(item.id.as_str().to_owned())
+        }
+        _ => None,
+    }
+}
+
+impl Actor {
+    /// Running foreground work in one session's resident view.
+    pub(super) fn blocking_foreground_items(&self, session: &SessionKey) -> BTreeSet<String> {
+        self.conversation
+            .view_for(session)
+            .map_or_else(BTreeSet::new, |view| {
+                view.items
+                    .iter()
+                    .filter_map(|item| blocking_foreground_key(item.as_ref()))
+                    .collect()
+            })
+    }
+
+    /// One `session.background` call for the current target. Never a per-shell
+    /// mutation, never a kill, never retried.
+    pub(super) fn request_background(&mut self, session: SessionKey) {
+        let Some(client) = self.connection.client.clone() else {
+            return;
+        };
+        let binding = self.binding_for(&session);
+        let target = OperationTarget::new(session, binding, self.connection.epoch);
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            self.connection.last_error =
+                Some("the local control queue is full; tools were not backgrounded".into());
+            return;
+        };
+        self.spawn_scenario_request(id, slot, async move {
+            let result = client.jobs().background_tools(&target).await;
+            Completion::SteerBackground { epoch, result }
+        });
+    }
+
+    /// Drops an intent that can no longer target its original run.
+    pub(super) fn clear_background_intent(&mut self) {
+        self.shell.background_next = None;
+        self.shell.transitions.disarm();
+    }
+
+    /// Backgrounds the next foreground shell that starts in the run that armed
+    /// the intent. Only a real running-shell transition fires; there is no poll.
+    ///
+    /// Only rows of the intent's own session are observed. Another session's
+    /// shell neither fires nor clears the intent.
+    pub(super) fn note_shell_transition(&mut self, session: &SessionKey) {
+        let Some(intent) = self.shell.background_next.clone() else {
+            return;
+        };
+        if &intent.session != session {
+            return;
+        }
+        if intent.epoch != self.connection.epoch || intent.binding != self.binding_for(session) {
+            self.clear_background_intent();
+            return;
+        }
+        let running = self.blocking_foreground_items(session);
+        let started = self.shell.transitions.observe(&running);
+        if started {
+            self.shell.background_next = None;
+            self.request_background(intent.session);
+        }
+    }
+
+    pub(super) fn background_tools(
+        &mut self,
+        target: OperationTarget,
+        completion: oneshot::Sender<Result<(), String>>,
+    ) {
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::BackgroundTools) {
+            let _ = completion.send(Err(block.message().to_owned()));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(Err("offline; tools were not backgrounded".into()));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            let _ = completion.send(Err(
+                "the local control queue is full; tools were not backgrounded".into(),
+            ));
+            return;
+        };
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the background request was cancelled before dispatch".into()),
+            Err("connection changed before the background request was known".into()),
+        );
+        self.spawn_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client.jobs().background_tools(&target).await;
+            let completion = settle.take_sender();
+            Completion::Background {
+                epoch,
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Kills and removes one background shell (`DELETE /api/shell/{id}`).
+    pub(super) fn remove_shell(
+        &mut self,
+        target: OperationTarget,
+        shell_id: String,
+        completion: oneshot::Sender<Result<(), String>>,
+    ) {
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::Shell) {
+            let _ = completion.send(Err(block.message().into()));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(Err("server is offline".into()));
+            return;
+        };
+        let session = target.session().clone();
+        let directory = self.directory_for(&session);
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client
+                .jobs()
+                .remove_shell(&session, directory.as_deref(), &shell_id)
+                .await;
+            Completion::RemoveShell { completion, result }
+        });
+    }
+
+    /// Reads one requested page directly for the Output inspector.
+    pub(super) fn read_shell_output(
+        &mut self,
+        target: OperationTarget,
+        shell_id: String,
+        cursor: Option<u64>,
+        limit: Option<u64>,
+        completion: oneshot::Sender<ShellOutputOutcome>,
+    ) {
+        let unavailable = |reason: &str| ShellOutputOutcome::Unavailable {
+            reason: reason.into(),
+        };
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::Shell) {
+            let _ = completion.send(unavailable(block.message()));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(unavailable("server is offline"));
+            return;
+        };
+        let key = (target.session().clone(), shell_id);
+        self.shell.watch.insert(key.clone(), ());
+        let directory = self.directory_for(&key.0);
+        let epoch = self.connection.epoch;
+        let start = cursor.unwrap_or(0);
+        let request_limit = limit.or(Some(SHELL_INSPECT_LIMIT));
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            ShellOutputOutcome::Unavailable {
+                reason: "the shell read was cancelled before dispatch".into(),
+            },
+            ShellOutputOutcome::Unavailable {
+                reason: "connection changed before the shell read was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = client
+                .jobs()
+                .shell_output(
+                    &key.0,
+                    directory.as_deref(),
+                    &key.1,
+                    Some(start),
+                    request_limit,
+                )
+                .await;
+            let completion = settle.take_sender();
+            Completion::ShellOutput {
+                epoch,
+                key,
+                completion: Some(completion),
+                cursor: start,
+                result,
+            }
+        });
+    }
+
+    /// Starts one poll for each running shell of every observed session.
+    ///
+    /// Observed means displayed or leased by any reader. Watches are keyed by
+    /// qualified session plus shell id, so navigating from A to B retires only
+    /// watches no reader needs. Poll state lives here so a render can never
+    /// start a second poll loop; at most [`MAX_WATCHED_SHELLS`] are watched.
+    pub(super) fn poll_shells(&mut self) {
+        if self.connection.client.is_none() || self.connection.status != ConnectionStatus::Ready {
+            return;
+        }
+        let mut observed = self.conversation.leased_keys();
+        if let Some(active) = self.sessions.active_key.clone() {
+            observed.retain(|key| key != &active);
+            observed.insert(0, active);
+        }
+        if observed.is_empty() {
+            self.clear_shell_state();
+            return;
+        }
+        let mut running = Vec::new();
+        for session in &observed {
+            let Some(view) = self.conversation.view_for(session) else {
+                continue;
+            };
+            for message in view.store.messages() {
+                let EntryContent::Shell { id, status, .. } = &message.content else {
+                    continue;
+                };
+                if *status != ShellStatus::Running {
+                    continue;
+                }
+                if running.len() == MAX_WATCHED_SHELLS {
+                    break;
+                }
+                running.push((session.clone(), id.clone()));
+            }
+        }
+        // A shell that exited, or whose session nobody observes, leaves no
+        // poll behind. Final tails of observed sessions stay visible.
+        let retired: Vec<RequestId> = self
+            .shell
+            .in_flight
+            .iter()
+            .filter_map(|(key, id)| (!observed.contains(&key.0)).then_some(*id))
+            .collect();
+        self.abort_shell_requests(retired);
+        self.shell
+            .in_flight
+            .retain(|key, _| observed.contains(&key.0));
+        self.shell.watch.retain(|key, _| running.contains(key));
+        for key in &running {
+            self.shell.watch.insert(key.clone(), ());
+        }
+        let before = self.shell.views.len();
+        self.shell
+            .views
+            .retain(|view| observed.contains(&view.session));
+        let views_retired = self.shell.views.len() != before;
+        let watch = &self.shell.watch;
+        self.shell
+            .polls
+            .retain(|key, _| watch.contains_key(key) || observed.contains(&key.0));
+        for key in &running {
+            self.shell
+                .polls
+                .entry(key.clone())
+                .or_insert_with(ShellPoll::new);
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for key in &running {
+            if self.shell.in_flight.contains_key(key) {
+                continue;
+            }
+            let Some(poll) = self.shell.polls.get(key) else {
+                continue;
+            };
+            if poll.due > now {
+                continue;
+            }
+            due.push((key.clone(), poll.cursor));
+        }
+        for (key, cursor) in due {
+            let Some(client) = self.connection.client.clone() else {
+                break;
+            };
+            let directory = self.directory_for(&key.0);
+            let epoch = self.connection.epoch;
+            let id = self.next_request();
+            self.shell.in_flight.insert(key.clone(), id);
+            self.spawn_bulk_request(id, async move {
+                let result = client
+                    .jobs()
+                    .shell_output(
+                        &key.0,
+                        directory.as_deref(),
+                        &key.1,
+                        Some(cursor),
+                        Some(SHELL_POLL_LIMIT),
+                    )
+                    .await;
+                Completion::ShellOutput {
+                    epoch,
+                    key,
+                    completion: None,
+                    cursor,
+                    result,
+                }
+            });
+        }
+        if views_retired {
+            self.publish();
+        }
+    }
+
+    pub(super) fn clear_shell_state(&mut self) {
+        let request_ids: Vec<RequestId> = self.shell.in_flight.values().copied().collect();
+        self.abort_shell_requests(request_ids);
+        self.shell.watch.clear();
+        self.shell.polls.clear();
+        self.shell.in_flight.clear();
+        if !self.shell.views.is_empty() {
+            self.shell.views.clear();
+            self.shell.views_shared = Arc::from(Vec::new());
+            // `publish` notices the changed slice and bumps the revision.
+        }
+    }
+
+    /// Releases shell polling owned by a deleted session without disturbing
+    /// another session's buffers or in-flight reads.
+    pub(super) fn clear_shell_session_state(&mut self, session: &SessionKey) {
+        let request_ids: Vec<RequestId> = self
+            .shell
+            .in_flight
+            .iter()
+            .filter_map(|((key, _), id)| (key == session).then_some(*id))
+            .collect();
+        self.abort_shell_requests(request_ids);
+        self.shell.watch.retain(|(key, _), _| key != session);
+        self.shell.polls.retain(|(key, _), _| key != session);
+        self.shell.in_flight.retain(|(key, _), _| key != session);
+        self.shell.views.retain(|view| &view.session != session);
+        self.shell.views_shared = Arc::from(self.shell.views.clone());
+        self.conversation.release_lease(SHELL_VIEW_READER, session);
+    }
+
+    fn abort_shell_requests(&mut self, request_ids: Vec<RequestId>) {
+        for id in request_ids {
+            if let Some(tracked) = self.requests.in_flight.remove(&id) {
+                tracked.handle.abort();
+                self.requests
+                    .counters
+                    .retired
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Rebuilds deterministic published views from the poll cache.
+    fn rebuild_shell_views(&mut self) {
+        let mut views: Vec<ShellOutputView> = self
+            .shell
+            .polls
+            .iter()
+            .map(|(key, poll)| ShellOutputView {
+                session: key.0.clone(),
+                shell_id: key.1.clone(),
+                tail: poll.tail.clone(),
+                cursor: poll.cursor,
+                size: poll.size,
+                truncated: poll.truncated,
+            })
+            .collect();
+        views.sort_by(|left, right| {
+            left.session
+                .server()
+                .to_string()
+                .cmp(&right.session.server().to_string())
+                .then_with(|| {
+                    left.session
+                        .session()
+                        .as_str()
+                        .cmp(right.session.session().as_str())
+                })
+                .then_with(|| left.shell_id.cmp(&right.shell_id))
+        });
+        self.shell.views = views;
+    }
+
+    /// Applies the best-effort backgrounding result after an admitted steer.
+    pub(super) fn complete_steer_background(&mut self, completion: Completion) {
+        match completion {
+            Completion::SteerBackground { epoch, result } => {
+                if epoch != self.connection.epoch {
+                    return;
+                }
+                if let Err(error) = result {
+                    // A failed background call never undoes the admitted steer
+                    // and is never retried. One bounded warning is enough.
+                    self.connection.last_error = Some(format!(
+                        "The steer was admitted, but foreground work stayed in the foreground: {}",
+                        error.message
+                    ));
+                    self.publish();
+                }
+            }
+            _ => unreachable!("complete_steer_background received another completion"),
+        }
+    }
+
+    /// Applies a shell output page or one-off read.
+    pub(super) fn complete_shell_output(&mut self, completion: Completion) {
+        match completion {
+            Completion::ShellOutput {
+                epoch,
+                key,
+                completion,
+                cursor,
+                result,
+            } => {
+                self.shell.in_flight.remove(&key);
+                if epoch != self.connection.epoch {
+                    if let Some(completion) = completion {
+                        let _ = completion.send(ShellOutputOutcome::Unavailable {
+                            reason: "connection changed while reading shell output".into(),
+                        });
+                    }
+                    return;
+                }
+                if let Some(completion) = completion {
+                    let outcome = match result {
+                        Ok(output) => ShellOutputOutcome::Loaded { output },
+                        Err(error) => ShellOutputOutcome::Unavailable {
+                            reason: error.message,
+                        },
+                    };
+                    let _ = completion.send(outcome);
+                    return;
+                }
+                let now = Instant::now();
+                let mut visible_changed = false;
+                match result {
+                    Ok(page) => {
+                        if let Some(poll) = self.shell.polls.get_mut(&key) {
+                            if !page.text.is_empty() {
+                                poll.tail.push_str(&page.text);
+                                bound_shell_tail(&mut poll.tail);
+                            }
+                            poll.size = page.size;
+                            poll.truncated = page.truncated;
+                            let visible = visible_shell_tail(&poll.tail);
+                            let advanced = page.cursor > cursor || !page.text.is_empty();
+                            if advanced && visible != poll.visible {
+                                poll.visible = visible;
+                                visible_changed = true;
+                            }
+                            poll.cursor = page.cursor;
+                            poll.interval = if advanced {
+                                SHELL_POLL_INTERVAL
+                            } else {
+                                (poll.interval * 2).min(SHELL_POLL_MAX_INTERVAL)
+                            };
+                            poll.due = now + poll.interval;
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(poll) = self.shell.polls.get_mut(&key) {
+                            poll.interval = (poll.interval * 2).min(SHELL_POLL_MAX_INTERVAL);
+                            poll.due = now + poll.interval;
+                        }
+                    }
+                }
+                if visible_changed {
+                    self.rebuild_shell_views();
+                    self.publish();
+                } else {
+                    self.enforce_conversation_budget();
+                }
+            }
+            _ => unreachable!("complete_shell_output received another completion"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_bytes_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::super::ShellState;
+    use super::super::ShellTransitionWatch;
+    use super::ShellPoll;
+    use crate::snapshot::ShellOutputView;
+
+    #[test]
+    fn shell_payloads_are_charged_only_to_their_qualified_session() {
+        let first = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_shared").expect("session id"),
+        );
+        let second = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_shared").expect("session id"),
+        );
+        let mut state = ShellState {
+            watch: HashMap::new(),
+            polls: HashMap::new(),
+            in_flight: HashMap::new(),
+            views: Vec::new(),
+            views_shared: Arc::from(Vec::new()),
+            background_next: None,
+            transitions: ShellTransitionWatch::default(),
+        };
+        let mut poll = ShellPoll::new();
+        poll.tail = "x".repeat(8192);
+        poll.visible = "y".repeat(4096);
+        let payload_bytes = poll.estimated_payload_bytes();
+        state.polls.insert((first.clone(), "shell".into()), poll);
+        state.views.push(ShellOutputView {
+            session: first.clone(),
+            shell_id: "shell".into(),
+            tail: "x".repeat(8192),
+            cursor: 0,
+            size: 0,
+            truncated: false,
+        });
+        state.views_shared = Arc::from(state.views.clone());
+
+        assert!(
+            state.estimated_retained_bytes(&first) >= payload_bytes + 2 * 8192,
+            "poll buffers and both published copies must contribute"
+        );
+        assert_eq!(state.estimated_retained_bytes(&second), 0);
+    }
+}

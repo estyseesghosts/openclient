@@ -1,0 +1,171 @@
+﻿{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 64,
+      "max_ns": 31192300,
+      "min_ns": 11622700,
+      "name": "projection_refresh_10k",
+      "p50_ns": 20180600,
+      "p95_ns": 25386700,
+      "p99_ns": 31192300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 725600,
+      "min_ns": 39000,
+      "name": "coding_refresh_100",
+      "p50_ns": 52600,
+      "p95_ns": 66800,
+      "p99_ns": 725600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 10066800,
+      "min_ns": 520400,
+      "name": "coding_refresh_1k",
+      "p50_ns": 1132900,
+      "p95_ns": 1375100,
+      "p99_ns": 10066800
+    },
+    {
+      "iterations": 64,
+      "max_ns": 124138500,
+      "min_ns": 26657000,
+      "name": "coding_refresh_10k",
+      "p50_ns": 36649300,
+      "p95_ns": 43962000,
+      "p99_ns": 124138500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 71100,
+      "min_ns": 11300,
+      "name": "session_index_100",
+      "p50_ns": 21500,
+      "p95_ns": 26900,
+      "p99_ns": 71100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 454300,
+      "min_ns": 101300,
+      "name": "session_index_1k",
+      "p50_ns": 177200,
+      "p95_ns": 233100,
+      "p99_ns": 454300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 5456200,
+      "min_ns": 1449100,
+      "name": "session_index_10k",
+      "p50_ns": 4055800,
+      "p95_ns": 4942400,
+      "p99_ns": 5456200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 200,
+      "min_ns": 0,
+      "name": "family_cache_hit_100",
+      "p50_ns": 100,
+      "p95_ns": 200,
+      "p99_ns": 200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 400,
+      "min_ns": 0,
+      "name": "family_cache_hit_1k",
+      "p50_ns": 100,
+      "p95_ns": 200,
+      "p99_ns": 400
+    },
+    {
+      "iterations": 64,
+      "max_ns": 700,
+      "min_ns": 0,
+      "name": "family_cache_hit_10k",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 126900,
+      "min_ns": 13200,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 20000,
+      "p95_ns": 34400,
+      "p99_ns": 126900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 2351600,
+      "min_ns": 716700,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 1737400,
+      "p95_ns": 2077400,
+      "p99_ns": 2351600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 3812200,
+      "min_ns": 1112200,
+      "name": "redact_settings_1k",
+      "p50_ns": 1929500,
+      "p95_ns": 3372500,
+      "p99_ns": 3812200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 99757100,
+      "min_ns": 63457900,
+      "name": "streamed_delta_10k",
+      "p50_ns": 79213500,
+      "p95_ns": 95803100,
+      "p99_ns": 99757100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 45711400,
+      "min_ns": 19918000,
+      "name": "streamed_refresh_only_10k",
+      "p50_ns": 33455100,
+      "p95_ns": 42856400,
+      "p99_ns": 45711400
+    },
+    {
+      "iterations": 64,
+      "max_ns": 341600,
+      "min_ns": 291000,
+      "name": "streamed_items_copy_10k",
+      "p50_ns": 310100,
+      "p95_ns": 332100,
+      "p99_ns": 341600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1884900,
+      "min_ns": 554400,
+      "name": "merge_tool_run_1k",
+      "p50_ns": 1029200,
+      "p95_ns": 1412200,
+      "p99_ns": 1884900
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "streamed_delta_work": {
+    "canonical_items_traversed": 2272000,
+    "changed_rows_returned": 64,
+    "presentation_rows_rebuilt": 128,
+    "projected_changes": 64,
+    "projected_messages_recomputed": 64
+  },
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}
+

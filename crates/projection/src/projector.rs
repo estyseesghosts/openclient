@@ -1,0 +1,2258 @@
+use std::sync::Arc;
+
+use crate::model::ChangeSet;
+use crate::model::ItemKind;
+use crate::model::ItemStatus;
+use crate::model::TranscriptItem;
+use crate::model::TranscriptItemId;
+use crate::model::INLINE_PREVIEW_CHARS;
+use crate::tools::ToolChild;
+
+use crate::preview::text_preview;
+use crate::tools::build_child;
+use crate::tools::summarize;
+use crate::tools::summarize_with;
+use conversations::ConversationRevision;
+use conversations::ConversationStore;
+use harness_api::AssistantContent;
+use harness_api::CompactionStatus;
+use harness_api::ContentPart;
+use harness_api::ConversationEntry;
+use harness_api::ConversationTime;
+use harness_api::DataValue;
+use harness_api::EntryContent;
+use harness_api::ItemId;
+use harness_api::MessageId as DomainMessageId;
+use harness_api::ObservedModel;
+use harness_api::ShellStatus;
+use identity::MessageId;
+use identity::MessageKey;
+use identity::PartId;
+use identity::PartKey;
+use identity::SessionKey;
+use identity::ToolCallId;
+
+/// Materialized transcript with stable identities.
+pub struct Projection {
+    session: SessionKey,
+    items: Vec<Arc<TranscriptItem>>,
+    index: std::collections::HashMap<TranscriptItemId, usize>,
+    /// Per-message projected rows in store order.
+    raw: Vec<RawMessage>,
+    /// Index of each message in `raw`.
+    slots: std::collections::HashMap<ItemId, usize>,
+    recomputed_last: usize,
+    revision: u64,
+    /// MCP server names reported for this transcript's location. Only these
+    /// may be used to attribute a `server.tool` name.
+    mcp_servers: std::collections::BTreeSet<String>,
+}
+
+struct RawMessage {
+    revision: ConversationRevision,
+    rows: Vec<Arc<TranscriptItem>>,
+}
+
+impl Projection {
+    /// Creates an empty projection for one session.
+    #[must_use]
+    pub fn new(session: SessionKey) -> Self {
+        Self {
+            session,
+            items: Vec::new(),
+            index: std::collections::HashMap::new(),
+            raw: Vec::new(),
+            slots: std::collections::HashMap::new(),
+            recomputed_last: 0,
+            revision: 0,
+            mcp_servers: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Replaces the location's MCP server names.
+    ///
+    /// Returns true when the visible labels can change; the caller must then
+    /// refresh the projection. Cached message rows are cleared because a
+    /// folded summary embeds the attribution.
+    pub fn set_mcp_servers<'a>(&mut self, servers: impl IntoIterator<Item = &'a str>) -> bool {
+        let next: std::collections::BTreeSet<String> =
+            servers.into_iter().map(str::to_owned).collect();
+        if next == self.mcp_servers {
+            return false;
+        }
+        self.mcp_servers = next;
+        self.raw.clear();
+        self.slots.clear();
+        true
+    }
+
+    /// The projected session.
+    #[must_use]
+    pub const fn session(&self) -> &SessionKey {
+        &self.session
+    }
+
+    /// Current projection revision.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Items in transcript order.
+    #[must_use]
+    pub fn items(&self) -> &[Arc<TranscriptItem>] {
+        &self.items
+    }
+
+    /// Number of messages whose rows were rebuilt by the last refresh.
+    ///
+    /// Unchanged messages reuse their cached immutable rows, so a streamed
+    /// delta normally reports one. This is a diagnostic for the incremental
+    /// contract, not a public scaling promise.
+    #[must_use]
+    pub const fn recomputed_last(&self) -> usize {
+        self.recomputed_last
+    }
+
+    /// Looks up one item by stable identity.
+    #[must_use]
+    pub fn item(&self, id: &TranscriptItemId) -> Option<&TranscriptItem> {
+        self.index
+            .get(id)
+            .and_then(|index| self.items.get(*index))
+            .map(Arc::as_ref)
+    }
+
+    /// Recomputes the whole projection from the store.
+    ///
+    /// Callers that own the store should drain its change log and use
+    /// [`Self::refresh_changes`] so a streamed delta does not walk every
+    /// message. This full walk remains the fallback for a new session, a bulk
+    /// replacement and conformance tests.
+    pub fn refresh(&mut self, store: &ConversationStore) -> ChangeSet {
+        let mut recomputed = 0;
+        let count = store.messages().count();
+        let mut raw = Vec::with_capacity(count);
+        let mut slots = std::collections::HashMap::with_capacity(count);
+        for (message, revision) in store.revisioned_messages() {
+            // A known identity moves to the new map instead of being cloned.
+            let (id, slot) = match self.slots.remove_entry(message.item()) {
+                Some((id, slot)) => (id, Some(slot)),
+                None => (message.item().clone(), None),
+            };
+            let reuse = slot
+                .and_then(|slot| self.raw.get(slot))
+                .filter(|cached| cached.revision == revision);
+            let rows = match reuse {
+                Some(cached) => cached.rows.clone(),
+                None => {
+                    recomputed += 1;
+                    project_rows(&self.session, message, &self.mcp_servers)
+                }
+            };
+            slots.insert(id, raw.len());
+            raw.push(RawMessage { revision, rows });
+        }
+        self.replace_raw(raw, slots, recomputed)
+    }
+
+    /// Applies only the messages named by the store's change log.
+    ///
+    /// A change the log cannot express (`full_rebuild`) or any positional move
+    /// falls back to the full walk. Content-only updates splice one message's
+    /// rows and leave every other explicit row reference untouched.
+    pub fn refresh_changes(
+        &mut self,
+        store: &ConversationStore,
+        changes: &conversations::StoreChanges,
+    ) -> ChangeSet {
+        if changes.is_empty() {
+            self.recomputed_last = 0;
+            return ChangeSet {
+                revision: self.revision,
+                ..ChangeSet::default()
+            };
+        }
+        if changes.full_rebuild
+            || !changes.moved.is_empty()
+            || changes
+                .updated
+                .iter()
+                .any(|id| !self.slots.contains_key(id))
+        {
+            return self.refresh(store);
+        }
+
+        let mut recomputed = 0;
+        let mut replacements = Vec::new();
+        let mut same_shape = true;
+        for id in &changes.updated {
+            let Some(slot) = self.slots.get(id).copied() else {
+                // A repeated removal can appear in a caller-supplied log.
+                continue;
+            };
+            let Some(revision) = store.message_revision(id) else {
+                self.raw.remove(slot);
+                self.slots.remove(id);
+                for index in self.slots.values_mut() {
+                    if *index > slot {
+                        *index -= 1;
+                    }
+                }
+                same_shape = false;
+                continue;
+            };
+            if self
+                .raw
+                .get(slot)
+                .is_some_and(|cached| cached.revision == revision)
+            {
+                continue;
+            }
+            let Some(message) = store.message(id) else {
+                return self.refresh(store);
+            };
+            let rows = project_rows(&self.session, message, &self.mcp_servers);
+            if let Some(entry) = self.raw.get_mut(slot) {
+                // Unfolded rows with unchanged identities cannot affect
+                // adjacent tool runs or shift any published row.
+                if same_shape
+                    && entry.rows.len() == rows.len()
+                    && entry.rows.iter().zip(&rows).all(|(old, new)| {
+                        old.id == new.id && !is_mergeable_group(old) && !is_mergeable_group(new)
+                    })
+                {
+                    replacements.extend(rows.iter().cloned());
+                } else {
+                    same_shape = false;
+                }
+                entry.revision = revision;
+                entry.rows = rows;
+            }
+            recomputed += 1;
+        }
+
+        self.recomputed_last = recomputed;
+        if same_shape {
+            let mut published = ChangeSet::default();
+            for item in replacements {
+                let index = self.index[&item.id];
+                if item.content_rev != self.items[index].content_rev {
+                    published.updated.push(item.id.clone());
+                    self.items[index] = item;
+                }
+            }
+            if !published.is_empty() {
+                self.revision += 1;
+            }
+            published.revision = self.revision;
+            return published;
+        }
+        self.rebuild_items()
+    }
+
+    fn replace_raw(
+        &mut self,
+        raw: Vec<RawMessage>,
+        slots: std::collections::HashMap<ItemId, usize>,
+        recomputed: usize,
+    ) -> ChangeSet {
+        self.raw = raw;
+        self.slots = slots;
+        self.recomputed_last = recomputed;
+        self.rebuild_items()
+    }
+
+    /// Flattens the cached message rows, merges adjacent tool runs and reuses
+    /// the previous `Arc` for any run whose content revision did not move.
+    fn rebuild_items(&mut self) -> ChangeSet {
+        let total: usize = self.raw.iter().map(|entry| entry.rows.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for entry in &self.raw {
+            flat.extend(entry.rows.iter().cloned());
+        }
+        let merged = merge_adjacent_tool_groups(flat);
+        let next_items: Vec<Arc<TranscriptItem>> = merged
+            .into_iter()
+            .map(|item| {
+                match self
+                    .index
+                    .get(&item.id)
+                    .and_then(|index| self.items.get(*index))
+                {
+                    Some(existing) if existing.content_rev == item.content_rev => existing.clone(),
+                    _ => item,
+                }
+            })
+            .collect();
+
+        let mut changes = ChangeSet::default();
+        let same_shape = next_items.len() == self.items.len()
+            && next_items
+                .iter()
+                .zip(&self.items)
+                .all(|(new, old)| new.id == old.id);
+        if same_shape {
+            // Streaming updates keep every row in place. Compare by index so a
+            // delta does not rebuild a 10,000-entry identity map.
+            for (new, old) in next_items.iter().zip(&self.items) {
+                if new.content_rev != old.content_rev {
+                    changes.updated.push(new.id.clone());
+                }
+            }
+            self.items = next_items;
+        } else {
+            let mut next_index = std::collections::HashMap::with_capacity(next_items.len());
+            for (index, item) in next_items.iter().enumerate() {
+                let id = item.id.clone();
+                match self
+                    .index
+                    .get(&id)
+                    .and_then(|current| self.items.get(*current))
+                {
+                    None => changes.inserted.push(id.clone()),
+                    Some(existing) if existing.content_rev != item.content_rev => {
+                        changes.updated.push(id.clone());
+                    }
+                    Some(_) => {}
+                }
+                next_index.insert(id, index);
+            }
+            for id in self.index.keys() {
+                if !next_index.contains_key(id) {
+                    changes.removed.push(id.clone());
+                }
+            }
+            changes.reordered = relative_order_changed(&self.items, &next_items);
+            self.items = next_items;
+            self.index = next_index;
+        }
+        if !changes.is_empty() {
+            self.revision += 1;
+        }
+        changes.revision = self.revision;
+        changes
+    }
+}
+
+/// Whether two item sequences place their common identities in a different
+/// relative order.
+///
+/// Insertions and removals shift positions without reordering anything, so
+/// they do not count. Comparing the surviving subsequence catches a genuine
+/// structural move while leaving ordinary append/prepend refreshes unchanged.
+fn relative_order_changed(old: &[Arc<TranscriptItem>], new: &[Arc<TranscriptItem>]) -> bool {
+    let positions: std::collections::HashMap<&TranscriptItemId, usize> = old
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (&item.id, index))
+        .collect();
+    let mut last = None;
+    for item in new {
+        let Some(&position) = positions.get(&item.id) else {
+            continue;
+        };
+        if last.is_some_and(|previous| position < previous) {
+            return true;
+        }
+        last = Some(position);
+    }
+    false
+}
+
+/// Projects one canonical message into its own rows.
+fn project_rows(
+    session: &SessionKey,
+    message: &ConversationEntry,
+    mcp_servers: &std::collections::BTreeSet<String>,
+) -> Vec<Arc<TranscriptItem>> {
+    let mut projected = Vec::new();
+    project_message(session, message, &mut projected);
+    projected
+        .into_iter()
+        .map(|mut item| {
+            if item.kind == ItemKind::ToolGroup && !item.children.is_empty() {
+                item.heading = summarize_with(&item.children, mcp_servers);
+            }
+            Arc::new(item)
+        })
+        .collect()
+}
+
+fn plain_item(
+    id: TranscriptItemId,
+    entry: &ConversationEntry,
+    kind: ItemKind,
+    content_rev: u64,
+    heading: String,
+    body: String,
+    status: ItemStatus,
+) -> TranscriptItem {
+    TranscriptItem {
+        id,
+        session: entry.item().session().clone(),
+        item: entry.item().clone(),
+        message: entry.message().cloned(),
+        kind,
+        content_rev,
+        heading,
+        body,
+        status,
+        has_full_content: false,
+        truncated: false,
+        shell_id: None,
+        model: None,
+        children: Vec::new(),
+        diff: None,
+        created_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        shell_end: None,
+    }
+}
+
+fn shell_duration_ms(time: &ConversationTime) -> Option<u64> {
+    let created = time.created?;
+    let completed = time.completed?;
+    if !created.is_finite() || !completed.is_finite() || completed < created {
+        return None;
+    }
+    Some((completed - created).round().max(0.0) as u64)
+}
+
+fn shell_exit_code(exit: Option<&DataValue>) -> Option<i32> {
+    match exit? {
+        DataValue::Signed(value) => i32::try_from(*value).ok(),
+        DataValue::Unsigned(value) => i32::try_from(*value).ok(),
+        DataValue::Text(value) => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Merges adjacent folded rows produced by consecutive tool-only messages.
+///
+/// A user turn, assistant prose or a failed call breaks the run. The run is
+/// collected first and emitted once, so a long run does not copy its growing
+/// child list at every step. A run of one keeps its original `Arc`; a longer
+/// run rebuilds one row with the concatenated children, which keeps the same
+/// row identity (the first group's) and the same content revision.
+fn merge_adjacent_tool_groups(items: Vec<Arc<TranscriptItem>>) -> Vec<Arc<TranscriptItem>> {
+    let mut merged: Vec<Arc<TranscriptItem>> = Vec::new();
+    let mut run: Vec<Arc<TranscriptItem>> = Vec::new();
+    for item in items {
+        let mergeable = is_mergeable_group(&item);
+        let continues = mergeable && run.first().is_some_and(|first| first.model == item.model);
+        if continues {
+            run.push(item);
+            continue;
+        }
+        flush_tool_run(&mut merged, &mut run);
+        if mergeable {
+            run.push(item);
+        } else {
+            merged.push(item);
+        }
+    }
+    flush_tool_run(&mut merged, &mut run);
+    merged
+}
+
+/// Whether one row can join a folded tool run.
+fn is_mergeable_group(item: &TranscriptItem) -> bool {
+    item.kind == ItemKind::ToolGroup
+        && item.status != ItemStatus::Failed
+        && !item.children.is_empty()
+}
+
+/// Emits one collected run: a single group is republished as-is, and a longer
+/// run is rebuilt once from its concatenated children.
+fn flush_tool_run(merged: &mut Vec<Arc<TranscriptItem>>, run: &mut Vec<Arc<TranscriptItem>>) {
+    match run.len() {
+        0 => {}
+        1 => merged.push(run.remove(0)),
+        _ => {
+            let first = &run[0];
+            let mut children = Vec::new();
+            for group in run.iter() {
+                children.extend(group.children.iter().cloned());
+            }
+            merged.push(Arc::new(tool_group(
+                &first.session,
+                first.item.clone(),
+                first.message.clone(),
+                children,
+                &first.model,
+            )));
+            run.clear();
+        }
+    }
+}
+
+fn project_message(
+    session: &SessionKey,
+    entry: &ConversationEntry,
+    items: &mut Vec<TranscriptItem>,
+) {
+    let item = entry.item();
+    let message = entry.message();
+    match &entry.content {
+        EntryContent::User { text, .. } => {
+            let created_ms = entry.time.created.map(|time| time as i64);
+            let created_key =
+                created_ms.map_or_else(|| "<absent>".to_owned(), |time| time.to_string());
+            let mut row = plain_item(
+                TranscriptItemId::entry(item, message, "user"),
+                entry,
+                ItemKind::UserText,
+                fingerprint(&[text, &created_key]),
+                String::new(),
+                text.clone(),
+                ItemStatus::None,
+            );
+            row.created_ms = created_ms;
+            items.push(row);
+        }
+        EntryContent::Assistant(assistant) => project_assistant(session, entry, assistant, items),
+        EntryContent::System { text, .. } | EntryContent::Synthetic { text, .. } => {
+            items.push(plain_item(
+                TranscriptItemId::entry(item, message, "system"),
+                entry,
+                ItemKind::System,
+                fingerprint(&[text]),
+                String::new(),
+                text.clone(),
+                ItemStatus::None,
+            ));
+        }
+        EntryContent::Skill { name, text, .. } => {
+            items.push(plain_item(
+                TranscriptItemId::entry(item, message, "skill"),
+                entry,
+                ItemKind::Skill,
+                fingerprint(&[name, text]),
+                name.clone(),
+                text.clone(),
+                ItemStatus::Marker,
+            ));
+        }
+        EntryContent::Shell {
+            id,
+            command,
+            status,
+            exit,
+            output,
+        } => {
+            let (body, truncated) = output.as_ref().map_or_else(
+                || (String::new(), false),
+                |output| text_preview(&output.text, INLINE_PREVIEW_CHARS),
+            );
+            let row_status = match status {
+                ShellStatus::Running => ItemStatus::Running,
+                ShellStatus::Exited => ItemStatus::Completed,
+                ShellStatus::Timeout | ShellStatus::Unknown => ItemStatus::None,
+                ShellStatus::Killed => ItemStatus::Failed,
+            };
+            let shell_end = match status {
+                ShellStatus::Exited => Some(crate::model::ShellEnd::Exited),
+                ShellStatus::Timeout => Some(crate::model::ShellEnd::TimedOut),
+                ShellStatus::Killed => Some(crate::model::ShellEnd::Killed),
+                ShellStatus::Running | ShellStatus::Unknown => None,
+            };
+            let mut row = plain_item(
+                TranscriptItemId::entry(item, message, "shell"),
+                entry,
+                ItemKind::Shell,
+                0,
+                command.clone(),
+                body,
+                row_status,
+            );
+            row.has_full_content = output.is_some();
+            row.truncated = truncated;
+            row.shell_id = Some(id.clone());
+            row.duration_ms = shell_duration_ms(&entry.time);
+            row.exit_code = shell_exit_code(exit.as_ref());
+            row.shell_end = shell_end;
+            row.content_rev = fingerprint(&[
+                &row.heading,
+                &row.body,
+                &format!("{row_status:?}"),
+                id,
+                &format!("{:?}", row.duration_ms),
+                &format!("{:?}", row.exit_code),
+                if row.has_full_content { "output" } else { "" },
+                if row.truncated { "truncated" } else { "" },
+            ]);
+            items.push(row);
+        }
+        EntryContent::Compaction(compaction) => {
+            let mut row = plain_item(
+                TranscriptItemId::entry(item, message, "compaction"),
+                entry,
+                ItemKind::Compaction,
+                fingerprint(&[compaction_status_word(compaction.status)]),
+                "Context compacted".into(),
+                compaction_status_word(compaction.status).to_owned(),
+                ItemStatus::Marker,
+            );
+            row.has_full_content = true;
+            items.push(row);
+        }
+        EntryContent::AgentSelected { agent, .. } => {
+            items.push(plain_item(
+                TranscriptItemId::entry(item, message, "agent-switched"),
+                entry,
+                ItemKind::Marker,
+                fingerprint(&[agent]),
+                "Agent switched".into(),
+                agent.clone(),
+                ItemStatus::Marker,
+            ));
+        }
+        EntryContent::ModelSelected | EntryContent::LocationSwitched => {
+            items.push(plain_item(
+                TranscriptItemId::entry(item, message, "marker"),
+                entry,
+                ItemKind::Marker,
+                fingerprint(&[item.native()]),
+                "Session context changed".into(),
+                String::new(),
+                ItemStatus::Marker,
+            ));
+        }
+        EntryContent::Idle { .. } | EntryContent::Unknown(_) => {}
+    }
+}
+
+fn project_assistant(
+    session: &SessionKey,
+    entry: &ConversationEntry,
+    assistant: &AssistantContent,
+    items: &mut Vec<TranscriptItem>,
+) {
+    let item = entry.item();
+    let message = entry.message();
+    let model = assistant.model.clone();
+    let model_key = model
+        .as_ref()
+        .map(|model| format!("{}:{}", model.provider, model.model))
+        .unwrap_or_default();
+    let variant = model
+        .as_ref()
+        .and_then(|model| model.variant.as_deref())
+        .unwrap_or_default();
+    let created_ms = entry.time.created.map(|time| time as i64);
+    let created_key = created_ms.map_or_else(|| "<absent>".to_owned(), |time| time.to_string());
+    let mut pending: Vec<ToolChild> = Vec::new();
+    for (ordinal, part) in assistant.parts.iter().enumerate() {
+        match part {
+            ContentPart::Text(text) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                flush_tools(session, entry, &mut pending, &model, items);
+                let id = TranscriptItemId::entry_part(item, message, &format!("text/{ordinal}"));
+                let mut row = plain_item(
+                    id,
+                    entry,
+                    ItemKind::AssistantText,
+                    fingerprint(&[text, &model_key, variant, &created_key]),
+                    String::new(),
+                    text.clone(),
+                    ItemStatus::None,
+                );
+                row.model = model.clone();
+                row.created_ms = created_ms;
+                items.push(row);
+            }
+            ContentPart::Reasoning {
+                text,
+                created,
+                completed,
+            } => {
+                flush_tools(session, entry, &mut pending, &model, items);
+                let id =
+                    TranscriptItemId::entry_part(item, message, &format!("reasoning/{ordinal}"));
+                let running = created.is_some() && completed.is_none();
+                let mut row = plain_item(
+                    id,
+                    entry,
+                    ItemKind::Reasoning,
+                    fingerprint(&[
+                        text,
+                        &model_key,
+                        variant,
+                        if running { "running" } else { "" },
+                    ]),
+                    "Reasoning".into(),
+                    text.clone(),
+                    if running {
+                        ItemStatus::Running
+                    } else {
+                        ItemStatus::None
+                    },
+                );
+                row.model = model.clone();
+                items.push(row);
+            }
+            ContentPart::Tool(tool) => {
+                let id = tool_row_id(entry, &tool.id, ordinal);
+                let child = build_child(tool, id);
+                if child.failed() {
+                    flush_tools(session, entry, &mut pending, &model, items);
+                    items.push(tool_group(
+                        session,
+                        item.clone(),
+                        message.cloned(),
+                        vec![child],
+                        &model,
+                    ));
+                } else {
+                    pending.push(child);
+                }
+            }
+            ContentPart::Unknown(_) => {
+                flush_tools(session, entry, &mut pending, &model, items);
+                let id = TranscriptItemId::entry_part(item, message, &format!("unknown/{ordinal}"));
+                let mut row = plain_item(
+                    id,
+                    entry,
+                    ItemKind::System,
+                    fingerprint(&["unknown-part", &model_key, variant]),
+                    "Unsupported part".into(),
+                    "This server returned content this client does not understand.".into(),
+                    ItemStatus::None,
+                );
+                row.model = model.clone();
+                items.push(row);
+            }
+        }
+    }
+    flush_tools(session, entry, &mut pending, &model, items);
+}
+
+/// Emits one folded row for the pending tools.
+///
+/// A single call keeps its own label so a lone edit is not reduced to a vague
+/// category. Two or more consecutive calls share a category summary.
+fn flush_tools(
+    session: &SessionKey,
+    entry: &ConversationEntry,
+    pending: &mut Vec<ToolChild>,
+    model: &Option<ObservedModel>,
+    items: &mut Vec<TranscriptItem>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let children = std::mem::take(pending);
+    items.push(tool_group(
+        session,
+        entry.item().clone(),
+        entry.message().cloned(),
+        children,
+        model,
+    ));
+}
+
+fn tool_group(
+    session: &SessionKey,
+    item: ItemId,
+    message: Option<DomainMessageId>,
+    children: Vec<ToolChild>,
+    model: &Option<ObservedModel>,
+) -> TranscriptItem {
+    let first = children.first().expect("a tool group has a child");
+    let heading = if children.len() == 1 {
+        first.label.clone()
+    } else {
+        summarize(&children)
+    };
+    let body = children
+        .iter()
+        .rev()
+        .find(|child| child.status == ItemStatus::Running)
+        .map_or_else(String::new, |child| child.label.clone());
+    let status = if children
+        .iter()
+        .any(|child| child.status == ItemStatus::Running)
+    {
+        ItemStatus::Running
+    } else if children.iter().any(ToolChild::failed) {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Completed
+    };
+    let mut material = vec![
+        heading.clone(),
+        body.clone(),
+        model
+            .as_ref()
+            .map(|model| format!("{}:{}", model.provider, model.model))
+            .unwrap_or_default(),
+    ];
+    for child in &children {
+        material.push(child.id.as_str().to_owned());
+        material.push(child.label.clone());
+        material.push(format!("{:?}", child.status));
+        material.push(child.body.clone());
+        if let Some(diff) = &child.diff {
+            material.push(diff.counts());
+            for line in &diff.lines {
+                material.push(line.text.clone());
+            }
+        }
+    }
+    let refs: Vec<&str> = material.iter().map(String::as_str).collect();
+    let truncated = children.iter().any(|child| child.truncated);
+    let diff = if children.len() == 1 {
+        first.diff.clone()
+    } else {
+        None
+    };
+    TranscriptItem {
+        id: TranscriptItemId::group(&first.id),
+        session: session.clone(),
+        item,
+        message,
+        kind: ItemKind::ToolGroup,
+        content_rev: fingerprint(&refs),
+        heading,
+        body,
+        status,
+        has_full_content: false,
+        truncated,
+        shell_id: None,
+        model: model.clone(),
+        children,
+        diff,
+        created_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        shell_end: None,
+    }
+}
+
+fn part_id(message: &MessageKey, suffix: &str) -> TranscriptItemId {
+    let part = PartId::try_new(suffix).expect("part suffix is a non-empty static string");
+    TranscriptItemId::part(&PartKey::new(message.clone(), part))
+}
+
+pub(crate) fn tool_row_id(
+    entry: &ConversationEntry,
+    native: &str,
+    ordinal: usize,
+) -> TranscriptItemId {
+    // Existing OpenCode behavior derives a local fallback for a malformed tool
+    // id. This is scoped to the item, and does not invent a message identity.
+    let native = ToolCallId::try_new(native)
+        .map(|id| id.as_str().to_owned())
+        .unwrap_or_else(|_| format!("{}:local-tool-{ordinal}", entry.item().native()));
+    TranscriptItemId::entry_tool(entry.item(), entry.message(), &native)
+}
+
+/// Returns the server shell identifier for one shell row identity.
+///
+/// The caller can then request a page of retained output from the server. The
+/// returned string is not an identity and must be qualified by the session.
+#[must_use]
+pub fn shell_id_for_item(
+    store: &ConversationStore,
+    session: &SessionKey,
+    id: &TranscriptItemId,
+) -> Option<String> {
+    if store.session() != session {
+        return None;
+    }
+    for message in store.messages() {
+        let EntryContent::Shell { id: shell_id, .. } = &message.content else {
+            continue;
+        };
+        if &TranscriptItemId::entry(message.item(), message.message(), "shell") == id {
+            return Some(shell_id.clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn bound(text: &str) -> (String, bool) {
+    text_preview(text, INLINE_PREVIEW_CHARS)
+}
+
+/// The server's lifecycle word for one compaction. An unrecognised state is
+/// named as unknown rather than shown as finished.
+const fn compaction_status_word(status: CompactionStatus) -> &'static str {
+    match status {
+        CompactionStatus::Running => "running",
+        CompactionStatus::Completed => "completed",
+        CompactionStatus::Failed => "failed",
+        CompactionStatus::Unknown => "unknown",
+    }
+}
+
+fn fingerprint(parts: &[&str]) -> u64 {
+    // FNV-1a keeps content revisions local, cheap and stable within a session.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Returns the stable identity an idle marker would use, for diagnostics.
+#[must_use]
+pub fn idle_marker_id(session: &SessionKey, message: &MessageId) -> TranscriptItemId {
+    TranscriptItemId::message(&MessageKey::new(session.clone(), message.clone()), "idle")
+}
+
+/// Returns the stable identity of an assistant text part.
+#[must_use]
+pub fn assistant_text_id(
+    session: &SessionKey,
+    message: &MessageId,
+    ordinal: usize,
+) -> TranscriptItemId {
+    let key = MessageKey::new(session.clone(), message.clone());
+    part_id(&key, &format!("text/{ordinal}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspect_item;
+    use conversations::EventOutcome;
+    use protocol_v2::AssistantMessage;
+    use protocol_v2::AssistantPart;
+    use protocol_v2::DecodedEvent;
+    use protocol_v2::Message;
+    use protocol_v2::MessageTime;
+    use protocol_v2::ToolCompleted;
+    use protocol_v2::ToolPart;
+    use protocol_v2::ToolState;
+
+    // Legacy provider fixtures are translated at the test boundary, leaving the
+    // reducer and projector under test on the canonical contract.
+    struct ConversationStore(conversations::ConversationStore);
+
+    impl ConversationStore {
+        fn new(session: SessionKey) -> Self {
+            Self(conversations::ConversationStore::new(session))
+        }
+        fn entries(&self, messages: Vec<Message>) -> Vec<ConversationEntry> {
+            messages
+                .into_iter()
+                .map(|message| {
+                    let raw = serde_json::to_value(message).expect("fixture serializes");
+                    match backend_opencode::decode_history_entry(self.0.session(), &raw)
+                        .expect("fixture translates")
+                    {
+                        backend_opencode::HistoryEntry::Entry(entry) => *entry,
+                        backend_opencode::HistoryEntry::Diagnostic(_) => {
+                            panic!("expected known message")
+                        }
+                    }
+                })
+                .collect()
+        }
+        fn apply_snapshot(
+            &mut self,
+            ticket: conversations::SnapshotTicket,
+            messages: Vec<Message>,
+        ) {
+            let entries = self.entries(messages);
+            self.0.apply_snapshot(ticket, entries).expect("snapshot");
+        }
+        fn prepend_history(&mut self, messages: Vec<Message>) {
+            let entries = self.entries(messages);
+            let ticket = self.0.snapshot_ticket();
+            self.0.prepend_history(ticket, entries).expect("prepend");
+        }
+        fn apply_event(
+            &mut self,
+            id: &str,
+            event: &DecodedEvent,
+        ) -> Result<EventOutcome, conversations::ConversationError> {
+            let (kind, data) = match event {
+                DecodedEvent::TextStarted {
+                    session_id,
+                    message_id,
+                    ordinal,
+                } => (
+                    "session.text.started",
+                    serde_json::json!({"sessionID": session_id, "assistantMessageID": message_id, "ordinal": ordinal}),
+                ),
+                DecodedEvent::TextDelta {
+                    session_id,
+                    message_id,
+                    ordinal,
+                    delta,
+                } => (
+                    "session.text.delta",
+                    serde_json::json!({"sessionID": session_id, "assistantMessageID": message_id, "ordinal": ordinal, "delta": delta}),
+                ),
+                DecodedEvent::ToolInputDelta {
+                    session_id,
+                    message_id,
+                    tool_call_id,
+                    delta,
+                } => (
+                    "session.tool.input.delta",
+                    serde_json::json!({"sessionID": session_id, "assistantMessageID": message_id, "id": tool_call_id, "delta": delta}),
+                ),
+                DecodedEvent::Unknown { kind } => (kind.as_str(), serde_json::json!({})),
+                _ => panic!("unsupported fixture event"),
+            };
+            let envelope: protocol_v2::EventEnvelope =
+                serde_json::from_value(serde_json::json!({"id": id, "type": kind, "data": data}))
+                    .expect("event fixture");
+            let event = backend_opencode::translate_event(self.0.session().server(), &envelope)
+                .expect("event translates")
+                .expect("transcript event");
+            self.0.apply_event(&event)
+        }
+    }
+    impl std::ops::Deref for ConversationStore {
+        type Target = conversations::ConversationStore;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for ConversationStore {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    fn translate_fixture(session: &SessionKey, message: &Message) -> ConversationEntry {
+        let raw = serde_json::to_value(message).expect("fixture serializes");
+        match backend_opencode::decode_history_entry(session, &raw).expect("fixture translates") {
+            backend_opencode::HistoryEntry::Entry(entry) => *entry,
+            backend_opencode::HistoryEntry::Diagnostic(_) => panic!("expected known message"),
+        }
+    }
+
+    fn legacy_project_message(
+        session: &SessionKey,
+        message: &Message,
+        items: &mut Vec<TranscriptItem>,
+    ) {
+        super::project_message(session, &translate_fixture(session, message), items);
+    }
+
+    fn legacy_project_assistant(
+        session: &SessionKey,
+        assistant: &AssistantMessage,
+        items: &mut Vec<TranscriptItem>,
+    ) {
+        legacy_project_message(session, &Message::Assistant(assistant.clone()), items);
+    }
+
+    fn legacy_tool_group(
+        session: &SessionKey,
+        message: Option<MessageKey>,
+        children: Vec<ToolChild>,
+        model: &Option<ObservedModel>,
+    ) -> TranscriptItem {
+        let message = message.expect("group fixture has a message");
+        let item =
+            ItemId::try_new(session.clone(), None, message.message().as_str()).expect("item");
+        let qualified =
+            DomainMessageId::try_new(session.clone(), message.message().as_str()).expect("message");
+        super::tool_group(session, item, Some(qualified), children, model)
+    }
+
+    fn legacy_tool(tool: &ToolPart) -> harness_api::ToolCall {
+        let message = Message::Assistant(AssistantMessage {
+            id: MessageId::try_new("msg_tool").expect("message"),
+            time: message_time(),
+            agent: None,
+            model: None,
+            content: vec![AssistantPart::Tool(tool.clone())],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            tokens: None,
+        });
+        let entry = translate_fixture(&session(), &message);
+        let EntryContent::Assistant(assistant) = entry.content else {
+            panic!("assistant")
+        };
+        let ContentPart::Tool(tool) = assistant.parts.into_iter().next().expect("tool") else {
+            panic!("tool")
+        };
+        *tool
+    }
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            identity::ServerId::new(),
+            identity::SessionId::try_new("ses_1").expect("session id"),
+        )
+    }
+
+    fn store_with_delta() -> (ConversationStore, SessionKey) {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        store
+            .apply_event(
+                "evt_1",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_1").expect("message id"),
+                    ordinal: 0,
+                    delta: "hello".into(),
+                },
+            )
+            .expect("delta");
+        (store, session)
+    }
+
+    #[test]
+    fn inline_preview_is_bounded_and_reports_truncation() {
+        let long = "x".repeat(INLINE_PREVIEW_CHARS + 7);
+        let (bounded, truncated) = bound(&long);
+
+        assert!(truncated);
+        assert_eq!(bounded.chars().count(), INLINE_PREVIEW_CHARS);
+
+        let exact = "y".repeat(INLINE_PREVIEW_CHARS);
+        let (bounded, truncated) = bound(&exact);
+        assert!(!truncated);
+        assert_eq!(bounded, exact);
+    }
+
+    #[test]
+    fn projection_has_stable_identity_and_separates_reasoning() {
+        let (store, session) = store_with_delta();
+        let mut projection = Projection::new(session);
+        let changes = projection.refresh(&store);
+        assert_eq!(changes.inserted.len(), 1);
+
+        let id = projection.items()[0].id.clone();
+        let changes = projection.refresh(&store);
+        assert!(changes.is_empty());
+        assert_eq!(projection.items()[0].id, id);
+    }
+
+    #[test]
+    fn text_start_waits_for_visible_content_and_deltas_keep_the_same_id() {
+        let session = session();
+        let message_id = MessageId::try_new("msg_1").expect("message id");
+        let mut store = ConversationStore::new(session.clone());
+        let mut projection = Projection::new(session.clone());
+        store
+            .apply_event(
+                "start",
+                &DecodedEvent::TextStarted {
+                    session_id: session.session().clone(),
+                    message_id: message_id.clone(),
+                    ordinal: 0,
+                },
+            )
+            .expect("text start");
+        projection.refresh(&store);
+        assert!(projection.items().is_empty());
+
+        for (event, delta) in [("whitespace", "  "), ("first", "hello"), ("next", " world")] {
+            store
+                .apply_event(
+                    event,
+                    &DecodedEvent::TextDelta {
+                        session_id: session.session().clone(),
+                        message_id: message_id.clone(),
+                        ordinal: 0,
+                        delta: delta.into(),
+                    },
+                )
+                .expect("text delta");
+            let changes = projection.refresh(&store);
+            match event {
+                "whitespace" => assert!(projection.items().is_empty()),
+                "first" => {
+                    assert_eq!(changes.inserted.len(), 1);
+                    assert_eq!(
+                        projection.items()[0].id,
+                        assistant_text_id(&session, &message_id, 0)
+                    );
+                }
+                _ => {
+                    assert_eq!(changes.updated.len(), 1);
+                    assert!(changes.inserted.is_empty());
+                    assert_eq!(projection.items()[0].body, "  hello world");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_text_delta_updates_only_the_tail_item() {
+        let (mut store, session) = store_with_delta();
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+
+        store
+            .apply_event(
+                "evt_2",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_1").expect("message id"),
+                    ordinal: 0,
+                    delta: " world".into(),
+                },
+            )
+            .expect("delta");
+        let changes = projection.refresh(&store);
+
+        assert!(changes.inserted.is_empty());
+        assert_eq!(changes.updated.len(), 1);
+        assert_eq!(projection.items()[0].body, "hello world");
+    }
+
+    #[test]
+    fn unknown_parts_and_idle_markers_degrade_without_empty_rows() {
+        let (mut store, session) = store_with_delta();
+        store
+            .apply_event(
+                "evt_unknown",
+                &DecodedEvent::Unknown {
+                    kind: "session.future".into(),
+                },
+            )
+            .expect("unknown event");
+        let mut projection = Projection::new(session);
+
+        projection.refresh(&store);
+
+        assert_eq!(projection.items().len(), 1);
+    }
+
+    #[test]
+    fn large_transcript_projection_keeps_item_identity() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let mut messages = Vec::new();
+        for index in 0..10_000_u32 {
+            messages.push(Message::System(protocol_v2::message::TextMessage {
+                id: MessageId::try_new(format!("msg_{index}")).expect("message id"),
+                time: MessageTime {
+                    created: f64::from(index),
+                    first_token: None,
+                    streamed: None,
+                    completed: None,
+                    ran: None,
+                },
+                text: format!("row {index}"),
+                description: None,
+            }));
+        }
+        let ticket = store.snapshot_ticket();
+        store.apply_snapshot(ticket, messages);
+
+        let mut projection = Projection::new(session.clone());
+        let changes = projection.refresh(&store);
+
+        assert_eq!(changes.inserted.len(), 10_000);
+        assert_eq!(projection.items().len(), 10_000);
+        let first = projection.items()[0].id.clone();
+        let last = projection.items()[9_999].id.clone();
+        assert_ne!(first, last);
+        let changes = projection.refresh(&store);
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn event_outcome_is_used_by_callers() {
+        let (mut store, session) = store_with_delta();
+        let again = store
+            .apply_event(
+                "evt_1",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_1").expect("message id"),
+                    ordinal: 0,
+                    delta: "hello".into(),
+                },
+            )
+            .expect("duplicate");
+        assert!(matches!(again, EventOutcome::Ignored(_)));
+    }
+
+    #[test]
+    fn incremental_refresh_rebuilds_only_the_changed_message_and_keeps_row_references() {
+        fn assistant(id: &str, text: &str) -> Message {
+            Message::Assistant(AssistantMessage {
+                id: MessageId::try_new(id).expect("message id"),
+                time: message_time(),
+                agent: None,
+                model: None,
+                content: vec![AssistantPart::Text(protocol_v2::TextPart {
+                    text: text.into(),
+                })],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                tokens: None,
+            })
+        }
+
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let ticket = store.snapshot_ticket();
+        let messages = (0..3)
+            .map(|index| assistant(&format!("msg_{index}"), &format!("answer {index}")))
+            .collect();
+        store.apply_snapshot(ticket, messages);
+
+        let mut projection = Projection::new(session.clone());
+        assert_eq!(projection.refresh(&store).inserted.len(), 3);
+        assert_eq!(projection.recomputed_last(), 3);
+
+        let untouched = projection.items()[0].clone();
+        let affected = projection.items()[2].clone();
+        let affected_id = affected.id.clone();
+
+        store
+            .apply_event(
+                "evt_delta_2",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_2").expect("message id"),
+                    ordinal: 0,
+                    delta: " more".into(),
+                },
+            )
+            .expect("delta");
+
+        let changes = projection.refresh(&store);
+        assert_eq!(projection.recomputed_last(), 1, "only one message changed");
+        assert_eq!(changes.updated, vec![affected_id]);
+        assert!(changes.inserted.is_empty());
+        assert!(changes.removed.is_empty());
+        assert_eq!(projection.items().len(), 3);
+        assert!(
+            Arc::ptr_eq(&untouched, &projection.items()[0]),
+            "unchanged rows keep the same published reference"
+        );
+        assert!(
+            !Arc::ptr_eq(&affected, &projection.items()[2]),
+            "the changed message gets new rows"
+        );
+        assert_eq!(projection.items()[2].body, "answer 2 more");
+
+        // A no-op refresh rebuilds nothing and publishes no change.
+        let changes = projection.refresh(&store);
+        assert_eq!(projection.recomputed_last(), 0);
+        assert!(changes.is_empty());
+    }
+
+    fn assistant_message(id: &str, text: &str) -> Message {
+        Message::Assistant(AssistantMessage {
+            id: MessageId::try_new(id).expect("message id"),
+            time: message_time(),
+            agent: None,
+            model: None,
+            content: vec![AssistantPart::Text(protocol_v2::TextPart {
+                text: text.into(),
+            })],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            tokens: None,
+        })
+    }
+
+    #[test]
+    fn reordering_two_existing_messages_reports_a_structural_change() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let messages = vec![
+            assistant_message("msg_a", "first"),
+            assistant_message("msg_b", "second"),
+        ];
+        store.apply_snapshot(store.snapshot_ticket(), messages.clone());
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let before = projection.revision();
+        let first_id = projection.items()[0].id.clone();
+        let second_id = projection.items()[1].id.clone();
+
+        store.apply_snapshot(
+            store.snapshot_ticket(),
+            vec![messages[1].clone(), messages[0].clone()],
+        );
+        let changes = projection.refresh(&store);
+
+        assert!(changes.inserted.is_empty());
+        assert!(changes.updated.is_empty());
+        assert!(changes.removed.is_empty());
+        assert!(changes.reordered, "a pure reorder is a structural change");
+        assert!(!changes.is_empty(), "a reorder must not look like a no-op");
+        assert!(changes.revision > before);
+        assert_eq!(projection.items()[0].id, second_id);
+        assert_eq!(projection.items()[1].id, first_id);
+    }
+
+    #[test]
+    fn moving_a_message_within_a_larger_conversation_reports_the_move() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let messages: Vec<Message> = (0..5)
+            .map(|index| assistant_message(&format!("msg_{index}"), &format!("answer {index}")))
+            .collect();
+        store.apply_snapshot(store.snapshot_ticket(), messages.clone());
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let moved_id = projection.items()[4].id.clone();
+
+        let mut reordered = messages.clone();
+        reordered.remove(4);
+        reordered.insert(1, messages[4].clone());
+        store.apply_snapshot(store.snapshot_ticket(), reordered);
+        let changes = projection.refresh(&store);
+
+        assert!(changes.reordered);
+        assert!(changes.inserted.is_empty());
+        assert!(changes.updated.is_empty());
+        assert!(changes.removed.is_empty());
+        assert_eq!(projection.items()[1].id, moved_id);
+        assert_eq!(projection.items().len(), 5);
+    }
+
+    #[test]
+    fn a_removed_message_is_reported_without_claiming_a_reorder() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let messages: Vec<Message> = (0..3)
+            .map(|index| assistant_message(&format!("msg_{index}"), &format!("answer {index}")))
+            .collect();
+        store.apply_snapshot(store.snapshot_ticket(), messages.clone());
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let removed_id = projection.items()[1].id.clone();
+
+        store.apply_snapshot(
+            store.snapshot_ticket(),
+            vec![messages[0].clone(), messages[2].clone()],
+        );
+        let changes = projection.refresh(&store);
+
+        assert_eq!(changes.removed, vec![removed_id]);
+        assert!(changes.inserted.is_empty());
+        assert!(changes.updated.is_empty());
+        assert!(!changes.reordered, "a deletion is not a reorder");
+        assert!(!changes.is_empty());
+        assert_eq!(projection.items().len(), 2);
+    }
+
+    #[test]
+    fn an_unchanged_snapshot_reports_no_change() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let messages: Vec<Message> = (0..3)
+            .map(|index| assistant_message(&format!("msg_{index}"), &format!("answer {index}")))
+            .collect();
+        store.apply_snapshot(store.snapshot_ticket(), messages.clone());
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let revision = projection.revision();
+
+        store.apply_snapshot(store.snapshot_ticket(), messages);
+        let changes = projection.refresh(&store);
+
+        assert!(changes.is_empty());
+        assert!(!changes.reordered);
+        assert_eq!(changes.revision, revision);
+    }
+
+    #[test]
+    fn many_small_tool_parts_share_one_total_budget() {
+        let content: Vec<_> = (0..2_000)
+            .map(|_| protocol_v2::ToolContent::Text { text: "abc".into() })
+            .collect();
+        let tool = protocol_v2::ToolPart {
+            id: "call_1".into(),
+            name: "read".into(),
+            executed: true,
+            state: protocol_v2::ToolState::Completed(Box::new(ToolCompleted {
+                input: serde_json::json!({ "filePath": "a.rs" }),
+                content,
+                metadata: serde_json::Value::Null,
+            })),
+            time: message_time(),
+        };
+        let child = build_child(&legacy_tool(&tool), TranscriptItemId::from_encoded("child"));
+
+        assert!(child.truncated);
+        assert!(child.body.chars().count() <= 2_400);
+    }
+
+    #[test]
+    fn a_live_tool_input_growth_stays_bounded() {
+        let session = session();
+        let message_id = MessageId::try_new("msg_1").expect("message id");
+        let tool = protocol_v2::ToolPart {
+            id: "call_1".into(),
+            name: "bash".into(),
+            executed: false,
+            state: protocol_v2::ToolState::Streaming {
+                input: String::new(),
+            },
+            time: message_time(),
+        };
+        let assistant = Message::Assistant(AssistantMessage {
+            id: message_id.clone(),
+            time: message_time(),
+            agent: None,
+            model: None,
+            content: vec![AssistantPart::Tool(tool)],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            tokens: None,
+        });
+        let mut store = ConversationStore::new(session.clone());
+        let ticket = store.snapshot_ticket();
+        store.apply_snapshot(ticket, vec![assistant]);
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+
+        store
+            .apply_event(
+                "evt_input",
+                &DecodedEvent::ToolInputDelta {
+                    session_id: session.session().clone(),
+                    message_id,
+                    tool_call_id: ToolCallId::try_new("call_1").expect("tool id"),
+                    delta: "x".repeat(50_000),
+                },
+            )
+            .expect("tool input delta");
+        let changes = projection.refresh(&store);
+
+        assert_eq!(projection.recomputed_last(), 1);
+        assert_eq!(changes.updated.len(), 1);
+        let item = projection
+            .items()
+            .iter()
+            .find(|item| item.kind == ItemKind::ToolGroup)
+            .expect("tool item");
+        let child = &item.children[0];
+        assert!(child.truncated);
+        assert!(!child.has_full_content);
+        assert_eq!(child.body.chars().count(), 2_400);
+    }
+
+    fn message_time() -> MessageTime {
+        MessageTime {
+            created: 1.0,
+            first_token: None,
+            streamed: None,
+            completed: None,
+            ran: None,
+        }
+    }
+
+    #[test]
+    fn tool_and_shell_inspection_returns_unbounded_qualified_content() {
+        let session = session();
+        let long_tool = "x".repeat(10_000);
+        let long_shell = "y".repeat(9_000);
+        let tool = protocol_v2::ToolPart {
+            id: "call_big".into(),
+            name: "bash".into(),
+            executed: true,
+            state: protocol_v2::ToolState::Completed(Box::new(protocol_v2::ToolCompleted {
+                input: serde_json::json!({"command": "cat big"}),
+                content: vec![protocol_v2::ToolContent::Text {
+                    text: long_tool.clone(),
+                }],
+                metadata: serde_json::Value::Null,
+            })),
+            time: message_time(),
+        };
+        let assistant = Message::Assistant(AssistantMessage {
+            id: MessageId::try_new("msg_tool").expect("message id"),
+            time: message_time(),
+            agent: None,
+            model: None,
+            content: vec![AssistantPart::Tool(tool)],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            tokens: None,
+        });
+        let shell = Message::Shell(protocol_v2::message::ShellMessage {
+            id: MessageId::try_new("msg_shell").expect("message id"),
+            time: message_time(),
+            shell_id: "sh_1".into(),
+            command: "cat big".into(),
+            status: protocol_v2::message::ShellStatus::Exited,
+            exit: None,
+            output: Some(protocol_v2::message::ShellOutput {
+                output: long_shell.clone(),
+                cursor: 0,
+                size: long_shell.len() as u64,
+                truncated: false,
+            }),
+        });
+
+        let mut store = ConversationStore::new(session.clone());
+        let ticket = store.snapshot_ticket();
+        store.apply_snapshot(ticket, vec![assistant, shell]);
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+
+        let tool_item = projection
+            .items()
+            .iter()
+            .find(|item| item.kind == ItemKind::ToolGroup)
+            .expect("tool item");
+        let tool_child = &tool_item.children[0];
+        assert!(tool_child.has_full_content);
+        assert!(tool_child.truncated);
+        assert_eq!(tool_child.body.chars().count(), 2_400);
+        assert_eq!(
+            inspect_item(&store, &session, &tool_child.id)
+                .expect("full tool content")
+                .chars()
+                .count(),
+            10_000
+        );
+
+        let shell_item = projection
+            .items()
+            .iter()
+            .find(|item| item.kind == ItemKind::Shell)
+            .expect("shell item");
+        assert!(shell_item.has_full_content);
+        assert!(shell_item.truncated);
+        assert_eq!(shell_item.body.chars().count(), INLINE_PREVIEW_CHARS);
+        assert_eq!(
+            inspect_item(&store, &session, &shell_item.id)
+                .expect("full shell content")
+                .chars()
+                .count(),
+            9_000
+        );
+
+        // Ownership: another session and an unrelated id cannot inspect it.
+        let other = SessionKey::new(identity::ServerId::new(), session.session().clone());
+        assert!(inspect_item(&store, &other, &tool_child.id).is_none());
+        assert!(inspect_item(
+            &store,
+            &session,
+            &TranscriptItemId::from_encoded("not/a/real/item")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn consecutive_successful_tools_fold_into_one_summary_row() {
+        fn tool(id: &str, name: &str, input: serde_json::Value) -> AssistantPart {
+            AssistantPart::Tool(ToolPart {
+                id: id.into(),
+                name: name.into(),
+                executed: true,
+                state: ToolState::Completed(Box::new(ToolCompleted {
+                    input,
+                    content: Vec::new(),
+                    metadata: serde_json::Value::Null,
+                })),
+                time: MessageTime {
+                    created: 0.0,
+                    first_token: None,
+                    streamed: None,
+                    completed: None,
+                    ran: None,
+                },
+            })
+        }
+
+        let session = session();
+        let assistant = AssistantMessage {
+            id: MessageId::try_new("msg_tools").expect("message id"),
+            time: MessageTime {
+                created: 0.0,
+                first_token: None,
+                streamed: None,
+                completed: None,
+                ran: None,
+            },
+            agent: Some("build".into()),
+            model: None,
+            content: vec![
+                tool("t1", "read", serde_json::json!({ "filePath": "a.rs" })),
+                AssistantPart::Text(protocol_v2::TextPart { text: " ".into() }),
+                tool("t2", "read", serde_json::json!({ "filePath": "b.rs" })),
+                tool(
+                    "t3",
+                    "shell",
+                    serde_json::json!({ "command": "cargo test" }),
+                ),
+            ],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            tokens: None,
+        };
+        let mut items = Vec::new();
+        legacy_project_assistant(&session, &assistant, &mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, ItemKind::ToolGroup);
+        assert_eq!(items[0].children.len(), 3);
+        assert_eq!(items[0].heading, "Read 2 files, ran 1 shell command");
+        assert_eq!(items[0].children[0].label, "Read a.rs");
+    }
+
+    #[test]
+    fn a_timed_out_shell_is_not_reported_as_failed() {
+        let session = session();
+        let shell = |status: &str, exit: serde_json::Value| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("msg_{status}"),
+                "type": "shell",
+                "time": {"created": 1.0},
+                "shellID": format!("sh_{status}"),
+                "command": "sleep 900",
+                "status": status,
+                "exit": exit
+            }))
+            .expect("shell message")
+        };
+        let project = |message: Message| {
+            let mut items = Vec::new();
+            legacy_project_message(&session, &message, &mut items);
+            items.remove(0)
+        };
+        let timed_out = project(shell("timeout", serde_json::Value::Null));
+        assert_eq!(timed_out.status, ItemStatus::None, "timeout is not failure");
+        assert_eq!(timed_out.shell_end, Some(crate::model::ShellEnd::TimedOut));
+        assert_eq!(timed_out.exit_code, None, "a timeout has no exit code");
+
+        let killed = project(shell("killed", serde_json::Value::Null));
+        assert_eq!(killed.status, ItemStatus::Failed);
+        assert_eq!(killed.shell_end, Some(crate::model::ShellEnd::Killed));
+
+        let exited = project(shell("exited", serde_json::Value::Null));
+        assert_eq!(exited.status, ItemStatus::Completed);
+        assert_eq!(exited.shell_end, Some(crate::model::ShellEnd::Exited));
+
+        let running = project(shell("running", serde_json::Value::Null));
+        assert_eq!(running.shell_end, None);
+    }
+
+    #[test]
+    fn a_run_of_tool_groups_keeps_identity_order_and_revision() {
+        let session = session();
+        let child = |index: usize| ToolChild {
+            id: TranscriptItemId::from_encoded(format!("msg_run/tool/call_{index}")),
+            name: "read".into(),
+            label: format!("Read file_{index}.rs"),
+            status: ItemStatus::Completed,
+            body: String::new(),
+            diff: None,
+            has_full_content: true,
+            truncated: false,
+        };
+        let message = MessageKey::new(
+            session.clone(),
+            MessageId::try_new("msg_run").expect("message id"),
+        );
+        let first = Arc::new(legacy_tool_group(
+            &session,
+            Some(message.clone()),
+            vec![child(1)],
+            &None,
+        ));
+        let first_id = first.id.clone();
+        let second = Arc::new(legacy_tool_group(
+            &session,
+            Some(message.clone()),
+            vec![child(2), child(3)],
+            &None,
+        ));
+        let third = Arc::new(legacy_tool_group(
+            &session,
+            Some(message),
+            vec![child(4)],
+            &None,
+        ));
+
+        let merged = merge_adjacent_tool_groups(vec![first, second, third]);
+
+        assert_eq!(merged.len(), 1, "a mergeable run is one row");
+        assert_eq!(merged[0].id, first_id, "the first group owns the row id");
+        assert_eq!(merged[0].heading, "Read 4 files");
+        assert_eq!(
+            merged[0].content_rev, 2_100_644_305_721_336_773,
+            "the merged row keeps the revision the old merge produced"
+        );
+        let labels: Vec<&str> = merged[0]
+            .children
+            .iter()
+            .map(|child| child.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Read file_1.rs",
+                "Read file_2.rs",
+                "Read file_3.rs",
+                "Read file_4.rs"
+            ],
+            "children concatenate in transcript order"
+        );
+    }
+
+    #[test]
+    fn a_lone_tool_group_keeps_its_published_reference() {
+        let session = session();
+        let message = MessageKey::new(
+            session.clone(),
+            MessageId::try_new("msg_lone").expect("message id"),
+        );
+        let group = Arc::new(legacy_tool_group(
+            &session,
+            Some(message),
+            vec![ToolChild {
+                id: TranscriptItemId::from_encoded("msg_lone/tool/call_1"),
+                name: "read".into(),
+                label: "Read lone.rs".into(),
+                status: ItemStatus::Completed,
+                body: String::new(),
+                diff: None,
+                has_full_content: true,
+                truncated: false,
+            }],
+            &None,
+        ));
+
+        let merged = merge_adjacent_tool_groups(vec![group.clone()]);
+
+        assert_eq!(merged.len(), 1);
+        assert!(
+            Arc::ptr_eq(&merged[0], &group),
+            "a run of one is not rebuilt"
+        );
+    }
+
+    #[test]
+    fn adjacent_tool_only_messages_merge_into_one_row() {
+        let session = session();
+        let child = |index: usize| ToolChild {
+            id: TranscriptItemId::from_encoded(format!("msg_{index}/tool/call_{index}")),
+            name: "read".into(),
+            label: format!("Read file_{index}.rs"),
+            status: ItemStatus::Completed,
+            body: String::new(),
+            diff: None,
+            has_full_content: true,
+            truncated: false,
+        };
+        let message = MessageKey::new(
+            session.clone(),
+            MessageId::try_new("msg_tools").expect("message id"),
+        );
+        let first = Arc::new(legacy_tool_group(
+            &session,
+            Some(message.clone()),
+            vec![child(1)],
+            &None,
+        ));
+        let second = Arc::new(legacy_tool_group(
+            &session,
+            Some(message),
+            vec![child(2)],
+            &None,
+        ));
+        let merged = merge_adjacent_tool_groups(vec![first, second]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].children.len(), 2);
+        assert_eq!(merged[0].heading, "Read 2 files");
+    }
+
+    #[test]
+    fn a_failed_tool_is_not_folded_into_the_neighbouring_run() {
+        let session = session();
+        let assistant = AssistantMessage {
+            id: MessageId::try_new("msg_fail").expect("message id"),
+            time: MessageTime {
+                created: 0.0,
+                first_token: None,
+                streamed: None,
+                completed: None,
+                ran: None,
+            },
+            agent: Some("build".into()),
+            model: None,
+            content: vec![
+                AssistantPart::Tool(ToolPart {
+                    id: "good".into(),
+                    name: "read".into(),
+                    executed: true,
+                    state: ToolState::Completed(Box::new(ToolCompleted {
+                        input: serde_json::json!({ "filePath": "a.rs" }),
+                        content: Vec::new(),
+                        metadata: serde_json::Value::Null,
+                    })),
+                    time: MessageTime {
+                        created: 0.0,
+                        first_token: None,
+                        streamed: None,
+                        completed: None,
+                        ran: None,
+                    },
+                }),
+                AssistantPart::Tool(ToolPart {
+                    id: "bad".into(),
+                    name: "shell".into(),
+                    executed: true,
+                    state: ToolState::Error(Box::new(protocol_v2::ToolError {
+                        input: serde_json::json!({ "command": "false" }),
+                        error: protocol_v2::error::StructuredError {
+                            kind: "tool".into(),
+                            message: "exit 1".into(),
+                            status: None,
+                            response: None,
+                            retry_after_ms: None,
+                        },
+                        content: Vec::new(),
+                        metadata: serde_json::Value::Null,
+                    })),
+                    time: MessageTime {
+                        created: 0.0,
+                        first_token: None,
+                        streamed: None,
+                        completed: None,
+                        ran: None,
+                    },
+                }),
+            ],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            tokens: None,
+        };
+        let mut items = Vec::new();
+        legacy_project_assistant(&session, &assistant, &mut items);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].kind, ItemKind::ToolGroup);
+        assert_eq!(items[1].status, ItemStatus::Failed);
+        assert!(items[1].heading.contains("Shell"));
+    }
+
+    fn shell_message(
+        created: f64,
+        completed: Option<f64>,
+        exit: Option<serde_json::Value>,
+    ) -> protocol_v2::message::ShellMessage {
+        protocol_v2::message::ShellMessage {
+            id: MessageId::try_new("msg_shell").expect("message id"),
+            time: MessageTime {
+                created,
+                first_token: None,
+                streamed: None,
+                completed,
+                ran: None,
+            },
+            shell_id: "sh_1".into(),
+            command: "cargo test".into(),
+            status: protocol_v2::ShellStatus::Exited,
+            exit,
+            output: None,
+        }
+    }
+
+    fn project_shell(message: protocol_v2::message::ShellMessage) -> TranscriptItem {
+        let session = session();
+        let mut items = Vec::new();
+        legacy_project_message(&session, &Message::Shell(message), &mut items);
+        assert_eq!(items.len(), 1);
+        items.remove(0)
+    }
+
+    #[test]
+    fn a_completed_shell_reports_measured_duration_and_numeric_exit() {
+        let item = project_shell(shell_message(
+            1_000.0,
+            Some(2_200.0),
+            Some(serde_json::json!(0)),
+        ));
+        assert_eq!(item.duration_ms, Some(1_200));
+        assert_eq!(item.exit_code, Some(0));
+
+        let string_exit = project_shell(shell_message(
+            0.0,
+            Some(5.0),
+            Some(serde_json::Value::String(" 3 ".into())),
+        ));
+        assert_eq!(string_exit.exit_code, Some(3));
+    }
+
+    #[test]
+    fn shell_metadata_updates_without_a_body_or_status_change() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let first = shell_message(1_000.0, Some(2_000.0), None);
+        store.apply_snapshot(store.snapshot_ticket(), vec![Message::Shell(first)]);
+        store.drain_changes();
+        let mut projection = Projection::new(session);
+        projection.refresh(&store);
+        let id = projection.items()[0].id.clone();
+
+        let corrected = shell_message(1_000.0, Some(2_500.0), Some(serde_json::json!(3)));
+        store.apply_snapshot(store.snapshot_ticket(), vec![Message::Shell(corrected)]);
+        let changes = store.drain_changes();
+        let published = projection.refresh_changes(&store, &changes);
+
+        assert_eq!(published.updated, [id]);
+        assert_eq!(projection.items()[0].duration_ms, Some(1_500));
+        assert_eq!(projection.items()[0].exit_code, Some(3));
+    }
+
+    #[test]
+    fn unavailable_or_unordered_shell_metadata_is_omitted_not_guessed() {
+        let running = project_shell(shell_message(1_000.0, None, None));
+        assert_eq!(running.duration_ms, None);
+        assert_eq!(running.exit_code, None);
+
+        let reversed = project_shell(shell_message(2_000.0, Some(1_000.0), None));
+        assert_eq!(reversed.duration_ms, None);
+
+        // JSON cannot encode NaN; inject it after translating a valid fixture
+        // so this still exercises the projected row rather than its helper only.
+        let session = session();
+        let wire = Message::Shell(shell_message(0.0, Some(1_000.0), None));
+        let mut entry = translate_fixture(&session, &wire);
+        entry.time.created = Some(f64::NAN);
+        let mut rows = Vec::new();
+        super::project_message(&session, &entry, &mut rows);
+        assert_eq!(rows[0].duration_ms, None);
+
+        // A free-form status or an object is not a clearly parseable exit.
+        let prose = project_shell(shell_message(
+            0.0,
+            Some(1.0),
+            Some(serde_json::Value::String(
+                "Process exited with code 1".into(),
+            )),
+        ));
+        assert_eq!(prose.exit_code, None);
+        let object = project_shell(shell_message(
+            0.0,
+            Some(1.0),
+            Some(serde_json::json!({"code": 1})),
+        ));
+        assert_eq!(object.exit_code, None);
+    }
+
+    #[test]
+    fn change_log_refresh_splices_only_the_changed_message() {
+        fn assistant(id: &str, text: &str) -> Message {
+            Message::Assistant(AssistantMessage {
+                id: MessageId::try_new(id).expect("message id"),
+                time: message_time(),
+                agent: None,
+                model: None,
+                content: vec![AssistantPart::Text(protocol_v2::TextPart {
+                    text: text.into(),
+                })],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                tokens: None,
+            })
+        }
+
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        store.apply_snapshot(
+            store.snapshot_ticket(),
+            vec![
+                assistant("msg_a", "a"),
+                assistant("msg_b", "b"),
+                assistant("msg_c", "c"),
+            ],
+        );
+        store.drain_changes();
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+
+        let untouched_first = projection.items()[0].clone();
+        let untouched_last = projection.items()[2].clone();
+        store
+            .apply_event(
+                "evt_splice",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_b").expect("message id"),
+                    ordinal: 0,
+                    delta: "!".into(),
+                },
+            )
+            .expect("delta");
+        let changes = store.drain_changes();
+        let published = projection.refresh_changes(&store, &changes);
+
+        assert_eq!(projection.recomputed_last(), 1);
+        assert_eq!(published.updated.len(), 1);
+        assert!(Arc::ptr_eq(&untouched_first, &projection.items()[0]));
+        assert!(Arc::ptr_eq(&untouched_last, &projection.items()[2]));
+        assert_eq!(projection.items()[1].body, "b!");
+    }
+
+    #[test]
+    fn a_reorder_or_removal_falls_back_to_the_full_walk() {
+        fn assistant(id: &str, text: &str) -> Message {
+            Message::Assistant(AssistantMessage {
+                id: MessageId::try_new(id).expect("message id"),
+                time: message_time(),
+                agent: None,
+                model: None,
+                content: vec![AssistantPart::Text(protocol_v2::TextPart {
+                    text: text.into(),
+                })],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                tokens: None,
+            })
+        }
+
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let first = assistant("msg_a", "a");
+        let second = assistant("msg_b", "b");
+        store.apply_snapshot(store.snapshot_ticket(), vec![first.clone(), second.clone()]);
+        store.drain_changes();
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let first_id = projection.items()[0].id.clone();
+        let second_id = projection.items()[1].id.clone();
+
+        // Reordering unchanged content still needs the new published order.
+        store.apply_snapshot(store.snapshot_ticket(), vec![second, first]);
+        let changes = store.drain_changes();
+        assert!(changes.full_rebuild);
+        projection.refresh_changes(&store, &changes);
+        assert_eq!(projection.items()[0].id, second_id);
+        assert_eq!(projection.items()[1].id, first_id);
+
+        // Removal is likewise a full rebuild and drops the missing row.
+        store.apply_snapshot(store.snapshot_ticket(), vec![assistant("msg_b", "b")]);
+        let changes = store.drain_changes();
+        projection.refresh_changes(&store, &changes);
+        assert_eq!(projection.items().len(), 1);
+        assert_eq!(projection.items()[0].body, "b");
+    }
+
+    #[test]
+    fn a_duplicate_event_produces_no_incremental_refresh() {
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        store
+            .apply_event(
+                "evt_dup",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_dup").expect("message id"),
+                    ordinal: 0,
+                    delta: "once".into(),
+                },
+            )
+            .expect("delta");
+        store.drain_changes();
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let revision = projection.revision();
+
+        store
+            .apply_event(
+                "evt_dup",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_dup").expect("message id"),
+                    ordinal: 0,
+                    delta: "once".into(),
+                },
+            )
+            .expect("duplicate");
+        let changes = store.drain_changes();
+        assert!(changes.is_empty());
+        let published = projection.refresh_changes(&store, &changes);
+        assert!(published.is_empty());
+        assert_eq!(projection.revision(), revision);
+    }
+
+    #[test]
+    fn an_append_splices_and_a_prepend_keeps_the_new_order() {
+        fn assistant(id: &str, text: &str) -> Message {
+            Message::Assistant(AssistantMessage {
+                id: MessageId::try_new(id).expect("message id"),
+                time: message_time(),
+                agent: None,
+                model: None,
+                content: vec![AssistantPart::Text(protocol_v2::TextPart {
+                    text: text.into(),
+                })],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                tokens: None,
+            })
+        }
+
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        store.apply_snapshot(store.snapshot_ticket(), vec![assistant("msg_a", "a")]);
+        store.drain_changes();
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+
+        // A new assistant message streams in at the tail.
+        store
+            .apply_event(
+                "evt_append",
+                &DecodedEvent::TextDelta {
+                    session_id: session.session().clone(),
+                    message_id: MessageId::try_new("msg_b").expect("message id"),
+                    ordinal: 0,
+                    delta: "b".into(),
+                },
+            )
+            .expect("append");
+        let changes = store.drain_changes();
+        let published = projection.refresh_changes(&store, &changes);
+        assert_eq!(published.inserted.len(), 1);
+        assert_eq!(projection.items().len(), 2);
+        assert_eq!(projection.items()[1].body, "b");
+
+        // An older page is a positional change and must publish the new order.
+        store.prepend_history(vec![assistant("msg_older", "older")]);
+        let changes = store.drain_changes();
+        assert!(!changes.moved.is_empty());
+        projection.refresh_changes(&store, &changes);
+        let bodies: Vec<&str> = projection
+            .items()
+            .iter()
+            .map(|item| item.body.as_str())
+            .collect();
+        assert_eq!(bodies, ["older", "a", "b"]);
+    }
+}

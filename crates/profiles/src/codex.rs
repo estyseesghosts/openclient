@@ -1,0 +1,242 @@
+//! Local Codex profiles, which join the daemon already running.
+//!
+//! Codex owns its account and configuration. Nothing here reads or writes
+//! them, and nothing starts a process.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use backend_codex::CodexConnector;
+use backend_codex::CodexSettings;
+use harness_api::Connector;
+use identity::ServerId;
+use storage_redb::CodexLaunchRecord;
+use storage_redb::HarnessKind;
+use storage_redb::ServerProfile;
+use storage_redb::Store;
+
+use crate::ProfileError;
+use crate::StoredServer;
+
+/// Parts of variable names that mark a secret. Profiles hold none.
+const SECRET_MARKERS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"];
+
+/// Why a Codex profile was refused.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CodexProfileError {
+    /// The working directory is relative or absent.
+    #[error("the working directory must be an existing full path")]
+    WorkingDirectory,
+    /// A path cannot be stored as text.
+    #[error("the path is not valid Unicode")]
+    NotUnicode,
+    /// A variable name is malformed.
+    #[error("an environment variable name is invalid")]
+    VariableName,
+    /// A variable would put a secret in the profile database.
+    #[error("{0} looks like a secret; set it in Codex or your environment instead")]
+    SecretVariable(String),
+}
+
+/// What a person supplies to add Codex.
+#[derive(Clone, Debug, Default)]
+pub struct CodexRequest {
+    /// Display name.
+    pub alias: Option<String>,
+    /// Directory a started process would use.
+    pub working_directory: Option<PathBuf>,
+    /// Non-secret variables added to the inherited environment.
+    pub environment: BTreeMap<String, String>,
+}
+
+fn text(path: &Path) -> Result<String, CodexProfileError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or(CodexProfileError::NotUnicode)
+}
+
+fn validate(request: &CodexRequest) -> Result<CodexLaunchRecord, CodexProfileError> {
+    let working_directory = match &request.working_directory {
+        Some(path) if path.is_absolute() && path.is_dir() => Some(text(path)?),
+        Some(_) => return Err(CodexProfileError::WorkingDirectory),
+        None => None,
+    };
+    for (name, value) in &request.environment {
+        if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+            return Err(CodexProfileError::VariableName);
+        }
+        let upper = name.to_ascii_uppercase();
+        if SECRET_MARKERS.iter().any(|marker| upper.contains(marker)) {
+            return Err(CodexProfileError::SecretVariable(name.clone()));
+        }
+    }
+    Ok(CodexLaunchRecord {
+        // Attaching needs no program.
+        executable: String::new(),
+        working_directory,
+        environment: request.environment.clone(),
+    })
+}
+
+/// Stores a new Codex profile under a fresh identity. Remove it with
+/// [`crate::unpair_server`].
+pub fn add_codex_profile(store: &Store, request: &CodexRequest) -> Result<ServerId, ProfileError> {
+    let launch = validate(request)?;
+    let _lock = store.lock_profile_operations()?;
+    let server = ServerId::new();
+    let alias = request
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .unwrap_or("Codex")
+        .to_owned();
+    let profile = ServerProfile {
+        harness: HarnessKind::Codex,
+        alias: Some(crate::pairing::unique_alias(store, server, alias)?),
+        endpoint: String::new(),
+        local: true,
+        local_installation: None,
+        local_source: None,
+        auth_ref: None,
+        allow_plaintext: false,
+        paired_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            }),
+        codex: Some(launch),
+    };
+    let snapshot = store.profile_snapshot(server)?;
+    store.compare_and_put_profile(server, &snapshot, &profile)?;
+    Ok(server)
+}
+
+/// Every Codex profile, newest first.
+pub fn codex_profiles(store: &Store) -> Result<Vec<StoredServer>, ProfileError> {
+    crate::registry::profiles_of(store, HarnessKind::Codex)
+}
+
+fn autoconnect_preference(server: ServerId) -> String {
+    format!("profiles.codex.autoconnect.{server}")
+}
+
+/// Records whether this profile starts with the application. A profile starts
+/// nothing until a person has connected it once.
+pub fn set_codex_autoconnect(
+    store: &Store,
+    server: ServerId,
+    enabled: bool,
+) -> Result<(), ProfileError> {
+    let value = if enabled { "on" } else { "off" };
+    store.put_preference(&autoconnect_preference(server), value)?;
+    Ok(())
+}
+
+/// Whether a person connected this profile and has not disconnected it.
+pub fn codex_autoconnect(store: &Store, server: ServerId) -> Result<bool, ProfileError> {
+    Ok(store
+        .preference(&autoconnect_preference(server))?
+        .as_deref()
+        == Some("on"))
+}
+
+/// The control socket under a Codex home directory.
+fn socket_in(codex_home: Option<OsString>, user_home: Option<OsString>) -> Option<PathBuf> {
+    let home = match codex_home.filter(|value| !value.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from(user_home?).join(".codex"),
+    };
+    let directory = home.join("app-server-control");
+    Some(directory.join("app-server-control.sock"))
+}
+
+fn control_socket(codex_home: Option<OsString>) -> Option<PathBuf> {
+    let user_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let codex_home = codex_home.or_else(|| std::env::var_os("CODEX_HOME"));
+    socket_in(codex_home, user_home)
+}
+
+/// Whether a Codex daemon is already listening. Sends and starts nothing.
+#[must_use]
+pub fn codex_daemon_running() -> bool {
+    control_socket(None).is_some_and(|socket| backend_codex::daemon_listening(&socket))
+}
+
+/// The connector for a stored Codex profile, or `None` when the identity names
+/// none. Building it starts nothing.
+pub fn codex_connector(
+    store: &Store,
+    server: ServerId,
+) -> Result<Option<Arc<dyn Connector>>, ProfileError> {
+    let Some(launch) = store
+        .profile(server)?
+        .filter(|profile| profile.harness == HarnessKind::Codex)
+        .and_then(|profile| profile.codex)
+    else {
+        return Ok(None);
+    };
+    // Attach only: the daemon is the person's, and nothing here starts one.
+    let codex_home = launch.environment.get("CODEX_HOME").map(OsString::from);
+    let Some(socket) = control_socket(codex_home) else {
+        return Ok(None);
+    };
+    let settings = CodexSettings::attach(socket);
+    Ok(Some(Arc::new(CodexConnector(settings))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_home_decides_where_the_socket_is() {
+        let tail = Path::new("app-server-control").join("app-server-control.sock");
+        assert_eq!(
+            socket_in(Some("elsewhere".into()), Some("me".into())),
+            Some(Path::new("elsewhere").join(&tail))
+        );
+        assert_eq!(
+            socket_in(None, Some("me".into())),
+            Some(Path::new("me").join(".codex").join(&tail))
+        );
+        assert_eq!(socket_in(None, None), None);
+    }
+
+    #[test]
+    fn a_profile_is_stored_apart_from_opencode_servers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("profiles.redb")).unwrap();
+        let request = CodexRequest::default();
+        let first = add_codex_profile(&store, &request).unwrap();
+        let second = add_codex_profile(&store, &request).unwrap();
+        assert_ne!(first, second);
+        let listed = codex_profiles(&store).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_ne!(listed[0].alias(), listed[1].alias());
+        assert!(crate::stored_servers(&store).unwrap().is_empty());
+        assert!(codex_connector(&store, first).unwrap().is_some());
+        assert!(codex_connector(&store, ServerId::new()).unwrap().is_none());
+        assert!(!codex_autoconnect(&store, first).unwrap());
+        set_codex_autoconnect(&store, first, true).unwrap();
+        assert!(codex_autoconnect(&store, first).unwrap());
+        assert!(!codex_autoconnect(&store, second).unwrap());
+    }
+
+    #[test]
+    fn secrets_are_refused() {
+        let mut request = CodexRequest::default();
+        request
+            .environment
+            .insert("openai_api_key".into(), "x".into());
+        assert!(matches!(
+            validate(&request),
+            Err(CodexProfileError::SecretVariable(_))
+        ));
+    }
+}

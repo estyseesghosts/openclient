@@ -1,0 +1,546 @@
+use harness_api::AssistantContent;
+use harness_api::ContentPart;
+use harness_api::ConversationChange;
+use harness_api::ConversationEntry;
+use harness_api::ConversationEvent;
+use harness_api::ConversationTime;
+use harness_api::DataValue;
+use harness_api::EntryContent;
+use harness_api::ItemId;
+use harness_api::MessageId;
+use harness_api::PartTarget;
+use harness_api::TextKind;
+use harness_api::ToolCall;
+use harness_api::ToolState;
+use harness_api::ToolTarget;
+
+use crate::error::ConversationError;
+use crate::store::ConversationStore;
+use crate::store::MessageEntry;
+use crate::types::EventOutcome;
+use crate::types::IgnoreReason;
+use crate::types::MAX_PARTS_PER_MESSAGE;
+use crate::types::MAX_PART_GAP;
+
+const RUNNING_OUTPUT_LIMIT: usize = 16 * 1024;
+
+fn append_running_output(metadata: &mut DataValue, delta: &str) -> bool {
+    if delta.is_empty() {
+        return false;
+    }
+    if !matches!(metadata, DataValue::Object(_)) {
+        *metadata = DataValue::Object(Default::default());
+    }
+    let DataValue::Object(fields) = metadata else {
+        unreachable!("initialized output metadata");
+    };
+    if fields.contains_key("outputTruncated") {
+        return false;
+    }
+    let output = fields
+        .entry("output".to_owned())
+        .or_insert_with(|| DataValue::Text(String::new()));
+    let DataValue::Text(output) = output else {
+        return false;
+    };
+    let mut end = delta
+        .len()
+        .min(RUNNING_OUTPUT_LIMIT.saturating_sub(output.len()));
+    while !delta.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.push_str(&delta[..end]);
+    if end < delta.len() {
+        fields.insert("outputTruncated".to_owned(), DataValue::Boolean(true));
+    }
+    true
+}
+
+impl ConversationStore {
+    /// Apply a qualified event. Native event identity is independent of local
+    /// revision and snapshot tickets. Foreign targets never enter dedup history.
+    pub fn apply_event(
+        &mut self,
+        event: &ConversationEvent,
+    ) -> Result<EventOutcome, ConversationError> {
+        if let Some(id) = event.native_event() {
+            self.ensure_session(id.session())?;
+        }
+        let id = match event.change() {
+            ConversationChange::TurnStarted(id) => {
+                self.ensure_session(id.session())?;
+                return Ok(EventOutcome::Ignored(IgnoreReason::NotTranscriptContent));
+            }
+            ConversationChange::Diagnostic(diagnostic) => {
+                self.record_diagnostics([diagnostic.clone()]);
+                return Ok(EventOutcome::Ignored(IgnoreReason::Unknown));
+            }
+            ConversationChange::EntryStarted(entry) | ConversationChange::EntryReplaced(entry) => {
+                entry.item()
+            }
+            ConversationChange::EntryRemoved(item) => item,
+            ConversationChange::TextStarted { target, .. }
+            | ConversationChange::TextDelta { target, .. }
+            | ConversationChange::TextFinalized { target, .. }
+            | ConversationChange::ToolReplaced { target, .. } => target.item(),
+            ConversationChange::ToolInputStarted { target, .. }
+            | ConversationChange::ToolInputDelta { target, .. }
+            | ConversationChange::ToolInputFinalized { target, .. }
+            | ConversationChange::ToolCalled { target, .. }
+            | ConversationChange::ToolProgress { target, .. }
+            | ConversationChange::ToolOutputDelta { target, .. }
+            | ConversationChange::ToolSucceeded { target, .. }
+            | ConversationChange::ToolFailed { target, .. } => target.item(),
+        };
+        self.ensure_session(id.session())?;
+        if let Some(event_id) = event.native_event() {
+            if !self.remember_event(event_id) {
+                return Ok(EventOutcome::Ignored(IgnoreReason::Duplicate));
+            }
+        }
+        let changed = match event.change() {
+            ConversationChange::EntryStarted(entry) => {
+                if self.index.contains_key(entry.item()) {
+                    false
+                } else {
+                    self.removed.remove(entry.item());
+                    self.entries.push(MessageEntry {
+                        message: entry.clone(),
+                        content_rev: self.revision,
+                    });
+                    self.rebuild_index();
+                    true
+                }
+            }
+            ConversationChange::EntryReplaced(entry) => {
+                if let Some(index) = self.index.get(entry.item()).copied() {
+                    if self.entries[index].message == *entry {
+                        false
+                    } else {
+                        self.entries[index].message = entry.clone();
+                        true
+                    }
+                } else {
+                    self.removed.remove(entry.item());
+                    self.entries.push(MessageEntry {
+                        message: entry.clone(),
+                        content_rev: self.revision,
+                    });
+                    self.rebuild_index();
+                    true
+                }
+            }
+            ConversationChange::EntryRemoved(item) => {
+                if let Some(index) = self.index.get(item).copied() {
+                    self.entries.remove(index);
+                    self.rebuild_index();
+                    self.record_full_rebuild();
+                }
+                true
+            }
+            ConversationChange::TextStarted { target, kind } => self.ensure_part(target, *kind)?,
+            ConversationChange::TextDelta {
+                target,
+                kind,
+                delta,
+            } => self.update_text(target, *kind, delta, false)?,
+            ConversationChange::TextFinalized { target, kind, text } => {
+                self.update_text(target, *kind, text, true)?
+            }
+            ConversationChange::ToolInputStarted { target, name } => {
+                self.ensure_tool(target, name)?
+            }
+            ConversationChange::ToolInputDelta { target, delta } => {
+                self.update_tool_input(target, delta, false)?
+            }
+            ConversationChange::ToolInputFinalized { target, text } => {
+                self.update_tool_input(target, text, true)?
+            }
+            ConversationChange::ToolCalled {
+                target,
+                input,
+                executed,
+            } => {
+                let tool = self.tool_mut(target)?;
+                tool.executed = *executed;
+                tool.state = ToolState::Running {
+                    input: input.clone(),
+                    metadata: DataValue::Null,
+                };
+                true
+            }
+            ConversationChange::ToolProgress { target, metadata } => {
+                let tool = self.tool_mut(target)?;
+                if let ToolState::Running {
+                    metadata: current, ..
+                } = &mut tool.state
+                {
+                    if current == metadata {
+                        false
+                    } else {
+                        *current = metadata.clone();
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+            ConversationChange::ToolOutputDelta { target, delta } => match self.tool_mut(target) {
+                Ok(tool) => match &mut tool.state {
+                    ToolState::Running { metadata, .. } => append_running_output(metadata, delta),
+                    _ => false,
+                },
+                Err(
+                    ConversationError::UnknownMessage(_) | ConversationError::UnknownToolCall(_),
+                ) => false,
+                Err(error) => return Err(error),
+            },
+            ConversationChange::ToolSucceeded {
+                target,
+                content,
+                executed,
+            } => {
+                let tool = self.tool_mut(target)?;
+                let input = match &tool.state {
+                    ToolState::Running { input, .. } | ToolState::Completed { input, .. } => {
+                        input.clone()
+                    }
+                    _ => DataValue::Null,
+                };
+                tool.executed = *executed;
+                tool.state = ToolState::Completed {
+                    input,
+                    content: content.clone(),
+                    metadata: DataValue::Null,
+                };
+                true
+            }
+            ConversationChange::ToolFailed {
+                target,
+                error,
+                content,
+                executed,
+            } => {
+                let tool = self.tool_mut(target)?;
+                let input = match &tool.state {
+                    ToolState::Running { input, .. } | ToolState::Completed { input, .. } => {
+                        input.clone()
+                    }
+                    _ => DataValue::Null,
+                };
+                tool.executed = *executed;
+                tool.state = ToolState::Error {
+                    input,
+                    error: error.clone(),
+                    content: content.clone(),
+                    metadata: DataValue::Null,
+                };
+                true
+            }
+            ConversationChange::ToolReplaced { target, tool } => self.replace_tool(target, tool)?,
+            ConversationChange::TurnStarted(_) | ConversationChange::Diagnostic(_) => {
+                unreachable!("non-content events returned above")
+            }
+        };
+        if changed {
+            match event.change() {
+                ConversationChange::TextStarted { .. }
+                | ConversationChange::TextDelta { .. }
+                | ConversationChange::TextFinalized { .. }
+                | ConversationChange::ToolInputDelta { .. }
+                | ConversationChange::ToolInputFinalized { .. }
+                | ConversationChange::ToolProgress { .. }
+                | ConversationChange::ToolOutputDelta { .. } => self.bump_content_revision(),
+                _ => self.bump_revision(),
+            }
+            if matches!(event.change(), ConversationChange::EntryRemoved(_)) {
+                self.record_removal(id);
+            }
+            self.touch(id);
+            self.record_updated(id);
+            Ok(EventOutcome::Changed {
+                revision: self.revision,
+            })
+        } else {
+            Ok(EventOutcome::Ignored(IgnoreReason::Inconsistent))
+        }
+    }
+
+    fn ensure_assistant(
+        &mut self,
+        item: &ItemId,
+        message: Option<&MessageId>,
+    ) -> Result<(), ConversationError> {
+        if let Some(index) = self.index.get(item).copied() {
+            let existing = &self.entries[index].message;
+            if let (Some(existing), Some(message)) = (existing.message(), message) {
+                if existing != message {
+                    return Err(ConversationError::ConflictingMessage);
+                }
+            }
+            if !matches!(&existing.content, EntryContent::Assistant(_)) {
+                return Err(ConversationError::NotAssistant(Box::new(item.clone())));
+            }
+            return Ok(());
+        }
+        let content = EntryContent::Assistant(Box::new(AssistantContent {
+            agent: None,
+            model: None,
+            parts: Vec::new(),
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        }));
+        let entry = ConversationEntry::new(
+            item.clone(),
+            message.cloned(),
+            ConversationTime::default(),
+            content,
+        )
+        .map_err(|_| ConversationError::ConflictingMessage)?;
+        self.removed.remove(item);
+        self.entries.push(MessageEntry {
+            message: entry,
+            content_rev: self.revision,
+        });
+        self.rebuild_index();
+        Ok(())
+    }
+    fn assistant_mut(&mut self, item: &ItemId) -> Result<&mut AssistantContent, ConversationError> {
+        let index = self
+            .index
+            .get(item)
+            .copied()
+            .ok_or_else(|| ConversationError::UnknownMessage(Box::new(item.clone())))?;
+        match &mut self
+            .entries
+            .get_mut(index)
+            .ok_or(ConversationError::InternalIndex)?
+            .message
+            .content
+        {
+            EntryContent::Assistant(assistant) => Ok(assistant),
+            _ => Err(ConversationError::NotAssistant(Box::new(item.clone()))),
+        }
+    }
+    fn ensure_part(
+        &mut self,
+        target: &PartTarget,
+        kind: TextKind,
+    ) -> Result<bool, ConversationError> {
+        let ordinal =
+            usize::try_from(target.ordinal()).map_err(|_| ConversationError::OrdinalTooLarge)?;
+        if ordinal >= MAX_PARTS_PER_MESSAGE {
+            return Err(ConversationError::OrdinalTooLarge);
+        }
+        if !self.index.contains_key(target.item()) && ordinal > MAX_PART_GAP {
+            return Err(ConversationError::SparsePartGap {
+                ordinal,
+                current: 0,
+            });
+        }
+        self.ensure_assistant(target.item(), target.message())?;
+        let assistant = self.assistant_mut(target.item())?;
+        if ordinal > assistant.parts.len().saturating_add(MAX_PART_GAP) {
+            return Err(ConversationError::SparsePartGap {
+                ordinal,
+                current: assistant.parts.len(),
+            });
+        }
+        while assistant.parts.len() < ordinal {
+            assistant.parts.push(ContentPart::Unknown(None));
+        }
+        let desired = match kind {
+            TextKind::Answer => ContentPart::Text(String::new()),
+            TextKind::Reasoning => ContentPart::Reasoning {
+                text: String::new(),
+                created: None,
+                completed: None,
+            },
+        };
+        if ordinal < assistant.parts.len() {
+            match (&assistant.parts[ordinal], kind) {
+                (ContentPart::Text(_), TextKind::Answer)
+                | (ContentPart::Reasoning { .. }, TextKind::Reasoning) => Ok(false),
+                (ContentPart::Unknown(None), _) => {
+                    assistant.parts[ordinal] = desired;
+                    Ok(true)
+                }
+                _ => Err(ConversationError::InconsistentPart { ordinal }),
+            }
+        } else {
+            assistant.parts.push(desired);
+            Ok(true)
+        }
+    }
+    fn update_text(
+        &mut self,
+        target: &PartTarget,
+        kind: TextKind,
+        value: &str,
+        replace: bool,
+    ) -> Result<bool, ConversationError> {
+        let created = self.ensure_part(target, kind)?;
+        let assistant = self.assistant_mut(target.item())?;
+        let ordinal =
+            usize::try_from(target.ordinal()).map_err(|_| ConversationError::OrdinalTooLarge)?;
+        let text = match (&mut assistant.parts[ordinal], kind) {
+            (ContentPart::Text(text), TextKind::Answer)
+            | (ContentPart::Reasoning { text, .. }, TextKind::Reasoning) => text,
+            _ => return Err(ConversationError::InconsistentPart { ordinal }),
+        };
+        if replace {
+            if text == value {
+                Ok(created)
+            } else {
+                text.clear();
+                text.push_str(value);
+                Ok(true)
+            }
+        } else if value.is_empty() {
+            Ok(created)
+        } else {
+            text.push_str(value);
+            Ok(true)
+        }
+    }
+    fn ensure_tool(&mut self, target: &ToolTarget, name: &str) -> Result<bool, ConversationError> {
+        self.ensure_assistant(target.item(), Some(target.message()))?;
+        let assistant = self.assistant_mut(target.item())?;
+        if assistant
+            .parts
+            .iter()
+            .any(|part| matches!(part, ContentPart::Tool(tool) if tool.id == target.native()))
+        {
+            return Ok(false);
+        }
+        if assistant.parts.len() >= MAX_PARTS_PER_MESSAGE {
+            return Err(ConversationError::OrdinalTooLarge);
+        }
+        assistant.parts.push(ContentPart::Tool(Box::new(ToolCall {
+            id: target.native().into(),
+            name: name.into(),
+            executed: false,
+            state: ToolState::Streaming {
+                input: String::new(),
+            },
+            time: ConversationTime::default(),
+        })));
+        Ok(true)
+    }
+    fn tool_mut(&mut self, target: &ToolTarget) -> Result<&mut ToolCall, ConversationError> {
+        if let Some(existing) = self
+            .message(target.item())
+            .and_then(ConversationEntry::message)
+        {
+            if existing != target.message() {
+                return Err(ConversationError::ConflictingMessage);
+            }
+        }
+        let assistant = self.assistant_mut(target.item())?;
+        assistant
+            .parts
+            .iter_mut()
+            .find_map(|part| match part {
+                ContentPart::Tool(tool) if tool.id == target.native() => Some(tool.as_mut()),
+                _ => None,
+            })
+            .ok_or_else(|| ConversationError::UnknownToolCall(target.native().into()))
+    }
+    fn update_tool_input(
+        &mut self,
+        target: &ToolTarget,
+        value: &str,
+        replace: bool,
+    ) -> Result<bool, ConversationError> {
+        let tool = self.tool_mut(target)?;
+        match &mut tool.state {
+            ToolState::Streaming { input } => {
+                if replace {
+                    if input == value {
+                        Ok(false)
+                    } else {
+                        input.clear();
+                        input.push_str(value);
+                        Ok(true)
+                    }
+                } else if value.is_empty() {
+                    Ok(false)
+                } else {
+                    input.push_str(value);
+                    Ok(true)
+                }
+            }
+            _ => Err(ConversationError::ToolStateOutOfOrder {
+                id: target.native().into(),
+            }),
+        }
+    }
+    fn replace_tool(
+        &mut self,
+        target: &PartTarget,
+        tool: &ToolCall,
+    ) -> Result<bool, ConversationError> {
+        let ordinal =
+            usize::try_from(target.ordinal()).map_err(|_| ConversationError::OrdinalTooLarge)?;
+        if ordinal >= MAX_PARTS_PER_MESSAGE {
+            return Err(ConversationError::OrdinalTooLarge);
+        }
+        if !self.index.contains_key(target.item()) && ordinal > MAX_PART_GAP {
+            return Err(ConversationError::SparsePartGap {
+                ordinal,
+                current: 0,
+            });
+        }
+        self.ensure_assistant(target.item(), target.message())?;
+        let assistant = self.assistant_mut(target.item())?;
+        if ordinal > assistant.parts.len().saturating_add(MAX_PART_GAP) {
+            return Err(ConversationError::SparsePartGap {
+                ordinal,
+                current: assistant.parts.len(),
+            });
+        }
+        while assistant.parts.len() < ordinal {
+            assistant.parts.push(ContentPart::Unknown(None));
+        }
+        let replacement = ContentPart::Tool(Box::new(tool.clone()));
+        if ordinal == assistant.parts.len() {
+            assistant.parts.push(replacement);
+            Ok(true)
+        } else if assistant.parts[ordinal] == replacement {
+            Ok(false)
+        } else if matches!(
+            &assistant.parts[ordinal],
+            ContentPart::Tool(_) | ContentPart::Unknown(None)
+        ) {
+            assistant.parts[ordinal] = replacement;
+            Ok(true)
+        } else {
+            Err(ConversationError::InconsistentPart { ordinal })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_api::DataValue;
+
+    use super::append_running_output;
+    use super::RUNNING_OUTPUT_LIMIT;
+
+    #[test]
+    fn running_output_keeps_a_bounded_utf8_prefix() {
+        let mut metadata = DataValue::Null;
+        let prefix = "x".repeat(RUNNING_OUTPUT_LIMIT - 1);
+        assert!(append_running_output(&mut metadata, &prefix));
+        assert!(append_running_output(&mut metadata, "é"));
+        assert!(!append_running_output(&mut metadata, "later"));
+        let DataValue::Object(fields) = metadata else {
+            panic!("expected running output metadata");
+        };
+        assert_eq!(fields["output"], DataValue::Text(prefix));
+        assert_eq!(fields["outputTruncated"], DataValue::Boolean(true));
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "sandcat-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Sandcat command-line client over the shared core. No renderer."
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+fake-opencode.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[dependencies]
+client-core.workspace = true
+harness-api.workspace = true
+identity.workspace = true
+platform-api.workspace = true
+local-service.workspace = true
+profiles.workspace = true
+runtime.workspace = true
+serde_json.workspace = true
+storage-redb.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+url.workspace = true

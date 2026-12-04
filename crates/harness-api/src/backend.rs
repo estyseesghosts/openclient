@@ -1,0 +1,833 @@
+//! The contract between a supervisor and a harness adapter.
+//!
+//! [`Connection`] is one authenticated connection generation. Every adapter
+//! implements [`SessionBackend`]; the other traits are cohesive optional
+//! capabilities whose methods report [`ErrorKind::Incompatible`] unless the
+//! adapter overrides them, so a refused action is never mistaken for success.
+//!
+//! The futures are boxed so an adapter can be injected as `Arc<dyn Connection>`.
+//! The cost is one allocation per request, small beside a network round trip.
+
+use crate::session_values::UsageLimit;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use identity::ConnectionEpoch;
+use identity::FormId;
+use identity::LocationKey;
+use identity::MessageId;
+use identity::MessageKey;
+use identity::OperationTarget;
+use identity::PermissionId;
+use identity::ProjectId;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+
+use crate::conversation::ConversationEntry;
+use crate::conversation::Diagnostic;
+use crate::conversation::ShellOutput;
+use crate::conversation::Usage;
+use crate::interactions::FormAnswer;
+use crate::interactions::FormInfo;
+use crate::interactions::PermissionReply;
+use crate::interactions::PermissionRequest;
+use crate::models::AgentInfo;
+use crate::models::CommandInfo;
+use crate::models::McpServerInfo;
+use crate::models::ModelInfo;
+use crate::models::ModelRef;
+use crate::policy::PermissionPolicy;
+use crate::server_events::ServerEvent;
+use crate::session_values::Delivery;
+use crate::session_values::FileDiff;
+use crate::session_values::FsEntry;
+use crate::session_values::GoalState;
+use crate::session_values::InboxCompaction;
+use crate::session_values::InboxUser;
+use crate::session_values::JobInfo;
+use crate::session_values::PromptAgentAttachment;
+use crate::session_values::PromptDraft;
+use crate::session_values::PromptFileAttachment;
+use crate::session_values::RevertState;
+use crate::session_values::SessionOutcome;
+
+/// One request's eventual result.
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
+
+/// Semantic class of a failed request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorKind {
+    /// Rejected as malformed before any server effect.
+    InvalidRequest,
+    /// The credential was missing, expired or rejected.
+    Unauthorized,
+    /// The credential is valid but the operation is not permitted.
+    Forbidden,
+    /// The target does not exist.
+    NotFound,
+    /// State changed concurrently.
+    Conflict,
+    /// The server is busy.
+    Busy,
+    /// The server or adapter lacks the operation.
+    Incompatible,
+    /// The network failed before a response was received.
+    Transport,
+    /// A response did not match the contract.
+    Decode,
+    /// Cancelled locally, which proves nothing about the server.
+    Cancelled,
+    /// The request exceeded its budget.
+    Timeout,
+    /// The server reported an internal failure.
+    ServerFailure,
+    /// A failure without a more specific class.
+    Unknown,
+}
+
+impl ErrorKind {
+    /// Whether a mutating request may have taken effect despite the failure.
+    ///
+    /// Only an explicit rejection proves non-admission; the caller must
+    /// reconcile rather than resend otherwise.
+    #[must_use]
+    pub const fn admission_unknown(self) -> bool {
+        matches!(
+            self,
+            Self::Transport
+                | Self::Timeout
+                | Self::ServerFailure
+                | Self::Decode
+                | Self::Cancelled
+                | Self::Unknown
+        )
+    }
+
+    /// Whether a read-only request is likely to succeed if repeated.
+    #[must_use]
+    pub const fn retryable_read(self) -> bool {
+        matches!(
+            self,
+            Self::Transport | Self::Timeout | Self::ServerFailure | Self::Busy
+        )
+    }
+}
+
+/// A failed request. Adapters redact and bound `message` before building one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BackendError {
+    /// Semantic failure class.
+    pub kind: ErrorKind,
+    /// Protocol status code, when the server answered with one.
+    pub status: Option<u16>,
+    /// Bounded diagnostic text without credentials.
+    pub message: String,
+    /// Whether the response crossed the size budget, so a smaller page may work.
+    pub too_large: bool,
+}
+
+impl BackendError {
+    /// Builds a failure that carries no server status.
+    #[must_use]
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            status: None,
+            message: message.into(),
+            too_large: false,
+        }
+    }
+
+    /// A response the adapter could not interpret.
+    #[must_use]
+    pub fn decode(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Decode, message)
+    }
+
+    /// An operation this adapter does not offer. Nothing was sent.
+    #[must_use]
+    pub fn unsupported(operation: &str) -> Self {
+        Self::new(
+            ErrorKind::Incompatible,
+            format!("this harness does not support {operation}"),
+        )
+    }
+}
+
+impl std::fmt::Display for BackendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+/// What a connected server reports about itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BackendInfo {
+    /// Server build version.
+    pub version: String,
+}
+
+/// One session as the server lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRecord {
+    /// Native session identity.
+    pub id: SessionId,
+    /// Parent of a subagent session.
+    pub parent: Option<SessionId>,
+    /// Native project identity.
+    pub project: ProjectId,
+    /// Selected agent.
+    pub agent: Option<String>,
+    /// Selected model.
+    pub model: Option<ModelRef>,
+    /// Accumulated cost in US dollars.
+    pub cost: f64,
+    /// Accumulated token usage.
+    pub tokens: Usage,
+    /// Outcome of the last execution.
+    pub outcome: Option<SessionOutcome>,
+    /// Display title.
+    pub title: Option<String>,
+    /// Working directory, in the server's spelling.
+    pub directory: String,
+    /// Staged, uncommitted rewind.
+    pub revert: Option<RevertState>,
+    /// When execution last began, in milliseconds.
+    pub busy_ms: Option<f64>,
+    /// When the session last became idle.
+    pub idle_ms: Option<f64>,
+    /// Last update.
+    pub updated_ms: f64,
+    /// Whether the session has ever been marked viewed.
+    pub viewed: bool,
+    /// Whether the session is archived.
+    pub archived: bool,
+}
+
+/// A newest-first page request over sessions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionFilter {
+    /// Maximum page size.
+    pub limit: Option<u32>,
+    /// Only the children of this session.
+    pub parent: Option<SessionId>,
+    /// Opaque cursor from the previous page.
+    pub cursor: Option<String>,
+}
+
+/// One page of sessions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPage {
+    /// Sessions in server order.
+    pub sessions: Vec<SessionRecord>,
+    /// Cursor of the following page.
+    pub next: Option<String>,
+}
+
+/// Page order for a first history request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageOrder {
+    /// Oldest first.
+    Ascending,
+    /// Newest first.
+    Descending,
+}
+
+/// A page request over one session's messages.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HistoryQuery {
+    /// Maximum page size.
+    pub limit: Option<u32>,
+    /// Order of the first page; a cursor already carries its own.
+    pub order: Option<PageOrder>,
+    /// Opaque cursor.
+    pub cursor: Option<String>,
+}
+
+/// One message position in history.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryRecord {
+    /// A canonical entry.
+    Entry(Box<ConversationEntry>),
+    /// A row this build cannot represent as an entry.
+    Diagnostic(Diagnostic),
+}
+
+/// A history page split into what the transcript shows and what it cannot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecodedHistory {
+    /// Entries in the order the server returned them.
+    pub entries: Vec<ConversationEntry>,
+    /// Rows this build cannot represent as entries.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl FromIterator<HistoryRecord> for DecodedHistory {
+    fn from_iter<I: IntoIterator<Item = HistoryRecord>>(records: I) -> Self {
+        let mut decoded = Self::default();
+        for record in records {
+            match record {
+                HistoryRecord::Entry(entry) => decoded.entries.push(*entry),
+                HistoryRecord::Diagnostic(diagnostic) => decoded.diagnostics.push(diagnostic),
+            }
+        }
+        decoded
+    }
+}
+
+/// One page of history in server order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryPage {
+    /// One record per server row.
+    pub records: Vec<HistoryRecord>,
+    /// Cursor of the following page.
+    pub next: Option<String>,
+}
+
+/// A session to create.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewSession {
+    /// Working directory, in the server's spelling.
+    pub directory: LocationKey,
+    /// Model to pin, or the server default.
+    pub model: Option<ModelRef>,
+    /// Agent to start with.
+    pub agent: Option<String>,
+    /// Display title.
+    pub title: Option<String>,
+}
+
+/// A transient answer that never enters the conversation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generated {
+    /// Answer text.
+    pub text: String,
+    /// Token usage counted toward the session.
+    pub tokens: Usage,
+    /// Cost in US dollars.
+    pub cost: f64,
+}
+
+/// The next live event, or `None` once the stream ends.
+pub type NextEvent<'a> =
+    Pin<Box<dyn Future<Output = Option<Result<ServerEvent, BackendError>>> + Send + 'a>>;
+
+/// Live events of one connection.
+pub trait EventSource: Send {
+    /// The next event, or `None` once the stream ends.
+    fn next(&mut self) -> NextEvent<'_>;
+}
+
+/// Builds a connection for one connection generation. A new endpoint or
+/// credential is a new connector.
+pub trait Connector: Send + Sync + std::fmt::Debug {
+    /// Prepares a connection. This performs no network request.
+    fn connect(
+        &self,
+        server: ServerId,
+        epoch: ConnectionEpoch,
+    ) -> Result<Arc<dyn Connection>, BackendError>;
+}
+
+/// Sessions, history and turns: what every adapter provides.
+pub trait SessionBackend: Send + Sync {
+    /// Server identity and version.
+    fn info(&self) -> Pending<'_, BackendInfo>;
+    /// Opens the live event stream.
+    fn events(&self) -> Pending<'_, Box<dyn EventSource>>;
+    /// Lists sessions, newest first.
+    fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage>;
+    /// Reads one session.
+    fn session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, SessionRecord>;
+    /// Creates a session.
+    fn create_session<'a>(&'a self, new: &'a NewSession) -> Pending<'a, SessionRecord>;
+    /// Reads one page of messages.
+    fn history<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        query: &'a HistoryQuery,
+    ) -> Pending<'a, HistoryPage>;
+    /// Reads one message.
+    fn message<'a>(&'a self, message: &'a MessageKey) -> Pending<'a, HistoryRecord>;
+    /// Submits a prompt and returns the server's queue acknowledgement.
+    fn send_prompt<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        draft: &'a PromptDraft,
+    ) -> Pending<'a, InboxUser>;
+    /// Interrupts the running turn; `false` when nothing was running.
+    fn interrupt<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, bool>;
+}
+
+/// Session management beyond reading and prompting.
+pub trait ManagementBackend: Send + Sync {
+    /// Starts a native review of the explicitly selected repository changes.
+    fn start_review<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _changes: &'a crate::NativeReviewTarget,
+    ) -> Pending<'a, ()> {
+        unsupported("native review")
+    }
+
+    /// Renames or archives a session.
+    fn update_session<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _title: Option<&'a str>,
+        _archived: Option<bool>,
+    ) -> Pending<'a, ()> {
+        unsupported("session editing")
+    }
+    /// Deletes a session.
+    fn delete_session<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        unsupported("session deletion")
+    }
+    /// Forks a session, optionally before one message.
+    fn fork_session<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _before: Option<&'a MessageId>,
+    ) -> Pending<'a, SessionRecord> {
+        unsupported("forking")
+    }
+    /// Records that the idle state at `idle_ms` was seen.
+    fn mark_viewed<'a>(&'a self, _target: &'a OperationTarget, _idle_ms: f64) -> Pending<'a, ()> {
+        unsupported("read receipts")
+    }
+    /// Drops the turn holding `before` and everything after it from the
+    /// conversation. Files are not changed.
+    fn revert_history<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _before: &'a MessageId,
+    ) -> Pending<'a, ()> {
+        unsupported("history revert")
+    }
+    /// Pins the session's model.
+    fn switch_model<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _model: &'a ModelRef,
+    ) -> Pending<'a, ()> {
+        unsupported("model switching")
+    }
+    /// Pins the session's agent.
+    fn switch_agent<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _agent: &'a str,
+    ) -> Pending<'a, ()> {
+        unsupported("agent switching")
+    }
+    /// Runs a server command with arguments.
+    fn run_command<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _name: &'a str,
+        _text: &'a str,
+        _files: &'a [PromptFileAttachment],
+        _agents: &'a [PromptAgentAttachment],
+        _delivery: Option<Delivery>,
+    ) -> Pending<'a, ()> {
+        unsupported("server commands")
+    }
+    /// Asks a transient side question.
+    fn generate<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _prompt: &'a str,
+    ) -> Pending<'a, Generated> {
+        unsupported("side questions")
+    }
+}
+
+/// What a location offers.
+pub trait CatalogBackend: Send + Sync {
+    /// Models.
+    fn models<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<ModelInfo>> {
+        unsupported("model catalogs")
+    }
+    /// The model used when none is pinned.
+    fn default_model<'a>(&'a self, _directory: &'a str) -> Pending<'a, Option<ModelInfo>> {
+        unsupported("a default model")
+    }
+    /// Agents.
+    fn agents<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<AgentInfo>> {
+        unsupported("agent catalogs")
+    }
+    /// Named commands.
+    fn commands<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<CommandInfo>> {
+        unsupported("command catalogs")
+    }
+    /// MCP servers.
+    fn mcp_servers<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<McpServerInfo>> {
+        unsupported("MCP status")
+    }
+}
+
+/// Pending permissions and forms. Replies are authoritative only once listed.
+pub trait InteractionBackend: Send + Sync {
+    /// A session's permission requests.
+    fn permissions<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, Vec<PermissionRequest>> {
+        unsupported("permissions")
+    }
+    /// Answers a permission request.
+    fn reply_permission<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _request: &'a PermissionId,
+        _reply: PermissionReply,
+    ) -> Pending<'a, ()> {
+        unsupported("permissions")
+    }
+    /// A session's forms.
+    fn forms<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, Vec<FormInfo>> {
+        unsupported("forms")
+    }
+    /// Answers a session form.
+    fn reply_form<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _form: &'a FormId,
+        _answer: &'a FormAnswer,
+    ) -> Pending<'a, ()> {
+        unsupported("forms")
+    }
+    /// Cancels a session form.
+    fn cancel_form<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _form: &'a FormId,
+        _message: Option<&'a str>,
+    ) -> Pending<'a, ()> {
+        unsupported("forms")
+    }
+    /// Forms owned by a location rather than a session.
+    fn location_forms<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<FormInfo>> {
+        unsupported("location forms")
+    }
+    /// Answers a location form.
+    fn reply_location_form<'a>(
+        &'a self,
+        _directory: &'a str,
+        _form: &'a FormId,
+        _answer: &'a FormAnswer,
+    ) -> Pending<'a, ()> {
+        unsupported("location forms")
+    }
+    /// Cancels a location form.
+    fn cancel_location_form<'a>(
+        &'a self,
+        _directory: &'a str,
+        _form: &'a FormId,
+    ) -> Pending<'a, ()> {
+        unsupported("location forms")
+    }
+}
+
+/// The server-owned input queue, including compaction requests.
+pub trait InboxBackend: Send + Sync {
+    /// Queued user inputs.
+    fn list<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, Vec<InboxUser>> {
+        unsupported("a server inbox")
+    }
+    /// Changes a queued input between queue and steer.
+    fn update_delivery<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _input: &'a MessageId,
+        _delivery: Delivery,
+    ) -> Pending<'a, ()> {
+        unsupported("changing delivery")
+    }
+    /// Cancels a queued input.
+    fn cancel<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _input: &'a MessageId,
+    ) -> Pending<'a, ()> {
+        unsupported("cancelling queued input")
+    }
+    /// Queued compaction requests.
+    fn pending_compactions<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+    ) -> Pending<'a, Vec<InboxCompaction>> {
+        unsupported("compaction")
+    }
+    /// Requests compaction.
+    fn compact<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, InboxCompaction> {
+        unsupported("compaction")
+    }
+}
+
+/// Shells and background jobs.
+pub trait JobBackend: Send + Sync {
+    /// A session's background jobs.
+    fn list<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, Vec<JobInfo>> {
+        unsupported("background jobs")
+    }
+    /// Cancels one job.
+    fn cancel<'a>(&'a self, _job: &'a str) -> Pending<'a, ()> {
+        unsupported("cancelling jobs")
+    }
+    /// Moves the session's running tools to the background.
+    fn background_tools<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        unsupported("backgrounding tools")
+    }
+    /// Starts a user shell command.
+    fn run_shell<'a>(&'a self, _target: &'a OperationTarget, _command: &'a str) -> Pending<'a, ()> {
+        unsupported("shell commands")
+    }
+    /// Reads retained shell output.
+    fn shell_output<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _directory: Option<&'a str>,
+        _shell: &'a str,
+        _cursor: Option<u64>,
+        _limit: Option<u64>,
+    ) -> Pending<'a, ShellOutput> {
+        unsupported("shell output")
+    }
+    /// Kills and forgets a shell.
+    fn remove_shell<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _directory: Option<&'a str>,
+        _shell: &'a str,
+    ) -> Pending<'a, ()> {
+        unsupported("removing shells")
+    }
+}
+
+/// Staged rewinds.
+pub trait RewindBackend: Send + Sync {
+    /// Stages a rewind to a message.
+    fn stage<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _boundary: &'a MessageId,
+    ) -> Pending<'a, RevertState> {
+        unsupported("rewind")
+    }
+    /// Makes a staged rewind permanent.
+    fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        unsupported("rewind")
+    }
+    /// Discards a staged rewind.
+    fn clear<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        unsupported("rewind")
+    }
+}
+
+/// Read-only inspection of a session's workspace.
+pub trait InspectionBackend: Send + Sync {
+    /// File changes between two messages.
+    fn diff<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _from: Option<&'a MessageId>,
+        _to: Option<&'a MessageId>,
+        _context: Option<u32>,
+    ) -> Pending<'a, Vec<FileDiff>> {
+        unsupported("diffs")
+    }
+    /// The account's usage limits as the server reports them.
+    fn usage_limits<'a>(&'a self) -> Pending<'a, Vec<UsageLimit>> {
+        unsupported("usage limits")
+    }
+    /// The permission policy the harness applies at one location. Read only;
+    /// this never changes the harness's configuration.
+    fn permission_policy<'a>(&'a self, _directory: &'a str) -> Pending<'a, PermissionPolicy> {
+        unsupported("permission policy")
+    }
+    /// Searches files by name.
+    fn find_files<'a>(
+        &'a self,
+        _directory: &'a str,
+        _query: &'a str,
+        _limit: u32,
+    ) -> Pending<'a, Vec<FsEntry>> {
+        unsupported("file search")
+    }
+    /// The session's goal.
+    fn goal<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _directory: &'a str,
+    ) -> Pending<'a, Option<GoalState>> {
+        unsupported("goals")
+    }
+
+    /// Reads the native goal with harness-specific progress measurements.
+    fn native_goal<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        directory: &'a str,
+    ) -> Pending<'a, Option<crate::NativeGoal>> {
+        Box::pin(async move {
+            self.goal(session, directory)
+                .await
+                .map(|goal| goal.map(crate::NativeGoal::Rounds))
+        })
+    }
+
+    /// Applies a person-selected action and reads back the native goal.
+    fn change_native_goal<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _action: &'a crate::NativeGoalAction,
+    ) -> Pending<'a, Option<crate::NativeGoal>> {
+        unsupported("native goal changes")
+    }
+}
+
+/// An adapter's absent capability: every method reports unsupported.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unsupported;
+
+impl ManagementBackend for Unsupported {}
+impl CatalogBackend for Unsupported {}
+impl InteractionBackend for Unsupported {}
+impl InboxBackend for Unsupported {}
+impl JobBackend for Unsupported {}
+impl RewindBackend for Unsupported {}
+impl InspectionBackend for Unsupported {}
+
+fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
+    Box::pin(async move { Err(BackendError::unsupported(operation)) })
+}
+
+/// Every [`Feature`], for adapters and snapshots that enumerate them.
+pub const FEATURES: [Feature; 26] = [
+    Feature::SessionEditing,
+    Feature::Fork,
+    Feature::ModelSelection,
+    Feature::AgentSelection,
+    Feature::CollaborationMode,
+    Feature::Models,
+    Feature::Agents,
+    Feature::Commands,
+    Feature::Mcp,
+    Feature::SideQuestions,
+    Feature::ReadReceipts,
+    Feature::Interactions,
+    Feature::LocationForms,
+    Feature::LocationFormEvents,
+    Feature::Inbox,
+    Feature::Compaction,
+    Feature::Jobs,
+    Feature::BackgroundTools,
+    Feature::Shell,
+    Feature::Rewind,
+    Feature::Diff,
+    Feature::FileSearch,
+    Feature::Goals,
+    Feature::NativeReview,
+    Feature::HistoryRevert,
+    Feature::UsageLimits,
+];
+
+/// One optional behavior an adapter may offer beyond sessions and turns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Feature {
+    /// Renaming, archiving and deleting sessions.
+    SessionEditing,
+    /// Forking a session.
+    Fork,
+    /// Pinning a session model.
+    ModelSelection,
+    /// Pinning a session agent.
+    AgentSelection,
+    /// A native collaboration mode, distinct from a local plan document.
+    CollaborationMode,
+    /// The model catalog.
+    Models,
+    /// The agent catalog.
+    Agents,
+    /// Named commands.
+    Commands,
+    /// MCP server status.
+    Mcp,
+    /// Transient side questions.
+    SideQuestions,
+    /// Marking a session viewed.
+    ReadReceipts,
+    /// Session permissions and forms.
+    Interactions,
+    /// Location-owned form lists.
+    LocationForms,
+    /// Live location-owned forms.
+    LocationFormEvents,
+    /// The server input queue.
+    Inbox,
+    /// Context compaction.
+    Compaction,
+    /// Background jobs.
+    Jobs,
+    /// Backgrounding running tools.
+    BackgroundTools,
+    /// User shell commands and output.
+    Shell,
+    /// Staged rewind.
+    Rewind,
+    /// Session diffs.
+    Diff,
+    /// File search.
+    FileSearch,
+    /// Session goals.
+    Goals,
+    /// A native review of explicit changes in a session's working tree.
+    NativeReview,
+    /// Dropping later turns from a conversation without touching files.
+    HistoryRevert,
+    /// Account usage limits.
+    UsageLimits,
+}
+
+/// One connection: sessions plus whichever capabilities the adapter has.
+pub trait Connection: SessionBackend {
+    /// Whether the adapter offers a feature at all. Nothing is assumed.
+    fn supports(&self, _feature: Feature) -> bool {
+        false
+    }
+    /// Session management.
+    fn management(&self) -> &dyn ManagementBackend {
+        &Unsupported
+    }
+    /// Location catalogs.
+    fn catalogs(&self) -> &dyn CatalogBackend {
+        &Unsupported
+    }
+    /// Permissions and forms.
+    fn interactions(&self) -> &dyn InteractionBackend {
+        &Unsupported
+    }
+    /// The server input queue.
+    fn inbox(&self) -> &dyn InboxBackend {
+        &Unsupported
+    }
+    /// Shells and jobs.
+    fn jobs(&self) -> &dyn JobBackend {
+        &Unsupported
+    }
+    /// Rewinds.
+    fn rewind(&self) -> &dyn RewindBackend {
+        &Unsupported
+    }
+    /// Workspace inspection.
+    fn inspection(&self) -> &dyn InspectionBackend {
+        &Unsupported
+    }
+    /// Whether a steer should also move running tools to the background, as
+    /// OpenCode's clients do. No other harness inherits this.
+    fn backgrounds_tools_after_steer(&self) -> bool {
+        false
+    }
+}

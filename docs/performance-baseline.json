@@ -1,0 +1,73 @@
+{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 64,
+      "max_ns": 16831700,
+      "min_ns": 3399800,
+      "name": "projection_refresh_10k",
+      "p50_ns": 4614000,
+      "p95_ns": 13842600,
+      "p99_ns": 16831700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 414100,
+      "min_ns": 37100,
+      "name": "coding_refresh_100",
+      "p50_ns": 37800,
+      "p95_ns": 40900,
+      "p99_ns": 414100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 3925700,
+      "min_ns": 490600,
+      "name": "coding_refresh_1k",
+      "p50_ns": 494800,
+      "p95_ns": 514100,
+      "p99_ns": 3925700
+    },
+    {
+      "iterations": 64,
+      "max_ns": 67474500,
+      "min_ns": 12647900,
+      "name": "coding_refresh_10k",
+      "p50_ns": 16965000,
+      "p95_ns": 23355600,
+      "p99_ns": 67474500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 97300,
+      "min_ns": 12900,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 13700,
+      "p95_ns": 71800,
+      "p99_ns": 97300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1962100,
+      "min_ns": 491500,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 816900,
+      "p95_ns": 1120500,
+      "p99_ns": 1962100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1447600,
+      "min_ns": 1007900,
+      "name": "redact_settings_1k",
+      "p50_ns": 1027900,
+      "p95_ns": 1179100,
+      "p99_ns": 1447600
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}

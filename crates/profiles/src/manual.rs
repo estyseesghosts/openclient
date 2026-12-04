@@ -1,0 +1,542 @@
+//! Persisted identity for a manually configured server.
+//!
+//! A manual endpoint comes from the environment, but its client-side identity
+//! is a local record. It must not be derived from the URL, port or credential:
+//! rotating any of those keeps drafts, cache keys and view state attached to
+//! the same server. Replacing the identity is an explicit destructive action.
+
+use std::str::FromStr;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use identity::ServerId;
+use platform_api::grant;
+use platform_api::CredentialSlot;
+use platform_api::SecretRef;
+use platform_api::SecretStore;
+use platform_api::SecretString;
+use storage_redb::ServerProfile;
+use storage_redb::Store;
+use transport::Credential;
+use transport::ServerEndpoint;
+use transport::TransportSecurity;
+
+use crate::ProfileError;
+use crate::ResolvedServer;
+
+/// Preference key holding the manual profile's `ServerId`.
+pub const MANUAL_SERVER_PREFERENCE: &str = "profiles.manual.server";
+
+/// Reads the stored manual identity without creating one.
+pub fn manual_server_id(store: &Store) -> Result<Option<ServerId>, ProfileError> {
+    let Some(value) = store.preference(MANUAL_SERVER_PREFERENCE)? else {
+        return Ok(None);
+    };
+    ServerId::from_str(&value)
+        .map(Some)
+        .map_err(|_| ProfileError::InvalidServerId { value })
+}
+
+/// Returns the manual profile's stable identity, creating one on first use.
+///
+/// The endpoint and credential are deliberately absent from this function:
+/// changing either must not change the identity.
+pub fn ensure_manual_server_id(store: &Store) -> Result<ServerId, ProfileError> {
+    if let Some(server) = manual_server_id(store)? {
+        return Ok(server);
+    }
+    let server = ServerId::new();
+    store.put_preference(MANUAL_SERVER_PREFERENCE, &server.to_string())?;
+    Ok(server)
+}
+
+/// Replaces the manual identity with a new one.
+///
+/// This is the explicit re-pair/identity-change flow. Existing server-scoped
+/// drafts, cache and view state remain in the database under the old identity
+/// and are no longer reachable through the normal lookup path; callers should
+/// confirm the action before invoking this.
+pub fn reset_manual_server_identity(store: &Store) -> Result<ServerId, ProfileError> {
+    let server = ServerId::new();
+    store.put_preference(MANUAL_SERVER_PREFERENCE, &server.to_string())?;
+    Ok(server)
+}
+
+/// Pairs a new remote endpoint and persists its registration.
+///
+/// A fresh [`ServerId`] is created: two endpoints are two profiles even when
+/// they use the same host, and rotating this endpoint later is an edit of the
+/// profile rather than a new identity. The password, when present, is written
+/// to the platform store; the profile holds only a reference.
+pub fn pair_manual(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    endpoint: &str,
+    security: TransportSecurity,
+    password: Option<SecretString>,
+    alias: Option<String>,
+) -> Result<ResolvedServer, ProfileError> {
+    pair_manual_at(
+        store,
+        secrets,
+        ServerId::new(),
+        endpoint,
+        security,
+        password,
+        alias,
+    )
+}
+
+/// Pairs an endpoint under an existing local identity.
+///
+/// The environment path uses this so `SANDCAT_SERVER_URL` and its password stay
+/// attached to the same drafts and cache across URL or credential rotation.
+#[allow(clippy::too_many_arguments)]
+pub fn pair_manual_at(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    server: ServerId,
+    endpoint: &str,
+    security: TransportSecurity,
+    password: Option<SecretString>,
+    alias: Option<String>,
+) -> Result<ResolvedServer, ProfileError> {
+    crate::require_opencode(store, server)?;
+    let endpoint = ServerEndpoint::parse(endpoint, security)?;
+    let lock = store.lock_profile_operations()?;
+    let snapshot = store.profile_snapshot(server)?;
+    let previous = snapshot.profile.as_ref();
+    let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
+    let password = password.filter(|secret| !secret.is_empty());
+    let auth_ref = password.as_ref().map(|_| reference.as_str().to_owned());
+    let profile = ServerProfile {
+        codex: None,
+        harness: storage_redb::HarnessKind::OpenCode,
+        alias: alias
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Some(default_alias(&endpoint))),
+        endpoint: endpoint.base().to_string().trim_end_matches('/').to_owned(),
+        local: false,
+        local_installation: None,
+        local_source: None,
+        auth_ref,
+        allow_plaintext: security == TransportSecurity::AllowPlaintext,
+        paired_at_ms: now_ms(),
+    };
+    crate::journal_credentials(store, &reference, previous)?;
+    crate::pairing::commit(secrets, &reference, password.as_ref(), || {
+        store
+            .compare_and_put_profile(server, &snapshot, &profile)
+            .map_err(ProfileError::from)
+    })?;
+    crate::delete_displaced_secret(secrets, server, previous, &profile)?;
+    crate::registry::settle_credentials_locked(store, secrets)?;
+    drop(lock);
+    store.put_preference(crate::SELECTED_SERVER_PREFERENCE, &server.to_string())?;
+
+    let committed = store.profile_snapshot(server)?;
+    let credential = stored_credential(&profile, server, secrets);
+    if !crate::is_committed_successor(&snapshot, &committed, &profile)
+        || store.profile_snapshot(server)? != committed
+    {
+        return Err(storage_redb::StorageError::ProfileChanged.into());
+    }
+
+    Ok(ResolvedServer::new(
+        server,
+        endpoint,
+        credential?,
+        grant(server, None, None),
+        None,
+    ))
+}
+
+/// Resolves a previously paired remote profile from storage.
+///
+/// Plaintext is accepted only when the stored endpoint is loopback; a remote
+/// endpoint must be HTTPS. A credential reference that no longer has a secret
+/// fails closed instead of connecting unauthenticated.
+pub fn resolve_manual(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    server: ServerId,
+) -> Result<Option<ResolvedServer>, ProfileError> {
+    crate::require_opencode(store, server)?;
+    let snapshot = store.profile_snapshot(server)?;
+    let Some(profile) = snapshot.profile.as_ref() else {
+        return Ok(None);
+    };
+    if profile.local || profile.local_installation.is_some() || profile.local_source.is_some() {
+        return Ok(None);
+    }
+    let security = if profile.allow_plaintext || is_loopback(&profile.endpoint) {
+        TransportSecurity::AllowPlaintext
+    } else {
+        TransportSecurity::TlsOnly
+    };
+    let endpoint = ServerEndpoint::parse(&profile.endpoint, security)?;
+    let credential = stored_credential(profile, server, secrets);
+    if store.profile_snapshot(server)? != snapshot {
+        return Err(storage_redb::StorageError::ProfileChanged.into());
+    }
+    Ok(Some(ResolvedServer::new(
+        server,
+        endpoint,
+        credential?,
+        grant(server, None, None),
+        None,
+    )))
+}
+
+fn stored_credential(
+    profile: &ServerProfile,
+    server: ServerId,
+    secrets: &dyn SecretStore,
+) -> Result<Option<Credential>, ProfileError> {
+    let Some(value) = &profile.auth_ref else {
+        return Ok(None);
+    };
+    let reference: SecretRef = value
+        .parse()
+        .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+    let password = secrets
+        .get(&reference)?
+        .ok_or(ProfileError::MissingCredential { server })?;
+    Ok(Some(Credential::Basic {
+        username: "opencode".to_owned(),
+        password,
+    }))
+}
+
+fn is_loopback(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn default_alias(endpoint: &ServerEndpoint) -> String {
+    let base = endpoint.base();
+    let host = base.host_str().unwrap_or("OpenCode");
+    match base.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use platform_api::CredentialSlot;
+    use platform_api::SecretRef;
+    use platform_api::SecretStore;
+    use platform_api::SecretString;
+    use storage_redb::ServerProfile;
+    use storage_redb::Store;
+    use tempfile::TempDir;
+
+    use super::ensure_manual_server_id;
+    use super::manual_server_id;
+    use super::pair_manual;
+    use super::pair_manual_at;
+    use super::reset_manual_server_identity;
+    use super::resolve_manual;
+    use super::MANUAL_SERVER_PREFERENCE;
+    use platform_api::MemorySecretStore;
+    use transport::TransportSecurity;
+
+    fn fixture() -> (TempDir, std::path::PathBuf) {
+        let directory = TempDir::new().expect("temporary directory");
+        let path = directory.path().join("profiles.redb");
+        (directory, path)
+    }
+
+    #[test]
+    fn manual_identity_is_stable_across_a_restart() {
+        let (_directory, path) = fixture();
+        let first = {
+            let store = Store::open(&path).expect("open");
+            ensure_manual_server_id(&store).expect("first identity")
+        };
+        let second = {
+            let store = Store::open(&path).expect("reopen");
+            ensure_manual_server_id(&store).expect("second identity")
+        };
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn identity_stores_only_an_id_not_the_endpoint_or_credential() {
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let server = ensure_manual_server_id(&store).expect("identity");
+        let stored = store
+            .preference(MANUAL_SERVER_PREFERENCE)
+            .expect("read")
+            .expect("present");
+        assert_eq!(stored, server.to_string());
+        assert!(!stored.contains("http"));
+        assert!(!stored.contains("password"));
+    }
+
+    #[test]
+    fn endpoint_and_credential_rotation_keep_the_manual_identity() {
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let server = ensure_manual_server_id(&store).expect("identity");
+        let profile = |endpoint: &str, auth_ref: &str| ServerProfile {
+            codex: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: None,
+            endpoint: endpoint.into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: Some(auth_ref.into()),
+            allow_plaintext: false,
+            paired_at_ms: 1,
+        };
+
+        store
+            .put_profile(server, &profile("https://example.test:443", "credential-a"))
+            .expect("first profile");
+        assert_eq!(ensure_manual_server_id(&store).expect("identity"), server);
+
+        // A port change and credential rotation touch the profile, never the
+        // identity.
+        store
+            .compare_and_put_profile(
+                server,
+                &store.profile_snapshot(server).expect("snapshot"),
+                &profile("https://example.test:8443", "credential-b"),
+            )
+            .expect("rotated profile");
+        assert_eq!(
+            ensure_manual_server_id(&store).expect("identity after rotation"),
+            server
+        );
+        assert_eq!(
+            store
+                .profile(server)
+                .expect("read")
+                .expect("profile")
+                .endpoint,
+            "https://example.test:8443"
+        );
+    }
+
+    #[test]
+    fn two_manual_servers_with_the_same_upstream_session_stay_distinct() {
+        let (_first_dir, first_path) = fixture();
+        let (_second_dir, second_path) = fixture();
+        let first = ensure_manual_server_id(&Store::open(&first_path).expect("open a"))
+            .expect("identity a");
+        let second = ensure_manual_server_id(&Store::open(&second_path).expect("open b"))
+            .expect("identity b");
+        assert_ne!(first, second);
+
+        let upstream = SessionId::try_new("ses_shared").expect("session id");
+        assert_ne!(
+            SessionKey::new(first, upstream.clone()),
+            SessionKey::new(second, upstream)
+        );
+    }
+
+    #[test]
+    fn pairing_a_manual_server_persists_a_profile_and_a_secret_reference_only() {
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+
+        let resolved = pair_manual(
+            &store,
+            &secrets,
+            "http://127.0.0.1:4096",
+            TransportSecurity::AllowPlaintext,
+            Some(transport::SecretString::new("test-password")),
+            Some("Work".into()),
+        )
+        .expect("pair manual");
+
+        let stored = store
+            .profile(resolved.server())
+            .expect("read profile")
+            .expect("profile exists");
+        assert_eq!(stored.alias.as_deref(), Some("Work"));
+        assert_eq!(stored.endpoint, "http://127.0.0.1:4096");
+        assert!(!stored.local);
+        assert!(stored.allow_plaintext);
+        assert!(stored.auth_ref.is_some());
+        assert!(!format!("{stored:?}").contains("test-password"));
+
+        let reconnected = resolve_manual(&store, &secrets, resolved.server())
+            .expect("resolve")
+            .expect("registered");
+        let credential = reconnected.credential().expect("credential");
+        match credential {
+            transport::Credential::Basic { username, password } => {
+                assert_eq!(username, "opencode");
+                assert_eq!(password.expose(), "test-password");
+            }
+            other => panic!("expected basic auth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn foreign_harness_pairing_keeps_the_existing_credential() {
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let reference = SecretRef::for_server(server, CredentialSlot::AuthToken);
+        secrets
+            .put(&reference, &SecretString::new("original"))
+            .expect("credential");
+        let profile = ServerProfile {
+            codex: None,
+            harness: storage_redb::HarnessKind::Codex,
+            alias: None,
+            endpoint: "https://example.test".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: Some(reference.as_str().into()),
+            allow_plaintext: false,
+            paired_at_ms: 1,
+        };
+        store.put_profile(server, &profile).expect("profile");
+        assert!(pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://example.test",
+            TransportSecurity::TlsOnly,
+            Some(SecretString::new("replacement")),
+            None
+        )
+        .is_err());
+        assert_eq!(
+            secrets
+                .get(&reference)
+                .expect("read")
+                .expect("retained")
+                .expose(),
+            "original"
+        );
+        assert_eq!(store.profile(server).expect("read"), Some(profile));
+    }
+
+    #[test]
+    fn credential_read_discards_a_profile_changed_during_lookup() {
+        struct RacingStore<'a> {
+            inner: MemorySecretStore,
+            db: &'a Store,
+            server: ServerId,
+            new: ServerProfile,
+        }
+        impl SecretStore for RacingStore<'_> {
+            fn put(
+                &self,
+                key: &SecretRef,
+                value: &SecretString,
+            ) -> Result<(), platform_api::SecretStoreError> {
+                self.inner.put(key, value)
+            }
+            fn get(
+                &self,
+                key: &SecretRef,
+            ) -> Result<Option<SecretString>, platform_api::SecretStoreError> {
+                let value = self.inner.get(key)?;
+                self.db
+                    .compare_and_put_profile(
+                        self.server,
+                        &self.db.profile_snapshot(self.server).expect("snapshot"),
+                        &self.new,
+                    )
+                    .expect("concurrent replacement");
+                self.inner.delete(key)?;
+                Ok(value)
+            }
+            fn delete(&self, key: &SecretRef) -> Result<bool, platform_api::SecretStoreError> {
+                self.inner.delete(key)
+            }
+        }
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let server = ServerId::new();
+        let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
+        let old = ServerProfile {
+            codex: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: None,
+            endpoint: "https://example.test".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: Some(reference.as_str().into()),
+            allow_plaintext: false,
+            paired_at_ms: 1,
+        };
+        let mut new = old.clone();
+        new.auth_ref = Some(
+            SecretRef::for_binding(server, CredentialSlot::AuthToken)
+                .as_str()
+                .into(),
+        );
+        store.put_profile(server, &old).expect("profile");
+        let secrets = RacingStore {
+            inner: MemorySecretStore::new(),
+            db: &store,
+            server,
+            new,
+        };
+        secrets
+            .put(&reference, &SecretString::new("old secret"))
+            .expect("credential");
+        assert!(matches!(
+            resolve_manual(&store, &secrets, server),
+            Err(super::ProfileError::Storage(
+                storage_redb::StorageError::ProfileChanged
+            ))
+        ));
+    }
+
+    #[test]
+    fn an_explicit_re_pair_changes_the_identity_and_persists_it() {
+        let (_directory, path) = fixture();
+        let before = {
+            let store = Store::open(&path).expect("open");
+            ensure_manual_server_id(&store).expect("identity")
+        };
+        let after = {
+            let store = Store::open(&path).expect("open");
+            let replaced = reset_manual_server_identity(&store).expect("re-pair");
+            assert_ne!(replaced, before);
+            assert_eq!(
+                manual_server_id(&store).expect("read").expect("present"),
+                replaced
+            );
+            replaced
+        };
+        let reopened = Store::open(&path).expect("reopen");
+        assert_eq!(
+            manual_server_id(&reopened).expect("read").expect("present"),
+            after
+        );
+    }
+}

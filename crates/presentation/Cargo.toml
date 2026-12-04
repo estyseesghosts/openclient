@@ -1,0 +1,20 @@
+[package]
+name = "presentation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Framework-independent transcript presentation semantics shared by clients."
+
+[lints]
+workspace = true
+
+[dependencies]
+identity.workspace = true
+projection.workspace = true
+runtime.workspace = true
+
+[dev-dependencies]
+harness-api.workspace = true
+conversations.workspace = true

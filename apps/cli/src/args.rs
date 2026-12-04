@@ -1,0 +1,195 @@
+//! Command-line grammar. Everything is checked before anything is contacted.
+
+/// Which session the prompt goes to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Target {
+    /// A new session.
+    #[default]
+    New,
+    /// The most recently updated session of the location.
+    Continue,
+    /// A named session.
+    Resume(String),
+}
+
+/// Parsed options.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Options {
+    pub(crate) target: Target,
+    pub(crate) prompt: String,
+    pub(crate) print: bool,
+    pub(crate) json: bool,
+    pub(crate) local: bool,
+    pub(crate) remote: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) provider: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) variant: Option<String>,
+    pub(crate) agent: Option<String>,
+    /// May start the local service when none is running (`--start-server`).
+    /// The default, and `--no-start-server`, never start a process.
+    pub(crate) start_server: bool,
+}
+
+pub(crate) const HELP: &str = "\
+sandcat-cli [options] <prompt>
+
+  --continue             send to the latest session in the directory
+  --resume <id>          send to that session
+  --local                use the local service (default)
+  --start-server         start the local service if it is not running
+  --no-start-server      never start a process (the default)
+  --remote <name>        use a paired server by name, address or id
+  --cwd <directory>      directory on the server
+  --provider <id>        with --model
+  --model <id>           model, or provider/model
+  --variant <id>         with a model
+  --agent <id>
+  --print                wait for this prompt's answer and print it
+  --json                 with --print, print a JSON record
+
+Without --print the prompt is submitted and the session id printed.
+SANDCAT_SERVER_URL and SANDCAT_SERVER_PASSWORD select a server directly.";
+
+/// Parses arguments after the program name. `Ok(None)` asks for help.
+pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
+    let mut options = Options::default();
+    let mut words = Vec::new();
+    let mut start: Option<bool> = None;
+    let mut args = args.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--continue" => set_target(&mut options, Target::Continue)?,
+            "--resume" => {
+                // The id is optional: `--resume` alone continues the latest
+                // session, matching the print contract. Only an upstream id
+                // shape is consumed as a value so a prompt is never eaten.
+                let id = match args.peek() {
+                    Some(next) if next.starts_with("ses_") => Some(args.next().unwrap_or_default()),
+                    _ => None,
+                };
+                set_target(&mut options, id.map_or(Target::Continue, Target::Resume))?;
+            }
+            "--print" => options.print = true,
+            "--json" => options.json = true,
+            "--local" => options.local = true,
+            "--start-server" | "--no-start-server" => {
+                let wanted = arg == "--start-server";
+                if start.is_some_and(|previous| previous != wanted) {
+                    return Err("--start-server and --no-start-server exclude each other".into());
+                }
+                start = Some(wanted);
+            }
+            "--remote" => options.remote = Some(value(&mut args, "--remote")?),
+            "--cwd" => options.cwd = Some(value(&mut args, "--cwd")?),
+            "--provider" => options.provider = Some(value(&mut args, "--provider")?),
+            "--model" => options.model = Some(value(&mut args, "--model")?),
+            "--variant" => options.variant = Some(value(&mut args, "--variant")?),
+            "--agent" => options.agent = Some(value(&mut args, "--agent")?),
+            "--" => words.extend(args.by_ref()),
+            flag if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
+            _ => words.push(arg),
+        }
+    }
+    options.prompt = words.join(" ");
+    options.start_server = start == Some(true);
+    if options.start_server && options.remote.is_some() {
+        return Err("--start-server applies only to the local service".into());
+    }
+    if options.prompt.trim().is_empty() {
+        return Err("a prompt is required".into());
+    }
+    if options.local && options.remote.is_some() {
+        return Err("--local and --remote exclude each other".into());
+    }
+    if options.json && !options.print {
+        return Err("--json needs --print".into());
+    }
+    if let Some(model) = options.model.clone() {
+        if let (None, Some((provider, model))) = (&options.provider, model.split_once('/')) {
+            options.provider = Some(provider.to_owned());
+            options.model = Some(model.to_owned());
+        }
+    }
+    if options.model.is_some() != options.provider.is_some() {
+        return Err("a model needs both a provider and a model id".into());
+    }
+    if options.variant.is_some() && options.model.is_none() {
+        return Err("--variant needs --model".into());
+    }
+    Ok(Some(options))
+}
+
+fn set_target(options: &mut Options, target: Target) -> Result<(), String> {
+    if options.target != Target::New {
+        return Err("--continue and --resume exclude each other".into());
+    }
+    options.target = target;
+    Ok(())
+}
+
+fn value(args: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
+    args.next()
+        .filter(|value| !value.starts_with("--") && !value.is_empty())
+        .ok_or_else(|| format!("{name} needs a value"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use super::Target;
+
+    fn of(line: &str) -> Result<Option<super::Options>, String> {
+        parse(line.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn grammar_is_checked_before_any_network_use() {
+        let options = of("--resume ses_1 --model p/m --print say hi")
+            .expect("valid")
+            .expect("run");
+        assert_eq!(options.target, Target::Resume("ses_1".into()));
+        assert_eq!(options.provider.as_deref(), Some("p"));
+        assert_eq!(options.prompt, "say hi");
+        for bad in [
+            "",
+            "--continue --resume x hi",
+            "--local --remote a hi",
+            "--json hi",
+            "--model m hi",
+            "--variant high hi",
+            "--cwd --print hi",
+            "--nope hi",
+            "--start-server --no-start-server hi",
+            "--start-server --remote a hi",
+        ] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+        assert_eq!(of("--help"), Ok(None));
+    }
+
+    #[test]
+    fn starting_a_server_is_opt_in() {
+        assert!(!of("hi").expect("valid").expect("run").start_server);
+        assert!(
+            !of("--no-start-server hi")
+                .expect("valid")
+                .expect("run")
+                .start_server
+        );
+        assert!(
+            of("--start-server hi")
+                .expect("valid")
+                .expect("run")
+                .start_server
+        );
+    }
+
+    #[test]
+    fn resume_without_an_id_continues_the_latest_session() {
+        let options = of("--resume say hi").expect("valid").expect("run");
+        assert_eq!(options.target, Target::Continue);
+        assert_eq!(options.prompt, "say hi");
+    }
+}

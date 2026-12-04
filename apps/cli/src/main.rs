@@ -1,0 +1,314 @@
+//! Command-line client over the shared Sandcat core.
+//!
+//! It never starts or stops the OpenCode service, and leaving early leaves the
+//! session running on the server.
+
+mod args;
+mod connect;
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use args::Options;
+use args::Target;
+use client_core::ClientCoordinator;
+use client_core::ComposerAction;
+use client_core::SessionPreference;
+use client_core::TurnObserver;
+use client_core::TurnState;
+use harness_api::ModelRef;
+use harness_api::PromptDraft;
+use identity::LocationKey;
+use identity::SessionId;
+use identity::SessionKey;
+use runtime::ConnectionStatus;
+use runtime::CreateSessionOutcome;
+use runtime::ServerCommand;
+use runtime::ServerHandle;
+use runtime::ServerSnapshot;
+use runtime::SubmissionOutcome;
+
+/// Exit status when the server needs a decision this client cannot give.
+const NEEDS_INPUT: u8 = 3;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let options = match args::parse(std::env::args().skip(1)) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{}", args::HELP);
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("sandcat-cli: {error}\n\n{}", args::HELP);
+            return ExitCode::from(2);
+        }
+    };
+    tokio::select! {
+        result = run(options) => match result {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("sandcat-cli: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("sandcat-cli: stopped waiting; the session keeps running on the server");
+            ExitCode::from(130)
+        }
+    }
+}
+
+async fn wait(
+    handle: &ServerHandle,
+    limit: Duration,
+    ready: impl Fn(&ServerSnapshot) -> bool,
+) -> Result<(), String> {
+    let mut updates = handle.subscribe();
+    tokio::time::timeout(limit, async {
+        loop {
+            if ready(&updates.borrow_and_update()) {
+                return Ok(());
+            }
+            updates
+                .changed()
+                .await
+                .map_err(|_| "the connection supervisor stopped".to_owned())?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        let reason = handle.snapshot().last_error.clone();
+        format!(
+            "timed out waiting for the server{}",
+            reason.map_or_else(String::new, |reason| format!(": {reason}"))
+        )
+    })?
+}
+
+/// The directory a new or continued session belongs to, in the server's
+/// spelling. A relative path only means something on this machine.
+fn directory(options: &Options, remote: bool) -> Result<String, String> {
+    let given = options.cwd.as_deref();
+    if remote {
+        let path = given.ok_or("a remote server needs --cwd for a new session")?;
+        let absolute = path.starts_with('/')
+            || path.starts_with("\\\\")
+            || path.as_bytes().get(1) == Some(&b':');
+        return absolute
+            .then(|| path.to_owned())
+            .ok_or_else(|| "--cwd must be absolute on a remote server".to_owned());
+    }
+    let here = std::env::current_dir().map_err(|error| error.to_string())?;
+    Ok(given
+        .map_or_else(|| here.clone(), |path| here.join(path))
+        .display()
+        .to_string())
+}
+
+async fn run(options: Options) -> Result<ExitCode, String> {
+    let connection = connect::resolve(&options).await?;
+    let remote = connection.remote;
+    let server = connection.config.server;
+    let handle = runtime::spawn(connection.config);
+    wait(&handle, Duration::from_secs(30), |snapshot| {
+        snapshot.status == ConnectionStatus::Ready
+    })
+    .await?;
+
+    let explicit = SessionPreference {
+        model: options
+            .model
+            .clone()
+            .zip(options.provider.clone())
+            .map(|(id, provider_id)| ModelRef {
+                id,
+                provider_id,
+                variant: options.variant.clone(),
+            }),
+        agent: options.agent.clone(),
+    };
+    if explicit != SessionPreference::default() {
+        wait(&handle, Duration::from_secs(30), |snapshot| {
+            !snapshot.models.is_empty() && !snapshot.agents.is_empty()
+        })
+        .await?;
+        let snapshot = handle.snapshot();
+        let resolved = client_core::resolve_session_choice(
+            &explicit,
+            None,
+            None,
+            Some(&snapshot.models),
+            &snapshot.agents,
+        );
+        // Never send with something other than what was asked for.
+        if !resolved.skipped.is_empty() {
+            return Err(resolved.skipped.join("; "));
+        }
+    }
+
+    let key = match &options.target {
+        Target::Resume(id) => SessionKey::new(
+            server,
+            SessionId::try_new(id.as_str()).map_err(|error| error.to_string())?,
+        ),
+        Target::Continue => {
+            let location = if remote && options.cwd.is_none() {
+                None
+            } else {
+                Some(directory(&options, remote)?)
+            };
+            handle
+                .snapshot()
+                .sessions
+                .iter()
+                .filter(|session| session.parent.is_none())
+                .filter(|session| location.as_ref().is_none_or(|l| &session.location == l))
+                .max_by_key(|session| session.updated_ms)
+                .map(|session| session.key.clone())
+                .ok_or("there is no session to continue there")?
+        }
+        Target::New => {
+            let location = LocationKey::try_new(directory(&options, remote)?)
+                .map_err(|error| error.to_string())?;
+            let outcome = handle
+                .create_session_at(
+                    handle.snapshot().epoch,
+                    location,
+                    (explicit.model.clone(), explicit.agent.clone()),
+                    None,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            match outcome {
+                CreateSessionOutcome::Created { session } => session,
+                CreateSessionOutcome::Unknown { reason }
+                | CreateSessionOutcome::Rejected { reason }
+                | CreateSessionOutcome::LocalOverload { reason }
+                | CreateSessionOutcome::Stale { reason } => return Err(reason),
+                _ => return Err("the session was not created".into()),
+            }
+        }
+    };
+
+    handle
+        .send(ServerCommand::OpenSession(key.clone()))
+        .await
+        .map_err(|error| error.to_string())?;
+    wait(&handle, Duration::from_secs(30), |snapshot| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| active.key == key && !active.requires_reconciliation)
+    })
+    .await?;
+
+    // An existing session is switched only to what was named.
+    if options.target != Target::New {
+        let target = handle
+            .snapshot()
+            .active
+            .as_ref()
+            .map(|active| active.target.clone())
+            .ok_or("the session closed")?;
+        if let Some(model) = explicit.model.clone() {
+            handle
+                .switch_model(target.clone(), model)
+                .await
+                .map_err(|error| error.to_string())??;
+        }
+        if let Some(agent) = explicit.agent.clone() {
+            handle
+                .switch_agent(target, agent)
+                .await
+                .map_err(|error| error.to_string())??;
+        }
+    }
+
+    let mut client: ClientCoordinator<()> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client
+        .select_server(server)
+        .map_err(|error| error.to_string())?;
+    let outcome = client
+        .prepare_prompt(
+            &key,
+            ComposerAction::Send,
+            (),
+            PromptDraft {
+                text: options.prompt.clone(),
+                ..PromptDraft::default()
+            },
+        )
+        .map_err(|error| error.to_string())?
+        .dispatch()
+        .await;
+    let message = match outcome.result {
+        Ok(SubmissionOutcome::Accepted { inbox, .. }) => inbox.id,
+        Ok(SubmissionOutcome::NotAdmitted { reason, .. }) => {
+            return Err(format!("not sent: {reason}"))
+        }
+        Ok(other) => {
+            return Err(format!(
+                "the server may or may not have the prompt; check session {} before \
+                 sending again ({other:?})",
+                key.session().as_str()
+            ))
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !options.print {
+        println!("{}", key.session().as_str());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let observer = TurnObserver::new(message);
+    let mut updates = handle.subscribe();
+    loop {
+        let snapshot = updates.borrow_and_update().clone();
+        if snapshot
+            .permissions
+            .iter()
+            .any(|request| request.target.session() == &key)
+            || snapshot
+                .forms
+                .iter()
+                .any(|request| request.target.session() == &key)
+        {
+            eprintln!(
+                "sandcat-cli: session {} is waiting for an answer; reply in Sandcat",
+                key.session().as_str()
+            );
+            return Ok(ExitCode::from(NEEDS_INPUT));
+        }
+        if let Some(active) = snapshot.active.as_ref().filter(|active| active.key == key) {
+            match observer.observe(&active.responses) {
+                TurnState::Done(answer) => {
+                    print_answer(&options, key.session().as_str(), &answer)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                TurnState::Failed(reason) => return Err(reason),
+                TurnState::Waiting => {}
+            }
+        }
+        updates
+            .changed()
+            .await
+            .map_err(|_| "the connection supervisor stopped".to_owned())?;
+    }
+}
+
+/// The answer goes to stdout byte for byte, so it can be piped.
+fn print_answer(options: &Options, session: &str, answer: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    let written = if options.json {
+        let record = serde_json::json!({ "sessionID": session, "text": answer });
+        writeln!(out, "{record}")
+    } else {
+        out.write_all(answer.as_bytes())
+    };
+    written
+        .and_then(|()| out.flush())
+        .map_err(|error| error.to_string())
+}

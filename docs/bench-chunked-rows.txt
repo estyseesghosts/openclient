@@ -1,0 +1,206 @@
+{
+  "arch": "x86_64",
+  "benchmarks": [
+    {
+      "iterations": 64,
+      "max_ns": 6122900,
+      "min_ns": 1318800,
+      "name": "supervisor_sse_burst_100",
+      "p50_ns": 3597300,
+      "p95_ns": 5451200,
+      "p99_ns": 6122900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1346500,
+      "min_ns": 41200,
+      "name": "opencode_sse_text_delta_100",
+      "p50_ns": 44900,
+      "p95_ns": 79000,
+      "p99_ns": 1346500
+    },
+    {
+      "iterations": 64,
+      "max_ns": 236300,
+      "min_ns": 43800,
+      "name": "opencode_history_page",
+      "p50_ns": 66500,
+      "p95_ns": 93000,
+      "p99_ns": 236300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 29640000,
+      "min_ns": 2735200,
+      "name": "projection_refresh_10k",
+      "p50_ns": 10067100,
+      "p95_ns": 12824400,
+      "p99_ns": 29640000
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1219900,
+      "min_ns": 35600,
+      "name": "coding_refresh_100",
+      "p50_ns": 40800,
+      "p95_ns": 44400,
+      "p99_ns": 1219900
+    },
+    {
+      "iterations": 64,
+      "max_ns": 10852100,
+      "min_ns": 346600,
+      "name": "coding_refresh_1k",
+      "p50_ns": 477200,
+      "p95_ns": 576600,
+      "p99_ns": 10852100
+    },
+    {
+      "iterations": 64,
+      "max_ns": 125664200,
+      "min_ns": 16162300,
+      "name": "coding_refresh_10k",
+      "p50_ns": 20145600,
+      "p95_ns": 22471500,
+      "p99_ns": 125664200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 43200,
+      "min_ns": 10300,
+      "name": "session_index_100",
+      "p50_ns": 11200,
+      "p95_ns": 12900,
+      "p99_ns": 43200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 225300,
+      "min_ns": 56800,
+      "name": "session_index_1k",
+      "p50_ns": 101000,
+      "p95_ns": 109300,
+      "p99_ns": 225300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 2702200,
+      "min_ns": 679200,
+      "name": "session_index_10k",
+      "p50_ns": 1124200,
+      "p95_ns": 1249800,
+      "p99_ns": 2702200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 300,
+      "min_ns": 0,
+      "name": "family_cache_hit_100",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 300,
+      "min_ns": 0,
+      "name": "family_cache_hit_1k",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 300
+    },
+    {
+      "iterations": 64,
+      "max_ns": 800,
+      "min_ns": 0,
+      "name": "family_cache_hit_10k",
+      "p50_ns": 100,
+      "p95_ns": 100,
+      "p99_ns": 800
+    },
+    {
+      "iterations": 64,
+      "max_ns": 401000,
+      "min_ns": 34200,
+      "name": "conformance_replay_with_faults",
+      "p50_ns": 38100,
+      "p95_ns": 50900,
+      "p99_ns": 401000
+    },
+    {
+      "iterations": 64,
+      "max_ns": 3025000,
+      "min_ns": 1521900,
+      "name": "viewport_anchor_10k",
+      "p50_ns": 2138000,
+      "p95_ns": 2718400,
+      "p99_ns": 3025000
+    },
+    {
+      "iterations": 64,
+      "max_ns": 4596000,
+      "min_ns": 1308100,
+      "name": "redact_settings_1k",
+      "p50_ns": 3249800,
+      "p95_ns": 3656700,
+      "p99_ns": 4596000
+    },
+    {
+      "iterations": 64,
+      "max_ns": 37444200,
+      "min_ns": 8255800,
+      "name": "streamed_delta_10k",
+      "p50_ns": 13910200,
+      "p95_ns": 19902600,
+      "p99_ns": 37444200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 20802800,
+      "min_ns": 2036400,
+      "name": "streamed_refresh_only_10k",
+      "p50_ns": 3781200,
+      "p95_ns": 11108000,
+      "p99_ns": 20802800
+    },
+    {
+      "iterations": 64,
+      "max_ns": 50200,
+      "min_ns": 23700,
+      "name": "streamed_items_reconcile_10k",
+      "p50_ns": 30800,
+      "p95_ns": 37800,
+      "p99_ns": 50200
+    },
+    {
+      "iterations": 64,
+      "max_ns": 7775600,
+      "min_ns": 1975800,
+      "name": "token_burst_100_10k",
+      "p50_ns": 3327900,
+      "p95_ns": 4984700,
+      "p99_ns": 7775600
+    },
+    {
+      "iterations": 64,
+      "max_ns": 1313400,
+      "min_ns": 493200,
+      "name": "merge_tool_run_1k",
+      "p50_ns": 942000,
+      "p95_ns": 1283500,
+      "p99_ns": 1313400
+    }
+  ],
+  "build_profile": "release",
+  "os": "windows",
+  "rust_version": "1.98",
+  "schema_version": 1,
+  "streamed_delta_work": {
+    "canonical_items_traversed": 2272000,
+    "changed_rows_returned": 64,
+    "presentation_rows_rebuilt": 128,
+    "projected_changes": 64,
+    "projected_messages_recomputed": 64
+  },
+  "workload": "headless deterministic core paths; renderer frame timing not measured"
+}

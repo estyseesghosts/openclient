@@ -1,0 +1,535 @@
+[
+ {
+  "id": "msg_01",
+  "type": "user",
+  "time": {
+   "created": 1000.0
+  },
+  "text": "Please inspect the project.",
+  "files": [
+   {
+    "uri": "data:text/plain;base64,aGk=",
+    "name": "note.txt"
+   }
+  ]
+ },
+ {
+  "id": "msg_02",
+  "type": "synthetic",
+  "time": {
+   "created": 1001.0
+  },
+  "text": "synthetic note",
+  "description": "why"
+ },
+ {
+  "id": "msg_03",
+  "type": "system",
+  "time": {
+   "created": 1002.0
+  },
+  "text": "system note"
+ },
+ {
+  "id": "msg_04",
+  "type": "skill",
+  "time": {
+   "created": 1003.0
+  },
+  "skill": "review",
+  "name": "Review",
+  "text": "skill body"
+ },
+ {
+  "id": "msg_05",
+  "type": "shell",
+  "time": {
+   "created": 1004.0
+  },
+  "shellID": "sh_1",
+  "command": "cargo test",
+  "status": "running"
+ },
+ {
+  "id": "msg_06",
+  "type": "shell",
+  "time": {
+   "created": 2000.0,
+   "completed": 2750.0
+  },
+  "shellID": "sh_2",
+  "command": "false",
+  "status": "exited",
+  "exit": 1,
+  "output": {
+   "output": "line of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\n",
+   "cursor": 10,
+   "size": 99999,
+   "truncated": true
+  }
+ },
+ {
+  "id": "msg_07",
+  "type": "shell",
+  "time": {
+   "created": 1006.0
+  },
+  "shellID": "sh_3",
+  "command": "sleep 9",
+  "status": "timeout",
+  "exit": "124",
+  "output": {
+   "output": "",
+   "cursor": 0,
+   "size": 0,
+   "truncated": false
+  }
+ },
+ {
+  "id": "msg_08",
+  "type": "shell",
+  "time": {
+   "created": 1007.0
+  },
+  "shellID": "sh_4",
+  "command": "kill me",
+  "status": "killed"
+ },
+ {
+  "id": "msg_09",
+  "type": "assistant",
+  "time": {
+   "created": 3000.0,
+   "completed": 4000.0
+  },
+  "agent": "build",
+  "model": {
+   "id": "m",
+   "providerID": "p",
+   "variant": "high"
+  },
+  "content": [
+   {
+    "type": "reasoning",
+    "text": "thinking hard",
+    "time": {
+     "created": 1.0,
+     "completed": 3.0
+    }
+   },
+   {
+    "type": "text",
+    "text": "First answer."
+   },
+   {
+    "type": "text",
+    "text": "   "
+   },
+   {
+    "type": "tool",
+    "id": "c1",
+    "name": "read",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "src/a.rs"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "contents"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c2",
+    "name": "edit",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "src/a.rs"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "edit applied"
+      }
+     ],
+     "metadata": {
+      "diff": "@@ -1 +1 @@\n-old\n+new"
+     }
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c3",
+    "name": "bash",
+    "executed": true,
+    "state": {
+     "status": "error",
+     "input": {
+      "command": "false"
+     },
+     "error": {
+      "type": "exit",
+      "message": "boom"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "failed"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c4",
+    "name": "grep",
+    "executed": true,
+    "state": {
+     "status": "running",
+     "input": {
+      "pattern": "x"
+     },
+     "metadata": {}
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c5",
+    "name": "write",
+    "executed": true,
+    "state": {
+     "status": "streaming",
+     "input": "{\"filePath\":"
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c6",
+    "name": "task",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "description": "child",
+      "subagent_type": "explore"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "child result"
+      }
+     ],
+     "metadata": {
+      "sessionID": "ses_child"
+     }
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c7",
+    "name": "lotus.step_frame",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "n": 1
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "line of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\n"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "tool",
+    "id": "c8",
+    "name": "read",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "img.png"
+     },
+     "content": [
+      {
+       "type": "file",
+       "uri": "file:///img.png",
+       "mime": "image/png",
+       "name": "img.png"
+      },
+      {
+       "type": "mystery"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   },
+   {
+    "type": "mystery-part"
+   },
+   {
+    "type": "text",
+    "text": "Second answer. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+   }
+  ],
+  "tokens": {
+   "input": 10,
+   "output": 20,
+   "reasoning": 3,
+   "cache": {
+    "read": 4,
+    "write": 5
+   }
+  },
+  "cost": 0.5,
+  "finish": "stop"
+ },
+ {
+  "id": "msg_10",
+  "type": "assistant",
+  "time": {
+   "created": 1009.0
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "tool",
+    "id": "m10",
+    "name": "read",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "f10"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "r"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   }
+  ]
+ },
+ {
+  "id": "msg_11",
+  "type": "assistant",
+  "time": {
+   "created": 1010.0
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "tool",
+    "id": "m11",
+    "name": "read",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "f11"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "r"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   }
+  ]
+ },
+ {
+  "id": "msg_12",
+  "type": "assistant",
+  "time": {
+   "created": 1011.0
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "tool",
+    "id": "m12",
+    "name": "read",
+    "executed": true,
+    "state": {
+     "status": "completed",
+     "input": {
+      "filePath": "f12"
+     },
+     "content": [
+      {
+       "type": "text",
+       "text": "r"
+      }
+     ]
+    },
+    "time": {
+     "created": 1.0,
+     "ran": 2.0
+    }
+   }
+  ]
+ },
+ {
+  "id": "msg_13",
+  "type": "assistant",
+  "time": {
+   "created": 1012.0
+  },
+  "agent": "build",
+  "content": [],
+  "error": {
+   "type": "provider",
+   "message": "upstream failed"
+  }
+ },
+ {
+  "id": "msg_14",
+  "type": "idle",
+  "time": {
+   "created": 1013.0
+  },
+  "outcome": "failed"
+ },
+ {
+  "id": "msg_15",
+  "type": "compaction",
+  "time": {
+   "created": 1014.0
+  },
+  "status": "running",
+  "reason": "auto"
+ },
+ {
+  "id": "msg_16",
+  "type": "compaction",
+  "time": {
+   "created": 1015.0
+  },
+  "status": "completed",
+  "reason": "manual",
+  "summary": "summary text"
+ },
+ {
+  "id": "msg_17",
+  "type": "compaction",
+  "time": {
+   "created": 1016.0
+  },
+  "status": "failed",
+  "reason": "auto",
+  "error": {
+   "type": "x",
+   "message": "nope"
+  }
+ },
+ {
+  "id": "msg_18",
+  "type": "agent-switched",
+  "time": {
+   "created": 1017.0
+  },
+  "agent": "plan"
+ },
+ {
+  "id": "msg_19",
+  "type": "model-switched",
+  "time": {
+   "created": 1018.0
+  }
+ },
+ {
+  "id": "msg_20",
+  "type": "location-switched",
+  "time": {
+   "created": 1019.0
+  }
+ },
+ {
+  "id": "msg_21",
+  "type": "something-new",
+  "time": {
+   "created": 1020.0
+  },
+  "payload": 1
+ },
+ {
+  "id": "msg_22",
+  "type": "user",
+  "time": {
+   "created": 1021.0
+  },
+  "text": "again"
+ },
+ {
+  "id": "msg_23",
+  "type": "assistant",
+  "time": {
+   "created": 1022.0
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "Done."
+   }
+  ]
+ },
+ {
+  "id": "msg_24",
+  "type": "idle",
+  "time": {
+   "created": 1023.0
+  },
+  "outcome": "succeeded"
+ }
+]

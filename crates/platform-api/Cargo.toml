@@ -1,0 +1,33 @@
+[package]
+name = "platform-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Renderer-free platform capability interfaces."
+
+[lints]
+workspace = true
+
+[dependencies]
+identity.workspace = true
+secrets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+# The desktop adapter uses the Windows Credential Manager through the keyring
+# ecosystem. The crates expose safe wrappers, so this workspace keeps its
+# `unsafe_code = "forbid"` lint.
+[target.'cfg(windows)'.dependencies]
+keyring-core.workspace = true
+windows-native-keyring-store.workspace = true
+# Safe wrappers over the Win32 ACL APIs. The workspace keeps `unsafe_code`
+# forbidden; these crates own the unsafe calls and expose owned values.
+win-authorization-sys.workspace = true
+windows-acl.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

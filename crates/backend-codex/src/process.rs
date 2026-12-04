@@ -1,0 +1,238 @@
+//! Opening a child or a running daemon and checking that it is usable.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use harness_api::BackendError;
+use harness_api::ErrorKind;
+use serde_json::json;
+use tokio::io::AsyncReadExt;
+use tokio::io::BufReader;
+use tokio::process::Child;
+use tokio::process::Command;
+
+use crate::connection::decode;
+use crate::connection::refuse;
+use crate::connection::Live;
+use crate::connection::BUDGET;
+use crate::daemon;
+use crate::incoming::Incoming;
+use crate::rpc::Rpc;
+use crate::socket;
+use crate::state::Shared;
+use crate::version::profile;
+use crate::wire;
+use crate::NEEDS_EXTERNAL_SETUP;
+use crate::VERIFIED_VERSIONS;
+
+/// How to start the Codex the person chose. Sandcat never searches for or
+/// downloads one while connecting.
+#[derive(Clone, Debug)]
+pub struct CodexSettings {
+    /// The executable, as an explicit path.
+    pub executable: PathBuf,
+    /// Arguments, normally just `app-server`.
+    pub arguments: Vec<OsString>,
+    /// Variables added to the inherited environment.
+    pub environment: Vec<(OsString, OsString)>,
+    /// Directory the process starts in.
+    pub working_directory: Option<PathBuf>,
+    /// Control socket of a running daemon. When set, nothing is started and
+    /// the process settings above are unused.
+    pub daemon_socket: Option<PathBuf>,
+}
+
+impl CodexSettings {
+    /// The standard invocation of one executable.
+    #[must_use]
+    pub fn new(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            arguments: vec!["app-server".into()],
+            environment: Vec::new(),
+            working_directory: None,
+            daemon_socket: None,
+        }
+    }
+
+    /// Joins the daemon already listening on its control socket.
+    #[must_use]
+    pub fn attach(socket: PathBuf) -> Self {
+        Self {
+            daemon_socket: Some(socket),
+            ..Self::new(PathBuf::new())
+        }
+    }
+}
+
+/// What a connection holds open. Dropping it ends only what it opened.
+pub(crate) enum Held {
+    Child { _child: Box<Child> },
+    Daemon { _link: socket::Link },
+}
+
+async fn attach(path: &Path, incoming: Arc<Incoming>) -> Result<(Rpc, Held), BackendError> {
+    let (stream, link) = socket::connect(path).map_err(|_| {
+        BackendError::new(ErrorKind::Transport, "no running Codex daemon was found")
+    })?;
+    let (from_daemon, to_daemon) = tokio::io::split(stream);
+    let (reader, writer) = tokio::time::timeout(BUDGET, daemon::bridge(from_daemon, to_daemon))
+        .await
+        .map_err(|_| BackendError::new(ErrorKind::Timeout, "the Codex daemon did not answer"))??;
+    let rpc = Rpc::start(BufReader::new(reader), writer, incoming);
+    Ok((rpc, Held::Daemon { _link: link }))
+}
+
+fn spawn(settings: &CodexSettings, incoming: Arc<Incoming>) -> Result<(Rpc, Held), BackendError> {
+    if !settings.executable.is_absolute() {
+        return Err(refuse("the Codex executable must be an absolute path"));
+    }
+    let mut command = Command::new(&settings.executable);
+    command
+        .args(&settings.arguments)
+        .envs(settings.environment.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(directory) = &settings.working_directory {
+        command.current_dir(directory);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        BackendError::new(
+            ErrorKind::Incompatible,
+            format!("Codex could not be started: {}", error.kind()),
+        )
+    })?;
+    let (Some(stdin), Some(stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Err(BackendError::new(
+            ErrorKind::Unknown,
+            "the Codex process has no pipes",
+        ));
+    };
+    // Stderr can hold prompts and paths, so it is drained and discarded.
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 4096];
+        while stderr.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+    });
+    let rpc = Rpc::start(BufReader::new(stdout), stdin, incoming);
+    Ok((
+        rpc,
+        Held::Child {
+            _child: Box::new(child),
+        },
+    ))
+}
+
+pub(crate) async fn start(
+    settings: &CodexSettings,
+    shared: &Arc<Shared>,
+) -> Result<Live, BackendError> {
+    let incoming = Arc::new(Incoming(Arc::clone(shared)));
+    let (rpc, held) = match &settings.daemon_socket {
+        Some(path) => attach(path, incoming).await?,
+        None => spawn(settings, incoming)?,
+    };
+    let initialized = rpc
+        .call(
+            "initialize",
+            json!({ "clientInfo": {
+                "name": "sandcat",
+                "title": "Sandcat",
+                "version": env!("CARGO_PKG_VERSION"),
+            }}),
+            BUDGET,
+        )
+        .await?;
+    let version = handshake_version(initialized)?;
+    rpc.notify("initialized").await?;
+    let account: wire::Account = decode(
+        rpc.call("account/read", json!({ "refreshToken": false }), BUDGET)
+            .await?,
+    )?;
+    if account.requires_openai_auth && account.account.is_none() {
+        return Err(BackendError::new(
+            ErrorKind::Unauthorized,
+            format!("{NEEDS_EXTERNAL_SETUP}: sign in with the Codex CLI, then reconnect"),
+        ));
+    }
+    let _ = shared.rpc.set(rpc.clone());
+    Ok(Live {
+        rpc,
+        version,
+        _held: held,
+    })
+}
+
+fn handshake_version(result: serde_json::Value) -> Result<String, BackendError> {
+    let initialized: wire::Initialized = serde_json::from_value(result).map_err(|_| {
+        BackendError::new(
+            ErrorKind::Incompatible,
+            "Codex returned a malformed initialize response",
+        )
+    })?;
+    let agent = initialized.user_agent.split_whitespace().next();
+    let version = agent
+        .and_then(|agent| agent.split_once('/'))
+        .filter(|(product, version)| !product.is_empty() && !version.is_empty())
+        .map(|(_, version)| version);
+    if let Some(version) = version.filter(|version| profile(version).is_some()) {
+        return Ok(version.to_owned());
+    }
+    Err(BackendError::new(
+        ErrorKind::Incompatible,
+        format!(
+            "Codex did not identify a supported release. This build accepts {}",
+            VERIFIED_VERSIONS.join(" and ")
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_api::ErrorKind;
+    use serde_json::json;
+
+    use super::handshake_version;
+
+    #[test]
+    fn initialize_accepts_a_verified_release_with_platform_metadata() {
+        for (agent, expected) in [
+            ("sandcat/0.168.0 (Windows 10; x86_64)", "0.168.0"),
+            ("sandcat/0.173.0 (Windows 10; x86_64)", "0.173.0"),
+            (
+                "sandcat/0.173.0-alpha.4.1 (Windows 10; x86_64)",
+                "0.173.0-alpha.4.1",
+            ),
+        ] {
+            let response = json!({ "userAgent": agent });
+            assert_eq!(handshake_version(response).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn initialize_rejects_invalid_product_tokens_and_malformed_responses() {
+        for response in [
+            json!({}),
+            json!({"userAgent": 168}),
+            json!({"userAgent": "/0.168.0"}),
+            json!({"userAgent": "sandcat/ 0.168.0"}),
+            json!({"userAgent": "sandcat/0.173.0-alpha.1"}),
+            json!({"userAgent": "sandcat/0.173.1"}),
+            json!({"userAgent": "sandcat/0.174.0"}),
+        ] {
+            let error = handshake_version(response).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Incompatible);
+        }
+    }
+}

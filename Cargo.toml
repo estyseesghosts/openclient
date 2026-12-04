@@ -1,0 +1,98 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/backend-codex",
+  "crates/backend-opencode",
+  "crates/client-core",
+  "crates/conversations",
+  "crates/design-tokens",
+  "crates/diagnostics",
+  "crates/harness-api",
+  "crates/identity",
+  "crates/interactions",
+  "crates/local-service",
+  "crates/platform-api",
+  "crates/presentation",
+  "crates/profiles",
+  "crates/projection",
+  "crates/protocol-v2",
+  "crates/runtime",
+  "crates/secrets",
+  "crates/storage-redb",
+  "crates/transport",
+  "tools/bench",
+  "tools/core-consumer",
+  "tools/fake-codex",
+  "tools/fake-server",
+  "tools/openapi-inventory",
+  "apps/cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+authors = ["terezi <jules@foxtails.me>"]
+
+[workspace.dependencies]
+backend-codex = { path = "crates/backend-codex" }
+backend-opencode = { path = "crates/backend-opencode" }
+client-core = { path = "crates/client-core" }
+conversations = { path = "crates/conversations" }
+design-tokens = { path = "crates/design-tokens" }
+diagnostics = { path = "crates/diagnostics" }
+fake-opencode = { path = "tools/fake-server" }
+harness-api = { path = "crates/harness-api" }
+identity = { path = "crates/identity" }
+interactions = { path = "crates/interactions" }
+local-service = { path = "crates/local-service" }
+platform-api = { path = "crates/platform-api" }
+presentation = { path = "crates/presentation" }
+profiles = { path = "crates/profiles" }
+projection = { path = "crates/projection" }
+protocol-v2 = { path = "crates/protocol-v2" }
+runtime = { path = "crates/runtime" }
+secrets = { path = "crates/secrets" }
+storage-redb = { path = "crates/storage-redb" }
+transport = { path = "crates/transport" }
+
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http = "1"
+keyring-core = "1"
+redb = "5"
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+win-authorization-sys = "0.1"
+windows-acl = "0.3"
+windows-native-keyring-store = { version = "1.1", default-features = false }
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

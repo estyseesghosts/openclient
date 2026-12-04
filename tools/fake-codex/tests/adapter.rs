@@ -1,0 +1,710 @@
+//! The Codex adapter against a real child process speaking the pinned contract.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use backend_codex::CodexConnector;
+use backend_codex::CodexSettings;
+use harness_api::Connection;
+use harness_api::Connector;
+use harness_api::ConversationChange;
+use harness_api::ConversationEntry;
+use harness_api::EntryContent;
+use harness_api::ErrorKind;
+use harness_api::EventSource;
+use harness_api::HistoryQuery;
+use harness_api::HistoryRecord;
+use harness_api::NativeGoal;
+use harness_api::NativeGoalAction;
+use harness_api::NativeGoalStatus;
+use harness_api::NativeReviewTarget;
+use harness_api::NewSession;
+use harness_api::PermissionReply;
+use harness_api::PromptDraft;
+use harness_api::ServerChange;
+use harness_api::ServerEvent;
+use harness_api::SessionFilter;
+use identity::BindingRevision;
+use identity::ConnectionEpoch;
+use identity::LocationKey;
+use identity::OperationTarget;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+
+fn connect(environment: &[(&str, &str)]) -> (ServerId, Arc<dyn Connection>) {
+    let mut settings = CodexSettings::new(PathBuf::from(env!("CARGO_BIN_EXE_fake-codex")));
+    settings.environment = environment
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    let server = ServerId::new();
+    let connection = CodexConnector(settings)
+        .connect(server, ConnectionEpoch::new(1))
+        .unwrap();
+    (server, connection)
+}
+
+struct Fixture {
+    connection: Arc<dyn Connection>,
+    events: Box<dyn EventSource>,
+    key: SessionKey,
+    target: OperationTarget,
+}
+
+async fn session() -> Fixture {
+    session_with_environment(&[]).await
+}
+
+async fn session_with_environment(environment: &[(&str, &str)]) -> Fixture {
+    let (server, connection) = connect(environment);
+    connection.info().await.unwrap();
+    let events = connection.events().await.unwrap();
+    let new = NewSession {
+        directory: LocationKey::try_new("/work").unwrap(),
+        model: None,
+        agent: None,
+        title: Some("title".into()),
+    };
+    let record = connection.create_session(&new).await.unwrap();
+    let key = SessionKey::new(server, record.id);
+    let target = OperationTarget::new(
+        key.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(1),
+    );
+    Fixture {
+        connection,
+        events,
+        key,
+        target,
+    }
+}
+
+fn draft(text: &str) -> PromptDraft {
+    PromptDraft {
+        text: text.into(),
+        delivery: None,
+        files: Vec::new(),
+        agents: Vec::new(),
+        resume: None,
+    }
+}
+
+impl Fixture {
+    async fn send(&self, text: &str) {
+        self.connection
+            .send_prompt(&self.target, &draft(text))
+            .await
+            .unwrap();
+    }
+
+    async fn until(&mut self, done: impl Fn(&ServerChange) -> bool) -> Vec<ServerEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), self.events.next())
+                .await
+                .expect("an event in time")
+                .expect("an open stream")
+                .expect("a healthy stream");
+            let last = done(&event.change);
+            seen.push(event);
+            if last {
+                return seen;
+            }
+        }
+    }
+
+    async fn idle(&mut self) -> Vec<ServerEvent> {
+        self.until(|change| matches!(change, ServerChange::SessionIdle { .. }))
+            .await
+    }
+
+    /// Stored entries, oldest first.
+    async fn history(&self) -> Vec<ConversationEntry> {
+        let page = self
+            .connection
+            .history(&self.key, &HistoryQuery::default())
+            .await
+            .unwrap();
+        let mut entries: Vec<_> = page
+            .records
+            .into_iter()
+            .filter_map(|record| match record {
+                HistoryRecord::Entry(entry) => Some(*entry),
+                HistoryRecord::Diagnostic(_) => None,
+            })
+            .collect();
+        entries.reverse();
+        entries
+    }
+}
+
+/// The entries a transcript ends up with after the live changes.
+fn streamed(events: &[ServerEvent]) -> Vec<ConversationEntry> {
+    let mut entries: Vec<ConversationEntry> = Vec::new();
+    for event in events {
+        let Some(update) = &event.content else {
+            continue;
+        };
+        let Ok(Some(event)) = &update.event else {
+            panic!("a translated change");
+        };
+        let (ConversationChange::EntryStarted(entry) | ConversationChange::EntryReplaced(entry)) =
+            event.change()
+        else {
+            continue;
+        };
+        match entries.iter_mut().find(|old| old.item() == entry.item()) {
+            Some(old) => *old = entry.clone(),
+            None => entries.push(entry.clone()),
+        }
+    }
+    entries
+}
+
+fn answers(entries: &[ConversationEntry]) -> String {
+    format!(
+        "{:?}",
+        entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    )
+}
+
+#[tokio::test]
+async fn a_streamed_turn_equals_its_history() {
+    let mut fixture = session().await;
+    assert!(fixture.history().await.is_empty());
+    let unused = fixture
+        .connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(unused.sessions.len(), 1, "an unused session stays listed");
+
+    fixture.send("hello there").await;
+    let events = fixture.idle().await;
+    let deltas = events
+        .iter()
+        .filter(|event| event.content.as_ref().is_some_and(|c| c.streamed))
+        .count();
+    assert_eq!(deltas, 3);
+    let stored = fixture.history().await;
+    assert_eq!(streamed(&events), stored);
+    assert!(matches!(
+        stored.last().unwrap().content,
+        EntryContent::Idle { .. }
+    ));
+    assert!(answers(&stored).contains("echo: hello there"));
+}
+
+#[tokio::test]
+async fn an_approval_waits_for_the_person_and_carries_their_decision() {
+    let mut fixture = session().await;
+    fixture.send("ASK").await;
+    let events = fixture
+        .until(|change| matches!(change, ServerChange::PermissionAsked(_)))
+        .await;
+    let Some(ServerChange::PermissionAsked(request)) = events.last().map(|e| &e.change) else {
+        panic!("expected a permission request");
+    };
+    assert_eq!(
+        request.decisions,
+        [PermissionReply::Once, PermissionReply::Reject]
+    );
+    let connection = Arc::clone(&fixture.connection);
+    let interactions = connection.interactions();
+    assert!(interactions
+        .reply_permission(&fixture.target, &request.id, PermissionReply::Always)
+        .await
+        .is_err());
+    assert_eq!(
+        interactions.permissions(&fixture.key).await.unwrap().len(),
+        1
+    );
+    interactions
+        .reply_permission(&fixture.target, &request.id, PermissionReply::Reject)
+        .await
+        .unwrap();
+    fixture.idle().await;
+    assert!(answers(&fixture.history().await).contains("cancel"));
+    assert!(interactions
+        .permissions(&fixture.key)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn disconnect_after_reply_without_owning_thread_confirmation_is_unknown() {
+    let mut fixture = session_with_environment(&[("FAKE_CODEX_DROP_AFTER_REPLY", "1")]).await;
+    fixture.send("ASK").await;
+    let events = fixture
+        .until(|change| matches!(change, ServerChange::PermissionAsked(_)))
+        .await;
+    let Some(ServerChange::PermissionAsked(request)) = events.last().map(|event| &event.change)
+    else {
+        panic!("expected a permission request");
+    };
+    let reply = fixture.connection.interactions().reply_permission(
+        &fixture.target,
+        &request.id,
+        PermissionReply::Reject,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), reply)
+        .await
+        .expect("disconnect resolves the local wait")
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unknown);
+}
+
+#[tokio::test]
+async fn an_unsupported_server_request_is_refused() {
+    let mut fixture = session().await;
+    fixture.send("STRANGE").await;
+    fixture.idle().await;
+    assert!(answers(&fixture.history().await).contains("refused -32601"));
+}
+
+#[tokio::test]
+async fn a_running_turn_is_steered_then_interrupted() {
+    let mut fixture = session().await;
+    assert!(!fixture.connection.interrupt(&fixture.key).await.unwrap());
+    fixture.send("SLOW").await;
+    let queued = PromptDraft {
+        delivery: Some(harness_api::Delivery::Queue),
+        ..draft("later")
+    };
+    let error = fixture
+        .connection
+        .send_prompt(&fixture.target, &queued)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Busy);
+    fixture.send("also this").await;
+    assert!(fixture.connection.interrupt(&fixture.key).await.unwrap());
+    fixture.idle().await;
+    let stored = fixture.history().await;
+    assert!(answers(&stored).contains("also this"));
+    assert!(answers(&stored).contains("Interrupted"));
+}
+
+#[tokio::test]
+async fn an_existing_thread_recovers_its_turn_before_a_mutation() {
+    let (server, connection) = connect(&[("FAKE_CODEX_EXISTING_TURN", "1")]);
+    let key = SessionKey::new(server, SessionId::try_new("existing-thread").unwrap());
+    let target = OperationTarget::new(
+        key.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(1),
+    );
+    let steer = PromptDraft {
+        delivery: Some(harness_api::Delivery::Steer),
+        ..draft("continue the existing turn")
+    };
+    connection.send_prompt(&target, &steer).await.unwrap();
+    assert!(connection.interrupt(&key).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_busy_thread_without_a_turn_id_refuses_prompt_and_interrupt() {
+    let (server, connection) = connect(&[
+        ("FAKE_CODEX_EXISTING_TURN", "1"),
+        ("FAKE_CODEX_HIDE_TURNS", "1"),
+    ]);
+    let key = SessionKey::new(server, SessionId::try_new("existing-thread").unwrap());
+    let target = OperationTarget::new(
+        key.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(1),
+    );
+    let error = connection
+        .send_prompt(&target, &draft("wait"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Busy);
+    assert_eq!(
+        connection.interrupt(&key).await.unwrap_err().kind,
+        ErrorKind::Busy
+    );
+}
+
+#[tokio::test]
+async fn a_stale_target_is_not_sent() {
+    let fixture = session().await;
+    let stale = OperationTarget::new(
+        fixture.key.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(0),
+    );
+    let error = fixture
+        .connection
+        .send_prompt(&stale, &draft("no"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn codex_reviews_explicit_changes_without_admitting_a_prompt() {
+    let mut fixture = session().await;
+    let result = fixture
+        .connection
+        .management()
+        .start_review(
+            &fixture.target,
+            &NativeReviewTarget::BaseBranch("missing".into()),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidRequest);
+
+    fixture
+        .connection
+        .management()
+        .start_review(&fixture.target, &NativeReviewTarget::UncommittedChanges)
+        .await
+        .expect("explicit review is admitted");
+    fixture.idle().await;
+    assert!(fixture
+        .history()
+        .await
+        .iter()
+        .all(|entry| !matches!(entry.content, EntryContent::User { .. })));
+}
+
+#[tokio::test]
+async fn codex_child_catalog_preserves_exact_parent_across_empty_pages() {
+    let fixture = session_with_environment(&[("FAKE_CODEX_CHILD_CATALOG", "1")]).await;
+    let mut filter = SessionFilter {
+        parent: Some(fixture.key.session().clone()),
+        ..SessionFilter::default()
+    };
+    let first = fixture.connection.list_sessions(&filter).await.unwrap();
+    assert!(first.sessions.is_empty());
+    assert!(first.next.is_some());
+    filter.cursor = first.next;
+    let second = fixture.connection.list_sessions(&filter).await.unwrap();
+    let [child] = second.sessions.as_slice() else {
+        panic!("expected one child");
+    };
+    assert_eq!(child.id.as_str(), "fixture-child");
+    assert_eq!(child.parent.as_ref(), Some(fixture.key.session()));
+}
+
+#[tokio::test]
+async fn codex_native_goal_actions_return_authoritative_token_progress() {
+    let mut fixture = session().await;
+    let inspection = fixture.connection.inspection();
+    assert_eq!(
+        inspection.native_goal(&fixture.key, "/work").await.unwrap(),
+        None
+    );
+    let action = NativeGoalAction::Set {
+        objective: "Check the test suite".into(),
+        token_budget: Some(500),
+    };
+    let goal = inspection
+        .change_native_goal(&fixture.target, &action)
+        .await
+        .unwrap();
+    assert!(matches!(
+        goal,
+        Some(NativeGoal::Tokens {
+            status: NativeGoalStatus::Active,
+            token_budget: Some(500),
+            tokens_used: 24,
+            time_used_seconds: 3,
+            ..
+        })
+    ));
+    for (action, status) in [
+        (NativeGoalAction::Pause, NativeGoalStatus::Paused),
+        (NativeGoalAction::Resume, NativeGoalStatus::Active),
+    ] {
+        let changed = inspection
+            .change_native_goal(&fixture.target, &action)
+            .await
+            .unwrap();
+        assert!(
+            matches!(changed, Some(NativeGoal::Tokens { status: actual, .. }) if actual == status)
+        );
+        assert_eq!(
+            inspection.native_goal(&fixture.key, "/work").await.unwrap(),
+            changed
+        );
+    }
+    assert_eq!(
+        inspection
+            .change_native_goal(&fixture.target, &NativeGoalAction::Clear)
+            .await
+            .unwrap(),
+        None
+    );
+    let statuses = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut statuses = Vec::new();
+        while let Some(event) = fixture.events.next().await {
+            let event = event.expect("goal stream stays connected");
+            if let ServerChange::NativeGoalChanged { session, goal } = event.change {
+                assert_eq!(&session, fixture.key.session());
+                match goal {
+                    Some(NativeGoal::Tokens { status, .. }) => statuses.push(status),
+                    Some(other) => panic!("unexpected goal: {other:?}"),
+                    None => return statuses,
+                }
+            }
+        }
+        panic!("goal stream ended before goal was cleared");
+    })
+    .await
+    .expect("server notifies goal changes");
+    assert_eq!(
+        statuses,
+        [
+            NativeGoalStatus::Active,
+            NativeGoalStatus::Paused,
+            NativeGoalStatus::Active,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_dead_process_ends_the_stream() {
+    let mut fixture = session().await;
+    let _ = fixture
+        .connection
+        .send_prompt(&fixture.target, &draft("CRASH"))
+        .await;
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = fixture.events.next().await {
+            if let Err(error) = event {
+                return Some(error.kind);
+            }
+        }
+        None
+    })
+    .await
+    .expect("the stream ends");
+    assert_eq!(ended, Some(ErrorKind::Transport));
+}
+
+#[tokio::test]
+async fn readiness_failures_are_typed() {
+    let (_, signed_out) = connect(&[("FAKE_CODEX_SIGNED_OUT", "1")]);
+    let error = signed_out.info().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unauthorized);
+    assert!(error
+        .message
+        .starts_with(backend_codex::NEEDS_EXTERNAL_SETUP));
+
+    let (_, newer) = connect(&[("FAKE_CODEX_VERSION", "9.0.0")]);
+    assert_eq!(
+        newer.info().await.unwrap_err().kind,
+        ErrorKind::Incompatible
+    );
+}
+
+#[tokio::test]
+async fn two_profiles_never_share_a_session() {
+    let first = session().await;
+    let second = session().await;
+    assert_ne!(first.key.server(), second.key.server());
+    assert!(second.connection.session(&first.key).await.is_err());
+}
+
+#[tokio::test]
+async fn a_new_thread_keeps_the_requested_working_directory_and_one_initial_prompt() {
+    let (server, connection) = connect(&[]);
+    connection.info().await.unwrap();
+    let new = NewSession {
+        directory: LocationKey::try_new("D:\\work\\nested").unwrap(),
+        model: None,
+        agent: None,
+        title: None,
+    };
+    let record = connection.create_session(&new).await.unwrap();
+    assert_eq!(record.directory, "D:\\work\\nested");
+    let key = SessionKey::new(server, record.id.clone());
+
+    // Creating a thread does not by itself send a turn.
+    assert!(connection
+        .history(&key, &HistoryQuery::default())
+        .await
+        .unwrap()
+        .records
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_0173_release_keeps_the_tested_request_and_event_surface() {
+    let mut fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.173.0")]).await;
+    assert_eq!(fixture.connection.info().await.unwrap().version, "0.173.0");
+    assert!(fixture.connection.supports(harness_api::Feature::Goals));
+    assert!(fixture
+        .connection
+        .supports(harness_api::Feature::NativeReview));
+
+    fixture.send("hello 0.173").await;
+    let events = fixture.idle().await;
+    assert!(answers(&streamed(&events)).contains("hello 0.173"));
+
+    let action = NativeGoalAction::Set {
+        objective: "ship the release".into(),
+        token_budget: Some(100),
+    };
+    let goal = fixture
+        .connection
+        .inspection()
+        .change_native_goal(&fixture.target, &action)
+        .await
+        .unwrap();
+    assert!(matches!(goal, Some(NativeGoal::Tokens { .. })));
+}
+
+#[tokio::test]
+async fn only_the_named_0173_preview_is_accepted() {
+    let fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.173.0-alpha.4.1")]).await;
+    assert_eq!(
+        fixture.connection.info().await.unwrap().version,
+        "0.173.0-alpha.4.1"
+    );
+    let (_, rejected) = connect(&[("FAKE_CODEX_VERSION", "0.173.0-alpha.1")]);
+    assert_eq!(
+        rejected.info().await.unwrap_err().kind,
+        ErrorKind::Incompatible
+    );
+}
+
+#[tokio::test]
+async fn a_provider_without_authentication_is_ready() {
+    let (_, custom) = connect(&[("FAKE_CODEX_CUSTOM_PROVIDER", "1")]);
+    assert_eq!(custom.info().await.unwrap().version, "0.168.0");
+}
+
+#[tokio::test]
+async fn a_missing_executable_is_not_reported_as_offline() {
+    let missing = std::env::temp_dir().join("sandcat-no-such-codex");
+    let connection = CodexConnector(CodexSettings::new(missing))
+        .connect(ServerId::new(), ConnectionEpoch::new(1))
+        .unwrap();
+    assert_eq!(
+        connection.info().await.unwrap_err().kind,
+        ErrorKind::Incompatible
+    );
+}
+
+#[tokio::test]
+async fn an_archived_session_reads_as_archived() {
+    let fixture = session().await;
+    fixture
+        .connection
+        .management()
+        .update_session(&fixture.target, None, Some(true))
+        .await
+        .unwrap();
+    let record = fixture.connection.session(&fixture.key).await.unwrap();
+    assert!(record.archived);
+}
+
+#[tokio::test]
+async fn a_plan_and_diff_carry_their_turn() {
+    let mut fixture = session().await;
+    fixture.send("PLAN").await;
+    let events = fixture.idle().await;
+    let plan = events.iter().find_map(|event| match &event.change {
+        ServerChange::TurnPlan { turn, steps, .. } => Some((turn.clone(), steps.len())),
+        _ => None,
+    });
+    let diff = events.iter().find_map(|event| match &event.change {
+        ServerChange::TurnDiff { turn, diff, .. } => Some((turn.clone(), diff.clone())),
+        _ => None,
+    });
+    let (planned, steps) = plan.expect("a plan");
+    let (changed, text) = diff.expect("a diff");
+    assert_eq!((steps, text.as_str()), (1, "+one"));
+    assert_eq!(planned, changed);
+}
+
+#[tokio::test]
+async fn reverting_drops_the_named_turn_and_later_ones() {
+    let mut fixture = session().await;
+    fixture.send("one").await;
+    fixture.idle().await;
+    let first = fixture.history().await.len();
+    fixture.send("two").await;
+    fixture.idle().await;
+    let entries = fixture.history().await;
+    let second = identity::MessageId::try_new(entries[first].message().unwrap().native()).unwrap();
+    fixture
+        .connection
+        .management()
+        .revert_history(&fixture.target, &second)
+        .await
+        .unwrap();
+    assert_eq!(fixture.history().await.len(), first);
+}
+
+#[tokio::test]
+async fn only_reported_usage_windows_are_returned() {
+    let fixture = session().await;
+    let limits = fixture
+        .connection
+        .inspection()
+        .usage_limits()
+        .await
+        .unwrap();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].used_percent, 42);
+    assert_eq!(limits[0].window_minutes, Some(300));
+}
+
+#[tokio::test]
+async fn the_permission_policy_is_read_without_guessing_or_changing_it() {
+    let fixture = session_with_environment(&[
+        ("FAKE_CODEX_APPROVAL_POLICY", "untrusted"),
+        ("FAKE_CODEX_SANDBOX_MODE", "read-only"),
+    ])
+    .await;
+    let policy = fixture
+        .connection
+        .inspection()
+        .permission_policy("/work")
+        .await
+        .unwrap();
+    assert_eq!(policy.approval, harness_api::ApprovalPolicy::Untrusted);
+    assert_eq!(policy.sandbox, harness_api::SandboxPolicy::ReadOnly);
+
+    let future = session_with_environment(&[
+        ("FAKE_CODEX_APPROVAL_POLICY", "when-asked"),
+        ("FAKE_CODEX_SANDBOX_MODE", "container"),
+    ])
+    .await;
+    let unknown = future
+        .connection
+        .inspection()
+        .permission_policy("/work")
+        .await
+        .unwrap();
+    assert_eq!(unknown.approval, harness_api::ApprovalPolicy::Unknown);
+    assert_eq!(unknown.sandbox, harness_api::SandboxPolicy::Unknown);
+
+    let malformed = session_with_environment(&[("FAKE_CODEX_CONFIG_MALFORMED", "1")]).await;
+    assert_eq!(
+        malformed
+            .connection
+            .inspection()
+            .permission_policy("/work")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Decode
+    );
+}
+
+#[tokio::test]
+async fn an_account_change_is_reported() {
+    let mut fixture = session().await;
+    fixture.send("ACCOUNT").await;
+    fixture
+        .until(|change| matches!(change, ServerChange::AccountChanged))
+        .await;
+}

@@ -1,0 +1,308 @@
+//! Diff, unbounded-item and export operations for one session.
+
+use super::{Actor, CallerSettlement, Completion, SHELL_INSPECT_LIMIT};
+use crate::commands::DiffOutcome;
+use crate::commands::InspectionOutcome;
+use identity::MessageId;
+use identity::OperationTarget;
+use identity::SessionKey;
+use tokio::sync::oneshot;
+
+impl Actor {
+    pub(super) fn session_diff(
+        &mut self,
+        target: OperationTarget,
+        from: Option<MessageId>,
+        to: Option<MessageId>,
+        context: Option<u32>,
+        completion: oneshot::Sender<DiffOutcome>,
+    ) {
+        let unavailable = |reason: &str| DiffOutcome::Unavailable {
+            reason: reason.into(),
+        };
+        if target.session().server() != self.config.server {
+            let _ = completion.send(unavailable("diff belongs to another server"));
+            return;
+        }
+        if !self.target_is_current(&target) {
+            let _ = completion.send(unavailable("diff target is stale; reselect the session"));
+            return;
+        }
+        if from.is_some() {
+            let key = (target.session().clone(), from.clone(), to.clone());
+            if let Some(files) = self
+                .conversation
+                .view_for(target.session())
+                .and_then(|view| view.diff_cache.get(&key))
+            {
+                let _ = completion.send(DiffOutcome::Loaded {
+                    files: files.clone(),
+                });
+                return;
+            }
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(unavailable("offline; the diff cannot be read"));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let session = target.session().clone();
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            DiffOutcome::Unavailable {
+                reason: "the diff read was cancelled before dispatch".into(),
+            },
+            DiffOutcome::Unavailable {
+                reason: "connection changed before the diff was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = client
+                .inspection()
+                .diff(&session, from.as_ref(), to.as_ref(), context)
+                .await;
+            let completion = settle.take_sender();
+            Completion::SessionDiff {
+                epoch,
+                session,
+                from,
+                to,
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Best-effort location spelling for one qualified session.
+    pub(super) fn directory_for(&self, session: &SessionKey) -> Option<String> {
+        self.sessions
+            .all
+            .iter()
+            .find(|summary| &summary.key == session)
+            .map(|summary| summary.location.clone())
+            .filter(|location| !location.is_empty())
+    }
+
+    pub(super) fn export_session(
+        &mut self,
+        target: OperationTarget,
+        destination: std::path::PathBuf,
+        format: crate::export::ExportFormat,
+        include_reasoning: bool,
+        completion: oneshot::Sender<crate::export::ExportOutcome>,
+    ) {
+        let failed = |reason: &str| crate::export::ExportOutcome::Failed {
+            reason: reason.into(),
+        };
+        if target.session().server() != self.config.server {
+            let _ = completion.send(failed("export target belongs to another server"));
+            return;
+        }
+        if !self.target_is_current(&target) {
+            let _ = completion.send(failed("export target is stale; reselect the session"));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            let _ = completion.send(failed("offline; the transcript cannot be exported"));
+            return;
+        };
+        let session = target.session().clone();
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            crate::export::ExportOutcome::Failed {
+                reason: "the export was cancelled before dispatch".into(),
+            },
+            crate::export::ExportOutcome::Failed {
+                reason: "connection changed before the export was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = crate::export::export_session(
+                client,
+                session,
+                destination,
+                format,
+                include_reasoning,
+            )
+            .await;
+            let completion = settle.take_sender();
+            Completion::Export { completion, result }
+        });
+    }
+
+    /// Reads the unbounded text for one tool or shell row.
+    pub(super) fn inspect_item(
+        &mut self,
+        target: OperationTarget,
+        item: &projection::TranscriptItemId,
+        completion: oneshot::Sender<InspectionOutcome>,
+    ) {
+        let unavailable = |reason: &str| InspectionOutcome::Unavailable {
+            reason: reason.into(),
+        };
+        let invalid = if target.session().server() != self.config.server {
+            Some("item belongs to another server")
+        } else if target.expected_connection() != self.connection.epoch
+            || target.expected_binding() != self.binding_for(target.session())
+        {
+            Some("item target is stale; reselect the session")
+        } else if self.conversation.view_for(target.session()).is_none() {
+            // Any resident view may be inspected, displayed or not; the row
+            // identity is only meaningful inside its own session's store.
+            Some("item's conversation is not loaded")
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            let _ = completion.send(unavailable(reason));
+            return;
+        }
+        let shell_id = self
+            .conversation
+            .view_for(target.session())
+            .and_then(|view| projection::shell_id_for_item(&view.store, target.session(), item));
+        if let Some(shell_id) = shell_id {
+            let Some(client) = self.connection.client.clone() else {
+                let _ = completion.send(unavailable("server is offline"));
+                return;
+            };
+            let key = (target.session().clone(), shell_id);
+            self.shell.watch.insert(key.clone(), ());
+            let directory = self.directory_for(&key.0);
+            let epoch = self.connection.epoch;
+            let requested = item.clone();
+            let id = self.next_request();
+            let mut settle = CallerSettlement::new(
+                completion,
+                InspectionOutcome::Unavailable {
+                    reason: "the inspector read was cancelled before dispatch".into(),
+                },
+                InspectionOutcome::Unavailable {
+                    reason: "connection changed before the inspector read was known".into(),
+                },
+            );
+            self.spawn_bulk_request(id, async move {
+                settle.mark_dispatched();
+                let result = client
+                    .jobs()
+                    .shell_output(
+                        &key.0,
+                        directory.as_deref(),
+                        &key.1,
+                        Some(0),
+                        Some(SHELL_INSPECT_LIMIT),
+                    )
+                    .await;
+                let completion = settle.take_sender();
+                Completion::Inspection {
+                    epoch,
+                    item: requested,
+                    completion,
+                    result,
+                }
+            });
+            return;
+        }
+        let outcome = if let Some(view) = self.conversation.view_for(target.session()) {
+            match projection::inspect_item(&view.store, target.session(), item) {
+                Some(text) => InspectionOutcome::Content {
+                    item: item.clone(),
+                    text,
+                    source: projection::copy::SourceCompleteness::Complete,
+                    retained_bytes: None,
+                },
+                None => unavailable("row has no full-content contract"),
+            }
+        } else {
+            unavailable("conversation is not loaded")
+        };
+        let _ = completion.send(outcome);
+    }
+
+    /// Applies a session diff and records a settled range in the shared cache.
+    pub(super) fn complete_session_diff(&mut self, completion: Completion) {
+        match completion {
+            Completion::SessionDiff {
+                epoch,
+                session,
+                from,
+                to,
+                completion,
+                result,
+            } => {
+                if epoch != self.connection.epoch {
+                    let _ = completion.send(DiffOutcome::Unavailable {
+                        reason: "diff target changed".into(),
+                    });
+                    return;
+                }
+                let outcome = match result {
+                    Ok(files) => {
+                        self.catalogs
+                            .capabilities
+                            .record(harness_api::Feature::Diff, true);
+                        if from.is_some() {
+                            if let Some(view) = self.conversation.view_for_mut(&session) {
+                                view.diff_cache.remember((session, from, to), files.clone());
+                            }
+                        }
+                        DiffOutcome::Loaded { files }
+                    }
+                    Err(error) => DiffOutcome::Unavailable {
+                        reason: error.message,
+                    },
+                };
+                let _ = completion.send(outcome);
+            }
+            _ => unreachable!("complete_session_diff received another completion"),
+        }
+    }
+
+    /// Applies a bounded inspector read.
+    pub(super) fn complete_inspection(&mut self, completion: Completion) {
+        match completion {
+            Completion::Inspection {
+                epoch,
+                item,
+                completion,
+                result,
+            } => {
+                if epoch != self.connection.epoch {
+                    let _ = completion.send(InspectionOutcome::Unavailable {
+                        reason: "shell output target changed".into(),
+                    });
+                    return;
+                }
+                let outcome = match result {
+                    Ok(page) => {
+                        use projection::copy::SourceCompleteness;
+                        // The server's loss outranks this client's bound:
+                        // reading further could never make it complete.
+                        let source = if page.truncated {
+                            SourceCompleteness::ServerTruncated
+                        } else if page.size > page.cursor {
+                            SourceCompleteness::ClientPreview
+                        } else {
+                            SourceCompleteness::Complete
+                        };
+                        InspectionOutcome::Content {
+                            item,
+                            text: page.text,
+                            source,
+                            retained_bytes: Some(page.size),
+                        }
+                    }
+                    Err(error) => InspectionOutcome::Unavailable {
+                        reason: error.message,
+                    },
+                };
+                let _ = completion.send(outcome);
+            }
+            _ => unreachable!("complete_inspection received another completion"),
+        }
+    }
+}

@@ -1,0 +1,632 @@
+//! Background job lifecycle per observed session against the fake server.
+//!
+//! Jobs are read for every session a reader observes, not only the displayed
+//! one, and the state never invents zero jobs for a server without the list.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fake_opencode::server::FakeConfig;
+use fake_opencode::server::MessageGate;
+use fake_opencode::FakeServer;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use runtime::JobsState;
+use runtime::ServerCommand;
+use runtime::ServerSnapshot;
+use runtime::SessionViewSnapshot;
+use runtime::SupervisorConfig;
+use serde_json::json;
+use serde_json::Value;
+use tokio::sync::watch;
+use transport::ClientLimits;
+use transport::Credential;
+use transport::SecretString;
+use transport::ServerEndpoint;
+use transport::TransportSecurity;
+
+const PASSWORD: &str = "jobs-password";
+
+fn key(server: ServerId, id: &str) -> SessionKey {
+    SessionKey::new(server, SessionId::try_new(id).expect("session id"))
+}
+
+fn session(id: &str, project: &str, location: &str, title: &str) -> Value {
+    json!({
+        "id": id,
+        "projectID": project,
+        "agent": "build",
+        "model": {"id": "model", "providerID": "provider"},
+        "cost": 0.0,
+        "tokens": {
+            "input": 0, "output": 0, "reasoning": 0,
+            "cache": {"read": 0, "write": 0}
+        },
+        "time": {"created": 1.0, "updated": 2.0},
+        "title": title,
+        "location": {"directory": location},
+        "outcome": "succeeded"
+    })
+}
+
+fn config_for(sessions: Vec<Value>, title: &str) -> FakeConfig {
+    let mut messages = HashMap::new();
+    for item in &sessions {
+        let id = item["id"].as_str().expect("session id").to_owned();
+        messages.insert(
+            id,
+            vec![json!({
+                "id": format!("msg_{title}"),
+                "type": "assistant",
+                "time": {"created": 2.0},
+                "agent": "build",
+                "model": {"id": "model", "providerID": "provider"},
+                "content": [{"type": "text", "text": format!("{title} answer")}]
+            })],
+        );
+    }
+    FakeConfig {
+        password: Some(PASSWORD.into()),
+        sessions,
+        messages,
+        models: vec![json!({
+            "id": "model",
+            "modelID": "model",
+            "providerID": "provider",
+            "name": "Model",
+            "type": "chat",
+            "enabled": true
+        })],
+        agents: vec![json!({
+            "id": "build",
+            "name": "Build",
+            "mode": "primary",
+            "hidden": false,
+            "request": {"settings": {}},
+            "permissions": []
+        })],
+        ..FakeConfig::default()
+    }
+}
+
+fn config(server: &FakeServer, id: ServerId, initial: &SessionKey) -> SupervisorConfig {
+    config_with_storage(server, id, initial, None)
+}
+
+fn config_with_storage(
+    server: &FakeServer,
+    id: ServerId,
+    initial: &SessionKey,
+    storage: Option<storage_redb::StorageHandle>,
+) -> SupervisorConfig {
+    SupervisorConfig {
+        server: id,
+        connection: runtime::ConnectionSpec {
+            connector: backend_opencode::OpenCodeConnector::shared(
+                ServerEndpoint::parse(&server.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("test endpoint"),
+                Some(Credential::Basic {
+                    username: "opencode".into(),
+                    password: SecretString::new(PASSWORD),
+                }),
+                ClientLimits::default(),
+            ),
+        },
+        initial_session: Some(initial.clone()),
+        storage,
+        residency: runtime::ResidencyBudget::default(),
+    }
+}
+
+async fn wait_for(
+    receiver: &mut watch::Receiver<Arc<ServerSnapshot>>,
+    predicate: impl Fn(&ServerSnapshot) -> bool,
+) -> Arc<ServerSnapshot> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let snapshot = receiver.borrow_and_update().clone();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for a snapshot");
+        match tokio::time::timeout(remaining, receiver.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!("supervisor stopped"),
+            Err(_) => panic!("timed out waiting for a snapshot"),
+        }
+    }
+}
+
+async fn emit(fake: &FakeServer, id: &str, kind: &str, data: Value) {
+    fake.state()
+        .emit(json!({
+            "id": id,
+            "created": 4_000_000_000_000.0,
+            "type": kind,
+            "data": data
+        }))
+        .await
+        .expect("emit event");
+}
+
+fn job(id: &str, kind: &str, status: &str) -> Value {
+    json!({"id": id, "kind": kind, "status": status, "title": id})
+}
+
+fn three_sessions() -> FakeConfig {
+    config_for(
+        vec![
+            session("ses_a", "prj", "/srv/repo", "A"),
+            session("ses_b", "prj", "/srv/repo", "B"),
+            session("ses_c", "prj", "/srv/repo", "C"),
+        ],
+        "jobs",
+    )
+}
+
+async fn wait_view(
+    receiver: &mut watch::Receiver<Arc<SessionViewSnapshot>>,
+    predicate: impl Fn(&SessionViewSnapshot) -> bool,
+) -> Arc<SessionViewSnapshot> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let snapshot = receiver.borrow_and_update().clone();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for a session view");
+        match tokio::time::timeout(remaining, receiver.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!("view closed"),
+            Err(_) => panic!("timed out waiting for a session view"),
+        }
+    }
+}
+
+fn job_ids(state: &JobsState) -> Option<Vec<(String, String)>> {
+    match state {
+        JobsState::Confirmed(jobs) => Some(
+            jobs.iter()
+                .map(|job| (job.id.clone(), job.status.clone()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+async fn set_jobs(fake: &FakeServer, session: &str, jobs: Vec<Value>) {
+    fake.state()
+        .lock()
+        .await
+        .config
+        .session_jobs
+        .insert(session.into(), jobs);
+}
+
+async fn idle(fake: &FakeServer, event: &str, session: &str) {
+    emit(fake, event, "session.idle", json!({"sessionID": session})).await;
+}
+
+async fn ready(handle: &runtime::ServerHandle) {
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot: &ServerSnapshot| {
+        snapshot.status == runtime::ConnectionStatus::Ready
+    })
+    .await;
+}
+
+async fn job_reads(fake: &FakeServer) -> HashMap<String, usize> {
+    fake.state()
+        .lock()
+        .await
+        .job_reads
+        .iter()
+        .fold(HashMap::new(), |mut counts, session| {
+            *counts.entry(session.clone()).or_default() += 1;
+            counts
+        })
+}
+
+#[tokio::test]
+async fn a_background_sessions_jobs_update_while_another_is_displayed() {
+    let mut settings = three_sessions();
+    settings.session_jobs.insert(
+        "ses_b".into(),
+        vec![
+            job("job_shell", "shell", "running"),
+            job("job_agent", "subagent", "running"),
+        ],
+    );
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut view = handle.subscribe_session(b.clone()).await.expect("B view");
+    wait_view(&mut view, |snapshot| {
+        job_ids(&snapshot.jobs).is_some_and(|jobs| jobs.len() == 2)
+    })
+    .await;
+
+    // The subagent finishes while A stays displayed; B's idle event re-reads.
+    set_jobs(
+        &fake,
+        "ses_b",
+        vec![
+            job("job_shell", "shell", "running"),
+            job("job_agent", "subagent", "completed"),
+        ],
+    )
+    .await;
+    idle(&fake, "evt_b_idle", "ses_b").await;
+    let snapshot = wait_view(&mut view, |snapshot| {
+        job_ids(&snapshot.jobs).is_some_and(|jobs| {
+            jobs.iter()
+                .any(|(id, status)| id == "job_agent" && status == "completed")
+        })
+    })
+    .await;
+    assert_eq!(
+        job_ids(&snapshot.jobs).expect("confirmed"),
+        vec![
+            ("job_shell".to_owned(), "running".to_owned()),
+            ("job_agent".to_owned(), "completed".to_owned())
+        ]
+    );
+    let displayed = handle
+        .subscribe()
+        .borrow()
+        .active
+        .as_ref()
+        .map(|view| view.key.clone());
+    assert_eq!(displayed, Some(a), "the displayed session never changed");
+
+    // A stale job disappears when the server stops listing it.
+    set_jobs(&fake, "ses_b", vec![job("job_shell", "shell", "running")]).await;
+    idle(&fake, "evt_b_idle_2", "ses_b").await;
+    wait_view(&mut view, |snapshot| {
+        job_ids(&snapshot.jobs).is_some_and(|jobs| jobs.len() == 1)
+    })
+    .await;
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn a_job_registered_just_after_its_tool_call_is_found_by_a_deferred_probe() {
+    let fake = FakeServer::start(three_sessions()).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut view = handle.subscribe_session(b.clone()).await.expect("B view");
+    wait_view(&mut view, |snapshot| job_ids(&snapshot.jobs).is_some()).await;
+
+    emit(
+        &fake,
+        "evt_call",
+        "session.tool.called",
+        json!({
+            "sessionID": "ses_b",
+            "assistantMessageID": "msg_jobs",
+            "id": "call_task",
+            "input": {"description": "explore"},
+            "executed": false
+        }),
+    )
+    .await;
+    // The server registers the job only after the call event was sent.
+    set_jobs(&fake, "ses_b", vec![job("job_late", "subagent", "running")]).await;
+    let snapshot = wait_view(&mut view, |snapshot| {
+        job_ids(&snapshot.jobs).is_some_and(|jobs| !jobs.is_empty())
+    })
+    .await;
+    assert_eq!(
+        job_ids(&snapshot.jobs).expect("confirmed"),
+        vec![("job_late".to_owned(), "running".to_owned())]
+    );
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn a_burst_of_job_events_coalesces_into_one_follow_up_read() {
+    let mut settings = three_sessions();
+    let gate = MessageGate::default();
+    settings
+        .session_job_gates
+        .insert("ses_b".into(), gate.clone());
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut view = handle.subscribe_session(b.clone()).await.expect("B view");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !job_reads(&fake).await.contains_key("ses_b") {
+        assert!(tokio::time::Instant::now() < deadline, "no job read for B");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for index in 0..20 {
+        idle(&fake, &format!("evt_burst_{index}"), "ses_b").await;
+    }
+    // Let the actor absorb every event before the first read is released.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.release.add_permits(8);
+    wait_view(&mut view, |snapshot| job_ids(&snapshot.jobs).is_some()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        job_reads(&fake).await.get("ses_b").copied(),
+        Some(2),
+        "one read in flight plus exactly one follow-up"
+    );
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn unobserved_sessions_are_not_polled_and_unsupported_is_not_zero_jobs() {
+    let mut settings = three_sessions();
+    settings.jobs_unsupported = true;
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut view = handle
+        .subscribe_session(key(server, "ses_b"))
+        .await
+        .expect("B view");
+    let snapshot = wait_view(&mut view, |snapshot| {
+        snapshot.jobs == JobsState::Unsupported
+    })
+    .await;
+    assert_ne!(snapshot.jobs, JobsState::Confirmed(Vec::new()));
+
+    idle(&fake, "evt_c_idle", "ses_c").await;
+    idle(&fake, "evt_b_idle", "ses_b").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reads = job_reads(&fake).await;
+    assert_eq!(reads.get("ses_c"), None, "nobody observes C");
+    assert!(reads.get("ses_b").copied().unwrap_or_default() >= 2);
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+fn child(id: &str, parent: &str, title: &str) -> Value {
+    let mut value = session(id, "prj", "/srv/repo", title);
+    value["parentID"] = json!(parent);
+    value
+}
+
+#[tokio::test]
+async fn a_headless_consumer_navigates_and_interrupts_children_of_an_unfocused_parent() {
+    let mut settings = config_for(
+        vec![
+            session("ses_a", "prj", "/srv/repo", "A"),
+            session("ses_b", "prj", "/srv/repo", "B"),
+            // Two subagents with the same display title.
+            child("ses_c1", "ses_b", "explore"),
+            child("ses_c2", "ses_b", "explore"),
+        ],
+        "children",
+    );
+    settings
+        .session_jobs
+        .insert("ses_c1".into(), vec![job("job_c1", "subagent", "running")]);
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let (c1, c2) = (key(server, "ses_c1"), key(server, "ses_c2"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+
+    let runtime::ChildrenOutcome::Loaded { children } =
+        handle.list_children(b.clone()).await.expect("children")
+    else {
+        panic!("children were not listed");
+    };
+    let mut keys: Vec<SessionKey> = children.iter().map(|child| child.key.clone()).collect();
+    keys.sort_by(|left, right| left.session().as_str().cmp(right.session().as_str()));
+    assert_eq!(
+        keys,
+        vec![c1.clone(), c2.clone()],
+        "server order is not identity"
+    );
+
+    // A child turns busy while A stays displayed and B is not open at all.
+    let mut updates = handle.subscribe();
+    emit(
+        &fake,
+        "evt_c1_busy",
+        "session.status",
+        json!({"sessionID": "ses_c1", "status": {"type": "busy"}}),
+    )
+    .await;
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot
+            .children_of(&b)
+            .iter()
+            .any(|thread| thread.key == c1 && thread.activity == runtime::SessionActivity::Busy)
+    })
+    .await;
+    let threads = snapshot.children_of(&b);
+    assert_eq!(threads.len(), 2, "same titles stay distinct children");
+    assert!(threads
+        .iter()
+        .any(|thread| thread.key == c2 && thread.activity != runtime::SessionActivity::Busy));
+    assert!(snapshot.children_of(&a).is_empty());
+
+    // Navigation into the child is a lease on its own key, with its own jobs.
+    let mut view = handle.subscribe_session(c1.clone()).await.expect("C1 view");
+    wait_view(&mut view, |snapshot| {
+        job_ids(&snapshot.jobs).is_some_and(|jobs| jobs.len() == 1)
+    })
+    .await;
+    assert_eq!(
+        handle
+            .subscribe()
+            .borrow()
+            .active
+            .as_ref()
+            .map(|view| view.key.clone()),
+        Some(a.clone()),
+        "opening a child never steals the displayed session"
+    );
+
+    // Interrupt goes to the child's own key through the shared handle.
+    let target = handle.action_target(&c1).expect("C1 target");
+    let _ = handle
+        .interrupt_child(target)
+        .await
+        .expect("interrupt reply");
+    assert_eq!(
+        fake.state().lock().await.interrupted_sessions,
+        vec!["ses_c1".to_owned()]
+    );
+
+    // A reconnect replaces live badges with the server's list; the busy state
+    // from the old connection's event is not resurrected.
+    handle
+        .replace_connection(config(&fake, server, &a).connection)
+        .await
+        .expect("replace");
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == runtime::ConnectionStatus::Ready
+            && snapshot
+                .children_of(&b)
+                .iter()
+                .any(|thread| thread.key == c1 && thread.activity != runtime::SessionActivity::Busy)
+    })
+    .await;
+    assert_eq!(snapshot.children_of(&b).len(), 2);
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+fn running_shell(message: &str, shell_id: &str) -> Value {
+    json!({
+        "id": message,
+        "type": "shell",
+        "time": {"created": 3.0},
+        "shellID": shell_id,
+        "command": "cargo test",
+        "status": "running",
+        "output": {"output": "", "cursor": 0, "size": 0, "truncated": false}
+    })
+}
+
+fn shell_tail(snapshot: &ServerSnapshot, session: &SessionKey) -> Option<String> {
+    snapshot
+        .shell_outputs
+        .iter()
+        .find(|view| &view.session == session)
+        .map(|view| view.tail.clone())
+}
+
+#[tokio::test]
+async fn shells_of_a_displayed_and_a_leased_session_are_watched_independently() {
+    let mut settings = three_sessions();
+    settings
+        .messages
+        .insert("ses_a".into(), vec![running_shell("msg_sh_a", "sh_a")]);
+    settings
+        .messages
+        .insert("ses_b".into(), vec![running_shell("msg_sh_b", "sh_b")]);
+    settings
+        .shell_outputs
+        .insert("sh_a".into(), "alpha line\n".into());
+    settings
+        .shell_outputs
+        .insert("sh_b".into(), "beta line\n".into());
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let view = handle.subscribe_session(b.clone()).await.expect("B view");
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        shell_tail(snapshot, &a).is_some_and(|tail| tail.contains("alpha"))
+            && shell_tail(snapshot, &b).is_some_and(|tail| tail.contains("beta"))
+    })
+    .await;
+    assert_eq!(
+        snapshot.shell_outputs.len(),
+        2,
+        "one tail per qualified shell"
+    );
+
+    // Dropping B's only reader retires B's watch, never A's.
+    drop(view);
+    let snapshot = wait_for(&mut updates, |snapshot| shell_tail(snapshot, &b).is_none()).await;
+    assert!(shell_tail(&snapshot, &a).is_some_and(|tail| tail.contains("alpha")));
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[test]
+fn a_timed_out_shell_is_unknown_until_the_job_list_confirms_it() {
+    let shell_job = |status: &str| harness_api::JobInfo {
+        id: "job_1".into(),
+        kind: "shell".into(),
+        status: status.into(),
+        title: None,
+        command: Some("cargo test".into()),
+        description: None,
+        shell_id: Some("sh_1".into()),
+        child_session_id: None,
+    };
+    assert_eq!(
+        JobsState::Unavailable.timed_out_shell("sh_1"),
+        runtime::TimedOutShell::Unknown
+    );
+    assert_eq!(
+        JobsState::Unsupported.timed_out_shell("sh_1"),
+        runtime::TimedOutShell::Unknown
+    );
+    assert_eq!(
+        JobsState::Stale(vec![shell_job("running")]).timed_out_shell("sh_1"),
+        runtime::TimedOutShell::Unknown,
+        "an old answer never claims the shell still runs"
+    );
+    assert_eq!(
+        JobsState::Confirmed(vec![shell_job("running")]).timed_out_shell("sh_1"),
+        runtime::TimedOutShell::RunningInBackground
+    );
+    assert_eq!(
+        JobsState::Confirmed(vec![shell_job("completed")]).timed_out_shell("sh_1"),
+        runtime::TimedOutShell::Stopped
+    );
+    assert_eq!(
+        JobsState::Confirmed(vec![shell_job("running")]).timed_out_shell("sh_other"),
+        runtime::TimedOutShell::Stopped,
+        "another shell's job is not this shell's"
+    );
+}
