@@ -54,6 +54,8 @@ their own repositories against a reviewed OpenClient revision.
   [capability matrix](docs/opencode/capability-matrix.md)
 - [Persistence](docs/redb.md) and [platform trust](docs/platform-api.md)
 - [Testing](docs/testing.md)
+- [Compatibility](docs/compatibility.md): persistent data and established
+  interface names
 - Decisions: [harness boundary](adr/0005-harness-identity.md),
   [TLS backends](adr/0003-target-specific-tls.md),
   [incremental transcript refresh](adr/0004-incremental-transcript-refresh.md)
