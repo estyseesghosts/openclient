@@ -56,6 +56,8 @@ their own repositories against a reviewed OpenClient revision.
 - [Testing](docs/testing.md)
 - [Compatibility](docs/compatibility.md): persistent data and established
   interface names
+- [Project invariants](PROJECT-RULES.md) and [code style](CODE-STYLE.md)
+- [Build input provenance](docs/provenance.md)
 - Decisions: [harness boundary](adr/0005-harness-identity.md),
   [TLS backends](adr/0003-target-specific-tls.md),
   [incremental transcript refresh](adr/0004-incremental-transcript-refresh.md)
