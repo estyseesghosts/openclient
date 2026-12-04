@@ -56,6 +56,8 @@ their own repositories against a reviewed OpenClient revision.
 - [Testing](docs/testing.md)
 - [Compatibility](docs/compatibility.md): persistent data and established
   interface names
+- [Consumer guide](docs/consumer-guide.md): immutable Git revisions and
+  cross-repository update workflow
 - [Project invariants](PROJECT-RULES.md) and [code style](CODE-STYLE.md)
 - [Build input provenance](docs/provenance.md)
 - Decisions: [harness boundary](adr/0005-harness-identity.md),
