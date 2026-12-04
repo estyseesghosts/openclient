@@ -162,27 +162,18 @@ fn neutral_crates_have_no_direct_provider_dependency() {
     }
 }
 
-/// Frontends and the client state they share speak the neutral contracts. The
-/// wire DTOs and transport reach them only through fixtures: dev dependencies, or the
-/// desktop's optional capture evidence.
+/// OpenClient application and state crates speak the neutral contracts. The
+/// wire DTOs and transport belong to the adapter boundary, not these packages.
 #[test]
-fn frontends_have_no_wire_dto_dependency() {
-    let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for (workspace, frontend) in [
-        ("core", "client-core"),
-        ("core", "interactions"),
-        ("core", "sandcat-cli"),
-        ("sandcat", "sandcat-desktop"),
-        ("sandcat", "sandcat-android"),
-        ("margarita", "margarita"),
-    ] {
-        let metadata = metadata(Some(&repository_root.join(workspace).join("Cargo.toml")));
+fn openclient_application_packages_have_no_production_wire_dependency() {
+    let metadata = metadata(None);
+    for package_name in ["client-core", "interactions", "sandcat-cli"] {
         let package = metadata["packages"]
             .as_array()
             .expect("metadata packages")
             .iter()
-            .find(|package| package["name"] == frontend)
-            .unwrap_or_else(|| panic!("{frontend} missing from Cargo metadata"));
+            .find(|package| package["name"] == package_name)
+            .unwrap_or_else(|| panic!("{package_name} missing from Cargo metadata"));
         let wire: Vec<&str> = package["dependencies"]
             .as_array()
             .expect("package dependencies")
@@ -199,7 +190,10 @@ fn frontends_have_no_wire_dto_dependency() {
                 .contains(name)
             })
             .collect();
-        assert!(wire.is_empty(), "{frontend} depends on {wire:?}");
+        assert!(
+            wire.is_empty(),
+            "{package_name} has production wire dependencies {wire:?}"
+        );
     }
 }
 
@@ -223,56 +217,18 @@ fn core_packages_never_depend_on_a_renderer() {
 }
 
 #[test]
-fn desktop_does_not_depend_on_terminal_renderers() {
-    let core_consumer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repository_root = core_consumer.join("../../..");
-    let sandcat_manifest = repository_root.join("sandcat/Cargo.toml");
-    let metadata = metadata(Some(&sandcat_manifest));
-    let packages = metadata["packages"].as_array().expect("metadata packages");
-    let desktop_id = packages
-        .iter()
-        .find(|package| package["name"] == "sandcat-desktop")
-        .and_then(|package| package["id"].as_str())
-        .expect("desktop package in metadata");
-    let (names_by_id, graph) = resolved_graph(&metadata);
-    let desktop_name = names_by_id.get(desktop_id).expect("desktop package name");
-    assert_eq!(desktop_name, "sandcat-desktop");
-    let terminal_packages = ["ratatui", "crossterm"];
-    for terminal in terminal_packages {
-        assert!(
-            !graph_reaches_name(desktop_id, terminal, &names_by_id, &graph),
-            "desktop dependency graph reaches {terminal}"
-        );
-    }
-}
-
-#[test]
-fn future_marg_rs_must_not_depend_on_gui_packages() {
-    let metadata = metadata(None);
-    let (names_by_id, graph) = resolved_graph(&metadata);
-    let Some(package_id) = names_by_id
-        .iter()
-        .find_map(|(id, name)| (name == "marg-rs").then_some(id.as_str()))
-    else {
-        return;
-    };
-    assert_eq!(
-        reaches_renderer(package_id, &names_by_id, &graph),
-        None,
-        "marg-rs reaches a desktop or terminal renderer package"
-    );
-}
-
-#[test]
 fn shared_crates_build_from_a_separate_cargo_consumer() {
     let temp = tempfile::tempdir().expect("temporary external consumer directory");
     let project = temp.path().join("external-reader");
     std::fs::create_dir_all(project.join("src")).expect("create external consumer");
 
-    let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let client_core = repository_root.join("core/crates/client-core");
-    let runtime = repository_root.join("core/crates/runtime");
-    let identity = repository_root.join("core/crates/identity");
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("OpenClient workspace root");
+    let client_core = workspace_root.join("crates/client-core");
+    let runtime = workspace_root.join("crates/runtime");
+    let identity = workspace_root.join("crates/identity");
     let manifest = format!(
         "[package]\nname = \"external-reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nclient-core = {{ path = {:?} }}\nruntime = {{ path = {:?} }}\nidentity = {{ path = {:?} }}\n",
         client_core.display().to_string(),
@@ -299,7 +255,7 @@ fn shared_crates_build_from_a_separate_cargo_consumer() {
                 .expect("manifest path is UTF-8"),
             "--offline",
         ])
-        .env("CARGO_TARGET_DIR", repository_root.join("core/target"))
+        .env("CARGO_TARGET_DIR", temp.path().join("target"))
         .output()
         .expect("external cargo consumer must start");
     assert!(
@@ -308,24 +264,4 @@ fn shared_crates_build_from_a_separate_cargo_consumer() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-fn graph_reaches_name(
-    start: &str,
-    wanted: &str,
-    names_by_id: &BTreeMap<String, String>,
-    graph: &BTreeMap<String, Vec<String>>,
-) -> bool {
-    let mut pending = VecDeque::from([start.to_owned()]);
-    let mut visited = BTreeSet::new();
-    while let Some(id) = pending.pop_front() {
-        if !visited.insert(id.clone()) {
-            continue;
-        }
-        if names_by_id.get(&id).is_some_and(|name| name == wanted) {
-            return true;
-        }
-        pending.extend(graph.get(&id).into_iter().flatten().cloned());
-    }
-    false
 }

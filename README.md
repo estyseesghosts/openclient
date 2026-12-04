@@ -1,8 +1,9 @@
-# Shared OpenCode client core
+# OpenClient
 
-The renderer-free client core and runtime for OpenCode v2 services. Sandcat uses
-it today, and Margarita is meant to. It depends on neither; see the
-[repository layout](../docs/REPOSITORY-LAYOUT.md).
+OpenClient is a renderer-independent client framework for OpenCode and Codex.
+It owns shared harness contracts, adapters, runtime, persistence, transcript
+projection, and a headless command-line client. Sandcat and Margarita consume
+these crates; OpenClient depends on neither frontend.
 
 ## Contents
 
@@ -40,7 +41,8 @@ cargo test --workspace --locked
 cargo run -p fake-opencode
 ```
 
-After a core change, also verify `../sandcat`.
+This workspace builds independently. Frontend integrations are verified in
+their own repositories against a reviewed OpenClient revision.
 
 ## Documents
 
