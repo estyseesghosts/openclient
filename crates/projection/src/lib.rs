@@ -33,6 +33,7 @@ pub use inspection::inspect_item;
 pub use model::ChangeSet;
 pub use model::ItemKind;
 pub use model::ItemStatus;
+pub use model::MarkerKind;
 pub use model::ShellEnd;
 pub use model::TranscriptItem;
 pub use model::TranscriptItemId;

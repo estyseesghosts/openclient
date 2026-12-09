@@ -1095,8 +1095,16 @@ fn build_rows_from(
 
     for item in active.items.iter().skip(start) {
         match item.kind {
-            ItemKind::Reasoning | ItemKind::System | ItemKind::Skill | ItemKind::Marker => {
+            ItemKind::Reasoning | ItemKind::System | ItemKind::Skill => {
                 if detailed {
+                    markers.push(content_row(item));
+                }
+            }
+            ItemKind::Marker => {
+                // Interruption and cancellation markers are outcome facts
+                // the reader must see in Compact too; every other marker
+                // stays detailed-only scaffolding.
+                if detailed || item.marker.is_some() {
                     markers.push(content_row(item));
                 }
             }
@@ -1589,6 +1597,7 @@ mod tests {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         })
     }
 
@@ -1646,7 +1655,24 @@ mod tests {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         })
+    }
+
+    fn interrupted_marker(id: &str) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        value.kind = ItemKind::Marker;
+        value.status = ItemStatus::Marker;
+        value.marker = Some(projection::MarkerKind::Interrupted);
+        value.heading = "Interrupted".into();
+        Arc::new(value)
+    }
+
+    fn plain_marker(id: &str) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        value.kind = ItemKind::Marker;
+        value.status = ItemStatus::Marker;
+        Arc::new(value)
     }
 
     fn reasoning(id: &str) -> Arc<TranscriptItem> {
@@ -2111,6 +2137,7 @@ mod tests {
                     duration_ms: None,
                     exit_code: None,
                     shell_end: None,
+                    marker: None,
                 })],
             )),
             false,
@@ -2619,5 +2646,53 @@ mod tests {
         state.apply(Some(&conversation(key, realistic_turn())), false, &[]);
         assert_eq!(state.ids(), compact_ids, "Compact rows return unchanged");
         assert_eq!(state.row_index_for(&anchor), Some(anchor_before));
+    }
+    #[test]
+    fn interruption_marker_shows_in_compact_and_detailed() {
+        let key = session("ses_a");
+        let items = vec![
+            item("msg_a", 1),
+            interrupted_marker("msg_interrupt"),
+            item("msg_b", 1),
+        ];
+        let mut compact = TranscriptState::new();
+        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        assert_eq!(
+            kinds(&compact),
+            vec![
+                PresentationKind::Content,
+                PresentationKind::Content,
+                PresentationKind::Content,
+            ]
+        );
+        assert!(compact
+            .row_index_for(&TranscriptItemId::from_encoded("msg_interrupt"))
+            .is_some());
+
+        let mut detailed_state = TranscriptState::new();
+        detailed_state.apply(Some(&conversation(key, items)), true, &[]);
+        assert!(detailed_state
+            .row_index_for(&TranscriptItemId::from_encoded("msg_interrupt"))
+            .is_some());
+    }
+
+    #[test]
+    fn ordinary_markers_stay_detailed_only() {
+        let key = session("ses_a");
+        let items = vec![
+            item("msg_a", 1),
+            plain_marker("msg_plain"),
+            item("msg_b", 1),
+        ];
+        let mut compact = TranscriptState::new();
+        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        assert!(compact
+            .row_index_for(&TranscriptItemId::from_encoded("msg_plain"))
+            .is_none());
+        let mut detailed_state = TranscriptState::new();
+        detailed_state.apply(Some(&conversation(key, items)), true, &[]);
+        assert!(detailed_state
+            .row_index_for(&TranscriptItemId::from_encoded("msg_plain"))
+            .is_some());
     }
 }

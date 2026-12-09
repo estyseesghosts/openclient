@@ -408,6 +408,7 @@ fn plain_item(
         duration_ms: None,
         exit_code: None,
         shell_end: None,
+        marker: None,
     }
 }
 
@@ -620,7 +621,42 @@ fn project_message(
                 ItemStatus::Marker,
             ));
         }
-        EntryContent::Idle { .. } | EntryContent::Unknown(_) => {}
+        EntryContent::Idle { outcome, .. } => {
+            // Only an interrupted end is a visible marker. A failed turn
+            // already ends with its error content, and succeeded/unknown
+            // idles stay protocol-only, as before. Presentation shows
+            // `marker: Some(_)` rows in both modes.
+            let marker = match outcome {
+                harness_api::TurnOutcome::Interrupted => {
+                    Some(crate::model::MarkerKind::Interrupted)
+                }
+                harness_api::TurnOutcome::Failed
+                | harness_api::TurnOutcome::Succeeded
+                | harness_api::TurnOutcome::Unknown => None,
+            };
+            if let Some(marker) = marker {
+                let (heading, body) = match marker {
+                    crate::model::MarkerKind::Interrupted => {
+                        ("Interrupted".to_owned(), "Interrupted".to_owned())
+                    }
+                    crate::model::MarkerKind::Cancelled => {
+                        ("Cancelled".to_owned(), "Cancelled".to_owned())
+                    }
+                };
+                let mut row = plain_item(
+                    TranscriptItemId::entry(item, message, "idle"),
+                    entry,
+                    ItemKind::Marker,
+                    fingerprint(&[item.native()]),
+                    heading,
+                    body,
+                    ItemStatus::Marker,
+                );
+                row.marker = Some(marker);
+                items.push(row);
+            }
+        }
+        EntryContent::Unknown(_) => {}
     }
 }
 
@@ -830,6 +866,7 @@ fn tool_group(
         duration_ms: None,
         exit_code: None,
         shell_end: None,
+        marker: None,
     }
 }
 

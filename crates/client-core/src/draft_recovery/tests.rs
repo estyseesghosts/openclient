@@ -256,6 +256,7 @@ fn only_a_matching_prompt_sent_after_the_record_confirms_it() {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         })
     };
     let mut record = sent("ship it", 1);

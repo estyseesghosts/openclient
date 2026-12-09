@@ -175,6 +175,7 @@ mod tests {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         }
     }
 
@@ -298,6 +299,7 @@ mod tests {
             duration_ms: None,
             exit_code: None,
             shell_end: None,
+            marker: None,
         };
         let summary = copy_row_summary(&group);
         assert_eq!(summary, "Read 2 files\n- Read a.rs\n- Read b.rs");
