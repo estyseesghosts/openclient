@@ -551,7 +551,7 @@ impl Shared {
             return;
         }
         if inner.unknown_methods.len() < 32 && inner.unknown_methods.insert(method.to_owned()) {
-            inner.emit(change(ServerChange::Unknown));
+            inner.emit(change(ServerChange::Unknown(String::new())));
         }
     }
 

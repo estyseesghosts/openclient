@@ -62,6 +62,8 @@ pub use snapshot::ChildThread;
 pub use snapshot::ClientQueue;
 pub use snapshot::CompactionPhase;
 pub use snapshot::ConnectionStatus;
+pub use snapshot::Diagnostic;
+pub use snapshot::DiagnosticKind;
 pub use snapshot::ExecutionResult;
 pub use snapshot::FormView;
 pub use snapshot::InboxState;

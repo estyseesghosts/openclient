@@ -280,7 +280,7 @@ fn change(event: DecodedEvent) -> ServerChange {
             session: session_id,
         },
         DecodedEvent::LocationShutdown | DecodedEvent::FilesystemChanged => ServerChange::Reload,
-        DecodedEvent::Unknown { .. } => ServerChange::Unknown,
+        DecodedEvent::Unknown { kind } => ServerChange::Unknown(kind),
         _ => ServerChange::Other,
     }
 }
@@ -331,7 +331,7 @@ mod tests {
             data: json!({"secret": "private content"}),
         };
         let event = server_event(ServerId::new(), &envelope);
-        assert!(matches!(&event.change, ServerChange::Unknown));
+        assert!(matches!(&event.change, ServerChange::Unknown(_kind)));
         assert!(event.content.is_none());
         assert!(!format!("{event:?}").contains("private content"));
     }

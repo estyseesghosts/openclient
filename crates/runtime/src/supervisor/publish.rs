@@ -573,6 +573,7 @@ impl Actor {
             requires_reconciliation,
             queue: queue.clone(),
             turn_work: turn_work.clone(),
+            diagnostics: self.connection.diagnostics.iter().cloned().collect(),
         };
         if self.publication.published_signature.as_ref() == Some(&signature) {
             return;
@@ -636,6 +637,7 @@ impl Actor {
             location_forms: self.interactions.location_forms.clone(),
             shell_outputs: self.shell.views_shared.clone(),
             last_error: self.connection.last_error.clone(),
+            diagnostics: self.connection.diagnostics.iter().cloned().collect(),
             transcript_revision: self.publication.transcript_revision,
             sessions_revision: self.publication.sessions_revision,
             resources_revision: self.publication.resources_revision,

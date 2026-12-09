@@ -206,6 +206,25 @@ impl ExecutionResult {
     }
 }
 
+/// Kind of a benign protocol diagnostic retained on the snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticKind {
+    /// The server sent an event kind this build does not recognize.
+    UnknownEvent,
+}
+
+/// One bounded diagnostic for `/status` and logs. Never a user notice:
+/// carrying the event's `type` string lets a later build implement it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Diagnostic {
+    /// What happened.
+    pub kind: DiagnosticKind,
+    /// Safe text: the event type, never its payload.
+    pub text: String,
+    /// Server clock reading when it was observed, epoch milliseconds.
+    pub at_ms: i64,
+}
+
 /// One session summary in the server's list order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSummary {
@@ -624,6 +643,13 @@ pub struct ServerSnapshot {
     pub shell_outputs: Arc<[ShellOutputView]>,
     /// Last sanitized error message, if any. Never includes response bodies.
     pub last_error: Option<String>,
+    /// Bounded benign protocol diagnostics, oldest first (at most 16).
+    ///
+    /// These are for `/status` and logs, not for notices: an event kind this
+    /// client does not recognize is recorded here with its server `type`
+    /// string instead of becoming a user-facing error. Payloads are never
+    /// retained, only the type and its size class.
+    pub diagnostics: Arc<[Diagnostic]>,
     /// Bumped only when the transcript rows change.
     pub transcript_revision: u64,
     /// Bumped only when the session list changes.

@@ -5120,9 +5120,17 @@ async fn unknown_event_burst_reports_once_and_keeps_processing_known_events() {
     )
     .await;
     let snapshot = wait_for(&mut updates, |snapshot| {
-        snapshot.last_error.as_deref() == Some("unrecognized server event")
+        snapshot
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.text.contains("future.event"))
     })
     .await;
+    assert!(
+        snapshot.last_error.is_none(),
+        "a benign unknown event must not set last_error: {:?}",
+        snapshot.last_error
+    );
     assert!(!format!("{snapshot:?}").contains("private"));
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -5162,6 +5170,21 @@ async fn unknown_event_burst_reports_once_and_keeps_processing_known_events() {
         first_reads,
         "subsequent unknown events must not schedule another history refresh"
     );
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        snapshot
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.text.contains("future.event"))
+            .count(),
+        1,
+        "a second unknown event in the same epoch adds no duplicate diagnostic"
+    );
+    assert_eq!(
+        snapshot.diagnostics[0].kind,
+        runtime::DiagnosticKind::UnknownEvent
+    );
+    assert!(snapshot.last_error.is_none());
 
     handle
         .send(ServerCommand::Shutdown)
@@ -7820,6 +7843,48 @@ async fn a_view_receipt_names_one_idle_transition() {
         runtime::MarkViewedOutcome::Recorded
     );
     assert_eq!(fake.state().lock().await.last_view_idle, Some(2500.0));
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn undecodable_known_event_still_sets_last_error() {
+    let fake = FakeServer::start(two_session_config())
+        .await
+        .expect("fake server");
+    let server = ServerId::new();
+    let active = SessionKey::new(
+        server,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let handle = runtime::spawn(config(&fake, server, Some(active)));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+
+    // A known kind with a payload that does not match the pinned schema is
+    // a real failure, unlike an unknown kind: it stays on `last_error`.
+    emit_event(
+        &fake,
+        "bad_delta",
+        "session.text.delta",
+        json!({"sessionID": "ses_shared", "assistantMessageID": "msg_assistant", "ordinal": 0}),
+    )
+    .await;
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("event decode failure"))
+    })
+    .await;
+    assert!(snapshot.diagnostics.is_empty());
 
     handle
         .send(ServerCommand::Shutdown)

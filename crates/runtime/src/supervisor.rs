@@ -600,6 +600,7 @@ struct PublicationSignature {
     requires_reconciliation: bool,
     queue: Option<crate::snapshot::ClientQueue>,
     turn_work: Option<std::sync::Arc<crate::snapshot::TurnWork>>,
+    diagnostics: Vec<crate::snapshot::Diagnostic>,
 }
 
 /// Connection and reconnect state for the current generation.
@@ -620,7 +621,13 @@ struct ConnectionState {
     reconnect_pending: bool,
     reconnect_attempt: u32,
     last_error: Option<String>,
-    unknown_event_epoch: Option<ConnectionEpoch>,
+    /// Bounded benign diagnostics (oldest first); see
+    /// [`crate::snapshot::Diagnostic`]. Kept out of `last_error` so an
+    /// unrecognized event never reads as a failure.
+    diagnostics: std::collections::VecDeque<crate::snapshot::Diagnostic>,
+    /// Event types already diagnosed this epoch, so a burst of one unknown
+    /// kind records one entry rather than sixteen duplicates.
+    diagnosed_kinds: std::collections::HashSet<String>,
 }
 
 /// One older-page history read, with same-cursor callers joined to its result.

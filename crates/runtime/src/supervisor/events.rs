@@ -127,11 +127,30 @@ impl Actor {
             self.refresh(inputs).await;
             return;
         }
-        if matches!(&event.change, ServerChange::Unknown) {
-            if self.connection.unknown_event_epoch != Some(self.connection.epoch) {
-                self.connection.unknown_event_epoch = Some(self.connection.epoch);
-                self.connection.last_error = Some("unrecognized server event".to_owned());
-                self.refresh(inputs).await;
+        if let ServerChange::Unknown(kind) = &event.change {
+            // Benign: the server named an event this build does not
+            // recognize. Record its type (never its payload, which can be
+            // user content) as a bounded diagnostic for /status and logs;
+            // it must not become a user-facing error in `last_error`.
+            // One entry per kind per epoch: a burst of the same unknown
+            // event diagnoses once, a new kind diagnoses again.
+            if self.connection.diagnosed_kinds.insert(kind.clone()) {
+                let text = if kind.is_empty() {
+                    "unrecognized server event".to_owned()
+                } else {
+                    format!("unrecognized server event: {kind}")
+                };
+                self.connection
+                    .diagnostics
+                    .push_back(crate::snapshot::Diagnostic {
+                        kind: crate::snapshot::DiagnosticKind::UnknownEvent,
+                        text,
+                        at_ms: created_ms,
+                    });
+                while self.connection.diagnostics.len() > 16 {
+                    self.connection.diagnostics.pop_front();
+                }
+                self.publish();
             }
             return;
         }

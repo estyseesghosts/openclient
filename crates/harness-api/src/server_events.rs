@@ -265,8 +265,10 @@ pub enum ServerChange {
     Reload,
     /// A known event kind whose payload did not decode.
     Undecodable(String),
-    /// An event kind the adapter does not recognize.
-    Unknown,
+    /// An event kind the adapter does not recognize. The string is the
+    /// server's event `type`, retained so the diagnostic can name it; the
+    /// payload itself is never carried here.
+    Unknown(String),
     /// Nothing beyond any transcript content.
     Other,
 }

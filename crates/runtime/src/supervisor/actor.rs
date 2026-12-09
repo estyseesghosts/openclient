@@ -59,7 +59,8 @@ impl Actor {
                 reconnect_pending: false,
                 reconnect_attempt: 0,
                 last_error: None,
-                unknown_event_epoch: None,
+                diagnostics: VecDeque::new(),
+                diagnosed_kinds: std::collections::HashSet::new(),
             },
             requests: RequestState {
                 completions,

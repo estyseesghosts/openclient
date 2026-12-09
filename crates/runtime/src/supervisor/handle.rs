@@ -923,6 +923,7 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
         forms: Arc::from(Vec::new()),
         shell_outputs: Arc::from(Vec::new()),
         last_error: None,
+        diagnostics: Arc::from(Vec::new()),
         transcript_revision: 0,
         sessions_revision: 0,
         resources_revision: 0,

@@ -532,6 +532,7 @@ mod tests {
             location_forms: Arc::from(Vec::new()),
             shell_outputs: Arc::from(Vec::new()),
             last_error: None,
+            diagnostics: Arc::from(Vec::new()),
             transcript_revision,
             sessions_revision,
             resources_revision: 0,
