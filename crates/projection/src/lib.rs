@@ -59,6 +59,7 @@ pub use tools::DiffPreview;
 pub use tools::ToolCategory;
 pub use tools::ToolChild;
 pub use usage::ModelContextLimit;
+pub use usage::TurnUsage;
 pub use viewport::RowMetric;
 pub use viewport::ScrollAnchor;
 pub use viewport::ScrollMode;

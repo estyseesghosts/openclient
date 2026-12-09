@@ -85,9 +85,24 @@ pub struct Step {
     pub model: Option<ObservedModel>,
 }
 
+/// Server-reported output of the current turn (steps after the newest
+/// user entry). Absent until a step reports usage; never estimated.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TurnUsage {
+    /// Summed output tokens of this turn's steps.
+    pub output_tokens: f64,
+    /// Summed reasoning tokens of this turn's steps.
+    pub reasoning_tokens: f64,
+    /// Steps that reported usage.
+    pub steps: u64,
+}
+
 /// What the loaded messages show. Computed once per structural change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MessageUsage {
+    /// Current turn's reported output, when a step since the newest user
+    /// entry has reported usage. `None` means unknown, never zero.
+    pub current_turn: Option<TurnUsage>,
     /// Latest step with usage since the last completed compaction.
     pub latest_step: Option<Step>,
     /// Tokens of the steps since that compaction, when there was one.
@@ -139,6 +154,7 @@ pub fn message_usage<'a>(messages: impl Iterator<Item = &'a ConversationEntry>) 
     let mut usage = MessageUsage::default();
     let mut turn = Turn::default();
     let mut since = 0.0;
+    let mut current: Option<TurnUsage> = None;
     for message in messages {
         match &message.content {
             // Only a completed compaction replaces the context.
@@ -153,8 +169,20 @@ pub fn message_usage<'a>(messages: impl Iterator<Item = &'a ConversationEntry>) 
             EntryContent::User { .. } => {
                 turn.finish(&mut usage.activity);
                 turn.open = true;
+                current = None;
             }
             EntryContent::Assistant(assistant) => {
+                if let Some(reported) = assistant.usage.as_ref().filter(|reported| {
+                    reported.output.is_finite()
+                        && reported.reasoning.is_finite()
+                        && reported.output >= 0.0
+                        && reported.reasoning >= 0.0
+                }) {
+                    let entry = current.get_or_insert_with(TurnUsage::default);
+                    entry.output_tokens += reported.output;
+                    entry.reasoning_tokens += reported.reasoning;
+                    entry.steps += 1;
+                }
                 if let Some(tokens) = assistant.usage.as_ref().and_then(step_tokens) {
                     since += tokens;
                     usage.latest_step = Some(Step {
@@ -185,6 +213,8 @@ pub fn message_usage<'a>(messages: impl Iterator<Item = &'a ConversationEntry>) 
         }
     }
     turn.finish(&mut usage.activity);
+    usage.current_turn =
+        current.filter(|turn| turn.output_tokens.is_finite() && turn.reasoning_tokens.is_finite());
     usage.since_compaction = (usage.compactions > 0 && since.is_finite()).then_some(since);
     usage
 }
@@ -296,6 +326,7 @@ mod tests {
     use super::Context;
     use super::MessageUsage;
     use super::ModelContextLimit;
+    use super::TurnUsage;
 
     fn read(values: &[serde_json::Value]) -> MessageUsage {
         let session = SessionKey::new(
@@ -330,6 +361,13 @@ mod tests {
             "model": {"id": model, "providerID": "p"}, "content": content,
             "tokens": {"input": input, "output": 10.0, "reasoning": 5.0,
                 "cache": {"read": 3.0, "write": 2.0}}})
+    }
+
+    fn usage_step(id: &str, output: f64, reasoning: f64) -> serde_json::Value {
+        json!({"type": "assistant", "id": id, "time": {"created": 1.0, "completed": 2.0},
+            "model": {"id": "m", "providerID": "p"}, "content": [],
+            "tokens": {"input": 1.0, "output": output, "reasoning": reasoning,
+                "cache": {"read": 0.0, "write": 0.0}}})
     }
 
     fn compaction(id: &str, status: &str) -> serde_json::Value {
@@ -414,5 +452,47 @@ mod tests {
         assert_eq!(usage.latest_step, None);
         let snapshot = usage_snapshot(&usage, &Usage::default(), 0.0, &catalog(), false, false);
         assert_eq!(snapshot.context, Context::Unknown);
+    }
+
+    #[test]
+    fn current_turn_sums_reported_steps_after_newest_user() {
+        let usage = read(&[
+            user("msg_u1"),
+            usage_step("msg_a1", 120.0, 30.0),
+            usage_step("msg_a2", 80.0, 20.0),
+        ]);
+        assert_eq!(
+            usage.current_turn,
+            Some(TurnUsage {
+                output_tokens: 200.0,
+                reasoning_tokens: 50.0,
+                steps: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn current_turn_is_none_without_reported_usage() {
+        let mut absent = usage_step("msg_a1", 5.0, 5.0);
+        absent.as_object_mut().expect("object").remove("tokens");
+        let usage = read(&[user("msg_u1"), absent]);
+        assert_eq!(usage.current_turn, None);
+    }
+
+    #[test]
+    fn new_user_message_resets_current_turn() {
+        let usage = read(&[
+            user("msg_u1"),
+            usage_step("msg_a1", 120.0, 30.0),
+            user("msg_u2"),
+        ]);
+        assert_eq!(usage.current_turn, None);
+        let usage = read(&[
+            user("msg_u1"),
+            usage_step("msg_a1", 120.0, 30.0),
+            user("msg_u2"),
+            usage_step("msg_a2", 7.0, 3.0),
+        ]);
+        assert_eq!(usage.current_turn.expect("turn").output_tokens, 7.0);
     }
 }

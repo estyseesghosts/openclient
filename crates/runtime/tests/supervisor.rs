@@ -7969,3 +7969,74 @@ async fn busy_event_publishes_busy_ms_and_idle_leaves_it() {
         .expect("shutdown");
     fake.shutdown();
 }
+
+#[tokio::test]
+async fn runtime_publishes_current_turn_usage() {
+    let fake = FakeServer::start(two_session_config())
+        .await
+        .expect("fake server");
+    let server = ServerId::new();
+    let active = SessionKey::new(
+        server,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let handle = runtime::spawn(config(&fake, server, Some(active.clone())));
+    let mut updates = handle.subscribe();
+    let loaded = wait_for(&mut updates, |snapshot| snapshot.active.is_some()).await;
+    assert!(
+        loaded
+            .active
+            .as_ref()
+            .expect("active")
+            .usage
+            .current_turn
+            .is_none(),
+        "no reported step usage in the loaded history"
+    );
+
+    // The server's next history tail reports the step's tokens; the idle
+    // hint reconciles it and the usage revision republishes the turn.
+    {
+        let state = fake.state();
+        let mut state = state.lock().await;
+        let messages = state
+            .config
+            .messages
+            .get_mut("ses_shared")
+            .expect("history");
+        messages[1]["tokens"] = json!({
+            "input": 10, "output": 42, "reasoning": 3,
+            "cache": {"read": 0, "write": 0}
+        });
+    }
+    emit_event(
+        &fake,
+        "usage_idle",
+        "session.idle",
+        json!({"sessionID": "ses_shared"}),
+    )
+    .await;
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| active.usage.current_turn.is_some())
+    })
+    .await;
+    let turn = snapshot
+        .active
+        .as_ref()
+        .expect("active")
+        .usage
+        .current_turn
+        .expect("turn");
+    assert_eq!(turn.output_tokens, 42.0);
+    assert_eq!(turn.reasoning_tokens, 3.0);
+    assert_eq!(turn.steps, 1);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
