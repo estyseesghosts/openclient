@@ -259,6 +259,9 @@ pub struct SessionSummary {
     /// A view recorded against an older transition cannot mark a newer idle
     /// state as read.
     pub idle_ms: Option<f64>,
+    /// When the server reports the current execution began, in milliseconds
+    /// since the epoch; `None` when not reported.
+    pub busy_ms: Option<f64>,
     /// Current server-reported activity.
     pub activity: SessionActivity,
     /// Terminal result of the last execution, when the server reported one.

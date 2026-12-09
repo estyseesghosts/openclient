@@ -371,6 +371,7 @@ fn session_summaries(count: usize) -> Vec<runtime::SessionSummary> {
             outcome: None,
             viewed: false,
             idle_ms: None,
+            busy_ms: None,
             busy: false,
             activity: runtime::SessionActivity::Idle,
             last_execution: None,

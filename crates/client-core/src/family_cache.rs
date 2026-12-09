@@ -121,6 +121,7 @@ mod tests {
             outcome: None,
             viewed: false,
             idle_ms: None,
+            busy_ms: None,
             activity: SessionActivity::Idle,
             last_execution: None,
             status_observed_ms: 0,

@@ -52,6 +52,7 @@ pub(super) fn summary_from_info(
         outcome: session.outcome,
         viewed: session.viewed,
         idle_ms: session.idle_ms,
+        busy_ms: session.busy_ms,
         busy: activity.is_working(),
         activity,
         last_execution,
@@ -536,6 +537,8 @@ impl Actor {
                 if observation.activity > started_generation {
                     incoming.activity = old.activity.clone();
                     incoming.busy = old.busy;
+                    incoming.busy_ms = old.busy_ms;
+                    incoming.idle_ms = old.idle_ms;
                     incoming.last_execution = old.last_execution;
                     incoming.status_observed_ms = old.status_observed_ms;
                 }

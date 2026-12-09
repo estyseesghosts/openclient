@@ -88,6 +88,7 @@ mod tests {
             outcome: None,
             viewed: false,
             idle_ms: None,
+            busy_ms: None,
             busy,
             activity: if busy {
                 runtime::SessionActivity::Busy

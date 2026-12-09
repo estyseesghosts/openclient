@@ -48,6 +48,12 @@ impl Actor {
         let changed = summary.activity != activity || summary.busy != busy;
         summary.activity = activity;
         summary.busy = busy;
+        // The busy instant is server-reported only: a busy observation
+        // without a timestamp never invents one from the local clock, and
+        // an idle observation leaves the last reported value in place.
+        if busy && observed_ms > 0 && summary.busy_ms.is_none() {
+            summary.busy_ms = Some(observed_ms as f64);
+        }
         summary.status_observed_ms = observed_ms;
         if !changed {
             // The observation is newer even when the visible value is not;
@@ -103,6 +109,9 @@ impl Actor {
                 let changed = summary.activity != SessionActivity::Busy;
                 summary.activity = SessionActivity::Busy;
                 summary.busy = true;
+                if observed_ms > 0 && summary.busy_ms.is_none() {
+                    summary.busy_ms = Some(observed_ms as f64);
+                }
                 summary.status_observed_ms = observed_ms;
                 if changed {
                     self.publication.sessions_revision =

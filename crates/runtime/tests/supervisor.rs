@@ -7892,3 +7892,80 @@ async fn undecodable_known_event_still_sets_last_error() {
         .expect("shutdown");
     fake.shutdown();
 }
+
+#[tokio::test]
+async fn busy_event_publishes_busy_ms_and_idle_leaves_it() {
+    let fake = FakeServer::start(two_session_config())
+        .await
+        .expect("fake server");
+    let server = ServerId::new();
+    let active = SessionKey::new(
+        server,
+        SessionId::try_new("ses_second").expect("session id"),
+    );
+    let handle = runtime::spawn(config(&fake, server, Some(active.clone())));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready
+            && snapshot
+                .sessions
+                .iter()
+                .any(|summary| summary.key == active)
+    })
+    .await;
+
+    // A busy status event stamps the server-reported start.
+    emit_event(
+        &fake,
+        "busy_start",
+        "session.status",
+        json!({"sessionID": "ses_second", "status": {"type": "busy"}}),
+    )
+    .await;
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.key == active && summary.busy_ms.is_some())
+    })
+    .await;
+    let busy_ms = snapshot
+        .sessions
+        .iter()
+        .find(|summary| summary.key == active)
+        .expect("summary")
+        .busy_ms
+        .expect("busy_ms set");
+    assert!(busy_ms <= snapshot.server_now_ms as f64);
+
+    // An idle transition leaves the last reported busy instant in place.
+    emit_event(
+        &fake,
+        "idle_end",
+        "session.status",
+        json!({"sessionID": "ses_second", "status": {"type": "idle"}}),
+    )
+    .await;
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.key == active && !summary.busy)
+    })
+    .await;
+    assert_eq!(
+        snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.key == active)
+            .expect("summary")
+            .busy_ms,
+        Some(busy_ms)
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}

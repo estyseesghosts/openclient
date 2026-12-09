@@ -468,6 +468,7 @@ mod tests {
             outcome: None,
             viewed: false,
             idle_ms: None,
+            busy_ms: None,
             activity: if busy {
                 SessionActivity::Busy
             } else {
