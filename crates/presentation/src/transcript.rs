@@ -342,8 +342,11 @@ pub struct TranscriptState {
     item_cache: Vec<(TranscriptItemId, u64)>,
     /// Presentation mode used to build the cached rows.
     detailed_cache: bool,
-    /// Whether live shell tails participated in the cached rows.
-    shells_cached: bool,
+    /// Last rendered signature per shell row: `(shell_id, cursor, size,
+    /// truncated)` for shells the supervisor is watching. Compared on each
+    /// apply so a live shell rebuilds only its own row instead of forcing
+    /// a full transcript rebuild.
+    shell_signatures: HashMap<TranscriptItemId, (String, u64, u64, bool)>,
     /// Presentation rows built by the most recent apply, for work accounting.
     last_rebuilt_rows: usize,
 }
@@ -386,6 +389,22 @@ fn item_signature(item: &TranscriptItem) -> u64 {
     hash.finish()
 }
 
+/// What a shell row last rendered from its live view: shell identity,
+/// cursor, size and truncation. The tail text itself is never compared;
+/// cursor and size already change when output advances.
+type ShellSignature = (String, u64, u64, bool);
+
+fn shell_signature(
+    item: &TranscriptItem,
+    shell_outputs: &[ShellOutputView],
+) -> Option<ShellSignature> {
+    let shell_id = item.shell_id.as_ref()?;
+    let view = shell_outputs
+        .iter()
+        .find(|view| view.session == item.session && &view.shell_id == shell_id)?;
+    Some((shell_id.clone(), view.cursor, view.size, view.truncated))
+}
+
 /// A retained row prefix plus the canonical index where rebuilding resumes.
 #[derive(Clone, Copy)]
 struct IncrementalCut {
@@ -415,7 +434,7 @@ impl TranscriptState {
             sources: HashSet::new(),
             item_cache: Vec::new(),
             detailed_cache: false,
-            shells_cached: false,
+            shell_signatures: HashMap::new(),
             last_rebuilt_rows: 0,
         }
     }
@@ -563,19 +582,28 @@ impl TranscriptState {
             self.sources.clear();
             self.item_cache.clear();
             self.detailed_cache = detailed;
-            self.shells_cached = false;
+            self.shell_signatures.clear();
             self.last_rebuilt_rows = 0;
             return ListPlan::Reset {
                 len: 0,
                 restore: false,
             };
         };
-        let cut = if self.session.as_ref() == Some(&active.key)
-            && self.detailed_cache == detailed
-            && shell_outputs.is_empty()
-            && !self.shells_cached
-        {
-            self.incremental_cut(active)
+        let cut = if self.session.as_ref() == Some(&active.key) && self.detailed_cache == detailed {
+            self.incremental_cut(active).map(|mut cut| {
+                // Widen the cut to the earliest shell row whose live
+                // signature changed, so only that shell (and what follows)
+                // rebuilds; shells are exactly when updates arrive fastest.
+                if let Some(shell_cut) = self.shell_cut(active, shell_outputs) {
+                    if shell_cut.row < cut.row {
+                        cut.row = shell_cut.row;
+                    }
+                    if shell_cut.item < cut.item {
+                        cut.item = shell_cut.item;
+                    }
+                }
+                cut
+            })
         } else {
             None
         };
@@ -623,7 +651,7 @@ impl TranscriptState {
                     .map(|item| (item.id.clone(), item_signature(item))),
             );
             self.detailed_cache = detailed;
-            self.shells_cached = !shell_outputs.is_empty();
+            self.refresh_shell_signatures(active, shell_outputs);
             self.expanded.retain(|id| self.sources.contains(id));
             self.collapsed.retain(|id| self.sources.contains(id));
             return plan;
@@ -637,7 +665,7 @@ impl TranscriptState {
             .map(|item| (item.id.clone(), item_signature(item)))
             .collect();
         self.detailed_cache = detailed;
-        self.shells_cached = !shell_outputs.is_empty();
+        self.refresh_shell_signatures(active, shell_outputs);
         let new_ids: Vec<PresentationId> = rows.iter().map(|row| row.id.clone()).collect();
         let new_revs: Vec<u64> = rows.iter().map(|row| row.content_rev).collect();
         let sources = all_sources(active);
@@ -738,6 +766,57 @@ impl TranscriptState {
             row: cut_row,
             item: cut_item,
         })
+    }
+
+    /// Earliest shell row whose live signature changed since the last
+    /// apply, as an incremental cut. `None` when no watched shell changed.
+    fn shell_cut(
+        &self,
+        active: &ActiveConversation,
+        shell_outputs: &[ShellOutputView],
+    ) -> Option<IncrementalCut> {
+        let mut earliest: Option<(usize, usize)> = None;
+        for (row_index, row) in self.rows.iter().enumerate() {
+            if row.kind != PresentationKind::Shell {
+                continue;
+            }
+            let Some(item_id) = row.item.as_ref() else {
+                continue;
+            };
+            let Some(item) = active.items.iter().find(|item| &item.id == item_id) else {
+                continue;
+            };
+            let current = shell_signature(item, shell_outputs);
+            let previous = self.shell_signatures.get(item_id);
+            if previous == current.as_ref() {
+                continue;
+            }
+            let item_index = active
+                .items
+                .iter()
+                .position(|candidate| &candidate.id == item_id)
+                .unwrap_or(usize::MAX);
+            let candidate = (row_index, item_index);
+            if earliest.is_none_or(|best| candidate < best) {
+                earliest = Some(candidate);
+            }
+        }
+        earliest.map(|(row, item)| IncrementalCut { row, item })
+    }
+
+    fn refresh_shell_signatures(
+        &mut self,
+        active: &ActiveConversation,
+        shell_outputs: &[ShellOutputView],
+    ) {
+        self.shell_signatures.clear();
+        for item in active.items.iter() {
+            if item.kind == ItemKind::Shell {
+                if let Some(signature) = shell_signature(item, shell_outputs) {
+                    self.shell_signatures.insert(item.id.clone(), signature);
+                }
+            }
+        }
     }
 
     fn rebuild_auto_expanded(&mut self) {
@@ -2071,6 +2150,141 @@ mod tests {
             }],
         );
         assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
+    }
+
+    fn shell_item(id: &str, shell_id: &str) -> Arc<TranscriptItem> {
+        let mut shell = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        shell.kind = ItemKind::Shell;
+        shell.status = ItemStatus::Running;
+        shell.heading = "cargo watch".into();
+        shell.shell_id = Some(shell_id.to_owned());
+        Arc::new(shell)
+    }
+
+    fn shell_view(
+        session: &SessionKey,
+        shell_id: &str,
+        cursor: u64,
+        tail: &str,
+    ) -> runtime::ShellOutputView {
+        runtime::ShellOutputView {
+            session: session.clone(),
+            shell_id: shell_id.to_owned(),
+            tail: tail.to_owned(),
+            cursor,
+            size: cursor,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn shell_update_rebuilds_only_the_last_row_in_a_long_session() {
+        let key = session("ses_a");
+        let shell = shell_item("msg_shell", "sh_watch");
+        let shell_session = shell.session.clone();
+        let mut items: Vec<_> = (0..500)
+            .map(|index| item(&format!("msg_{index}"), 1))
+            .collect();
+        items.push(shell.clone());
+        let mut state = TranscriptState::new();
+        state.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        let plan = state.apply(
+            Some(&conversation(key.clone(), items)),
+            false,
+            &[shell_view(&shell_session, "sh_watch", 10, "grew\n")],
+        );
+        assert_eq!(plan, ListPlan::Refresh { rows: vec![500] });
+        assert_eq!(state.rows_rebuilt_last(), 1);
+    }
+
+    #[test]
+    fn middle_shell_change_rebuilds_from_that_shell_onward_only() {
+        let key = session("ses_a");
+        let shell = shell_item("msg_shell", "sh_mid");
+        let shell_session = shell.session.clone();
+        let items = vec![item("msg_before", 1), shell.clone(), item("msg_after", 1)];
+        let mut state = TranscriptState::new();
+        state.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        let before = state.row(0).cloned();
+        let shell_before = state.row(1).map(|row| row.content_rev);
+        let plan = state.apply(
+            Some(&conversation(key.clone(), items)),
+            false,
+            &[shell_view(&shell_session, "sh_mid", 5, "mid\n")],
+        );
+        assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
+        assert!(Arc::ptr_eq(
+            before.as_ref().expect("row"),
+            state.row(0).expect("row")
+        ));
+        assert_ne!(state.row(1).map(|row| row.content_rev), shell_before);
+        assert_eq!(state.rows_rebuilt_last(), 2, "shell plus the row after it");
+    }
+
+    #[test]
+    fn unchanged_shell_with_no_item_change_is_a_no_op() {
+        let key = session("ses_a");
+        let shell = shell_item("msg_shell", "sh_watch");
+        let shell_session = shell.session.clone();
+        let items = vec![item("msg_a", 1), shell];
+        let mut state = TranscriptState::new();
+        let views = vec![shell_view(&shell_session, "sh_watch", 5, "same\n")];
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            false,
+            &views,
+        );
+        let plan = state.apply(Some(&conversation(key, items)), false, &views);
+        assert_eq!(plan, ListPlan::None);
+        assert_eq!(state.rows_rebuilt_last(), 0);
+    }
+
+    #[test]
+    fn switching_detailed_still_forces_a_full_rebuild_with_shells_live() {
+        let key = session("ses_a");
+        let shell = shell_item("msg_shell", "sh_watch");
+        let shell_session = shell.session.clone();
+        let items = vec![item("msg_a", 1), shell];
+        let mut state = TranscriptState::new();
+        let views = vec![shell_view(&shell_session, "sh_watch", 5, "same\n")];
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            false,
+            &views,
+        );
+        state.apply(Some(&conversation(key, items)), true, &views);
+        assert_eq!(state.rows_rebuilt_last(), 2);
+    }
+
+    /// Ignored benchmark: 200 shell-output updates against a 2,000-item
+    /// session. Run with `--ignored --nocapture` and compare against the
+    /// pre-A3 full-rebuild numbers recorded in the commit.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn bench_shell_updates_2000_items() {
+        let key = session("ses_a");
+        let shell = shell_item("msg_shell", "sh_watch");
+        let shell_session = shell.session.clone();
+        let mut items: Vec<_> = (0..2_000)
+            .map(|index| item(&format!("msg_{index}"), 1))
+            .collect();
+        items.push(shell);
+        let mut state = TranscriptState::new();
+        let started = std::time::Instant::now();
+        for cursor in 1..=200u64 {
+            let views = vec![shell_view(&shell_session, "sh_watch", cursor, "grew\n")];
+            state.apply(
+                Some(&conversation(key.clone(), items.clone())),
+                false,
+                &views,
+            );
+        }
+        eprintln!(
+            "200 shell updates over 2,000 items: {:?} ({:?}/update, rebuilt_last={})",
+            started.elapsed(),
+            started.elapsed() / 200,
+            state.rows_rebuilt_last()
+        );
     }
 
     #[test]
