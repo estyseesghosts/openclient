@@ -58,6 +58,7 @@ pub use registry::ServerRegistry;
 pub use snapshot::ActiveConversation;
 pub use snapshot::Capabilities;
 pub use snapshot::Capability;
+pub use snapshot::ChildActivity;
 pub use snapshot::ChildThread;
 pub use snapshot::ClientQueue;
 pub use snapshot::CompactionPhase;

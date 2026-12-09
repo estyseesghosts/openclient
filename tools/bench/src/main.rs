@@ -427,6 +427,7 @@ fn family_snapshot(sessions: Vec<runtime::SessionSummary>) -> runtime::ServerSna
         shell_outputs: Arc::from(Vec::new()),
         last_error: None,
         diagnostics: Arc::from(Vec::new()),
+        child_activity: std::collections::BTreeMap::new(),
         transcript_revision: 1,
         sessions_revision: 1,
         resources_revision: 1,

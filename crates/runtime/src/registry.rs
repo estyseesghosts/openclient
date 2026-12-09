@@ -341,6 +341,7 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::BackgroundTools { target, .. }
         | ServerCommand::RunCommand { target, .. } => Some(target),
         ServerCommand::OpenSession(_)
+        | ServerCommand::WatchChildren { .. }
         | ServerCommand::SubscribeSession { .. }
         | ServerCommand::CreateSession { .. }
         | ServerCommand::ListChildren { .. }
@@ -364,6 +365,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         ServerCommand::OpenSession(key) => Some(key),
         ServerCommand::SubscribeSession { session, .. } => Some(session),
         ServerCommand::ListChildren { parent, .. } => Some(parent),
+        ServerCommand::WatchChildren { parent, .. } => Some(parent),
         ServerCommand::SessionParent { session, .. } => Some(session),
         ServerCommand::LoadCatalogs { .. } => None,
         ServerCommand::SendPrompt { .. }

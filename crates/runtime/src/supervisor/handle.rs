@@ -32,6 +32,7 @@ use identity::MessageId;
 use identity::OperationTarget;
 use identity::ServerId;
 use identity::SessionKey;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -84,6 +85,27 @@ impl ServerHandle {
         outcome
             .await
             .map_err(|_| crate::SessionViewError::SupervisorStopped)?
+    }
+
+    /// Opts in to (or out of) bounded running-child activity facts for one
+    /// parent session (A8).
+    ///
+    /// While enabled, the supervisor keeps a lightweight subscription to each
+    /// of the parent's children that has a running job — at most 8 — and
+    /// publishes each child's newest running tool label, its category and its
+    /// tool-call count in `ServerSnapshot::child_activity`. Only the newest
+    /// history page of each child is read; full child histories are never
+    /// loaded for the watch. The subscription ends when the job ends, when
+    /// `enabled` turns false, or when the parent changes. Opening a watched
+    /// child as the active session reuses the same resident view and its
+    /// existing subscription rather than creating a second one.
+    pub async fn watch_children(
+        &self,
+        parent: SessionKey,
+        enabled: bool,
+    ) -> Result<(), RuntimeError> {
+        self.send(ServerCommand::WatchChildren { parent, enabled })
+            .await
     }
 
     /// Replaces endpoint and credential under the same stable server identity.
@@ -924,6 +946,7 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
         shell_outputs: Arc::from(Vec::new()),
         last_error: None,
         diagnostics: Arc::from(Vec::new()),
+        child_activity: BTreeMap::new(),
         transcript_revision: 0,
         sessions_revision: 0,
         resources_revision: 0,

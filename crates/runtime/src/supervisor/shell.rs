@@ -72,6 +72,18 @@ impl Actor {
         if self.jobs_observed(session) {
             self.request_jobs(session.clone());
         }
+        // A watched parent's job answers decide which children are running;
+        // re-reading its (already running) jobs keeps the watch current.
+        if self.children.parent.as_ref() == Some(session) {
+            self.request_jobs(session.clone());
+        }
+        // A watched child's own lifecycle event (tool finished, idle) is
+        // where its job ending shows up first; re-read the parent's list.
+        if self.children.watched.contains(session) {
+            if let Some(parent) = self.children.parent.clone() {
+                self.request_jobs(parent);
+            }
+        }
     }
 
     /// Schedules one bounded re-read after a tool call, for a job the server
@@ -134,8 +146,13 @@ impl Actor {
         }
         if self.jobs.again.remove(&session) {
             // A newer trigger arrived while this read was in flight; its answer
-            // supersedes this one.
+            // supersedes this one. Discard it and read again now: installing
+            // the stale answer would briefly (or, with no follow-up publish,
+            // permanently in the child-activity signature) resurrect jobs
+            // the server has already finished.
             self.request_jobs(session.clone());
+            self.publish();
+            return;
         }
         match result {
             Ok(jobs) => {
@@ -156,6 +173,7 @@ impl Actor {
                 self.jobs.sessions.insert(session, state);
             }
         }
+        self.publish_child_watch();
         self.publish();
     }
 

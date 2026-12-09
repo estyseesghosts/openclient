@@ -1,6 +1,7 @@
 //! Immutable snapshots published by a server supervisor.
 
 use harness_api::Feature;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use harness_api::AgentInfo;
@@ -223,6 +224,20 @@ pub struct Diagnostic {
     pub text: String,
     /// Server clock reading when it was observed, epoch milliseconds.
     pub at_ms: i64,
+}
+
+/// What a running child session is doing right now, published only while
+/// its parent opts into child watching (`ServerHandle::watch_children`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildActivity {
+    /// Qualified child session.
+    pub session: SessionKey,
+    /// Label of the newest running tool in the child's projection.
+    pub label: Option<String>,
+    /// Category of that tool, when known.
+    pub category: Option<projection::ToolCategory>,
+    /// Tool calls counted from the child's loaded messages.
+    pub tool_calls: u64,
 }
 
 /// One session summary in the server's list order.
@@ -646,6 +661,11 @@ pub struct ServerSnapshot {
     pub shell_outputs: Arc<[ShellOutputView]>,
     /// Last sanitized error message, if any. Never includes response bodies.
     pub last_error: Option<String>,
+    /// Activity of watched running child sessions, by qualified child key.
+    ///
+    /// Populated only while `ServerHandle::watch_children` is enabled for a
+    /// parent; empty otherwise. Bounded to 8 children.
+    pub child_activity: BTreeMap<SessionKey, ChildActivity>,
     /// Bounded benign protocol diagnostics, oldest first (at most 16).
     ///
     /// These are for `/status` and logs, not for notices: an event kind this

@@ -1,10 +1,11 @@
 //! Actor execution loop, command dispatch and completion routing.
 
 use super::{
-    AbortScope, ActionBlock, Actor, CatalogState, Completion, ConnectionState, ConversationState,
-    HistoryOutcome, InboxStates, Input, InteractionState, PublicationState, RequestClass,
-    RequestCounters, RequestId, RequestState, SessionCatalog, SessionLedger, SessionMutationKind,
-    ShellState, ShellTransitionWatch, SupervisorConfig, TrackedCompletion, TrackedHandle,
+    AbortScope, ActionBlock, Actor, CatalogState, ChildWatch, Completion, ConnectionState,
+    ConversationState, HistoryOutcome, InboxStates, Input, InteractionState, PublicationState,
+    RequestClass, RequestCounters, RequestId, RequestState, SessionCatalog, SessionLedger,
+    SessionMutationKind, ShellState, ShellTransitionWatch, SupervisorConfig, TrackedCompletion,
+    TrackedHandle,
 };
 use crate::commands::CommandOutcome;
 use crate::commands::ServerCommand;
@@ -144,10 +145,12 @@ impl Actor {
                 last_connection: None,
                 published_items: None,
                 resources_shared: Arc::from(Vec::new()),
+                child_activity: Arc::from(std::collections::BTreeMap::new()),
                 published_signature: None,
                 updates,
                 details: HashMap::new(),
             },
+            children: ChildWatch::default(),
         }
     }
 
@@ -586,6 +589,10 @@ impl Actor {
             } => {
                 let result = self.subscribe_session_view(session);
                 let _ = completion.send(result);
+            }
+            ServerCommand::WatchChildren { parent, enabled } => {
+                self.set_child_watch(parent, enabled);
+                self.publish();
             }
             ServerCommand::CreateSession {
                 agent,

@@ -619,6 +619,17 @@ pub enum ServerCommand {
     Refresh,
     /// Open a session and fetch its authoritative page.
     OpenSession(SessionKey),
+    /// Opt in to (or out of) bounded running-child activity facts for one
+    /// parent session. While enabled, the supervisor keeps a lightweight
+    /// subscription to each of the parent's children that has a running job
+    /// (at most 8) and publishes their activity in
+    /// `ServerSnapshot::child_activity`. Fire-and-forget: no reply is owed.
+    WatchChildren {
+        /// Parent session whose running children to watch.
+        parent: SessionKey,
+        /// Whether the watch is on.
+        enabled: bool,
+    },
     /// Subscribe to one resident session without changing the selected route.
     SubscribeSession {
         /// Qualified identity to acquire.

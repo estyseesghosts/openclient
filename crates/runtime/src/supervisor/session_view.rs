@@ -79,6 +79,16 @@ pub(super) const SHELL_VIEW_READER: ViewReader = ViewReader(u64::MAX);
 /// One shared lease per session while at least one detail receiver exists.
 pub(super) const DETAIL_VIEW_READER: ViewReader = ViewReader(u64::MAX - 1);
 
+/// Lease held while the supervisor watches a running child session's facts.
+///
+/// Like the shell pin it is internal (the watcher owns no `watch` receiver),
+/// so [`ConversationState::leased_keys`] excludes it; unlike the shell pin it
+/// keeps the view resident against the budget, which is the point of the
+/// watch. Opening the child as a detail subscription leases
+/// [`DETAIL_VIEW_READER`] on the same view, so no second subscription is
+/// created.
+pub(super) const CHILD_VIEW_READER: ViewReader = ViewReader(u64::MAX - 2);
+
 /// How many detailed session views a supervisor keeps after their readers go.
 ///
 /// A view with a live reader (a session subscription) is never evicted. When
@@ -392,13 +402,14 @@ impl ConversationState {
     }
 
     /// Sessions some external reader holds a lease on, in a stable order.
-    /// The shell pin is internal: it keeps buffers resident but is not a
-    /// reader, so it never keeps its own watch alive.
+    /// The shell pin and the child-activity watch are internal: they keep
+    /// buffers resident but are not readers, so neither keeps its own watch
+    /// alive.
     pub(super) fn leased_keys(&self) -> Vec<SessionKey> {
         let mut keys: Vec<SessionKey> = self
             .leases
             .iter()
-            .filter(|(reader, _)| **reader != SHELL_VIEW_READER)
+            .filter(|(reader, _)| **reader != SHELL_VIEW_READER && **reader != CHILD_VIEW_READER)
             .flat_map(|(_, sessions)| sessions.iter().cloned())
             .collect();
         keys.sort_by(|left, right| left.session().as_str().cmp(right.session().as_str()));

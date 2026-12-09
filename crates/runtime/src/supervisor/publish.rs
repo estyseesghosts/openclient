@@ -493,6 +493,10 @@ impl Actor {
             self.publication.last_connection = Some(connection);
         }
 
+        // Child-activity watch: subscribe/unsubscribe to match the parent's
+        // running jobs and recompute facts from the watched resident views.
+        self.refresh_child_watch();
+
         // Externally-visible signature. If nothing the UI can observe changed,
         // do not allocate a snapshot or wake subscribers, even though an
         // internal helper called publish().
@@ -574,6 +578,7 @@ impl Actor {
             queue: queue.clone(),
             turn_work: turn_work.clone(),
             diagnostics: self.connection.diagnostics.iter().cloned().collect(),
+            child_activity: self.publication.child_activity.as_ref().clone(),
         };
         if self.publication.published_signature.as_ref() == Some(&signature) {
             return;
@@ -638,6 +643,7 @@ impl Actor {
             shell_outputs: self.shell.views_shared.clone(),
             last_error: self.connection.last_error.clone(),
             diagnostics: self.connection.diagnostics.iter().cloned().collect(),
+            child_activity: self.publication.child_activity.as_ref().clone(),
             transcript_revision: self.publication.transcript_revision,
             sessions_revision: self.publication.sessions_revision,
             resources_revision: self.publication.resources_revision,

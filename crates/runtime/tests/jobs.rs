@@ -142,6 +142,48 @@ async fn wait_for(
     }
 }
 
+async fn wait_for_stage(
+    receiver: &mut watch::Receiver<Arc<ServerSnapshot>>,
+    stage: &str,
+    predicate: impl Fn(&ServerSnapshot) -> bool,
+) -> Arc<ServerSnapshot> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let snapshot = receiver.borrow_and_update().clone();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for {stage}: child_activity={:?} last_error={:?}",
+            receiver
+                .borrow()
+                .child_activity
+                .keys()
+                .map(|k| k.session().as_str().to_owned())
+                .collect::<Vec<_>>(),
+            receiver.borrow().last_error
+        );
+        match tokio::time::timeout(remaining, receiver.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!("supervisor stopped at {stage}"),
+            Err(_) => panic!(
+                "timed out waiting for {stage}: child_activity={:?} last_error={:?}",
+                receiver
+                    .borrow()
+                    .child_activity
+                    .keys()
+                    .map(|k| k.session().as_str().to_owned())
+                    .collect::<Vec<_>>(),
+                receiver.borrow().last_error
+            ),
+        }
+    }
+}
+
 async fn emit(fake: &FakeServer, id: &str, kind: &str, data: Value) {
     fake.state()
         .emit(json!({
@@ -629,4 +671,346 @@ fn a_timed_out_shell_is_unknown_until_the_job_list_confirms_it() {
         runtime::TimedOutShell::Stopped,
         "another shell's job is not this shell's"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A8: bounded opt-in watch on running child sessions (`watch_children`).
+// ---------------------------------------------------------------------------
+
+fn child_job(id: &str, child_session: &str, status: &str) -> Value {
+    json!({
+        "id": id,
+        "kind": "subagent",
+        "status": status,
+        "title": id,
+        "childSessionID": child_session,
+    })
+}
+
+/// A child session whose newest page holds one running `read` tool call.
+fn child_with_running_read(id: &str, parent: &str, title: &str) -> Value {
+    let mut value = child(id, parent, title);
+    value["outcome"] = json!("running");
+    value
+}
+
+fn running_read_messages(session_id: &str) -> Vec<Value> {
+    vec![json!({
+        "id": format!("msg_{session_id}"),
+        "type": "assistant",
+        "time": {"created": 2.0},
+        "agent": "build",
+        "model": {"id": "model", "providerID": "provider"},
+        "content": [
+            {
+                "type": "tool",
+                "id": "call_read",
+                "name": "read",
+                "executed": false,
+                "state": {
+                    "status": "running",
+                    "input": {"filePath": "src/lib.rs"},
+                    "metadata": {}
+                },
+                "time": {"created": 3.0}
+            },
+            {"type": "text", "text": "working"}
+        ]
+    })]
+}
+
+async fn message_reads(fake: &FakeServer) -> Vec<String> {
+    fake.state().lock().await.message_reads.clone()
+}
+
+/// Parent B with two children (C1, C2), both running subagent jobs on B.
+fn two_running_children() -> FakeConfig {
+    let mut settings = config_for(
+        vec![
+            session("ses_a", "prj", "/srv/repo", "A"),
+            session("ses_b", "prj", "/srv/repo", "B"),
+            child_with_running_read("ses_c1", "ses_b", "explore"),
+            child_with_running_read("ses_c2", "ses_b", "explore"),
+        ],
+        "watch",
+    );
+    settings
+        .messages
+        .insert("ses_c1".into(), running_read_messages("ses_c1"));
+    settings
+        .messages
+        .insert("ses_c2".into(), running_read_messages("ses_c2"));
+    settings.session_jobs.insert(
+        "ses_b".into(),
+        vec![
+            child_job("job_c1", "ses_c1", "running"),
+            child_job("job_c2", "ses_c2", "running"),
+        ],
+    );
+    settings
+}
+
+#[tokio::test]
+async fn watching_a_parent_publishes_both_running_children_then_unsubscribes() {
+    let settings = two_running_children();
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let (c1, c2) = (key(server, "ses_c1"), key(server, "ses_c2"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut updates = handle.subscribe();
+    assert!(
+        handle.subscribe().borrow().child_activity.is_empty(),
+        "nothing is watched before opting in"
+    );
+
+    handle.watch_children(b.clone(), true).await.expect("watch");
+
+    // Parent B is not displayed, so its jobs are read for the watch alone.
+    // Entries appear as soon as the jobs confirm; labels arrive once each
+    // child's newest page has loaded.
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.child_activity.len() == 2
+            && snapshot
+                .child_activity
+                .values()
+                .all(|activity| activity.label.is_some())
+    })
+    .await;
+    for child_key in [&c1, &c2] {
+        let activity = &snapshot.child_activity[child_key];
+        assert_eq!(&activity.session, child_key);
+        assert_eq!(
+            activity.label.as_deref(),
+            Some("Read src/lib.rs"),
+            "label of the newest running tool"
+        );
+        assert_eq!(
+            activity.category,
+            Some(projection::ToolCategory::Read),
+            "category of the running tool"
+        );
+        assert_eq!(activity.tool_calls, 1, "tool calls from the loaded page");
+    }
+
+    // Observe B directly, as a foreground consumer would, so its job list
+    // is re-read on lifecycle events (the pre-A8 mechanism); the watch
+    // subscribes on top of the same read.
+    let mut b_view = handle.subscribe_session(b.clone()).await.expect("B view");
+    wait_view(&mut b_view, |snapshot| {
+        job_ids(&snapshot.jobs).is_some_and(|jobs| jobs.len() == 2)
+    })
+    .await;
+    // Finishing C1's job removes exactly C1; C2 stays watched. A bare idle
+    // for a non-displayed parent still re-reads jobs once the parent itself
+    // is the watched session.
+    set_jobs(
+        &fake,
+        "ses_b",
+        vec![
+            child_job("job_c1", "ses_c1", "completed"),
+            child_job("job_c2", "ses_c2", "running"),
+        ],
+    )
+    .await;
+    // Lifecycle events land on the child session; the watch re-reads the
+    // parent's jobs in response (see `note_job_event`).
+    emit(
+        &fake,
+        "evt_c1_tool_finished",
+        "session.tool.success",
+        json!({
+            "sessionID": "ses_c1",
+            "assistantMessageID": "msg_ses_c1",
+            "id": "call_read",
+            "content": [{"type": "text", "text": "ok"}],
+            "executed": true
+        }),
+    )
+    .await;
+    idle(&fake, "evt_c1_idle_watch", "ses_c1").await;
+    idle(&fake, "evt_b_idle_watch2", "ses_b").await;
+    let snapshot = wait_for_stage(&mut updates, "c1-finished", |snapshot| {
+        !snapshot.child_activity.contains_key(&c1)
+    })
+    .await;
+    assert_eq!(snapshot.child_activity.len(), 1);
+
+    // Disabling the watch removes every entry.
+    handle
+        .watch_children(b.clone(), false)
+        .await
+        .expect("unwatch");
+    let snapshot = wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
+    assert!(snapshot.child_activity.is_empty());
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn opening_a_watched_child_reuses_its_subscription() {
+    let settings = two_running_children();
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let c1 = key(server, "ses_c1");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut updates = handle.subscribe();
+
+    handle.watch_children(b.clone(), true).await.expect("watch");
+    wait_for(&mut updates, |snapshot| {
+        snapshot
+            .child_activity
+            .get(&c1)
+            .is_some_and(|activity| activity.label.is_some())
+    })
+    .await;
+    let reads_before = message_reads(&fake)
+        .await
+        .iter()
+        .filter(|id| *id == "ses_c1")
+        .count();
+    assert!(
+        reads_before >= 1,
+        "the watch read C1's newest page once: {reads_before}"
+    );
+
+    // Open the child as the active session. The resident view the watch
+    // created is reused: the open issues no fresh tail read for C1, and the
+    // activity entry survives the route change.
+    handle
+        .send(ServerCommand::OpenSession(c1.clone()))
+        .await
+        .expect("open child");
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.active.as_ref().is_some_and(|view| view.key == c1)
+            && snapshot.child_activity.contains_key(&c1)
+    })
+    .await;
+    assert_eq!(snapshot.child_activity.len(), 2);
+    let reads_after = message_reads(&fake)
+        .await
+        .iter()
+        .filter(|id| *id == "ses_c1")
+        .count();
+    assert_eq!(
+        reads_after, reads_before,
+        "opening the child must not create a second subscription/read"
+    );
+
+    // Disabling the watch while the child is open keeps the child's own
+    // subscription: it stays the active session with loaded history.
+    handle
+        .watch_children(b.clone(), false)
+        .await
+        .expect("unwatch");
+    let snapshot = wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
+    assert!(
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|view| view.key == c1 && !view.items.is_empty()),
+        "the opened child keeps its own subscription after the watch ends"
+    );
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn changing_the_watched_parent_replaces_the_subscription() {
+    let settings = two_running_children();
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let c1 = key(server, "ses_c1");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+    let mut updates = handle.subscribe();
+
+    handle
+        .watch_children(b.clone(), true)
+        .await
+        .expect("watch B");
+    wait_for(&mut updates, |snapshot| {
+        snapshot.child_activity.contains_key(&c1)
+    })
+    .await;
+
+    // A has no running child jobs: switching parents empties the map.
+    handle
+        .watch_children(a.clone(), true)
+        .await
+        .expect("watch A");
+    let snapshot = wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
+    assert!(snapshot.child_activity.is_empty());
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[test]
+#[ignore = "soak: run explicitly with --ignored; ~50 sequential job cycles"]
+fn soak_fifty_child_jobs_leave_no_subscription_behind() {
+    // Runtime coverage of the full cycle lives in the test above; this
+    // ignored soak repeats it at volume through the same public handle so a
+    // leak shows up as a still-published entry after every job ends. The
+    // body is intentionally the async scenario driven by tokio below.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let settings = two_running_children();
+        let fake = FakeServer::start(settings).await.expect("fake");
+        let server = ServerId::new();
+        let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+        let c1 = key(server, "ses_c1");
+        let handle = runtime::spawn(config(&fake, server, &a));
+        ready(&handle).await;
+        let mut updates = handle.subscribe();
+        handle.watch_children(b.clone(), true).await.expect("watch");
+        for cycle in 0..50 {
+            set_jobs(
+                &fake,
+                "ses_b",
+                vec![
+                    child_job("job_c1", "ses_c1", "running"),
+                    child_job("job_c2", "ses_c2", "running"),
+                ],
+            )
+            .await;
+            idle(&fake, &format!("evt_soak_{cycle}"), "ses_b").await;
+            wait_for(&mut updates, |snapshot| {
+                snapshot.child_activity.contains_key(&c1)
+            })
+            .await;
+            set_jobs(
+                &fake,
+                "ses_b",
+                vec![
+                    child_job("job_c1", "ses_c1", "completed"),
+                    child_job("job_c2", "ses_c2", "completed"),
+                ],
+            )
+            .await;
+            idle(&fake, &format!("evt_soak_end_{cycle}"), "ses_b").await;
+            wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
+        }
+        handle.watch_children(b, false).await.expect("unwatch");
+        handle
+            .send(ServerCommand::Shutdown)
+            .await
+            .expect("shutdown");
+        fake.shutdown();
+    });
 }

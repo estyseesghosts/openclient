@@ -78,6 +78,7 @@ mod goals;
 mod revert;
 mod shell;
 
+mod child_activity;
 mod publish;
 
 #[cfg(test)]
@@ -601,6 +602,26 @@ struct PublicationSignature {
     queue: Option<crate::snapshot::ClientQueue>,
     turn_work: Option<std::sync::Arc<crate::snapshot::TurnWork>>,
     diagnostics: Vec<crate::snapshot::Diagnostic>,
+    child_activity: std::collections::BTreeMap<SessionKey, crate::snapshot::ChildActivity>,
+}
+
+/// Bounded opt-in watch on one parent's running child sessions (A8).
+///
+/// While enabled, each child with a running job holds a
+/// [`session_view::CHILD_VIEW_READER`] lease and a tail-only history subscription;
+/// the map published in `child_activity` is recomputed from those resident
+/// views. At most [`child_activity::MAX_WATCHED_CHILDREN`] children are ever
+/// watched: a ninth running child stays unsubscribed until a slot frees.
+/// Unsubscribing happens when the job ends, the watch is disabled, or the
+/// parent changes, so finished children are never retained.
+#[derive(Debug, Default)]
+struct ChildWatch {
+    /// Parent whose children are watched, when the watch is on.
+    parent: Option<SessionKey>,
+    /// Children currently subscribed (lease held), in subscription order.
+    watched: Vec<SessionKey>,
+    /// Last published activity per watched child, for change detection.
+    activities: std::collections::BTreeMap<SessionKey, crate::snapshot::ChildActivity>,
 }
 
 /// Connection and reconnect state for the current generation.
@@ -906,6 +927,8 @@ struct PublicationState {
     last_connection: Option<(ConnectionStatus, u64, Option<String>, Option<String>)>,
     published_items: Option<projection::TranscriptRows>,
     resources_shared: Arc<[crate::snapshot::SessionResource]>,
+    child_activity:
+        std::sync::Arc<std::collections::BTreeMap<SessionKey, crate::snapshot::ChildActivity>>,
     published_signature: Option<PublicationSignature>,
     updates: watch::Sender<Arc<ServerSnapshot>>,
     details: HashMap<SessionKey, watch::Sender<Arc<crate::SessionViewSnapshot>>>,
@@ -934,6 +957,7 @@ struct Actor {
     queues: client_queue::ClientQueues,
     turn_work: turn_work::TurnWorks,
     publication: PublicationState,
+    children: ChildWatch,
 }
 
 /// Identity carried by the one-shot "background the next shell" intent.
