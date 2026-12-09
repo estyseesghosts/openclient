@@ -6,8 +6,10 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::mem::size_of;
 
+use harness_api::ContentPart;
 use harness_api::ConversationEntry;
 use harness_api::Diagnostic;
+use harness_api::EntryContent;
 use harness_api::ItemId;
 use harness_api::NativeEventId;
 use identity::SessionKey;
@@ -40,6 +42,14 @@ pub struct ConversationStore {
     pub(crate) removal_order: VecDeque<(ItemId, ConversationRevision)>,
     pub(crate) oldest_safe_ticket: ConversationRevision,
     pub(crate) requires_reconciliation: bool,
+    /// Per-kind ordinal -> index into the entry's parts, for entries built
+    /// from streamed events. Some servers number text and reasoning
+    /// fragments with independent counters, so both kinds can legitimately
+    /// use ordinal 0 in one message; the parts vector stays in arrival
+    /// order and this map says which slot each (kind, ordinal) owns.
+    /// Rebuilt from the parts themselves whenever a snapshot replaces an
+    /// entry wholesale.
+    pub(crate) part_ordinals: HashMap<(ItemId, bool), Vec<usize>>,
     changes: StoreChanges,
     estimated_payloads: RefCell<HashMap<ItemId, usize>>,
     dirty_payload_ids: RefCell<HashSet<ItemId>>,
@@ -63,6 +73,7 @@ impl ConversationStore {
             removal_order: VecDeque::new(),
             oldest_safe_ticket: ConversationRevision::INITIAL,
             requires_reconciliation: false,
+            part_ordinals: HashMap::new(),
             changes: StoreChanges::default(),
             estimated_payloads: RefCell::new(HashMap::new()),
             dirty_payload_ids: RefCell::new(HashSet::new()),
@@ -330,6 +341,36 @@ impl ConversationStore {
                     self.removed.remove(&expired);
                 }
             }
+        }
+    }
+    /// Rebuilds one entry's per-kind ordinal slots from its canonical parts.
+    ///
+    /// Snapshot parts carry no per-kind counters, so the k-th part of a kind
+    /// in vector order owns that kind's ordinal k. Live events arriving
+    /// after the snapshot extend the same numbering in arrival order.
+    pub(crate) fn rebuild_part_ordinals(&mut self, item: &ItemId) {
+        self.part_ordinals.remove(&(item.clone(), false));
+        self.part_ordinals.remove(&(item.clone(), true));
+        let Some(entry) = self.message(item) else {
+            return;
+        };
+        let EntryContent::Assistant(assistant) = &entry.content else {
+            return;
+        };
+        let mut slots: Vec<(bool, usize)> = Vec::new();
+        for (index, part) in assistant.parts.iter().enumerate() {
+            let reasoning = match part {
+                ContentPart::Text(_) => false,
+                ContentPart::Reasoning { .. } => true,
+                _ => continue,
+            };
+            slots.push((reasoning, index));
+        }
+        for (reasoning, index) in slots {
+            self.part_ordinals
+                .entry((item.clone(), reasoning))
+                .or_default()
+                .push(index);
         }
     }
     pub(crate) fn remember_event(&mut self, id: &NativeEventId) -> bool {

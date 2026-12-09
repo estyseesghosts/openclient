@@ -1,0 +1,106 @@
+//! Opt-in recording of raw OpenCode v2 event envelopes.
+//!
+//! Recording is off unless `OPENCLIENT_RECORD_EVENTS` names a file. It exists
+//! to capture a failing live stream so the sequence can be replayed as a
+//! deterministic test; it is never enabled by default and never writes
+//! anywhere the operator did not name. Set `OPENCLIENT_RECORD_SESSION` to a
+//! session ID to record only that session's events.
+//!
+//! Recorded envelopes contain message content. Treat the file as private
+//! transcript data: it is a debugging capture, not a log.
+
+use std::fs::File;
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+use protocol_v2::EventEnvelope;
+
+/// Environment variable naming the capture file. Unset means no recording.
+pub const RECORD_ENV: &str = "OPENCLIENT_RECORD_EVENTS";
+/// Environment variable restricting capture to one session ID.
+pub const RECORD_SESSION_ENV: &str = "OPENCLIENT_RECORD_SESSION";
+
+fn recorder() -> Option<&'static Mutex<File>> {
+    static RECORDER: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+    RECORDER
+        .get_or_init(|| {
+            let path = std::env::var_os(RECORD_ENV)?;
+            let path = std::path::PathBuf::from(path);
+            File::create(path).ok().map(Mutex::new)
+        })
+        .as_ref()
+}
+
+fn wanted(envelope: &EventEnvelope) -> bool {
+    let Ok(wanted) = std::env::var(RECORD_SESSION_ENV) else {
+        return true;
+    };
+    if wanted.is_empty() {
+        return true;
+    }
+    envelope
+        .data
+        .get("sessionID")
+        .and_then(|value| value.as_str())
+        .is_some_and(|session| session == wanted)
+}
+
+/// Appends one envelope as a JSON line when recording is enabled.
+///
+/// This is best-effort diagnostics: a full disk or a removed file must never
+/// break event delivery, so write failures are ignored.
+pub(crate) fn record_envelope(envelope: &EventEnvelope) {
+    let Some(file) = recorder() else {
+        return;
+    };
+    if !wanted(envelope) {
+        return;
+    }
+    let Ok(mut line) = serde_json::to_string(envelope) else {
+        return;
+    };
+    line.push('\n');
+    if let Ok(mut file) = file.lock() {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::record_envelope;
+    use super::RECORD_ENV;
+    use super::RECORD_SESSION_ENV;
+    use protocol_v2::EventEnvelope;
+
+    #[test]
+    fn recording_is_opt_in_and_appends_json_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "openclient-record-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // The recorder resolves its path once per process; this test runs in
+        // its own binary and is the only writer of these variables.
+        std::env::set_var(RECORD_ENV, &path);
+        std::env::remove_var(RECORD_SESSION_ENV);
+        let envelope: EventEnvelope = serde_json::from_value(json!({
+            "id": "evt_record_1",
+            "type": "session.text.delta",
+            "data": {"sessionID": "ses_record", "assistantMessageID": "msg_1", "ordinal": 0, "delta": "hi"}
+        }))
+        .expect("envelope decodes");
+        record_envelope(&envelope);
+
+        let text = std::fs::read_to_string(&path).expect("capture file exists");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let recorded: EventEnvelope =
+            serde_json::from_str(lines[0]).expect("recorded line is an envelope");
+        assert_eq!(recorded.id, "evt_record_1");
+        assert_eq!(recorded.kind, "session.text.delta");
+    }
+}

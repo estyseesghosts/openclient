@@ -28,6 +28,7 @@ use crate::catalog;
 use crate::conversation;
 use crate::goal_action;
 use crate::interactions;
+use crate::record;
 use crate::server_events;
 use crate::session_values;
 
@@ -189,6 +190,9 @@ impl domain::EventSource for Events {
     fn next(&mut self) -> domain::NextEvent<'_> {
         Box::pin(async move {
             let next = self.stream.next().await?;
+            if let Ok(envelope) = &next {
+                record::record_envelope(envelope);
+            }
             Some(
                 next.map(|envelope| server_events::server_event(self.server, &envelope))
                     .map_err(backend_error),

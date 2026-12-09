@@ -735,3 +735,177 @@ fn diagnostics_and_deduplication_histories_are_bounded_and_accounted() {
     assert_eq!(store.removed.len(), 4096);
     assert_ne!(store.estimated_retained_bytes(), usize::MAX);
 }
+
+fn reasoning_delta(session: &SessionKey, id: &str, ordinal: u64, value: &str) -> ConversationEvent {
+    event(
+        session,
+        id,
+        ConversationChange::TextDelta {
+            target: target(session, ordinal),
+            kind: TextKind::Reasoning,
+            delta: value.into(),
+        },
+    )
+}
+
+fn reasoning_final(session: &SessionKey, id: &str, ordinal: u64, value: &str) -> ConversationEvent {
+    event(
+        session,
+        id,
+        ConversationChange::TextFinalized {
+            target: target(session, ordinal),
+            kind: TextKind::Reasoning,
+            text: value.into(),
+        },
+    )
+}
+
+/// Synthetic replay of the live OpenCode 2.4.3 sequence behind the
+/// "content ordinal 0 has an inconsistent part kind" rejection
+/// (Margarita `docs/live-evidence/2026-12-04-m4-attempts.txt`). The server's
+/// stream publisher numbers text and reasoning fragments with independent
+/// counters, so both legitimately start at ordinal 0; interleaved deltas for
+/// the two kinds must both land, in arrival order.
+#[test]
+fn per_kind_ordinals_interleave_without_rejection() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let sequence = [
+        event(
+            &s,
+            "r-start",
+            ConversationChange::TextStarted {
+                target: target(&s, 0),
+                kind: TextKind::Reasoning,
+            },
+        ),
+        reasoning_delta(&s, "r-d1", 0, "thinking "),
+        event(
+            &s,
+            "t-start",
+            ConversationChange::TextStarted {
+                target: target(&s, 0),
+                kind: TextKind::Answer,
+            },
+        ),
+        delta(&s, "t-d1", 0, "answer "),
+        reasoning_delta(&s, "r-d2", 0, "more"),
+        delta(&s, "t-d2", 0, "text"),
+        reasoning_final(&s, "r-end", 0, "thinking more"),
+        event(
+            &s,
+            "t-end",
+            ConversationChange::TextFinalized {
+                target: target(&s, 0),
+                kind: TextKind::Answer,
+                text: "answer text".into(),
+            },
+        ),
+    ];
+    for step in &sequence {
+        store.apply_event(step).expect("replay applies");
+    }
+    let EntryContent::Assistant(assistant) = &store
+        .message(&item(&s, "msg_1"))
+        .expect("assistant")
+        .content
+    else {
+        panic!("expected assistant entry");
+    };
+    assert_eq!(assistant.parts.len(), 2);
+    assert!(
+        matches!(&assistant.parts[0], ContentPart::Reasoning { text, .. } if text == "thinking more")
+    );
+    assert!(matches!(&assistant.parts[1], ContentPart::Text(text) if text == "answer text"));
+    assert_eq!(store.usage_revision(), ConversationRevision::INITIAL);
+}
+
+/// A second text fragment at the next per-kind ordinal after reasoning has
+/// also started keeps both parts, in arrival order.
+#[test]
+fn second_text_fragment_appends_after_reasoning() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&reasoning_delta(&s, "r1", 0, "plan"))
+        .expect("reasoning applies");
+    store
+        .apply_event(&delta(&s, "t1", 0, "one"))
+        .expect("text applies");
+    store
+        .apply_event(&event(
+            &s,
+            "t2",
+            ConversationChange::TextDelta {
+                target: target(&s, 1),
+                kind: TextKind::Answer,
+                delta: "two".into(),
+            },
+        ))
+        .expect("second text applies");
+    let EntryContent::Assistant(assistant) = &store
+        .message(&item(&s, "msg_1"))
+        .expect("assistant")
+        .content
+    else {
+        panic!("expected assistant entry");
+    };
+    assert_eq!(assistant.parts.len(), 3);
+}
+
+/// Interleaving kinds at the same ordinal never overwrites visible text: a
+/// delta for one kind must not append into the other kind's part.
+#[test]
+fn interleaved_kinds_do_not_cross_append() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&reasoning_delta(&s, "r1", 0, "R"))
+        .expect("reasoning applies");
+    store
+        .apply_event(&delta(&s, "t1", 0, "A"))
+        .expect("text applies");
+    let EntryContent::Assistant(assistant) = &store
+        .message(&item(&s, "msg_1"))
+        .expect("assistant")
+        .content
+    else {
+        panic!("expected assistant entry");
+    };
+    assert!(matches!(&assistant.parts[0], ContentPart::Reasoning { text, .. } if text == "R"));
+    assert!(matches!(&assistant.parts[1], ContentPart::Text(text) if text == "A"));
+}
+
+/// A tool placed over streaming text at the same slot is a genuine
+/// inconsistency: it must still reject (the runtime reconciles it through
+/// the history tail), never overwrite visible text.
+#[test]
+fn tool_over_streaming_text_still_rejects() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&delta(&s, "t1", 0, "visible"))
+        .expect("text applies");
+    let tool = harness_api::ToolCall {
+        id: "call_1".into(),
+        name: "bash".into(),
+        executed: false,
+        state: ToolState::Streaming {
+            input: String::new(),
+        },
+        time: harness_api::ConversationTime::default(),
+    };
+    let replaced = event(
+        &s,
+        "tool-replace",
+        ConversationChange::ToolReplaced {
+            target: target(&s, 0),
+            tool: Box::new(tool),
+        },
+    );
+    assert!(matches!(
+        store.apply_event(&replaced),
+        Err(ConversationError::InconsistentPart { .. })
+    ));
+    assert_eq!(assistant_text(&store), Some("visible"));
+}

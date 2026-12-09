@@ -24,6 +24,18 @@ use crate::types::MAX_PART_GAP;
 
 const RUNNING_OUTPUT_LIMIT: usize = 16 * 1024;
 
+/// Where one streamed fragment belongs in an entry's parts vector.
+enum PartSlot {
+    /// Turn-qualified items share one ordinal counter across kinds.
+    Shared(usize),
+    /// The (kind, ordinal) pair already owns this parts index.
+    Existing(usize),
+    /// The fragment starts a new part at the end, in arrival order.
+    Append,
+    /// Earlier fragments of this kind were lost; fill unknown slots first.
+    Gap,
+}
+
 fn append_running_output(metadata: &mut DataValue, delta: &str) -> bool {
     if delta.is_empty() {
         return false;
@@ -325,6 +337,52 @@ impl ConversationStore {
             _ => Err(ConversationError::NotAssistant(Box::new(item.clone()))),
         }
     }
+    /// Resolves one streamed fragment to its slot in the parts vector.
+    ///
+    /// Some servers (OpenCode's stream publisher) number text and reasoning
+    /// fragments with independent counters, so ordinal 0 legitimately names
+    /// one part of each kind in the same message, interleaved in arrival
+    /// order. Turn-qualified items (Codex) share one counter across kinds,
+    /// so their ordinal names the slot directly. Both readings are resolved
+    /// without overwriting a part the reader may already have seen.
+    fn part_slot(
+        &self,
+        item: &ItemId,
+        kind: TextKind,
+        ordinal: usize,
+        parts_len: usize,
+    ) -> Result<PartSlot, ConversationError> {
+        if item.turn().is_some() {
+            return Ok(PartSlot::Shared(ordinal));
+        }
+        // A bounded gap within one counter is tolerated exactly as the
+        // shared-counter path tolerates it: the missing slots are recorded
+        // as unknown parts by the caller. The gap is measured against the
+        // parts vector, which is the hostile-ordinal bound.
+        let known = self
+            .part_ordinals
+            .get(&(item.clone(), kind == TextKind::Reasoning))
+            .map_or(0, Vec::len);
+        if ordinal < known {
+            let slots = self
+                .part_ordinals
+                .get(&(item.clone(), kind == TextKind::Reasoning))
+                .expect("known slot count");
+            return Ok(PartSlot::Existing(slots[ordinal]));
+        }
+        if ordinal > known.saturating_add(MAX_PART_GAP) {
+            return Err(ConversationError::SparsePartGap {
+                ordinal,
+                current: known,
+            });
+        }
+        let _ = parts_len;
+        Ok(if ordinal == known {
+            PartSlot::Append
+        } else {
+            PartSlot::Gap
+        })
+    }
     fn ensure_part(
         &mut self,
         target: &PartTarget,
@@ -342,38 +400,123 @@ impl ConversationStore {
             });
         }
         self.ensure_assistant(target.item(), target.message())?;
-        let assistant = self.assistant_mut(target.item())?;
-        if ordinal > assistant.parts.len().saturating_add(MAX_PART_GAP) {
-            return Err(ConversationError::SparsePartGap {
-                ordinal,
-                current: assistant.parts.len(),
-            });
-        }
-        while assistant.parts.len() < ordinal {
-            assistant.parts.push(ContentPart::Unknown(None));
-        }
-        let desired = match kind {
-            TextKind::Answer => ContentPart::Text(String::new()),
-            TextKind::Reasoning => ContentPart::Reasoning {
-                text: String::new(),
-                created: None,
-                completed: None,
-            },
+        let item = target.item().clone();
+        let parts_len = {
+            let assistant = self.assistant_mut(&item)?;
+            assistant.parts.len()
         };
-        if ordinal < assistant.parts.len() {
-            match (&assistant.parts[ordinal], kind) {
-                (ContentPart::Text(_), TextKind::Answer)
-                | (ContentPart::Reasoning { .. }, TextKind::Reasoning) => Ok(false),
-                (ContentPart::Unknown(None), _) => {
-                    assistant.parts[ordinal] = desired;
+        match self.part_slot(&item, kind, ordinal, parts_len)? {
+            PartSlot::Shared(index) => {
+                let assistant = self.assistant_mut(&item)?;
+                if index > assistant.parts.len().saturating_add(MAX_PART_GAP) {
+                    return Err(ConversationError::SparsePartGap {
+                        ordinal,
+                        current: assistant.parts.len(),
+                    });
+                }
+                while assistant.parts.len() < index {
+                    assistant.parts.push(ContentPart::Unknown(None));
+                }
+                let desired = match kind {
+                    TextKind::Answer => ContentPart::Text(String::new()),
+                    TextKind::Reasoning => ContentPart::Reasoning {
+                        text: String::new(),
+                        created: None,
+                        completed: None,
+                    },
+                };
+                if index < assistant.parts.len() {
+                    match (&assistant.parts[index], kind) {
+                        (ContentPart::Text(_), TextKind::Answer)
+                        | (ContentPart::Reasoning { .. }, TextKind::Reasoning) => Ok(false),
+                        (ContentPart::Unknown(None), _) => {
+                            assistant.parts[index] = desired;
+                            Ok(true)
+                        }
+                        _ => Err(ConversationError::InconsistentPart { ordinal }),
+                    }
+                } else {
+                    assistant.parts.push(desired);
                     Ok(true)
                 }
-                _ => Err(ConversationError::InconsistentPart { ordinal }),
             }
-        } else {
-            assistant.parts.push(desired);
-            Ok(true)
+            PartSlot::Existing(index) => {
+                let assistant = self.assistant_mut(&item)?;
+                let desired = match kind {
+                    TextKind::Answer => ContentPart::Text(String::new()),
+                    TextKind::Reasoning => ContentPart::Reasoning {
+                        text: String::new(),
+                        created: None,
+                        completed: None,
+                    },
+                };
+                match (&assistant.parts[index], kind) {
+                    (ContentPart::Text(_), TextKind::Answer)
+                    | (ContentPart::Reasoning { .. }, TextKind::Reasoning) => Ok(false),
+                    (ContentPart::Unknown(None), _) => {
+                        assistant.parts[index] = desired;
+                        Ok(true)
+                    }
+                    _ => Err(ConversationError::InconsistentPart { ordinal }),
+                }
+            }
+            PartSlot::Append | PartSlot::Gap => {
+                let desired = match kind {
+                    TextKind::Answer => ContentPart::Text(String::new()),
+                    TextKind::Reasoning => ContentPart::Reasoning {
+                        text: String::new(),
+                        created: None,
+                        completed: None,
+                    },
+                };
+                self.append_part(item, kind, ordinal, desired)
+            }
         }
+    }
+    fn append_part(
+        &mut self,
+        item: ItemId,
+        kind: TextKind,
+        ordinal: usize,
+        desired: ContentPart,
+    ) -> Result<bool, ConversationError> {
+        // For a within-bound gap, earlier lost fragments of this kind occupy
+        // unknown slots so later ordinals stay aligned.
+        let known = self
+            .part_ordinals
+            .get(&(item.clone(), kind == TextKind::Reasoning))
+            .map_or(0, Vec::len);
+        let mut wanted = known;
+        while wanted < ordinal {
+            let slot = {
+                let assistant = self.assistant_mut(&item)?;
+                if assistant.parts.len() >= MAX_PARTS_PER_MESSAGE {
+                    return Err(ConversationError::OrdinalTooLarge);
+                }
+                let slot = assistant.parts.len();
+                assistant.parts.push(ContentPart::Unknown(None));
+                slot
+            };
+            self.part_ordinals
+                .entry((item.clone(), kind == TextKind::Reasoning))
+                .or_default()
+                .push(slot);
+            wanted += 1;
+        }
+        let index = {
+            let assistant = self.assistant_mut(&item)?;
+            if assistant.parts.len() >= MAX_PARTS_PER_MESSAGE {
+                return Err(ConversationError::OrdinalTooLarge);
+            }
+            let index = assistant.parts.len();
+            assistant.parts.push(desired);
+            index
+        };
+        self.part_ordinals
+            .entry((item, kind == TextKind::Reasoning))
+            .or_default()
+            .push(index);
+        Ok(true)
     }
     fn update_text(
         &mut self,
@@ -382,11 +525,24 @@ impl ConversationStore {
         value: &str,
         replace: bool,
     ) -> Result<bool, ConversationError> {
-        let created = self.ensure_part(target, kind)?;
-        let assistant = self.assistant_mut(target.item())?;
         let ordinal =
             usize::try_from(target.ordinal()).map_err(|_| ConversationError::OrdinalTooLarge)?;
-        let text = match (&mut assistant.parts[ordinal], kind) {
+        let created = self.ensure_part(target, kind)?;
+        // The slot is now recorded (or already existed); resolve it again
+        // against the parts the ensure step left behind.
+        let item = target.item().clone();
+        let index = match self.part_slot(&item, kind, ordinal, 0)? {
+            PartSlot::Shared(index) | PartSlot::Existing(index) => index,
+            PartSlot::Append | PartSlot::Gap => {
+                let slots = self
+                    .part_ordinals
+                    .get(&(item.clone(), kind == TextKind::Reasoning))
+                    .expect("ensure recorded the slot");
+                *slots.last().expect("recorded slot")
+            }
+        };
+        let assistant = self.assistant_mut(&item)?;
+        let text = match (&mut assistant.parts[index], kind) {
             (ContentPart::Text(text), TextKind::Answer)
             | (ContentPart::Reasoning { text, .. }, TextKind::Reasoning) => text,
             _ => return Err(ConversationError::InconsistentPart { ordinal }),

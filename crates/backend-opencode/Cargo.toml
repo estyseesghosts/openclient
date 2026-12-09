@@ -10,6 +10,9 @@ description = "OpenCode provider translation and adapter."
 [lints]
 workspace = true
 
+[dev-dependencies]
+conversations.workspace = true
+
 [dependencies]
 harness-api.workspace = true
 identity.workspace = true

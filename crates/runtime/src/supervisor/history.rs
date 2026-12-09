@@ -434,6 +434,19 @@ impl Actor {
                 match result {
                     Ok(read) => {
                         history_succeeded = true;
+                        // A repaired stream must not leave its rejection
+                        // notice behind: the follow-up tail proved the
+                        // canonical history, so the stale diagnostic clears.
+                        // `history_error` stays until reconciliation finishes
+                        // (handled below), as before.
+                        if self
+                            .connection
+                            .last_error
+                            .as_deref()
+                            .is_some_and(|text| text.starts_with("conversation update rejected"))
+                        {
+                            self.connection.last_error = None;
+                        }
                         self.requests.history_retry_attempts.remove(&session);
                         let more = read.has_more();
                         let next = read.next.clone();

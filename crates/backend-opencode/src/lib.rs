@@ -4,6 +4,7 @@ mod connection;
 mod conversation;
 mod goal_action;
 mod interactions;
+mod record;
 mod server_events;
 mod session_values;
 

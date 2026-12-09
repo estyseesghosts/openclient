@@ -108,6 +108,14 @@ impl ConversationStore {
         if changed {
             self.record_full_rebuild();
         }
+        let ordinal_items: Vec<ItemId> = self
+            .entries
+            .iter()
+            .map(|entry| entry.message.item().clone())
+            .collect();
+        for id in &ordinal_items {
+            self.rebuild_part_ordinals(id);
+        }
         if preserved_newer {
             self.requires_reconciliation = true;
             Ok(SnapshotOutcome::MergedWithNewerLocalState)
@@ -175,6 +183,14 @@ impl ConversationStore {
             older.append(&mut self.entries);
             self.entries = older;
             self.rebuild_index();
+            let ordinal_items: Vec<ItemId> = self
+                .entries
+                .iter()
+                .map(|entry| entry.message.item().clone())
+                .collect();
+            for id in &ordinal_items {
+                self.rebuild_part_ordinals(id);
+            }
         }
         Ok(added)
     }
