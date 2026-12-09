@@ -1618,6 +1618,7 @@ mod tests {
                 additions,
                 deletions: 1,
                 hidden: 0,
+                numbered: false,
             }),
             has_full_content: true,
             truncated: false,

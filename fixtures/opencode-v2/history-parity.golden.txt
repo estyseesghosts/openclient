@@ -66,7 +66,7 @@ row 11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c1/group message
   inspect=None
   child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c1"), name: "read", label: "Read src/a.rs", status: Completed, body: "contents", diff: None, has_full_content: true, truncated: false }
     inspect=Some("contents")
-  child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c2"), name: "edit", label: "Edit src/a.rs  +1 −1", status: Completed, body: "src/a.rs  +1 −1", diff: Some(DiffPreview { path: Some("src/a.rs"), lines: [DiffLine { kind: Header, text: "@@ -1 +1 @@" }, DiffLine { kind: Remove, text: "-old" }, DiffLine { kind: Add, text: "+new" }], additions: 1, deletions: 1, hidden: 0 }), has_full_content: true, truncated: false }
+  child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c2"), name: "edit", label: "Edit src/a.rs  +1 −1", status: Completed, body: "src/a.rs  +1 −1", diff: Some(DiffPreview { path: Some("src/a.rs"), lines: [DiffLine { kind: Header, text: "@@ -1 +1 @@", old_line: None, new_line: None }, DiffLine { kind: Remove, text: "-old", old_line: Some(1), new_line: None }, DiffLine { kind: Add, text: "+new", old_line: None, new_line: Some(1) }], additions: 1, deletions: 1, hidden: 0, numbered: true }), has_full_content: true, truncated: false }
     inspect=Some("edit applied")
 row 11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c3/group message=Some("msg_09") kind=ToolGroup status=Failed heading="Ran 1 shell command"
   body=""

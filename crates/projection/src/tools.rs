@@ -48,6 +48,12 @@ pub struct DiffLine {
     pub kind: DiffLineKind,
     /// Complete line, including its diff prefix.
     pub text: String,
+    /// Line number in the old file, when the patch came from the server
+    /// with hunk headers. `None` for headers, additions, and every line
+    /// of a synthesised diff: unknown is never shown as a guessed number.
+    pub old_line: Option<u32>,
+    /// Line number in the new file, under the same rules as `old_line`.
+    pub new_line: Option<u32>,
 }
 
 /// Semantic role of a diff line.
@@ -76,6 +82,11 @@ pub struct DiffPreview {
     pub deletions: usize,
     /// Lines omitted from `lines`.
     pub hidden: usize,
+    /// Whether the patch came from server metadata or `patchText` with
+    /// real hunk headers. `false` for synthesised `oldString`/`newString`
+    /// diffs, whose file position is unknown; only `true` previews carry
+    /// line numbers.
+    pub numbered: bool,
 }
 
 impl DiffPreview {
@@ -471,12 +482,15 @@ pub fn edit_diff(tool: &ToolCall) -> Option<DiffPreview> {
     }
     let input = input(tool);
     let path = tool_path(tool);
-    let patch = metadata(tool)
+    // Provenance decides numbering: a server patch or `patchText` carries
+    // real `@@` headers; a synthesised diff does not know where in the
+    // file the edit is, so it is never numbered from 1.
+    let (patch, numbered) = metadata(tool)
         .and_then(|metadata| {
             for key in ["diff", "patch", "patchText"] {
                 if let Some(value) = object_string(metadata, key) {
                     if !value.trim().is_empty() {
-                        return Some(value.to_owned());
+                        return Some((value.to_owned(), true));
                     }
                 }
             }
@@ -485,22 +499,22 @@ pub fn edit_diff(tool: &ToolCall) -> Option<DiffPreview> {
         .or_else(|| {
             object_string(input, "patchText")
                 .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
+                .map(|value| (value.to_owned(), true))
         })
         .or_else(|| {
             let old = object_string(input, "oldString")?;
             let new = object_string(input, "newString")?;
-            Some(unified(path.as_deref(), old, new))
+            Some((unified(path.as_deref(), old, new), false))
         })
         .or_else(|| {
             if tool.name.eq_ignore_ascii_case("write") {
                 let content = object_string(input, "content")?;
-                Some(unified(path.as_deref(), "", content))
+                Some((unified(path.as_deref(), "", content), false))
             } else {
                 None
             }
         })?;
-    Some(parse_patch(path, &patch))
+    Some(parse_patch(path, &patch, numbered))
 }
 
 fn unified(path: Option<&str>, removed: &str, added: &str) -> String {
@@ -536,11 +550,13 @@ fn normalized_lines(text: &str) -> Vec<String> {
     lines
 }
 
-fn parse_patch(path: Option<String>, patch: &str) -> DiffPreview {
+fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview {
     let mut additions = 0;
     let mut deletions = 0;
     let mut lines = Vec::new();
     let mut hidden = 0;
+    let mut old_next: Option<u32> = None;
+    let mut new_next: Option<u32> = None;
     for raw in patch.replace("\r\n", "\n").split('\n') {
         let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
             DiffLineKind::Header
@@ -553,10 +569,49 @@ fn parse_patch(path: Option<String>, patch: &str) -> DiffPreview {
         } else {
             DiffLineKind::Context
         };
+        // Numbering follows the hunk headers of a server patch: context
+        // advances both counters, `-` old only, `+` new only. A malformed
+        // header leaves this hunk unnumbered rather than guessing.
+        if numbered && kind == DiffLineKind::Header && raw.starts_with("@@") {
+            match parse_hunk_header(raw) {
+                Some((old_start, new_start)) => {
+                    old_next = Some(old_start);
+                    new_next = Some(new_start);
+                }
+                None => {
+                    old_next = None;
+                    new_next = None;
+                }
+            }
+        }
+        let (old_line, new_line) = if !numbered || kind == DiffLineKind::Header {
+            (None, None)
+        } else {
+            let old_line = match kind {
+                DiffLineKind::Add => None,
+                _ => old_next,
+            };
+            let new_line = match kind {
+                DiffLineKind::Remove => None,
+                _ => new_next,
+            };
+            match kind {
+                DiffLineKind::Add => new_next = new_next.map(|n| n.saturating_add(1)),
+                DiffLineKind::Remove => old_next = old_next.map(|n| n.saturating_add(1)),
+                DiffLineKind::Context => {
+                    old_next = old_next.map(|n| n.saturating_add(1));
+                    new_next = new_next.map(|n| n.saturating_add(1));
+                }
+                DiffLineKind::Header => {}
+            }
+            (old_line, new_line)
+        };
         if lines.len() < DIFF_LINES {
             lines.push(DiffLine {
                 kind,
                 text: sanitize_terminal_text(raw),
+                old_line,
+                new_line,
             });
         } else {
             hidden += 1;
@@ -568,7 +623,31 @@ fn parse_patch(path: Option<String>, patch: &str) -> DiffPreview {
         additions,
         deletions,
         hidden,
+        numbered,
     }
+}
+
+/// Parses `@@ -a[,b] +c[,d] @@`, returning the hunk starts. Counts are
+/// validated as numbers but not needed for numbering lines.
+fn parse_hunk_header(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
+    }
+    let old = parts.next()?;
+    let new = parts.next()?;
+    let parse = |part: &str, sign: char| -> Option<u32> {
+        let body = part.strip_prefix(sign)?;
+        let (start, _count) = match body.split_once(',') {
+            Some((start, count)) => (start, count),
+            None => (body, "1"),
+        };
+        let start: u32 = start.parse().ok()?;
+        // A zero start means "no lines on this side"; the next numbered
+        // line is still start + 1 for the other side's counterpart.
+        Some(start)
+    };
+    Some((parse(old, '-')?, parse(new, '+')?))
 }
 
 /// Language name inferred from a file extension.
@@ -712,6 +791,72 @@ mod tests {
             .lines
             .iter()
             .any(|line| line.kind == DiffLineKind::Remove));
+    }
+
+    fn server_patch_tool(patch: &str) -> ToolCall {
+        let mut tool = edit("edit", serde_json::json!({ "filePath": "src/lib.rs" }));
+        tool.state = ToolState::Completed {
+            input: value(serde_json::json!({ "filePath": "src/lib.rs" })),
+            content: Vec::new(),
+            metadata: value(serde_json::json!({ "diff": patch })),
+        };
+        tool
+    }
+
+    #[test]
+    fn server_patch_numbers_restart_at_each_hunk() {
+        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +20,3 @@\n ctx\n-old\n+new\n@@ -100,2 +200,2 @@\n ctx2\n+added\n";
+        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        assert!(diff.numbered);
+        let numbered: Vec<(DiffLineKind, Option<u32>, Option<u32>)> = diff
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.old_line, line.new_line))
+            .collect();
+        assert_eq!(
+            numbered,
+            vec![
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Context, Some(10), Some(20)),
+                (DiffLineKind::Remove, Some(11), None),
+                (DiffLineKind::Add, None, Some(21)),
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Context, Some(100), Some(200)),
+                (DiffLineKind::Add, None, Some(201)),
+                (DiffLineKind::Context, Some(101), Some(202)),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_hunk_header_leaves_the_hunk_unnumbered() {
+        let patch = "--- a/f\n+++ b/f\n@@ nonsense @@\n ctx\n+new\n";
+        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        assert!(diff.numbered, "provenance is still the server");
+        assert!(diff
+            .lines
+            .iter()
+            .all(|line| line.old_line.is_none() && line.new_line.is_none()));
+    }
+
+    #[test]
+    fn synthesised_diff_is_unnumbered() {
+        let tool = edit(
+            "edit",
+            serde_json::json!({
+                "filePath": "src/lib.rs",
+                "oldString": "old",
+                "newString": "new",
+            }),
+        );
+        let diff = edit_diff(&tool).expect("diff");
+        assert!(!diff.numbered);
+        assert!(diff
+            .lines
+            .iter()
+            .all(|line| line.old_line.is_none() && line.new_line.is_none()));
     }
 
     #[test]
