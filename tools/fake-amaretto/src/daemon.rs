@@ -27,6 +27,7 @@
 //! Every frame a client sends is recorded; see
 //! [`FakeDaemon::received_frames`].
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -153,7 +154,8 @@ struct Upload {
 struct ClientReg {
     id: u64,
     tx: UnboundedSender<Envelope>,
-    attached: Option<String>,
+    attached: BTreeSet<String>,
+    close: std::sync::Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -361,7 +363,7 @@ impl FakeDaemon {
             state
                 .clients
                 .iter()
-                .filter(|c| c.attached.as_deref() == Some(sid))
+                .filter(|c| c.attached.contains(sid))
                 .map(|c| c.tx.clone())
                 .collect::<Vec<_>>()
         };
@@ -374,6 +376,12 @@ impl FakeDaemon {
     /// `sid`. The event is delivered as given; use
     /// [`FakeDaemon::append_event`] to also commit it to the log.
     pub fn broadcast_event(&self, sid: &str, event: &Event) {
+        {
+            let mut guard = self.lock();
+            if let Some(record) = find_session(&mut guard, sid) {
+                live_on_event(&mut record.live, event);
+            }
+        }
         self.notify_session(
             sid,
             Envelope::notify(
@@ -388,6 +396,12 @@ impl FakeDaemon {
 
     /// Enqueues a `live` notification for clients attached to `sid`.
     pub fn broadcast_live(&self, sid: &str, live: &LiveFrame) {
+        {
+            let mut guard = self.lock();
+            if let Some(record) = find_session(&mut guard, sid) {
+                amaretto_proto::live::fold(&mut record.live, live);
+            }
+        }
         self.notify_session(
             sid,
             Envelope::notify(
@@ -396,6 +410,17 @@ impl FakeDaemon {
                 body_value(LiveNotif { live: live.clone() }),
             ),
         );
+    }
+
+    /// The folded live state for `sid`, as an attach snapshot
+    /// would carry it right now, when the session exists.
+    pub fn live_state(&self, sid: &str) -> Option<LiveState> {
+        let state = self.lock();
+        state
+            .sessions
+            .iter()
+            .find(|record| record.meta.id == sid)
+            .map(|record| record.live.clone())
     }
 
     /// Enqueues a `prompt` notification for clients attached to `sid`.
@@ -527,6 +552,27 @@ impl FakeDaemon {
         );
     }
 
+    /// Drops every connected client socket while keeping the
+    /// listener alive, so a client can reconnect to the same
+    /// daemon instance. Attached registrations are forgotten;
+    /// session logs and live state survive for the next attach.
+    pub fn drop_client_connections(&self) {
+        let closes: Vec<std::sync::Arc<Notify>> = {
+            let mut state = self.lock();
+            let closes = state.clients.iter().map(|c| c.close.clone()).collect();
+            state.clients.clear();
+            closes
+        };
+        for close in closes {
+            close.notify_one();
+        }
+    }
+
+    /// Sends one daemon error reply frame with `request_id` to
+    /// clients attached to `sid`, as if their request was refused.
+    pub fn send_error_reply(&self, sid: &str, request_id: u64, code: ErrorCode, message: &str) {
+        self.notify_session(sid, err_reply(request_id, code, message));
+    }
     /// Commits one event to a session log (assigning the next seq
     /// and a deterministic timestamp, folding it into live state)
     /// and broadcasts it to attached clients. Returns the
@@ -644,16 +690,18 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
         }
     });
 
-    let client_id = {
+    let (client_id, close) = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         state.next_client += 1;
         let id = state.next_client;
+        let close = std::sync::Arc::new(Notify::new());
         state.clients.push(ClientReg {
             id,
             tx: tx.clone(),
-            attached: None,
+            attached: BTreeSet::new(),
+            close: close.clone(),
         });
-        id
+        (id, close)
     };
 
     let cleanup = |inner: &std::sync::Arc<Inner>| {
@@ -714,9 +762,13 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
     ));
 
     loop {
-        let frame = match read_frame(&mut reader).await {
-            Ok(Some(frame)) => frame,
-            _ => break,
+        let frame = tokio::select! {
+            biased;
+            _ = close.notified() => break,
+            read = read_frame(&mut reader) => match read {
+                Ok(Some(frame)) => frame,
+                _ => break,
+            },
         };
         {
             let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -1170,7 +1222,7 @@ fn senders_attached(state: &State, sid: &str) -> Vec<UnboundedSender<Envelope>> 
     state
         .clients
         .iter()
-        .filter(|c| c.attached.as_deref() == Some(sid))
+        .filter(|c| c.attached.contains(sid))
         .map(|c| c.tx.clone())
         .collect()
 }
@@ -1218,7 +1270,7 @@ async fn handle_session_frame(
             {
                 let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
                 if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
-                    client.attached = None;
+                    client.attached.remove(&sid);
                 }
             }
             let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
@@ -1304,7 +1356,24 @@ fn handle_attach(
             return;
         };
         let limit = usize::try_from(req.replay_limit.min(2000)).unwrap_or(2000);
-        let events: Vec<Event> = if limit == 0 {
+        let from_seq = body
+            .get("from_seq")
+            .or_else(|| body.get("after_seq"))
+            .and_then(serde_json::Value::as_i64);
+        let events: Vec<Event> = if let Some(from_seq) = from_seq {
+            let after: Vec<Event> = record
+                .events
+                .iter()
+                .filter(|e| e.seq > from_seq)
+                .cloned()
+                .collect();
+            if limit == 0 {
+                after
+            } else {
+                let skip = after.len().saturating_sub(limit);
+                after.into_iter().skip(skip).collect()
+            }
+        } else if limit == 0 {
             Vec::new()
         } else {
             let start = record.events.len().saturating_sub(limit);
@@ -1323,7 +1392,7 @@ fn handle_attach(
     {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
-            client.attached = Some(sid.to_owned());
+            client.attached.insert(sid.to_owned());
         }
     }
     let _ = tx.send(Envelope::reply_ok(req_id, body_value(result)));

@@ -783,3 +783,237 @@ async fn list_filters_children_by_parent_and_kind() {
     assert_eq!(children.sessions[0].parent_id.as_deref(), Some("s-1"));
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn multi_session_attach_over_one_socket_receives_both_sessions() {
+    let scenario = Scenario::default()
+        .with_session(SessionScenario::new(session_meta("s-1")))
+        .with_session(SessionScenario::new(session_meta("s-2")));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let mut client = TestClient::connect(daemon.socket_path()).await;
+    let _ = client.hello().await;
+    let _ = client.attach("s-1", 0).await;
+    let _ = client.attach("s-2", 0).await;
+
+    let _first = daemon
+        .append_event(
+            "s-1",
+            amaretto_proto::events::USER_MESSAGE,
+            serde_json::json!({"content": [{"type": "text", "text": "one"}], "steer": false}),
+        )
+        .expect("append one");
+    let _second = daemon
+        .append_event(
+            "s-2",
+            amaretto_proto::events::USER_MESSAGE,
+            serde_json::json!({"content": [{"type": "text", "text": "two"}], "steer": false}),
+        )
+        .expect("append two");
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let frame = client.next("multi-session event").await;
+        assert_eq!(frame.t, amaretto_proto::client::EVENT);
+        seen.push(frame.sid.clone());
+    }
+    assert_eq!(seen, vec![Some("s-1".to_owned()), Some("s-2".to_owned())]);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn attach_mid_stream_then_stream_reset_replaces_the_snapshot() {
+    let session = SessionScenario::new(session_meta("s-1"));
+    let (daemon, mut client) = daemon_with(session).await;
+    let _ = client.attach("s-1", 0).await;
+    daemon.broadcast_live(
+        "s-1",
+        &LiveFrame::StreamDelta {
+            block_index: 0,
+            block_type: "text".to_owned(),
+            text: "first attempt".to_owned(),
+            tool_name: None,
+        },
+    );
+
+    let mut second_client = TestClient::connect(daemon.socket_path()).await;
+    let _ = second_client.hello().await;
+    let mid = second_client.attach("s-1", 0).await;
+    assert_eq!(mid.live.blocks.len(), 1);
+    assert_eq!(mid.live.blocks[0].text, "first attempt");
+
+    daemon.broadcast_live("s-1", &LiveFrame::StreamReset);
+    daemon.broadcast_live(
+        "s-1",
+        &LiveFrame::StreamDelta {
+            block_index: 0,
+            block_type: "text".to_owned(),
+            text: "second".to_owned(),
+            tool_name: None,
+        },
+    );
+    for _ in 0..3 {
+        let frame = client.next("reset live frames").await;
+        assert_eq!(frame.t, amaretto_proto::client::LIVE);
+    }
+    let after = second_client.attach("s-1", 0).await;
+    assert_eq!(after.live.blocks.len(), 1);
+    assert_eq!(after.live.blocks[0].text, "second");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_and_out_of_order_script_results_replay_in_seq_order() {
+    let session = SessionScenario::new(session_meta("s-1"))
+        .event(user_message_event(1, "run"))
+        .event(fake_amaretto::script_call_started_event(
+            2, "call_1", "scr-1", "sc-a", "read_a", "a",
+        ))
+        .event(fake_amaretto::script_call_started_event(
+            3, "call_1", "scr-1", "sc-b", "read_b", "b",
+        ))
+        .event(fake_amaretto::script_call_result_event(
+            4, "call_1", "scr-1", "sc-b", "read_b", "b done",
+        ))
+        .event(fake_amaretto::script_call_result_event(
+            5, "call_1", "scr-1", "sc-a", "read_a", "a done",
+        ))
+        .event(fake_amaretto::script_call_result_event(
+            6,
+            "call_1",
+            "scr-1",
+            "sc-a",
+            "read_a",
+            "a done again",
+        ));
+    let (daemon, mut client) = daemon_with(session).await;
+    let attach = client.attach("s-1", 10).await;
+    let calls: Vec<String> = attach
+        .events
+        .iter()
+        .filter(|e| e.kind == amaretto_proto::events::SCRIPT_CALL_RESULT)
+        .map(|e| e.payload["call_id"].as_str().expect("call id").to_owned())
+        .collect();
+    assert_eq!(
+        calls,
+        vec!["sc-b".to_owned(), "sc-a".to_owned(), "sc-a".to_owned()]
+    );
+    let seqs: Vec<i64> = attach.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_event_oversized_live_and_error_frame() {
+    let session = SessionScenario::new(session_meta("s-1"));
+    let (daemon, mut client) = daemon_with(session).await;
+    let _ = client.attach("s-1", 0).await;
+
+    daemon.append_event("s-1", "future.kind", serde_json::json!({"x": 1}));
+    let frame = client.next("unknown event").await;
+    let notif: EventNotif = serde_json::from_value(frame.body).expect("event body");
+    assert_eq!(notif.event.kind, "future.kind");
+
+    daemon.broadcast_live(
+        "s-1",
+        &LiveFrame::StreamDelta {
+            block_index: 0,
+            block_type: "text".to_owned(),
+            text: "a".repeat(300 * 1024),
+            tool_name: None,
+        },
+    );
+    let live_frame = client.next("oversized live").await;
+    assert_eq!(live_frame.t, amaretto_proto::client::LIVE);
+    let attach = client.attach("s-1", 10).await;
+    let text = &attach.live.blocks[0].text;
+    assert!(text.starts_with("\u{2026}"));
+    assert!(text.len() <= amaretto_proto::live::MAX_BLOCK_TEXT_BYTES + 3);
+    assert_eq!(attach.events.len(), 1);
+    assert_eq!(attach.events[0].kind, "future.kind");
+
+    daemon.send_error_reply(
+        "s-1",
+        99,
+        amaretto_proto::errors::ErrorCode::Busy,
+        "busy now",
+    );
+    let reply = client.next("error reply").await;
+    assert_eq!(reply.id, Some(99));
+    assert_eq!(reply.body["error"]["code"], serde_json::json!("busy"));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn replay_plus_live_interleaving_then_disconnect_reconnect_from_seq() {
+    let session = SessionScenario::new(session_meta("s-1")).event(user_message_event(1, "one"));
+    let (daemon, mut client) = daemon_with(session).await;
+    let attach = client.attach("s-1", 10).await;
+    assert_eq!(attach.events.len(), 1);
+
+    daemon.append_event(
+        "s-1",
+        amaretto_proto::events::USER_MESSAGE,
+        serde_json::json!({"content": [{"type": "text", "text": "two"}], "steer": false}),
+    );
+    daemon.broadcast_live(
+        "s-1",
+        &LiveFrame::Activity {
+            text: Some("working".to_owned()),
+        },
+    );
+    daemon.append_event("s-1", amaretto_proto::events::ASSISTANT_MESSAGE, serde_json::json!({"provider": "fake", "model": "test-model", "content": [{"type": "text", "text": "three"}], "stop_reason": "end_turn", "usage": {}, "interrupted": false}));
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(client.next("interleaved frame").await.t);
+    }
+    assert_eq!(
+        order,
+        vec![
+            amaretto_proto::client::EVENT,
+            amaretto_proto::client::LIVE,
+            amaretto_proto::client::EVENT
+        ]
+    );
+
+    daemon.drop_client_connections();
+    let closed = tokio::time::timeout(Duration::from_secs(5), client.frames.recv())
+        .await
+        .expect("closed watch");
+    assert!(
+        closed.is_none(),
+        "server-side drop must close the client socket"
+    );
+
+    daemon.append_event(
+        "s-1",
+        amaretto_proto::events::USER_MESSAGE,
+        serde_json::json!({"content": [{"type": "text", "text": "four"}], "steer": false}),
+    );
+    daemon.broadcast_live(
+        "s-1",
+        &LiveFrame::StreamDelta {
+            block_index: 0,
+            block_type: "text".to_owned(),
+            text: "while gone".to_owned(),
+            tool_name: None,
+        },
+    );
+
+    let mut reconnected = TestClient::connect(daemon.socket_path()).await;
+    let _ = reconnected.hello().await;
+    let reply = reconnected
+        .request(
+            10,
+            amaretto_proto::client::SESSION_ATTACH,
+            Some("s-1"),
+            serde_json::json!({"replay_limit": 10, "from_seq": 3, "env": {}}),
+        )
+        .await;
+    let attach: SessionAttachRes =
+        serde_json::from_value(reply.body["result"].clone()).expect("attach result");
+    let seqs: Vec<i64> = attach.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![4]);
+    assert_eq!(attach.live.blocks.len(), 1);
+    assert_eq!(attach.live.blocks[0].text, "while gone");
+    daemon.shutdown().await;
+}

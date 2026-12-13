@@ -7,6 +7,9 @@
 //! the interaction and catalog reads, and its live state stays folded
 //! inside the transport instead of becoming provisional rows.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -140,8 +143,13 @@ const ADMITTED_KINDS: &[AttachmentKind] = &[
 /// Tokio runtime exists to spawn the reader and writer tasks.
 pub struct AmarettoConnection {
     server: ServerId,
-    epoch: ConnectionEpoch,
-    version: String,
+    epoch: Mutex<ConnectionEpoch>,
+    version: Mutex<String>,
+    socket: Option<PathBuf>,
+    attached: Mutex<BTreeSet<String>>,
+    reconnect_lock: tokio::sync::Mutex<()>,
+    #[cfg(unix)]
+    pending_hello: Mutex<Option<Arc<PendingHello>>>,
     #[cfg(unix)]
     stream: Mutex<Option<UnixStream>>,
     #[cfg(not(unix))]
@@ -158,6 +166,85 @@ impl std::fmt::Debug for AmarettoConnection {
     }
 }
 
+/// Outcome of an outstanding hello handshake, completed by the
+/// spawned handshake task. Waiting here is async: a caller on a
+/// current-thread runtime never blocks its only thread while an
+/// in-process daemon needs that same thread to answer.
+#[cfg(unix)]
+type HelloOutcome = Result<(String, Option<UnixStream>), BackendError>;
+
+#[cfg(unix)]
+pub(crate) struct PendingHello {
+    outcome: Mutex<Option<HelloOutcome>>,
+    ready: tokio::sync::Notify,
+}
+
+#[cfg(unix)]
+impl PendingHello {
+    pub(crate) fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn complete(&self, result: Result<(String, UnixStream), BackendError>) {
+        let stored = result.map(|(daemon, stream)| (daemon, Some(stream)));
+        if let Ok(mut outcome) = self.outcome.lock() {
+            *outcome = Some(stored);
+        }
+        self.ready.notify_waiters();
+    }
+
+    /// Whether the handshake already failed, if it has finished.
+    pub(crate) fn failed(&self) -> bool {
+        match self.outcome.lock() {
+            Ok(guard) => matches!(&*guard, Some(Err(_))),
+            Err(_) => true,
+        }
+    }
+
+    /// The daemon version, once the handshake settles.
+    pub(crate) async fn await_outcome(&self) -> Result<String, BackendError> {
+        loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            match self.outcome.lock() {
+                Ok(guard) => match &*guard {
+                    Some(Ok((daemon, _))) => return Ok(daemon.clone()),
+                    Some(Err(error)) => return Err(error.clone()),
+                    None => {}
+                },
+                Err(_) => {
+                    return Err(BackendError::new(
+                        ErrorKind::Transport,
+                        "amaretto handshake lock poisoned",
+                    ));
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Takes the post-hello stream once. Callers serialise this
+    /// through the connection reconnect lock.
+    pub(crate) fn take_stream(&self) -> Result<UnixStream, BackendError> {
+        let mut guard = self.outcome.lock().map_err(|_| {
+            BackendError::new(ErrorKind::Transport, "amaretto handshake lock poisoned")
+        })?;
+        match &mut *guard {
+            Some(Ok((_, stream))) => stream.take().ok_or_else(|| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection is closed")
+            }),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(BackendError::new(
+                ErrorKind::Transport,
+                "amaretto handshake has not settled",
+            )),
+        }
+    }
+}
 impl AmarettoConnection {
     /// Builds a connection around the post-hello stream.
     #[cfg(unix)]
@@ -166,16 +253,107 @@ impl AmarettoConnection {
         epoch: ConnectionEpoch,
         version: String,
         stream: UnixStream,
+        socket: Option<PathBuf>,
     ) -> Self {
         Self {
             server,
-            epoch,
-            version,
+            epoch: Mutex::new(epoch),
+            version: Mutex::new(version),
+            socket,
+            attached: Mutex::new(BTreeSet::new()),
+            reconnect_lock: tokio::sync::Mutex::new(()),
+            pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
             transport: Mutex::new(None),
         }
     }
 
+    /// Builds a connection whose hello exchange is still running
+    /// on the runtime. The first async use awaits it instead of
+    /// blocking the calling thread on socket I/O.
+    #[cfg(unix)]
+    pub(crate) fn new_lazy(
+        server: ServerId,
+        epoch: ConnectionEpoch,
+        pending: Arc<PendingHello>,
+        socket: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            server,
+            epoch: Mutex::new(epoch),
+            version: Mutex::new(String::new()),
+            socket,
+            attached: Mutex::new(BTreeSet::new()),
+            reconnect_lock: tokio::sync::Mutex::new(()),
+            pending_hello: Mutex::new(Some(pending)),
+            stream: Mutex::new(None),
+            transport: Mutex::new(None),
+        }
+    }
+
+    #[cfg(unix)]
+    fn pending_hello_arc(&self) -> Option<Arc<PendingHello>> {
+        self.pending_hello.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    #[cfg(unix)]
+    fn clear_pending_hello(&self) {
+        if let Ok(mut slot) = self.pending_hello.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Awaits the outstanding hello, if any, and installs its
+    /// stream and transport. Serialised so concurrent first uses
+    /// settle exactly once.
+    ///
+    /// Failure semantics: the waiter that observes a failed hello
+    /// gets that stored error, and the pending slot is cleared.
+    /// The connection is not wedged on the failure: the next
+    /// live call falls into the reconnect redial path and either
+    /// handshakes cleanly or fails fresh. Success installs the
+    /// transport before the slot is cleared, so no caller can
+    /// observe a settled slot with no transport behind it.
+    #[cfg(unix)]
+    async fn resolve_pending_hello(&self) -> Result<(), BackendError> {
+        if self.pending_hello_arc().is_none() {
+            return Ok(());
+        }
+        let _guard = self.reconnect_lock.lock().await;
+        let Some(pending) = self.pending_hello_arc() else {
+            return Ok(());
+        };
+        match pending.await_outcome().await {
+            Ok(version) => {
+                if let Ok(mut slot) = self.version.lock() {
+                    *slot = version;
+                }
+                let installed = (|| {
+                    let stream = pending.take_stream()?;
+                    {
+                        let mut slot = self.stream.lock().map_err(|_| {
+                            BackendError::new(
+                                ErrorKind::Transport,
+                                "amaretto connection lock poisoned",
+                            )
+                        })?;
+                        *slot = Some(stream);
+                    }
+                    self.transport()
+                })();
+                // Clear even when installing the stream failed:
+                // a wedged slot would re-await a settled outcome
+                // forever, while a cleared one sends the next live
+                // call down the reconnect redial path.
+                self.clear_pending_hello();
+                installed.map(|_| ())
+            }
+            Err(error) => {
+                self.clear_pending_hello();
+                Err(error)
+            }
+        }
+    }
     /// Resolves the transport, spawning its tasks on first use. Must
     /// be called from inside a Tokio runtime.
     fn transport(&self) -> Result<Transport, BackendError> {
@@ -210,6 +388,107 @@ impl AmarettoConnection {
         }
     }
 
+    fn current_epoch(&self) -> Result<ConnectionEpoch, BackendError> {
+        self.epoch.lock().map(|epoch| *epoch).map_err(|_| {
+            BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+        })
+    }
+
+    /// The live transport, reconnecting first when the socket has
+    /// dropped. A reconnect redials the connector socket, bumps
+    /// the connection epoch (invalidating targets captured under
+    /// the old generation), inherits the previous cache, and
+    /// re-attaches every session this connection had attached,
+    /// asking the daemon to replay from the last seq seen. A
+    /// session the daemon no longer knows is forgotten locally
+    /// instead of failing the whole reconnect.
+    async fn live_transport(&self) -> Result<Transport, BackendError> {
+        #[cfg(unix)]
+        self.resolve_pending_hello().await?;
+        if let Ok(transport) = self.transport() {
+            if !transport.is_closed() {
+                return Ok(transport);
+            }
+        }
+        let _guard = self.reconnect_lock.lock().await;
+        if let Ok(transport) = self.transport() {
+            if !transport.is_closed() {
+                return Ok(transport);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(BackendError::new(
+                ErrorKind::Transport,
+                "amaretto connection is closed",
+            ))
+        }
+        #[cfg(unix)]
+        {
+            let socket = self.socket.clone().ok_or_else(|| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection is closed")
+            })?;
+            let shared = self
+                .transport()
+                .ok()
+                .map(|transport| transport.shared_state());
+            let (daemon, stream) = crate::handshake_async(&socket).await?;
+            {
+                let mut epoch = self.epoch.lock().map_err(|_| {
+                    BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+                })?;
+                let next = epoch.checked_next().ok_or_else(|| {
+                    BackendError::new(
+                        ErrorKind::Conflict,
+                        "the amaretto connection epoch overflowed",
+                    )
+                })?;
+                *epoch = next;
+            }
+            if let Ok(mut version) = self.version.lock() {
+                *version = daemon;
+            }
+            let transport = match shared {
+                Some(shared) => Transport::spawn_with_shared(stream, shared),
+                None => Transport::spawn(stream),
+            };
+            {
+                let mut slot = self.transport.lock().map_err(|_| {
+                    BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+                })?;
+                *slot = Some(transport.clone());
+            }
+            let attached: Vec<String> = self
+                .attached
+                .lock()
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
+            for sid in attached {
+                let body = json!({
+                    "replay_limit": HISTORY_REPLAY_LIMIT,
+                    "from_seq": transport.last_seen_seq(&sid),
+                    "env": {},
+                });
+                match transport
+                    .request_typed::<SessionAttachRes>(
+                        amaretto_proto::client::SESSION_ATTACH,
+                        Some(&sid),
+                        body,
+                    )
+                    .await
+                {
+                    Ok(attach) => transport.note_attach(&sid, &attach),
+                    Err(error) if error.kind == ErrorKind::NotFound => {
+                        if let Ok(mut set) = self.attached.lock() {
+                            set.remove(&sid);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(transport)
+        }
+    }
     fn own_session(&self, session: &SessionKey) -> Result<String, BackendError> {
         if session.server() != self.server {
             return Err(BackendError::new(
@@ -221,7 +500,7 @@ impl AmarettoConnection {
     }
 
     fn own_target(&self, target: &OperationTarget) -> Result<String, BackendError> {
-        if target.expected_connection() != self.epoch {
+        if target.expected_connection() != self.current_epoch()? {
             return Err(BackendError::new(
                 ErrorKind::Conflict,
                 "the connection changed since this action was prepared",
@@ -231,6 +510,10 @@ impl AmarettoConnection {
     }
 
     fn is_closed(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(pending) = self.pending_hello_arc() {
+            return pending.failed();
+        }
         let Ok(slot) = self.transport.lock() else {
             return true;
         };
@@ -251,7 +534,7 @@ impl AmarettoConnection {
 
     /// Attaches to one session and caches the snapshot on success.
     async fn attach(&self, sid: &str, replay_limit: u64) -> Result<SessionAttachRes, BackendError> {
-        let transport = self.transport()?;
+        let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionAttachReq {
             replay_limit,
             env: std::collections::HashMap::new(),
@@ -261,6 +544,9 @@ impl AmarettoConnection {
             .request_typed(amaretto_proto::client::SESSION_ATTACH, Some(sid), body)
             .await?;
         transport.note_attach(sid, &attach);
+        if let Ok(mut set) = self.attached.lock() {
+            set.insert(sid.to_owned());
+        }
         Ok(attach)
     }
 
@@ -270,7 +556,7 @@ impl AmarettoConnection {
         &self,
         sid: &str,
     ) -> Result<Option<amaretto_proto::client::Prompt>, BackendError> {
-        let transport = self.transport()?;
+        let transport = self.live_transport().await?;
         if let Some(cache) = transport.session_cache(sid) {
             if let Some(prompt) = &cache.prompt {
                 return Ok(Some(prompt.clone()));
@@ -288,7 +574,7 @@ impl AmarettoConnection {
         choice: &str,
         text: Option<String>,
     ) -> Result<(), BackendError> {
-        let transport = self.transport()?;
+        let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionRespondReq {
             prompt_id: prompt_id.to_owned(),
             choice: choice.to_owned(),
@@ -735,15 +1021,37 @@ fn history_page(
 
 impl SessionBackend for AmarettoConnection {
     fn info(&self) -> Pending<'_, BackendInfo> {
-        let version = self.version.clone();
-        let closed = self.is_closed();
         Box::pin(async move {
-            if closed {
+            // Awaits an outstanding hello without installing its
+            // stream (that stays resolve_pending_hello's job, on
+            // the first live call): success reports the version
+            // and leaves the pending slot for the installer. A
+            // failure settles with the stored error and clears
+            // the slot, so the next live call redials cleanly
+            // instead of re-reading the stored failure forever,
+            // and a later successful reconnect is not
+            // contradicted by it here.
+            #[cfg(unix)]
+            if let Some(pending) = self.pending_hello_arc() {
+                match pending.await_outcome().await {
+                    Ok(version) => return Ok(BackendInfo { version }),
+                    Err(error) => {
+                        self.clear_pending_hello();
+                        return Err(error);
+                    }
+                }
+            }
+            if self.is_closed() {
                 Err(BackendError::new(
                     ErrorKind::Transport,
                     "amaretto connection is closed",
                 ))
             } else {
+                let version = self
+                    .version
+                    .lock()
+                    .map(|version| version.clone())
+                    .unwrap_or_default();
                 Ok(BackendInfo { version })
             }
         })
@@ -752,7 +1060,7 @@ impl SessionBackend for AmarettoConnection {
     fn events(&self) -> Pending<'_, Box<dyn EventSource>> {
         let server = self.server;
         Box::pin(async move {
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             Ok(Box::new(LiveEvents {
                 server,
                 receiver: transport.subscribe(),
@@ -763,7 +1071,7 @@ impl SessionBackend for AmarettoConnection {
 
     fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage> {
         Box::pin(async move {
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             let offset = cursor_offset(filter.cursor.as_deref())?;
             let limit = filter.limit.map_or(DEFAULT_LIST_LIMIT, u64::from);
             let fetch = (offset + limit).min(MAX_LIST_FETCH);
@@ -842,7 +1150,7 @@ impl SessionBackend for AmarettoConnection {
             if new.title.is_some() {
                 return Err(BackendError::unsupported("session titles at creation"));
             }
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionCreateReq {
                 cwd: new.directory.as_str().to_owned(),
                 model: new.model.as_ref().map(catalog::wire_model_ref),
@@ -911,7 +1219,7 @@ impl SessionBackend for AmarettoConnection {
             }
             let sid = self.own_target(target)?;
             let session_id = target.session().session().clone();
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             // Decode and validate every file before uploading any,
             // then upload each through the blob frames. The input
             // is only admitted once every attachment committed.
@@ -981,7 +1289,7 @@ impl SessionBackend for AmarettoConnection {
     fn interrupt<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, bool> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             let known = transport
                 .session_cache(&sid)
                 .and_then(|cache| cache.state.map(|state| state.turn));
@@ -1050,7 +1358,7 @@ impl Connection for AmarettoConnection {
 impl CatalogBackend for AmarettoConnection {
     fn models<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<harness_api::ModelInfo>> {
         Box::pin(async move {
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             let body = serde_json::to_value(EmptyBody {})
                 .map_err(|error| BackendError::decode(error.to_string()))?;
             let status: DaemonStatusRes = transport
@@ -1075,7 +1383,7 @@ impl CatalogBackend for AmarettoConnection {
 
     fn commands<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<harness_api::CommandInfo>> {
         Box::pin(async move {
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             match transport.last_commands() {
                 Some(commands) => Ok(commands.iter().map(catalog::command_info).collect()),
                 None => Err(BackendError::unsupported(
@@ -1274,7 +1582,7 @@ impl ManagementBackend for AmarettoConnection {
                     Some(boundary)
                 }
             };
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionForkReq {
                 sid: sid.clone(),
                 at_seq,
@@ -1305,7 +1613,7 @@ impl InboxBackend for AmarettoConnection {
     fn compact<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, InboxCompaction> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            let transport = self.transport()?;
+            let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionCommandReq {
                 text: "/compact".to_owned(),
             })
@@ -1325,5 +1633,110 @@ impl InboxBackend for AmarettoConnection {
                 delivery: Delivery::Queue,
             })
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use fake_amaretto::session_meta;
+    use fake_amaretto::user_message_event;
+    use fake_amaretto::FakeDaemon;
+    use fake_amaretto::Scenario;
+    use fake_amaretto::SessionScenario;
+    use std::time::Duration as StdDuration;
+
+    const SID: &str = "ses_test";
+
+    fn block_texts(live: &amaretto_proto::live::LiveState) -> Vec<String> {
+        live.blocks.iter().map(|block| block.text.clone()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_live_cache_equals_the_reattached_snapshot() {
+        let session =
+            SessionScenario::new(session_meta(SID)).event(user_message_event(1, "before drop"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let server = ServerId::new();
+        let (daemon_name, stream) = crate::handshake_async(daemon.socket_path())
+            .await
+            .expect("async hello");
+        let connection = AmarettoConnection::new(
+            server,
+            ConnectionEpoch::new(7),
+            daemon_name,
+            stream,
+            Some(daemon.socket_path().to_path_buf()),
+        );
+        let key = SessionKey::new(server, SessionId::try_new(SID).expect("valid sid"));
+        connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+
+        daemon.broadcast_live(
+            SID,
+            &amaretto_proto::live::LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "text".to_owned(),
+                text: "partial".to_owned(),
+                tool_name: None,
+            },
+        );
+        // The reader folds asynchronously; poll the cache until
+        // the pre-drop delta is in, so the drop cannot race it.
+        let mut folded = false;
+        for _ in 0..200 {
+            let cached = connection
+                .transport()
+                .expect("transport")
+                .session_cache(SID)
+                .map(|cache| cache.live);
+            if cached.as_ref().map(block_texts) == Some(vec!["partial".to_owned()]) {
+                folded = true;
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert!(folded, "reader never folded the pre-drop delta");
+        assert_eq!(
+            connection
+                .transport()
+                .expect("transport")
+                .session_cache(SID)
+                .expect("cache")
+                .live,
+            daemon.live_state(SID).expect("daemon live"),
+            "accumulated live state matches the daemon before the drop"
+        );
+
+        daemon.drop_client_connections();
+        for _ in 0..200 {
+            if connection.info().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        let page = connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("reconnect history");
+        assert!(!page.records.is_empty(), "replayed history arrived");
+
+        let cached = connection
+            .transport()
+            .expect("transport")
+            .session_cache(SID)
+            .expect("cache after reconnect")
+            .live;
+        let snapshot = daemon.live_state(SID).expect("daemon live");
+        assert_eq!(
+            cached, snapshot,
+            "live cache after reconnect equals the re-attached snapshot"
+        );
+        assert_eq!(block_texts(&cached), vec!["partial".to_owned()]);
+        daemon.shutdown().await;
     }
 }
