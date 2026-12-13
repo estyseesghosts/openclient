@@ -63,7 +63,9 @@ use amaretto_proto::client::McpServerInfo;
 use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
+use amaretto_proto::client::QueueDelivery;
 use amaretto_proto::client::QueueEntry;
+use amaretto_proto::client::QueueKind;
 use amaretto_proto::client::SessionAgentSetReq;
 use amaretto_proto::client::SessionAgentSetRes;
 use amaretto_proto::client::SessionAgentsListRes;
@@ -102,6 +104,8 @@ use amaretto_proto::client::SessionMeta;
 use amaretto_proto::client::SessionQueueCancelReq;
 use amaretto_proto::client::SessionQueueCancelRes;
 use amaretto_proto::client::SessionQueueListRes;
+use amaretto_proto::client::SessionQueueUpdateReq;
+use amaretto_proto::client::SessionQueueUpdateRes;
 use amaretto_proto::client::SessionRenameReq;
 use amaretto_proto::client::SessionRenameRes;
 use amaretto_proto::client::SessionRespondReq;
@@ -911,6 +915,7 @@ async fn dispatch(
         | amaretto_proto::client::SESSION_GOAL_CLEAR
         | amaretto_proto::client::SESSION_QUEUE_LIST
         | amaretto_proto::client::SESSION_QUEUE_CANCEL
+        | amaretto_proto::client::SESSION_QUEUE_UPDATE
         | amaretto_proto::client::SESSION_FILES_SEARCH
         | amaretto_proto::client::SESSION_USAGE
         | amaretto_proto::client::SESSION_DIFF
@@ -1524,6 +1529,19 @@ async fn handle_session_frame(
             };
             handle_queue_cancel(inner, tx, req_id, &sid, &req.id);
         }
+        amaretto_proto::client::SESSION_QUEUE_UPDATE => {
+            let req: SessionQueueUpdateReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.queue.update body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_queue_update(inner, tx, req_id, &sid, &req.id, req.delivery);
+        }
         amaretto_proto::client::SESSION_FILES_SEARCH => {
             let req: SessionFilesSearchReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
@@ -2123,6 +2141,60 @@ fn handle_queue_cancel(
     let _ = tx.send(Envelope::reply_ok(
         req_id,
         body_value(SessionQueueCancelRes { cancelled }),
+    ));
+}
+
+/// Moves one still-queued entry to the other queue, as the core does.
+/// An unknown id, or one already in the requested queue, updates
+/// nothing and answers `updated: false`.
+fn handle_queue_update(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    id: &str,
+    delivery: QueueDelivery,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if record.queue_times_out {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::Timeout,
+            "session.queue.update timed out waiting for the core",
+        ));
+        return;
+    }
+    let target = match delivery {
+        QueueDelivery::Steer => QueueKind::Steer,
+        QueueDelivery::Queue => QueueKind::Deferred,
+    };
+    let mut updated = false;
+    if let Some(entry) = record.queue.iter_mut().find(|entry| entry.id == id) {
+        if entry.kind != target {
+            entry.kind = target;
+            updated = true;
+        }
+    }
+    if updated {
+        // Keep the core's order: steers first, then deferred, each
+        // oldest first, with positions counted within each queue.
+        record
+            .queue
+            .sort_by_key(|entry| entry.kind == QueueKind::Deferred);
+        let mut next = [0_u64; 2];
+        for entry in &mut record.queue {
+            let slot = usize::from(entry.kind == QueueKind::Deferred);
+            entry.position = next[slot];
+            next[slot] += 1;
+        }
+    }
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionQueueUpdateRes { updated }),
     ));
 }
 
