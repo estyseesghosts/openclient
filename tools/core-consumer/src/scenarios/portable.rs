@@ -250,6 +250,7 @@ pub(crate) fn a_history_boundary_is_exact() {
     use client_core::CandidateBoundary;
     use client_core::ForkMode;
     use client_core::UndoPlan;
+    use harness_api::RewindModel;
     use identity::MessageId;
 
     let first = MessageId::try_new("msg_1").expect("message id");
@@ -280,6 +281,6 @@ pub(crate) fn a_history_boundary_is_exact() {
     assert_eq!(fork_choice(ForkMode::Before, None), None);
     assert_eq!(undo_plan(false), UndoPlan::LocalTakeBack);
     assert_eq!(undo_plan(true), UndoPlan::InterruptThenStage);
-    assert!(redo_clears(true));
-    assert!(!redo_clears(false));
+    assert!(redo_clears(true, RewindModel::StagedFiles));
+    assert!(!redo_clears(false, RewindModel::StagedFiles));
 }

@@ -125,8 +125,8 @@ pub fn resolve_for_capabilities(
 mod tests {
     use harness_api::Delivery;
 
-    use super::ComposerAction;
     use super::resolve;
+    use super::ComposerAction;
 
     #[test]
     fn an_idle_session_sends_even_with_the_steer_modifier() {

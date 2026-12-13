@@ -498,7 +498,7 @@ async fn hello_catalog_sessions_and_commands() {
     assert!(connection.supports(Feature::Interactions));
     assert!(!connection.supports(Feature::Agents));
     assert!(connection.supports(Feature::Fork));
-        assert!(connection.supports(Feature::Compaction));
+    assert!(connection.supports(Feature::Compaction));
 
     let models = connection
         .catalogs()

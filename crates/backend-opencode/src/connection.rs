@@ -762,8 +762,8 @@ impl domain::InspectionBackend for OpenCodeConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_ATTACHMENT_BYTES;
     use super::open_code_prompt_policy;
+    use super::MAX_ATTACHMENT_BYTES;
     use harness_api::AttachmentKind;
     use harness_api::GoalModel;
     use harness_api::MentionDialect;

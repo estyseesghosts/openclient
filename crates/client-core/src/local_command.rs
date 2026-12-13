@@ -491,9 +491,9 @@ mod tests {
         use harness_api::ModelInfo;
         use harness_api::ModelVariant;
 
-        use super::CommandVisibility;
         use super::catalog_has_variants;
         use super::goal_visible;
+        use super::CommandVisibility;
 
         let hidden = CommandVisibility::default();
         assert!(!LocalCommand::Effort.is_visible(hidden));

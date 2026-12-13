@@ -14,8 +14,8 @@ use runtime::Capabilities;
 use runtime::Capability;
 use runtime::RuntimeError;
 
-use crate::settlement::ActionScope;
 use crate::settlement::action_scope;
+use crate::settlement::ActionScope;
 
 /// Monotonic identity of one application operation.
 ///

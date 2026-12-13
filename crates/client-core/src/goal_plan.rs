@@ -346,11 +346,11 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
+    use super::parse_steps;
     use super::GoalPlan;
     use super::PlanEdit;
     use super::PlanError;
     use super::TaskStatus;
-    use super::parse_steps;
 
     #[test]
     fn the_native_goal_hides_without_a_goal_model() {

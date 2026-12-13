@@ -1,5 +1,6 @@
 //! Session mutations and deferred action authority.
 
+use crate::view_eligibility;
 use crate::PreparedJobCancel;
 use crate::PreparedMarkView;
 use crate::PreparedRevert;
@@ -8,7 +9,6 @@ use crate::RewindReview;
 use crate::StageConfirmation;
 use crate::ViewBlocked;
 use crate::ViewCandidate;
-use crate::view_eligibility;
 use harness_api::Feature;
 use harness_api::ModelRef;
 use harness_api::PromptDraft;
