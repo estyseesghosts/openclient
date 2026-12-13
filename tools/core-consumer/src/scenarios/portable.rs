@@ -125,8 +125,13 @@ pub(crate) fn an_idle_session_does_not_finish_a_queued_prompt() {
 /// and an invalid range or traversal refuses the draft instead of being
 /// dropped.
 pub(crate) fn references_follow_the_servers_paths() {
-    use client_core::file_reference::draft_references;
+    use client_core::file_reference::draft_references_with_policy;
     use client_core::file_reference::ReferenceError;
+    let policy = backend_opencode::open_code_prompt_policy();
+    let draft_references =
+        |text: &str, directory: &str, agents: &std::collections::HashSet<String>| {
+            draft_references_with_policy(text, directory, agents, policy)
+        };
     let agents = std::collections::HashSet::new();
     let text = "compare @src/lib.rs#1-20 with @\"docs/read me.md\"";
     let windows = draft_references(text, "D:\\repos\\app", &agents).expect("windows server");

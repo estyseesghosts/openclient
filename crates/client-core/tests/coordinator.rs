@@ -376,6 +376,90 @@ async fn a_job_cancel_keeps_the_owning_session_and_classifies_its_ack() {
 }
 
 #[tokio::test]
+async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
+    // The fake OpenCode server is served by the real OpenCode backend,
+    // which reports both the durable inbox and staged rewind; the
+    // preparations must therefore succeed (the refused side, for a
+    // harness reporting neither, is pinned by the unit gates on
+    // `OperationKind::supported_by`, `QueueMutation::is_supported`
+    // and `LocalCommand::is_visible`).
+    let fake = FakeServer::start(fake_config()).await.expect("fake server");
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let handle = runtime::spawn(config(&fake, server, a.clone()));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+
+    let queue = client
+        .prepare_queue_mutation(
+            &a,
+            client_core::QueueMutation::Cancel {
+                inbox_id: identity::MessageId::try_new("msg_a").expect("message id"),
+            },
+        )
+        .expect("inbox harness prepares a queue mutation");
+    assert_eq!(
+        queue.dispatch().await.kind,
+        client_core::OperationKind::QueueMutation
+    );
+
+    let boundary = identity::MessageId::try_new("msg_a").expect("message id");
+    let model = backend_opencode::open_code_prompt_policy().rewind_model;
+    let mut review = client_core::RewindReview::new(
+        a.clone(),
+        vec![client_core::Boundary {
+            message: boundary.clone(),
+            text: "first".into(),
+            created_ms: 0,
+        }],
+    )
+    .expect("boundary");
+    let ticket = review.begin_preview().expect("ticket");
+    review.finish_preview(&ticket, Ok(Vec::new()));
+    // The fake harness reports Feature::Rewind, but under a
+    // fork-checkpoint model there is no stage to prepare: refused
+    // before anything is captured against the session.
+    assert!(
+        client
+            .prepare_revert_stage(
+                &review,
+                boundary.clone(),
+                harness_api::RewindModel::ForkCheckpoint
+            )
+            .is_none(),
+        "a fork-checkpoint model staged a revert"
+    );
+    let stage = client
+        .prepare_revert_stage(&review, boundary.clone(), model)
+        .expect("still holds")
+        .expect("staged-rewind harness prepares a stage");
+    assert_eq!(
+        stage.dispatch().await.kind,
+        client_core::OperationKind::Revert
+    );
+    let clear = client
+        .prepare_revert_clear(&a, model)
+        .expect("staged-rewind harness prepares a clear");
+    assert_eq!(
+        clear.dispatch().await.kind,
+        client_core::OperationKind::Revert
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
 async fn a_view_receipt_is_prepared_only_for_an_unseen_idle_transition() {
     let mut settings = fake_config();
     settings.sessions[0]["time"]["idle"] = json!(2500.0);

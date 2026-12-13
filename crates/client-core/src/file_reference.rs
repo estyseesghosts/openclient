@@ -338,7 +338,7 @@ pub fn is_bare_agent_name(mention: &FileMention) -> bool {
 /// Appends OpenCode's one-based `start`/`end` query to a file URI. This is
 /// the OpenCode dialect only; plain-text harnesses never build the URI.
 #[must_use]
-pub fn with_line_range(uri: &str, range: Option<LineRange>) -> String {
+pub(crate) fn with_line_range(uri: &str, range: Option<LineRange>) -> String {
     match range {
         None => uri.to_owned(),
         Some(range) => format!(
@@ -441,21 +441,6 @@ pub fn relative_server_path(directory: &str, path: &str) -> Option<String> {
     Some(path.replace('\\', "/")[prefix.len()..].to_owned())
 }
 
-/// Resolves a typed reference to the server URI OpenCode reads.
-///
-/// `directory` is the session's directory in its server's spelling. This
-/// is the OpenCode dialect; callers serving another harness must use
-/// `reference_uri_with_dialect`, which refuses to build a URI for a
-/// plain-text harness.
-///
-/// # Errors
-///
-/// Refuses an invalid range, traversal, a path outside the project and a
-/// directory that is not absolute on its server.
-pub fn reference_uri(directory: &str, mention: &FileMention) -> Result<String, ReferenceError> {
-    reference_uri_with_dialect(directory, mention, MentionDialect::OpenCodeUri)
-}
-
 /// Resolves a typed reference under one mention dialect.
 ///
 /// Only the OpenCode URI dialect builds a server URI, with its one-based
@@ -520,37 +505,11 @@ pub struct RefusedReference {
     pub error: ReferenceError,
 }
 
-/// Builds the server references for every `@` in a draft, in the OpenCode
-/// dialect. Harnesses reporting another dialect must use
-/// `draft_references_with_policy` with their reported policy.
-///
-/// A bare name is an agent only when `agents`, the catalog for the
-/// session's own location, lists it; otherwise it is a file. Mention spans
-/// are serialized in UTF-16 code units, the offsets OpenCode's own clients
-/// send.
-///
-/// # Errors
-///
-/// Fails closed on the first reference that cannot be sent, so a draft is
-/// never submitted with a reference silently dropped.
-pub fn draft_references(
-    text: &str,
-    directory: &str,
-    agents: &std::collections::HashSet<String>,
-) -> Result<DraftReferences, Box<RefusedReference>> {
-    draft_references_with_policy(
-        text,
-        directory,
-        agents,
-        PromptPolicy::new(0, &[], MentionDialect::OpenCodeUri),
-    )
-}
-
 /// Builds the server references for every `@` in a draft, under a
 /// harness' reported prompt policy.
 ///
-/// The OpenCode URI dialect behaves exactly as `draft_references`:
-/// file URIs with one-based `start`/`end` queries and mention spans in
+/// The OpenCode URI dialect builds file URIs with one-based
+/// `start`/`end` queries and mention spans in
 /// UTF-16 code units. A plain-text dialect extracts nothing: the result
 /// carries no file or agent attachments, and the caller sends the typed
 /// text unchanged. No OpenCode URI or span is ever built for it.
@@ -647,10 +606,9 @@ mod dialect_tests {
         let references =
             super::draft_references_with_policy(text, "/srv/app", &agents, PromptPolicy::default())
                 .expect("plain text extracts no references");
-        assert!(references.files.is_empty(), "{references:?}");
-        assert!(references.agents.is_empty(), "{references:?}");
-        // The caller sends the draft text itself, unchanged.
-        assert_eq!(text, "ask @reviewer to read @src/a.rs");
+        assert_eq!(references, super::DraftReferences::default());
+        // Nothing was extracted, so the caller sends the typed text
+        // itself, unchanged: `text` is not consumed or rewritten here.
     }
 
     #[test]

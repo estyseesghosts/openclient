@@ -215,15 +215,18 @@ impl LocalCommand {
     }
 
     /// Whether this command is offered under the given visibility facts.
-    /// `/effort` needs a model variant somewhere in the catalog and
-    /// `/queue` needs a durable inbox; every other local command is
-    /// offered regardless. The native `/goal` surface is not a local
-    /// command; see [`goal_visible`].
+    /// `/effort` needs a model variant somewhere in the catalog,
+    /// `/queue` needs a durable inbox, and `/rewind`/`/revert` need
+    /// staged rewind. `/steer` is offered without an inbox: sending
+    /// into the running turn is exactly what a harness with nowhere to
+    /// park a draft does instead of queueing. The native `/goal`
+    /// surface is not a local command; see [`goal_visible`].
     #[must_use]
     pub const fn is_visible(self, visibility: CommandVisibility) -> bool {
         match self {
             Self::Effort => visibility.has_model_variants,
             Self::Queue => visibility.has_inbox,
+            Self::Rewind | Self::Revert => visibility.has_rewind,
             _ => true,
         }
     }
@@ -254,8 +257,9 @@ impl LocalCommand {
 /// The harness facts that decide which local commands are offered.
 ///
 /// The default is the conservative reading: no native goal model, no
-/// model variants and no durable inbox, so `/effort`, `/queue` and the
-/// native goal surface all hide until a harness reports otherwise.
+/// model variants, no durable inbox and no staged rewind, so
+/// `/effort`, `/queue`, `/rewind`, `/revert` and the native goal
+/// surface all hide until a harness reports otherwise.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CommandVisibility {
     /// How the harness measures a native goal.
@@ -264,6 +268,8 @@ pub struct CommandVisibility {
     pub has_model_variants: bool,
     /// Whether the harness has a durable server inbox.
     pub has_inbox: bool,
+    /// Whether the harness offers staged rewind.
+    pub has_rewind: bool,
 }
 
 impl CommandVisibility {
@@ -486,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_and_queue_hide_without_variants_or_an_inbox() {
+    fn effort_queue_and_rewind_hide_without_variants_inbox_or_rewind() {
         use harness_api::GoalModel;
         use harness_api::ModelInfo;
         use harness_api::ModelVariant;
@@ -498,6 +504,8 @@ mod tests {
         let hidden = CommandVisibility::default();
         assert!(!LocalCommand::Effort.is_visible(hidden));
         assert!(!LocalCommand::Queue.is_visible(hidden));
+        assert!(!LocalCommand::Rewind.is_visible(hidden));
+        assert!(!LocalCommand::Revert.is_visible(hidden));
         assert!(LocalCommand::Steer.is_visible(hidden));
         assert!(!hidden.goal_visible());
         assert!(!goal_visible(GoalModel::None));
@@ -522,15 +530,37 @@ mod tests {
             goal_model: GoalModel::Tokens,
             has_model_variants: true,
             has_inbox: true,
+            has_rewind: true,
         };
         assert!(LocalCommand::Effort.is_visible(shown));
         assert!(LocalCommand::Queue.is_visible(shown));
+        assert!(LocalCommand::Rewind.is_visible(shown));
+        assert!(LocalCommand::Revert.is_visible(shown));
         assert!(shown.goal_visible());
         let offered = shown.visible();
         assert!(offered.contains(&LocalCommand::Effort));
         assert!(offered.contains(&LocalCommand::Queue));
         assert!(!hidden.visible().contains(&LocalCommand::Effort));
         assert!(!hidden.visible().contains(&LocalCommand::Queue));
+        assert!(!hidden.visible().contains(&LocalCommand::Rewind));
+        assert!(!hidden.visible().contains(&LocalCommand::Revert));
+        // Steering survives without an inbox; queueing does not.
+        assert!(hidden.visible().contains(&LocalCommand::Steer));
+    }
+
+    #[test]
+    fn gated_commands_name_their_feature() {
+        use runtime::Feature;
+
+        assert_eq!(LocalCommand::Queue.feature(), Some(Feature::Inbox));
+        assert_eq!(LocalCommand::Rewind.feature(), Some(Feature::Rewind));
+        assert_eq!(LocalCommand::Revert.feature(), Some(Feature::Rewind));
+        assert_eq!(
+            LocalCommand::Effort.feature(),
+            Some(Feature::ModelSelection)
+        );
+        // Steering into the running turn needs no durable inbox.
+        assert_eq!(LocalCommand::Steer.feature(), None);
     }
 
     #[test]

@@ -5,18 +5,43 @@ use super::active_mention;
 use super::byte_to_char;
 use super::byte_to_utf16;
 use super::char_to_byte;
-use super::draft_references;
+use harness_api::MentionDialect;
+use harness_api::PromptPolicy;
+
+use super::draft_references_with_policy;
 use super::find_file_mentions;
 use super::is_bare_agent_name;
 use super::parse_mention_path;
 use super::rank_paths;
-use super::reference_uri;
+use super::reference_uri_with_dialect;
 use super::relative_server_path;
 use super::utf16_to_byte;
 use super::with_line_range;
 use super::FileMention;
 use super::LineRange;
 use super::ReferenceError;
+
+/// The OpenCode dialect, spelled out: these cases pin its URI, line-range
+/// and UTF-16 span behaviour.
+fn reference_uri(
+    directory: &str,
+    mention: &super::FileMention,
+) -> Result<String, super::ReferenceError> {
+    reference_uri_with_dialect(directory, mention, MentionDialect::OpenCodeUri)
+}
+
+fn draft_references(
+    text: &str,
+    directory: &str,
+    agents: &std::collections::HashSet<String>,
+) -> Result<super::DraftReferences, Box<super::RefusedReference>> {
+    draft_references_with_policy(
+        text,
+        directory,
+        agents,
+        PromptPolicy::new(0, &[], MentionDialect::OpenCodeUri),
+    )
+}
 
 fn paths(text: &str) -> Vec<String> {
     let mentions = find_file_mentions(text);
