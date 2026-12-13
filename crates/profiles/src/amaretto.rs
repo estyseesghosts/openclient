@@ -153,6 +153,21 @@ pub fn amaretto_profiles(store: &Store) -> Result<Vec<StoredServer>, ProfileErro
     crate::registry::profiles_of(store, HarnessKind::Amaretto)
 }
 
+/// The default Amaretto daemon socket path.
+///
+/// This is the path the daemon itself resolves, so a client that has no saved
+/// profile can find a daemon that is already running. Resolving it starts
+/// nothing, and a path of 100 bytes or longer is an error, never truncated.
+pub fn amaretto_default_socket() -> Result<PathBuf, backend_amaretto::SocketPathError> {
+    backend_amaretto::default_socket_path()
+}
+
+/// Builds the connector for one daemon socket. Building it dials nothing.
+#[must_use]
+pub fn amaretto_socket_connector(socket: &Path) -> Arc<dyn Connector> {
+    Arc::new(AmarettoConnector::new(socket.to_path_buf()))
+}
+
 /// The connector for a stored Amaretto profile, or None when the identity
 /// names none. Building it starts nothing.
 pub fn amaretto_connector(

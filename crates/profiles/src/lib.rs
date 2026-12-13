@@ -15,13 +15,14 @@ mod probe;
 mod registry;
 
 pub use amaretto::{
-    add_amaretto_profile, add_amaretto_request, amaretto_connector, amaretto_profiles,
-    AmarettoProfileError, AmarettoRequest,
+    add_amaretto_profile, add_amaretto_request, amaretto_connector, amaretto_default_socket,
+    amaretto_profiles, amaretto_socket_connector, AmarettoProfileError, AmarettoRequest,
 };
 pub use attach::{
     after_probe, local_state, plan_attach, probe_reason, AttachRefusal, AttachRequest, AttachStep,
     LocalState, StartPermission,
 };
+pub use backend_amaretto::SocketPathError as AmarettoSocketPathError;
 pub use codex::add_codex_profile;
 pub use codex::codex_autoconnect;
 pub use codex::codex_connector;

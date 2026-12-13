@@ -26,6 +26,61 @@ use identity::ServerId;
 
 pub use connection::AmarettoConnection;
 
+/// Why the default daemon socket path could not be resolved.
+pub type SocketPathError = amaretto_proto::paths::PathError;
+
+/// The default Amaretto daemon socket path, resolved by the proto crate.
+///
+/// Resolving the path starts nothing. A path of 100 bytes or longer is an
+/// error, never a truncation.
+pub fn default_socket_path() -> Result<PathBuf, SocketPathError> {
+    amaretto_proto::paths::socket_path()
+}
+
+/// The state directory part of [`default_socket_path_from`].
+#[cfg(test)]
+fn state_dir_from(get: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> PathBuf {
+    if let Some(value) = get("XDG_STATE_HOME") {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return path.join("amaretto");
+        }
+    }
+    match home {
+        Some(home) => home.join(".local/state").join("amaretto"),
+        None => PathBuf::from(".local/state").join("amaretto"),
+    }
+}
+
+/// Injectable mirror of the proto crate's socket path resolution.
+///
+/// This replicates `socket_path_from` in
+/// `amaretto/crates/proto/src/paths.rs` exactly, so the rules can be tested
+/// against a fake environment: `$XDG_RUNTIME_DIR/amaretto/amaretto-daemon.sock`
+/// when `XDG_RUNTIME_DIR` is set, non-empty and a directory, else
+/// `<state dir>/run/amaretto-daemon.sock`. Paths of 100 bytes or longer are
+/// rejected, never truncated.
+#[cfg(test)]
+fn default_socket_path_from(
+    get: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+    is_dir: fn(&Path) -> bool,
+) -> Result<PathBuf, SocketPathError> {
+    let path = match get("XDG_RUNTIME_DIR") {
+        Some(runtime) if is_dir(Path::new(&runtime)) => PathBuf::from(runtime)
+            .join("amaretto")
+            .join("amaretto-daemon.sock"),
+        _ => state_dir_from(get, home)
+            .join("run")
+            .join("amaretto-daemon.sock"),
+    };
+    let len = path.as_os_str().len();
+    if len >= 100 {
+        return Err(SocketPathError::SocketPathTooLong { path, len });
+    }
+    Ok(path)
+}
+
 /// How long the hello handshake may block in connect.
 #[cfg(unix)]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -237,6 +292,84 @@ mod tests {
         assert!(!policy.admits(harness_api::AttachmentKind::Bmp));
         drop(connection);
         server.join().expect("server thread");
+    }
+
+    fn socket_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        use std::collections::HashMap;
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn default_socket_prefers_an_existing_runtime_dir() {
+        let get = socket_env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        let always_dir = |_: &Path| true;
+        let path = default_socket_path_from(&get, Some(Path::new("/home/u")), always_dir)
+            .expect("short socket path");
+        assert_eq!(
+            path,
+            PathBuf::from("/run/user/1000/amaretto/amaretto-daemon.sock")
+        );
+    }
+
+    #[test]
+    fn default_socket_falls_back_to_state_run_dir() {
+        let home = Path::new("/home/u");
+        let never_dir = |_: &Path| false;
+        let unset = socket_env(&[]);
+        let path =
+            default_socket_path_from(&unset, Some(home), never_dir).expect("short socket path");
+        assert_eq!(
+            path,
+            PathBuf::from("/home/u/.local/state/amaretto/run/amaretto-daemon.sock")
+        );
+        let not_a_dir = socket_env(&[("XDG_RUNTIME_DIR", "/definitely/not/a/dir")]);
+        let path =
+            default_socket_path_from(&not_a_dir, Some(home), never_dir).expect("short socket path");
+        assert_eq!(
+            path,
+            PathBuf::from("/home/u/.local/state/amaretto/run/amaretto-daemon.sock")
+        );
+    }
+
+    #[test]
+    fn default_socket_ignores_a_relative_state_home() {
+        let home = Path::new("/home/u");
+        let never_dir = |_: &Path| false;
+        let relative = socket_env(&[("XDG_STATE_HOME", "relative/state")]);
+        let path =
+            default_socket_path_from(&relative, Some(home), never_dir).expect("short socket path");
+        assert_eq!(
+            path,
+            PathBuf::from("/home/u/.local/state/amaretto/run/amaretto-daemon.sock"),
+            "a relative XDG_STATE_HOME is ignored, like the proto crate"
+        );
+        let absolute = socket_env(&[("XDG_STATE_HOME", "/xdg/state")]);
+        let path =
+            default_socket_path_from(&absolute, Some(home), never_dir).expect("short socket path");
+        assert_eq!(
+            path,
+            PathBuf::from("/xdg/state/amaretto/run/amaretto-daemon.sock")
+        );
+    }
+
+    #[test]
+    fn default_socket_rejects_a_path_that_is_too_long() {
+        let long = format!("/{}", "x".repeat(120));
+        let get = socket_env(&[("XDG_RUNTIME_DIR", long.as_str())]);
+        let always_dir = |_: &Path| true;
+        let error = default_socket_path_from(&get, Some(Path::new("/home/u")), always_dir)
+            .expect_err("an overlong socket path must be refused, not truncated");
+        match error {
+            SocketPathError::SocketPathTooLong { path, len } => {
+                assert!(len >= 100, "len was {len}");
+                assert_eq!(path.as_os_str().len(), len, "the path was not truncated");
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
     }
 
     #[tokio::test]
