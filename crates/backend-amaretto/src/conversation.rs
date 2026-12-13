@@ -940,20 +940,13 @@ impl<'a> Projector<'a> {
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
             }
             amaretto_proto::events::TURN_NOTE => {
-                let Some(payload) = payload_of::<TurnNotePayload>(event) else {
+                // Turn notes are system messages from the harness to
+                // the agent, not transcript content: user bubbles are
+                // for user messages only, and the notes would just be
+                // noise. A malformed note is still worth flagging.
+                if payload_of::<TurnNotePayload>(event).is_none() {
                     self.diagnostic(event, "turn-note", "");
-                    return;
-                };
-                let entry = entry(
-                    self.session,
-                    format!("turn-note-{}", event.seq),
-                    event,
-                    EntryContent::User {
-                        text: payload.text,
-                        attachments: Vec::new(),
-                    },
-                );
-                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+                }
             }
             amaretto_proto::events::NOTICE => {
                 let Some(payload) = payload_of::<NoticePayload>(event) else {

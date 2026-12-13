@@ -43,6 +43,7 @@ use amaretto_proto::events::ToolResultPayload;
 use amaretto_proto::events::ToolResultUi;
 use amaretto_proto::events::ToolStartedUi;
 use amaretto_proto::events::TurnEndedPayload;
+use amaretto_proto::events::TurnNotePayload;
 use amaretto_proto::events::Usage as ProtoUsage;
 use amaretto_proto::events::UserMessagePayload;
 use amaretto_proto::live::LiveState;
@@ -257,6 +258,18 @@ fn user_event(seq: i64, text: &str) -> Event {
                 text: text.to_owned(),
             }],
             steer: false,
+        },
+    )
+}
+
+fn turn_note_event(seq: i64, source: &str, text: &str) -> Event {
+    event(
+        seq,
+        amaretto_proto::events::TURN_NOTE,
+        TurnNotePayload {
+            source: source.to_owned(),
+            reference: None,
+            text: text.to_owned(),
         },
     )
 }
@@ -723,6 +736,51 @@ async fn history_unwraps_scripts_and_prompts_flow() {
     let body: SessionInputReq = serde_json::from_value(input.body).expect("input body");
     assert_eq!(body.text, "hello there");
     assert_eq!(input.sid.as_deref(), Some(SID));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_notes_stay_out_of_the_transcript() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(
+                vec![
+                    turn_note_event(
+                        1,
+                        "agent",
+                        "<agent-instructions>be nice</agent-instructions>",
+                    ),
+                    turn_note_event(2, "permissions", "Permission mode changed to ask."),
+                    turn_note_event(
+                        3,
+                        "context",
+                        "<context-file path=\"/a\">rules</context-file>",
+                    ),
+                    user_event(4, "hi"),
+                ],
+                None,
+                TurnState::Idle,
+                Vec::new(),
+            ),
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let page = connection
+        .history(&key, &HistoryQuery::default())
+        .await
+        .expect("history");
+    // Turn notes are harness-to-agent system messages: only the user
+    // message itself reaches the transcript.
+    assert_eq!(page.records.len(), 1);
+    let harness_api::HistoryRecord::Entry(entry) = &page.records[0] else {
+        return;
+    };
+    assert!(matches!(
+        &entry.content,
+        EntryContent::User { text, .. } if text == "hi"
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
