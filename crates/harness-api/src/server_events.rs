@@ -125,6 +125,14 @@ pub enum ServerChange {
         /// New mode, or `None` for one this build does not interpret.
         delivery: Option<Delivery>,
     },
+    /// A session's queue changed in a way the server did not name per
+    /// input (its queued and steered counts moved, or a prompt was
+    /// admitted). The owner re-reads the session's queue; nothing else is
+    /// implied.
+    InboxChanged {
+        /// Owning session.
+        session: SessionId,
+    },
     /// A rewind was staged.
     RevertStaged {
         /// Owning session.
