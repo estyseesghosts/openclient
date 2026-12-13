@@ -23,9 +23,12 @@ builds a draft's references under the session's reported mention
 dialect: a plain-text harness extracts nothing, so no URI and no UTF-16
 span is ever built and the typed text goes unchanged. `prepare_rewind`
 routes by the reported rewind model through `RewindRoute`: staged files
-stages as before, fork-checkpoint prepares the fork before the
-boundary, history-revert prepares the history drop, and no model
-prepares nothing. `prepare_revert_commit_reported` and
+stages as before, and fork-checkpoint stages through the same backend
+mechanism, where staging resolves the boundary's checkpoint and only
+commit forks and restores it; a plain session fork never substitutes,
+because it copies history without restoring files. History-revert
+prepares the history drop, and no model prepares nothing.
+`prepare_revert_commit_reported` and
 `prepare_revert_clear_reported` derive the staged commit and clear.
 Every explicit API that takes a policy or a model keeps its signature
 and its meaning. Passing a policy deliberately still works exactly as
@@ -35,8 +38,9 @@ Three tests pin the behavior. The runtime adapter-contract test runs a
 minimal fake beside two OpenCode servers and checks each snapshot
 carries its own harness's values. The client-core coordinator test runs
 a fake plain-text fork-checkpoint harness end to end: mentions extract
-nothing, the staged API refuses, and the derived rewind dispatches as a
-fork that the fake records at the selected boundary. The extended
+nothing, and the derived rewind stages against the selected boundary
+and commits through the backend, with the fake recording both calls
+and no plain fork. The extended
 OpenCode coordinator test checks the derived path builds a URI mention
 and stages under the reported staged model, so the OpenCode behavior is
 unchanged.

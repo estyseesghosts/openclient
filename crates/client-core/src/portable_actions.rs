@@ -19,7 +19,6 @@ use crate::action_origin::DraftActionOrigin;
 use crate::operation::OperationId;
 use crate::operation::OperationKind;
 use crate::operation::OperationOutcome;
-use crate::session_actions::PreparedSessionMutation;
 
 /// A named command and the draft whose successful execution may clear it.
 #[must_use]
@@ -145,9 +144,13 @@ impl PreparedRevert {
         }
     }
 
-    /// Builds the staged revert only for a harness whose reported model
-    /// stages files. A history-revert or fork-checkpoint harness has no
-    /// staged state to stage, commit or clear, so nothing is prepared.
+    /// Builds the backend-staged revert only for a harness whose
+    /// reported model goes through the backend stage/commit mechanism:
+    /// staged-files (commit applies the staged file revert) and
+    /// fork-checkpoint (stage resolves the boundary's checkpoint and
+    /// commit forks and restores it). A history-revert harness drops
+    /// turns directly and a `None` harness offers nothing, so neither
+    /// prepares here.
     #[must_use]
     pub fn new_gated(
         operation: OperationId,
@@ -157,8 +160,8 @@ impl PreparedRevert {
         handle: ServerHandle,
         model: RewindModel,
     ) -> Option<Self> {
-        model
-            .stages_files()
+        crate::history_choice::RewindRoute::from_model(model)
+            .uses_backend_stage()
             .then(|| Self::new(operation, session, target, action, handle))
     }
 
@@ -219,17 +222,18 @@ impl PreparedHistoryRevert {
 
 /// One rewind prepared under the model the session's harness reported.
 ///
-/// A staged-files harness stages first and commits later; a
-/// fork-checkpoint harness rewinds in the one fork-and-restore step, so
-/// its preparation is the fork mutation itself; a history-revert harness
-/// drops the later turns directly. `None` is not a variant: a harness
-/// reporting no rewind model prepares nothing.
+/// Staged-files and fork-checkpoint both stage first and commit later
+/// through the backend mechanism; they differ in what commit does on
+/// the harness (apply the staged file revert, or fork and restore the
+/// resolved checkpoint). A plain session fork is never a rewind
+/// preparation: it copies history without restoring files. A
+/// history-revert harness drops the later turns directly. `None` is not
+/// a variant: a harness reporting no rewind model prepares nothing.
 #[must_use]
 pub enum PreparedRewind {
-    /// A staged stage step on a staged-files harness.
+    /// A backend stage step (staged-files or fork-checkpoint), to be
+    /// followed by its commit under the same reported model.
     Staged(PreparedRevert),
-    /// A fork before the boundary on a fork-checkpoint harness.
-    Fork(PreparedSessionMutation),
     /// A history drop on a history-revert harness.
     HistoryRevert(PreparedHistoryRevert),
 }
@@ -237,10 +241,8 @@ pub enum PreparedRewind {
 /// What a dispatched [`PreparedRewind`] settled as, by the path it took.
 #[non_exhaustive]
 pub enum PreparedRewindOutcome {
-    /// The staged step settled.
+    /// The backend stage step settled.
     Staged(OperationOutcome<CommandOutcome>),
-    /// The fork settled.
-    Fork(OperationOutcome<runtime::SessionMutationOutcome>),
     /// The history revert settled.
     HistoryRevert(OperationOutcome<runtime::SessionMutationOutcome>),
 }
@@ -250,7 +252,6 @@ impl PreparedRewind {
     pub async fn dispatch(self) -> PreparedRewindOutcome {
         match self {
             Self::Staged(step) => PreparedRewindOutcome::Staged(step.dispatch().await),
-            Self::Fork(fork) => PreparedRewindOutcome::Fork(fork.dispatch().await),
             Self::HistoryRevert(step) => {
                 PreparedRewindOutcome::HistoryRevert(step.dispatch().await)
             }

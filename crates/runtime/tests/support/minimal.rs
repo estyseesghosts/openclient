@@ -39,6 +39,9 @@ pub struct Minimal {
     pub supports_fork: bool,
     /// The `before` boundary of every fork this fake was asked to make.
     pub forked: Arc<Mutex<Vec<Option<MessageId>>>>,
+    /// A `rewind_model()` accessor value diverging from `policy`'s own
+    /// field, when set: the accessor is what the snapshot must publish.
+    pub rewind_model: Option<harness_api::RewindModel>,
 }
 
 impl Connector for Minimal {
@@ -52,6 +55,7 @@ impl Connector for Minimal {
             policy: self.policy,
             supports_fork: self.supports_fork,
             forked: Arc::clone(&self.forked),
+            rewind_model: self.rewind_model,
         }))
     }
 }
@@ -61,6 +65,7 @@ struct MinimalConnection {
     policy: PromptPolicy,
     supports_fork: bool,
     forked: Arc<Mutex<Vec<Option<MessageId>>>>,
+    rewind_model: Option<harness_api::RewindModel>,
 }
 
 /// A stream that stays open and never reports anything.
@@ -164,6 +169,10 @@ impl Connection for MinimalConnection {
 
     fn prompt_policy(&self) -> PromptPolicy {
         self.policy
+    }
+
+    fn rewind_model(&self) -> harness_api::RewindModel {
+        self.rewind_model.unwrap_or(self.policy.rewind_model)
     }
 
     fn management(&self) -> &dyn harness_api::ManagementBackend {

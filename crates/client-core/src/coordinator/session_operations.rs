@@ -130,14 +130,17 @@ impl<D> ClientCoordinator<D> {
     /// Prepares the rewind of the boundary the reader confirmed, under
     /// the model the session's harness reported.
     ///
-    /// Staged-files goes through [`Self::prepare_revert_stage`]; a
-    /// fork-checkpoint harness prepares the fork before the boundary
-    /// (its one atomic fork-and-restore step); a history-revert harness
-    /// prepares the history drop. `None` when the harness reports no
-    /// rewind model, when the server is not attached, or when
-    /// `boundary` is no longer the review's selection. The staged path
-    /// additionally requires the shown preview, as before; the atomic
-    /// paths have no staged state to preview against.
+    /// Staged-files and fork-checkpoint both go through
+    /// [`Self::prepare_revert_stage`]: staging is the backend resolving
+    /// what commit will do (for fork-checkpoint, the boundary's
+    /// checkpoint), and only the later commit rewrites anything. A
+    /// plain session fork is not prepared here, because it copies
+    /// history without restoring files. A history-revert harness
+    /// prepares the history drop instead. `None` when the harness
+    /// reports no rewind model, when the server is not attached, or
+    /// when `boundary` is no longer the review's selection. The
+    /// backend-staged path additionally requires the shown preview, as
+    /// before; the history drop has no staged state to preview against.
     pub fn prepare_rewind(
         &mut self,
         review: &RewindReview,
@@ -153,18 +156,9 @@ impl<D> ClientCoordinator<D> {
         }
         match RewindRoute::from_model(model) {
             RewindRoute::None => None,
-            RewindRoute::Staged => self
+            RewindRoute::Staged | RewindRoute::ForkCheckpoint => self
                 .prepare_revert_stage(review, boundary, model)
                 .map(|checked| checked.map(PreparedRewind::Staged)),
-            RewindRoute::ForkCheckpoint => Some(
-                self.prepare_captured_session_mutation(
-                    self.capture_session_action(review.session()).ok()?,
-                    SessionMutation::Fork {
-                        before: Some(boundary),
-                    },
-                )
-                .map(PreparedRewind::Fork),
-            ),
             RewindRoute::HistoryRevert => {
                 Some(self.prepare_history_revert(review.session(), boundary, model))
             }
@@ -206,19 +200,20 @@ impl<D> ClientCoordinator<D> {
     /// The confirmation is harness dialect and is captured by the caller
     /// (OpenCode's is `backend_opencode::StagedConfirmation`), but
     /// preparation re-checks it here rather than trusting the caller:
-    /// `None` when the harness' reported rewind `model` does not stage
-    /// files, when the selected boundary's preview has not been shown,
-    /// or when `boundary` is no longer the review's selection. Only a
-    /// confirmation that still describes what was shown may stage, and
-    /// only on a staged-files harness, even one that also reports
-    /// `Feature::Rewind`.
+    /// `None` when the harness' reported rewind `model` does not go
+    /// through the backend stage/commit mechanism, when the selected
+    /// boundary's preview has not been shown, or when `boundary` is no
+    /// longer the review's selection. Only a confirmation that still
+    /// describes what was shown may stage, and only on a backend-staged
+    /// harness (staged-files or fork-checkpoint), even one that also
+    /// reports `Feature::Rewind`.
     pub fn prepare_revert_stage(
         &mut self,
         review: &RewindReview,
         boundary: MessageId,
         model: RewindModel,
     ) -> Option<Result<PreparedRevert, ActionBlocked>> {
-        let still_holds = model.stages_files()
+        let still_holds = RewindRoute::from_model(model).uses_backend_stage()
             && review.preview_shown()
             && review
                 .selected()
@@ -229,8 +224,9 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares a commit of the staged boundary the reader was shown, or a
     /// clear. Stages go through [`Self::prepare_revert_stage`]. Both
-    /// refuse on a harness whose reported rewind `model` does not stage
-    /// files: there is no staged state to commit or clear there.
+    /// refuse on a harness whose reported rewind `model` does not go
+    /// through the backend stage/commit mechanism: there is no staged
+    /// state to commit or clear there.
     pub fn prepare_revert_commit(
         &mut self,
         session: &SessionKey,
@@ -249,9 +245,10 @@ impl<D> ClientCoordinator<D> {
         self.prepare_revert(session, RevertAction::Clear, model)
     }
 
-    /// Prepares a commit of the staged boundary under the model the
-    /// session's harness reported. An unattached server has no reported
-    /// model and refuses rather than assuming staged files.
+    /// Prepares a commit of the backend-staged boundary under the model
+    /// the session's harness reported (for fork-checkpoint, the commit
+    /// that forks and restores). An unattached server has no reported
+    /// model and refuses rather than assuming a backend stage.
     pub fn prepare_revert_commit_reported(
         &mut self,
         session: &SessionKey,
@@ -263,9 +260,9 @@ impl<D> ClientCoordinator<D> {
         self.prepare_revert_commit(session, boundary, model)
     }
 
-    /// Prepares cancellation of the staged revert under the reported
-    /// model. An unattached server refuses rather than assuming staged
-    /// files.
+    /// Prepares cancellation of the backend-staged revert under the
+    /// reported model. An unattached server refuses rather than
+    /// assuming a backend stage.
     pub fn prepare_revert_clear_reported(
         &mut self,
         session: &SessionKey,
