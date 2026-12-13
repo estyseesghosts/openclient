@@ -1901,8 +1901,11 @@ impl InspectionBackend for AmarettoConnection {
                     if token_budget.is_some() {
                         return Err(BackendError::unsupported("goal token budgets"));
                     }
-                    let text = objective.trim();
-                    if text.is_empty() {
+                    // The daemon trims only for its own emptiness
+                    // check and forwards the original text, so
+                    // the objective goes out verbatim: this
+                    // adapter is a pass-through, not an editor.
+                    if objective.trim().is_empty() {
                         return Err(BackendError::new(
                             ErrorKind::InvalidRequest,
                             "the goal objective must not be empty",
@@ -1912,7 +1915,7 @@ impl InspectionBackend for AmarettoConnection {
                         &sid,
                         amaretto_proto::client::SESSION_GOAL_SET,
                         json_body(&SessionGoalSetReq {
-                            text: text.to_owned(),
+                            text: objective.clone(),
                         })?,
                     )
                     .await?

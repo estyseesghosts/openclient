@@ -83,7 +83,10 @@ async fn model_variants_ride_the_catalog_and_the_session_record() {
     meta.model = "fake/test-model#cheap".to_owned();
     let scenario = Scenario::default()
         .with_session(SessionScenario::new(meta))
-        .with_model(model_status("fake/test-model", &["cheap", "deep"]))
+        // Deliberately unsorted: the assertion below must prove
+        // the adapter preserves the daemon's order, which a
+        // sorted input could not distinguish from sorting.
+        .with_model(model_status("fake/test-model", &["deep", "cheap"]))
         .with_model(model_status("fake/plain", &[]))
         .with_model(model_status("locked/secret-model", &["only"]))
         .with_provider(ProviderStatus {
@@ -104,7 +107,7 @@ async fn model_variants_ride_the_catalog_and_the_session_record() {
         .iter()
         .map(|variant| variant.id.as_str())
         .collect();
-    assert_eq!(variant_ids, ["cheap", "deep"]);
+    assert_eq!(variant_ids, ["deep", "cheap"]);
     assert!(models[0].enabled);
     assert_eq!(models[1].id, "plain");
     assert!(
@@ -443,6 +446,25 @@ async fn goal_lifecycle_round_trips_through_the_structured_frames() {
     };
     assert_eq!(goal.objective, "pause");
 
+    // Surrounding whitespace is the caller's text, not ours to
+    // trim: the daemon checks emptiness on a trimmed view and
+    // forwards the original, and the adapter passes it through.
+    let padded = connection
+        .inspection()
+        .change_native_goal(
+            &op_target,
+            &NativeGoalAction::Set {
+                objective: "  ship it  ".to_owned(),
+                token_budget: None,
+            },
+        )
+        .await
+        .expect("set a padded objective");
+    let Some(NativeGoal::Rounds(goal)) = padded else {
+        panic!("expected a rounds goal, got {padded:?}");
+    };
+    assert_eq!(goal.objective, "  ship it  ");
+
     // A token budget has nowhere to go in amaretto's goal
     // frames, so it is refused rather than dropped.
     let error = connection
@@ -628,10 +650,16 @@ async fn inbox_lists_both_queues_and_cancel_is_a_no_op_for_unknown_ids() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_search_returns_daemon_paths_as_files() {
+    // Scripted in neither alphabetical nor ranked order: neither
+    // the fake nor the adapter ranks, so the expected order
+    // below is the daemon's reply order with the non-matching
+    // path filtered out, derived here rather than read off the
+    // scenario list. An adapter that sorted would answer
+    // ["src/state.rs", "src/status.rs"] instead.
     let session = SessionScenario::new(session_meta(SID)).files(vec![
         "src/status.rs".to_owned(),
-        "src/state.rs".to_owned(),
         "README.md".to_owned(),
+        "src/state.rs".to_owned(),
     ]);
     let daemon = FakeDaemon::start(Scenario::default().with_session(session))
         .await
@@ -645,6 +673,12 @@ async fn file_search_returns_daemon_paths_as_files() {
         .expect("search");
     let paths: Vec<&str> = found.iter().map(|entry| entry.path.as_str()).collect();
     assert_eq!(paths, ["src/status.rs", "src/state.rs"]);
+    let mut alphabetical = paths.clone();
+    alphabetical.sort_unstable();
+    assert_ne!(
+        paths, alphabetical,
+        "the adapter preserves the daemon's order, it does not sort"
+    );
     assert!(found.iter().all(|entry| entry.kind == "file"));
 
     let one = connection
@@ -675,6 +709,42 @@ async fn file_search_returns_daemon_paths_as_files() {
         .await
         .expect_err("overlong query");
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_timeout_from_the_daemon_maps_to_a_timeout_error() {
+    let session = SessionScenario::new(session_meta(SID))
+        .queue(vec![queue_entry(
+            "q-0000000000000001",
+            QueueKind::Steer,
+            "hold on",
+            vec![],
+        )])
+        .with_queue_timeout();
+    let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_key = key(server);
+
+    // The daemon's own `timeout` error reply, not a local
+    // request-budget expiry, settles the inbox read.
+    let error = connection
+        .inbox()
+        .list(&session_key)
+        .await
+        .expect_err("timed out queue list");
+    assert_eq!(error.kind, ErrorKind::Timeout);
+
+    let op_target = target(&session_key);
+    let input = MessageId::try_new("q-0000000000000001").expect("queue id");
+    let error = connection
+        .inbox()
+        .cancel(&op_target, &input)
+        .await
+        .expect_err("timed out queue cancel");
+    assert_eq!(error.kind, ErrorKind::Timeout);
     daemon.shutdown().await;
 }
 

@@ -166,6 +166,7 @@ struct SessionRecord {
     goal_mounted: bool,
     mcp_mounted: bool,
     queue: Vec<QueueEntry>,
+    queue_times_out: bool,
     files: Vec<String>,
 }
 
@@ -271,6 +272,7 @@ impl FakeDaemon {
                 goal_mounted: session.goal_mounted,
                 mcp_mounted: session.mcp_mounted,
                 queue: session.queue.clone(),
+                queue_times_out: session.queue_times_out,
                 files: session.files.clone(),
             });
         }
@@ -1162,6 +1164,7 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         goal_mounted: true,
         mcp_mounted: true,
         queue: Vec::new(),
+        queue_times_out: false,
         files: Vec::new(),
     });
     Envelope::reply_ok(req_id, body_value(SessionCreateRes { session: meta }))
@@ -1263,6 +1266,7 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         goal_mounted: true,
         mcp_mounted: true,
         queue: Vec::new(),
+        queue_times_out: false,
         files: src_files,
     });
     Envelope::reply_ok(req_id, body_value(SessionForkRes { session: meta }))
@@ -1972,6 +1976,14 @@ fn handle_queue_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64,
         let _ = tx.send(not_found(req_id, sid));
         return;
     };
+    if record.queue_times_out {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::Timeout,
+            "session.queue.list timed out waiting for the core",
+        ));
+        return;
+    }
     let _ = tx.send(Envelope::reply_ok(
         req_id,
         body_value(SessionQueueListRes {
@@ -1992,6 +2004,14 @@ fn handle_queue_cancel(
         let _ = tx.send(not_found(req_id, sid));
         return;
     };
+    if record.queue_times_out {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::Timeout,
+            "session.queue.cancel timed out waiting for the core",
+        ));
+        return;
+    }
     let before = record.queue.len();
     record.queue.retain(|entry| entry.id != id);
     let cancelled = record.queue.len() != before;

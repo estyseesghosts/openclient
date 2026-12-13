@@ -111,6 +111,10 @@ pub struct SessionScenario {
     /// `session.queue.list`; `session.queue.cancel` removes
     /// one.
     pub queue: Vec<QueueEntry>,
+    /// When true, queue requests reply with a `timeout` error
+    /// instead of an answer, the shape the real daemon sends
+    /// when the core does not answer a queue request in time.
+    pub queue_times_out: bool,
     /// Root-relative paths `session.files.search` ranks.
     pub files: Vec<String>,
 }
@@ -142,6 +146,7 @@ impl SessionScenario {
             goal_mounted: true,
             mcp_mounted: true,
             queue: Vec::new(),
+            queue_times_out: false,
             files: Vec::new(),
         }
     }
@@ -240,6 +245,13 @@ impl SessionScenario {
     #[must_use]
     pub fn queue(mut self, entries: Vec<QueueEntry>) -> Self {
         self.queue = entries;
+        self
+    }
+
+    /// Makes queue requests fail with a `timeout` error reply.
+    #[must_use]
+    pub fn with_queue_timeout(mut self) -> Self {
+        self.queue_times_out = true;
         self
     }
 

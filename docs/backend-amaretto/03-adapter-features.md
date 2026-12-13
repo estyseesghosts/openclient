@@ -90,9 +90,12 @@ after the operation, so the reply is the readback and no
 second read is invented. A set with a token budget is
 refused outright, since amaretto goals have no budget and
 dropping one silently would lie. The structured set takes
-its text literally, unlike the slash command where `pause`,
-`resume` and `clear` are subcommands, so a goal whose whole
-text is `pause` can be set through the frame. An unmounted
+its text literally, whitespace included, unlike the slash
+command where `pause`, `resume` and `clear` are
+subcommands, so a goal whose whole text is `pause` can be
+set through the frame. The daemon trims only for its
+emptiness check and forwards the original text, and the
+adapter passes the objective through the same way. An unmounted
 goal plugin answers `unknown_type` and surfaces as an error,
 never as a made-up `none`. The tests are
 `goal_lifecycle_round_trips_through_the_structured_frames`,
