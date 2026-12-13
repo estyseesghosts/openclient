@@ -1,0 +1,38 @@
+//! A deterministic, scriptable stand-in for the Amaretto daemon.
+//!
+//! Tests bind a `FakeDaemon` on a temp Unix socket, point a real
+//! client at it, and script both the starting snapshots and the
+//! reactions to client frames. The fake speaks the typed
+//! `amaretto-proto` wire protocol and never hand-rolls JSON.
+//!
+//! ```no_run
+//! # async fn example() -> Result<(), fake_amaretto::FakeError> {
+//! use fake_amaretto::Scenario;
+//! use fake_amaretto::SessionScenario;
+//! use fake_amaretto::session_meta;
+//! let scenario = Scenario::default()
+//!     .with_session(SessionScenario::new(session_meta("s-1")));
+//! let daemon = fake_amaretto::FakeDaemon::start(scenario).await?;
+//! println!("dial {}", daemon.socket_path().display());
+//! # Ok(()) }
+//! ```
+
+mod daemon;
+mod error;
+mod scenario;
+
+pub use daemon::FakeDaemon;
+pub use daemon::SESSION_FORK;
+pub use error::FakeError;
+pub use scenario::assistant_message_event;
+pub use scenario::assistant_message_event_from;
+pub use scenario::deterministic_ts;
+pub use scenario::event;
+pub use scenario::session_meta;
+pub use scenario::turn_ended_event;
+pub use scenario::turn_started_event;
+pub use scenario::user_message_event;
+pub use scenario::InputReply;
+pub use scenario::Scenario;
+pub use scenario::ScriptedEvent;
+pub use scenario::SessionScenario;

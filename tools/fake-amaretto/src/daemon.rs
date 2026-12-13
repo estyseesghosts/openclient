@@ -1,0 +1,1353 @@
+//! A deterministic, scriptable double for the Amaretto daemon.
+//!
+//! `FakeDaemon` binds a Unix socket and speaks the real
+//! `amaretto-proto` wire protocol: length-prefixed envelopes, typed
+//! bodies throughout, the `hello` handshake, attach snapshots with
+//! seq-ordered replay, and scripted reactions to client frames.
+//! No model runs and nothing touches disk beyond the socket file.
+//!
+//! Ordering contract for scripted reactions:
+//!
+//! * `session.input` (and `session.steer`): the reply goes to the
+//!   requester first, then a `state` notification (running), then
+//!   `event` notifications in seq order: user-message,
+//!   turn-started, any scripted input events, then (unless the
+//!   scenario reply is `Silent`) assistant-message and
+//!   turn-ended `end_turn`, then a final `state` notification
+//!   (idle). Notifications go to every client attached to the
+//!   session.
+//! * `session.respond`: the reply (`accepted` true only for the
+//!   first valid response to a pending prompt) goes first, then
+//!   an approval-resolved `event`, a `prompt.resolved`
+//!   notification, and a `state` notification.
+//! * `session.interrupt`: the reply goes first, then a
+//!   turn-ended `interrupted` event (only when a turn was open)
+//!   and a `state` notification (idle).
+//!
+//! Every frame a client sends is recorded; see
+//! [`FakeDaemon::received_frames`].
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+
+use amaretto_proto::client::CommandInfo;
+use amaretto_proto::client::CommandsNotif;
+use amaretto_proto::client::CorePresence;
+use amaretto_proto::client::DaemonStatusRes;
+use amaretto_proto::client::EmptyBody;
+use amaretto_proto::client::EventNotif;
+use amaretto_proto::client::ForkedFrom;
+use amaretto_proto::client::HelloReq;
+use amaretto_proto::client::HelloRes;
+use amaretto_proto::client::LiveNotif;
+use amaretto_proto::client::NoticeNotif;
+use amaretto_proto::client::PromptNotif;
+use amaretto_proto::client::PromptResolvedNotif;
+use amaretto_proto::client::SessionAttachReq;
+use amaretto_proto::client::SessionAttachRes;
+use amaretto_proto::client::SessionCommandReq;
+use amaretto_proto::client::SessionCreateReq;
+use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionForkReq;
+use amaretto_proto::client::SessionForkRes;
+use amaretto_proto::client::SessionInputReq;
+use amaretto_proto::client::SessionListReq;
+use amaretto_proto::client::SessionListRes;
+use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionRespondReq;
+use amaretto_proto::client::SessionRespondRes;
+use amaretto_proto::client::SessionState;
+use amaretto_proto::client::SessionSteerReq;
+use amaretto_proto::client::SessionSteerRes;
+use amaretto_proto::client::SessionSwitchFrame;
+use amaretto_proto::client::StateNotif;
+use amaretto_proto::client::Status;
+use amaretto_proto::client::StatusNotif;
+use amaretto_proto::client::SteerDeliveredAs;
+use amaretto_proto::client::TurnState;
+use amaretto_proto::client::ViewFrame;
+use amaretto_proto::codec::read_frame;
+use amaretto_proto::codec::write_frame;
+use amaretto_proto::codec::Envelope;
+use amaretto_proto::errors::ErrorCode;
+use amaretto_proto::events::ApprovalResolvedPayload;
+use amaretto_proto::events::AssistantMessagePayload;
+use amaretto_proto::events::Event;
+use amaretto_proto::events::IrBlock;
+use amaretto_proto::events::NoticeLevel;
+use amaretto_proto::events::TurnEndedPayload;
+use amaretto_proto::events::TurnStartedPayload;
+use amaretto_proto::events::Usage;
+use amaretto_proto::events::UserMessagePayload;
+use amaretto_proto::live::on_event as live_on_event;
+use amaretto_proto::live::LiveFrame;
+use amaretto_proto::live::LiveState;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::io::split;
+use tokio::net::UnixListener;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use crate::error::FakeError;
+use crate::scenario::deterministic_ts;
+use crate::scenario::session_meta;
+use crate::scenario::InputReply;
+use crate::scenario::Scenario;
+
+/// Wire type of a fork request. The proto crate names the bodies
+/// but has no constant for this frame type; the real daemon
+/// dispatches on the literal `"session.fork"`.
+pub const SESSION_FORK: &str = "session.fork";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct SessionRecord {
+    meta: SessionMeta,
+    events: Vec<Event>,
+    live: LiveState,
+    prompt: Option<amaretto_proto::client::Prompt>,
+    state: SessionState,
+    status: Option<Status>,
+    commands: Vec<CommandInfo>,
+    active_turn: Option<String>,
+}
+
+struct ClientReg {
+    id: u64,
+    tx: UnboundedSender<Envelope>,
+    attached: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    sessions: Vec<SessionRecord>,
+    clients: Vec<ClientReg>,
+    received: Vec<Envelope>,
+    next_client: u64,
+    next_turn: u64,
+    next_session: u64,
+    shutdown: bool,
+}
+
+struct Inner {
+    scenario: Scenario,
+    state: Mutex<State>,
+    shutdown: Notify,
+    started: Instant,
+}
+
+/// A scriptable Amaretto daemon on one Unix socket.
+///
+/// The daemon serves until [`FakeDaemon::shutdown`], a
+/// `daemon.shutdown` request, or drop. Dropping removes the
+/// socket file.
+pub struct FakeDaemon {
+    socket_path: PathBuf,
+    inner: std::sync::Arc<Inner>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for FakeDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeDaemon")
+            .field("socket_path", &self.socket_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeDaemon {
+    /// Binds `socket_path` and serves `scenario` there.
+    ///
+    /// Parent directories are created and a stale socket file at
+    /// the path is removed first.
+    pub async fn bind(
+        socket_path: impl AsRef<Path>,
+        scenario: Scenario,
+    ) -> Result<Self, FakeError> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let parent = socket_path
+            .parent()
+            .ok_or_else(|| FakeError::NoParent(socket_path.clone()))?;
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|source| FakeError::Bind {
+                    path: socket_path.clone(),
+                    source,
+                })?;
+        }
+        let _ = tokio::fs::remove_file(&socket_path).await;
+        let listener = UnixListener::bind(&socket_path).map_err(|source| FakeError::Bind {
+            path: socket_path.clone(),
+            source,
+        })?;
+
+        let mut records = Vec::with_capacity(scenario.sessions.len());
+        for session in &scenario.sessions {
+            let mut events = session.events.clone();
+            events.sort_by_key(|event| event.seq);
+            let mut meta = session.meta.clone();
+            let last_seq = events.last().map_or(meta.last_seq, |event| event.seq);
+            meta.last_seq = meta.last_seq.max(last_seq);
+            records.push(SessionRecord {
+                meta,
+                events,
+                live: session.live.clone(),
+                prompt: session.prompt.clone(),
+                state: session.state,
+                status: session.status.clone(),
+                commands: session.commands.clone(),
+                active_turn: session.active_turn.clone(),
+            });
+        }
+        let inner = std::sync::Arc::new(Inner {
+            scenario,
+            state: Mutex::new(State {
+                sessions: records,
+                ..State::default()
+            }),
+            shutdown: Notify::new(),
+            started: Instant::now(),
+        });
+        let accept_inner = inner.clone();
+        let accept_task = tokio::spawn(async move {
+            accept_loop(listener, accept_inner).await;
+        });
+        Ok(Self {
+            socket_path,
+            inner,
+            accept_task: Mutex::new(Some(accept_task)),
+        })
+    }
+
+    /// Binds a fresh socket under the system temp directory.
+    pub async fn start(scenario: Scenario) -> Result<Self, FakeError> {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("fake-amaretto-{}-{n}.sock", std::process::id()));
+        Self::bind(path, scenario).await
+    }
+
+    /// Binds a fresh socket with the default (empty) scenario.
+    pub async fn start_default() -> Result<Self, FakeError> {
+        Self::start(Scenario::default()).await
+    }
+
+    /// The socket clients should dial.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Every frame any client has sent, in arrival order.
+    #[must_use]
+    pub fn received_frames(&self) -> Vec<Envelope> {
+        self.lock().received.clone()
+    }
+
+    /// Received frames of one wire type, in arrival order.
+    #[must_use]
+    pub fn received_of_type(&self, wire_type: &str) -> Vec<Envelope> {
+        self.lock()
+            .received
+            .iter()
+            .filter(|frame| frame.t == wire_type)
+            .cloned()
+            .collect()
+    }
+
+    /// Drops the received-frame log.
+    pub fn clear_received(&self) {
+        self.lock().received.clear();
+    }
+
+    /// Resolves when the daemon was asked to shut down, by
+    /// `daemon.shutdown`, [`FakeDaemon::request_shutdown`], or
+    /// [`FakeDaemon::shutdown`].
+    pub async fn wait_shutdown(&self) {
+        self.inner.shutdown.notified().await;
+    }
+
+    /// Asks the accept loop to stop. Client connections are left
+    /// to finish their current frame; call [`FakeDaemon::shutdown`]
+    /// for an immediate stop.
+    pub fn request_shutdown(&self) {
+        {
+            let mut state = self.lock();
+            state.shutdown = true;
+            state.clients.clear();
+        }
+        self.inner.shutdown.notify_waiters();
+    }
+
+    /// Stops accepting, drops every client sender, and removes
+    /// the socket file.
+    pub async fn shutdown(&self) {
+        self.request_shutdown();
+        if let Some(task) = self
+            .accept_task
+            .lock()
+            .expect("accept task lock poisoned")
+            .take()
+        {
+            task.abort();
+        }
+        let _ = tokio::fs::remove_file(&self.socket_path).await;
+    }
+
+    /// Sends one envelope to every connected client.
+    pub fn broadcast(&self, frame: Envelope) {
+        let senders = {
+            let state = self.lock();
+            state
+                .clients
+                .iter()
+                .map(|c| c.tx.clone())
+                .collect::<Vec<_>>()
+        };
+        for tx in senders {
+            let _ = tx.send(frame.clone());
+        }
+    }
+
+    /// Sends one envelope to clients attached to `sid`.
+    ///
+    /// Clients that have not attached (or attached elsewhere)
+    /// receive nothing, so tests asserting delivery should attach
+    /// first.
+    pub fn notify_session(&self, sid: &str, frame: Envelope) {
+        let senders = {
+            let state = self.lock();
+            state
+                .clients
+                .iter()
+                .filter(|c| c.attached.as_deref() == Some(sid))
+                .map(|c| c.tx.clone())
+                .collect::<Vec<_>>()
+        };
+        for tx in senders {
+            let _ = tx.send(frame.clone());
+        }
+    }
+
+    /// Enqueues an `event` notification for clients attached to
+    /// `sid`. The event is delivered as given; use
+    /// [`FakeDaemon::append_event`] to also commit it to the log.
+    pub fn broadcast_event(&self, sid: &str, event: &Event) {
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::EVENT,
+                Some(sid.to_owned()),
+                body_value(EventNotif {
+                    event: event.clone(),
+                }),
+            ),
+        );
+    }
+
+    /// Enqueues a `live` notification for clients attached to `sid`.
+    pub fn broadcast_live(&self, sid: &str, live: &LiveFrame) {
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::LIVE,
+                Some(sid.to_owned()),
+                body_value(LiveNotif { live: live.clone() }),
+            ),
+        );
+    }
+
+    /// Enqueues a `prompt` notification for clients attached to `sid`.
+    pub fn broadcast_prompt(&self, sid: &str, prompt: &amaretto_proto::client::Prompt) {
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::PROMPT,
+                Some(sid.to_owned()),
+                body_value(PromptNotif {
+                    prompt: prompt.clone(),
+                    sid: None,
+                    via_parent: None,
+                }),
+            ),
+        );
+    }
+
+    /// Enqueues a `prompt.resolved` notification for clients
+    /// attached to `sid`.
+    pub fn broadcast_prompt_resolved(&self, sid: &str, prompt_id: &str, choice: &str) {
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::PROMPT_RESOLVED,
+                Some(sid.to_owned()),
+                body_value(PromptResolvedNotif {
+                    prompt_id: prompt_id.to_owned(),
+                    choice: choice.to_owned(),
+                }),
+            ),
+        );
+    }
+
+    /// Enqueues a `state` notification for clients attached to `sid`
+    /// and stores it as the session state.
+    pub fn broadcast_state(&self, sid: &str, state: SessionState) {
+        {
+            let mut guard = self.lock();
+            if let Some(record) = find_session(&mut guard, sid) {
+                record.state = state;
+            }
+        }
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::STATE,
+                Some(sid.to_owned()),
+                body_value(StateNotif { state }),
+            ),
+        );
+    }
+
+    /// Enqueues a `status` notification for clients attached to
+    /// `sid` and stores it as the session status.
+    pub fn broadcast_status(&self, sid: &str, status: Status) {
+        {
+            let mut guard = self.lock();
+            if let Some(record) = find_session(&mut guard, sid) {
+                record.status = Some(status.clone());
+            }
+        }
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::STATUS,
+                Some(sid.to_owned()),
+                body_value(StatusNotif { status }),
+            ),
+        );
+    }
+
+    /// Enqueues a `commands` notification for clients attached to
+    /// `sid` and stores it as the session command list.
+    pub fn broadcast_commands(&self, sid: &str, commands: Vec<CommandInfo>) {
+        {
+            let mut guard = self.lock();
+            if let Some(record) = find_session(&mut guard, sid) {
+                record.commands.clone_from(&commands);
+            }
+        }
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::COMMANDS,
+                Some(sid.to_owned()),
+                body_value(CommandsNotif { commands }),
+            ),
+        );
+    }
+
+    /// Enqueues a `notice` notification for clients attached to `sid`.
+    pub fn broadcast_notice(&self, sid: &str, level: NoticeLevel, text: &str) {
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::NOTICE,
+                Some(sid.to_owned()),
+                body_value(NoticeNotif {
+                    level,
+                    text: text.to_owned(),
+                }),
+            ),
+        );
+    }
+
+    /// Enqueues a `view` notification for clients attached to `sid`.
+    pub fn broadcast_view(&self, sid: &str, view: &ViewFrame) {
+        self.notify_session(
+            sid,
+            Envelope::notify(
+                amaretto_proto::client::VIEW,
+                Some(sid.to_owned()),
+                body_value(view.clone()),
+            ),
+        );
+    }
+
+    /// Enqueues a `session.switch` notification for clients
+    /// attached to the frame's `from_sid`.
+    pub fn broadcast_session_switch(&self, frame: &SessionSwitchFrame) {
+        self.notify_session(
+            &frame.from_sid.clone(),
+            Envelope::notify(
+                amaretto_proto::client::SESSION_SWITCH,
+                Some(frame.from_sid.clone()),
+                body_value(frame.clone()),
+            ),
+        );
+    }
+
+    /// Commits one event to a session log (assigning the next seq
+    /// and a deterministic timestamp, folding it into live state)
+    /// and broadcasts it to attached clients. Returns the
+    /// committed event, or `None` when the session does not exist.
+    pub fn append_event(&self, sid: &str, kind: &str, payload: Value) -> Option<Event> {
+        let event = {
+            let mut guard = self.lock();
+            let record = find_session(&mut guard, sid)?;
+            commit_event(record, kind.to_owned(), payload)
+        };
+        self.broadcast_event(sid, &event);
+        Some(event)
+    }
+
+    /// Sets the pending prompt of a session and broadcasts it.
+    /// `session.respond` accepts only the first valid answer.
+    pub fn set_prompt(&self, sid: &str, prompt: amaretto_proto::client::Prompt) {
+        {
+            let mut guard = self.lock();
+            if let Some(record) = find_session(&mut guard, sid) {
+                record.state.turn = match prompt.kind {
+                    amaretto_proto::client::PromptKind::Question => TurnState::AwaitingAnswer,
+                    amaretto_proto::client::PromptKind::Approval => TurnState::AwaitingApproval,
+                };
+                record.prompt = Some(prompt.clone());
+            }
+        }
+        self.broadcast_prompt(sid, &prompt);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .expect("fake daemon state lock poisoned")
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .accept_task
+            .lock()
+            .expect("accept task lock poisoned during drop")
+            .take()
+        {
+            task.abort();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn find_session<'a>(state: &'a mut State, sid: &str) -> Option<&'a mut SessionRecord> {
+    state.sessions.iter_mut().find(|s| s.meta.id == sid)
+}
+
+fn body_value<T: Serialize>(body: T) -> Value {
+    serde_json::to_value(body).unwrap_or(Value::Null)
+}
+
+fn commit_event(record: &mut SessionRecord, kind: String, payload: Value) -> Event {
+    let seq = record.meta.last_seq + 1;
+    let event = Event {
+        seq,
+        ts: deterministic_ts(seq),
+        kind,
+        payload,
+    };
+    live_on_event(&mut record.live, &event);
+    record.meta.last_seq = seq;
+    record.events.push(event.clone());
+    event
+}
+
+fn err_reply(id: u64, code: ErrorCode, message: &str) -> Envelope {
+    Envelope::reply_err(id, code.as_str(), message)
+}
+
+fn bad_request(id: u64, message: String) -> Envelope {
+    err_reply(id, ErrorCode::BadRequest, &message)
+}
+
+fn not_found(id: u64, sid: &str) -> Envelope {
+    err_reply(
+        id,
+        ErrorCode::NotFound,
+        &format!("session not found: {sid}"),
+    )
+}
+
+async fn accept_loop(listener: UnixListener, inner: std::sync::Arc<Inner>) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = inner.shutdown.notified() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { break };
+                let conn_inner = inner.clone();
+                tokio::spawn(async move {
+                    handle_connection(stream, conn_inner).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
+    let (mut reader, mut writer) = split(stream);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let client_id = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        state.next_client += 1;
+        let id = state.next_client;
+        state.clients.push(ClientReg {
+            id,
+            tx: tx.clone(),
+            attached: None,
+        });
+        id
+    };
+
+    let cleanup = |inner: &std::sync::Arc<Inner>| {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        state.clients.retain(|c| c.id != client_id);
+    };
+
+    // Handshake: the first frame must be hello with protocol 1,
+    // mirroring the real daemon.
+    let first = match read_frame(&mut reader).await {
+        Ok(Some(frame)) => frame,
+        _ => {
+            cleanup(&inner);
+            writer_task.abort();
+            return;
+        }
+    };
+    {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        state.received.push(first.clone());
+    }
+    let hello_id = first.id.unwrap_or(0);
+    if first.t != amaretto_proto::client::HELLO {
+        let _ = tx.send(bad_request(
+            hello_id,
+            "first frame must be hello".to_owned(),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cleanup(&inner);
+        writer_task.abort();
+        return;
+    }
+    let hello: HelloReq = serde_json::from_value(first.body.clone()).unwrap_or(HelloReq {
+        protocol: 0,
+        client: String::new(),
+    });
+    if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
+        let _ = tx.send(err_reply(
+            hello_id,
+            ErrorCode::ProtocolMismatch,
+            &format!(
+                "protocol mismatch: client {}, daemon {}",
+                hello.protocol,
+                amaretto_proto::PROTOCOL_VERSION
+            ),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cleanup(&inner);
+        writer_task.abort();
+        return;
+    }
+    let _ = tx.send(Envelope::reply_ok(
+        hello_id,
+        body_value(HelloRes {
+            protocol: amaretto_proto::PROTOCOL_VERSION,
+            daemon: inner.scenario.daemon.clone(),
+        }),
+    ));
+
+    loop {
+        let frame = match read_frame(&mut reader).await {
+            Ok(Some(frame)) => frame,
+            _ => break,
+        };
+        {
+            let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+            state.received.push(frame.clone());
+        }
+        let stop = dispatch(&inner, client_id, &tx, frame).await;
+        if stop {
+            break;
+        }
+    }
+    cleanup(&inner);
+    writer_task.abort();
+}
+
+/// Handles one post-handshake frame. Returns true when the
+/// connection should close after this frame.
+async fn dispatch(
+    inner: &std::sync::Arc<Inner>,
+    client_id: u64,
+    tx: &UnboundedSender<Envelope>,
+    frame: Envelope,
+) -> bool {
+    let req_id = frame.id.unwrap_or(0);
+    match frame.t.as_str() {
+        amaretto_proto::client::SESSION_LIST => {
+            let _ = tx.send(handle_list(inner, req_id, &frame.body));
+            false
+        }
+        amaretto_proto::client::SESSION_CREATE => {
+            let _ = tx.send(handle_create(inner, req_id, &frame.body));
+            false
+        }
+        SESSION_FORK => {
+            let _ = tx.send(handle_fork(inner, req_id, &frame.body));
+            false
+        }
+        amaretto_proto::client::DAEMON_STATUS => {
+            let _ = tx.send(handle_status(inner, req_id));
+            false
+        }
+        amaretto_proto::client::DAEMON_SHUTDOWN => {
+            let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            {
+                let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+                state.shutdown = true;
+            }
+            inner.shutdown.notify_waiters();
+            true
+        }
+        amaretto_proto::client::SESSION_ATTACH
+        | amaretto_proto::client::SESSION_DETACH
+        | amaretto_proto::client::SESSION_INPUT
+        | amaretto_proto::client::SESSION_STEER
+        | amaretto_proto::client::SESSION_COMMAND
+        | amaretto_proto::client::SESSION_RESPOND
+        | amaretto_proto::client::SESSION_INTERRUPT => {
+            handle_session_frame(inner, client_id, tx, req_id, &frame).await;
+            false
+        }
+        other => {
+            if frame.id.is_some() {
+                let _ = tx.send(err_reply(
+                    req_id,
+                    ErrorCode::UnknownType,
+                    &format!("unknown frame type {other:?}"),
+                ));
+            }
+            false
+        }
+    }
+}
+
+fn handle_list(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
+    let req: SessionListReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => return bad_request(req_id, format!("bad session.list body: {err}")),
+    };
+    let limit = usize::try_from(req.limit.clamp(1, 1000)).unwrap_or(100);
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let mut sessions: Vec<SessionMeta> = state
+        .sessions
+        .iter()
+        .map(|s| s.meta.clone())
+        .filter(|meta| req.cwd.as_deref().is_none_or(|cwd| meta.cwd == cwd))
+        .filter(|meta| {
+            req.parent
+                .as_deref()
+                .is_none_or(|p| meta.parent_id.as_deref() == Some(p))
+        })
+        .filter(|meta| req.include_children || meta.kind != "subagent")
+        .collect();
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    sessions.truncate(limit);
+    Envelope::reply_ok(req_id, body_value(SessionListRes { sessions }))
+}
+
+fn fresh_meta(state: &mut State, cwd: String, model: String, profile: String) -> SessionMeta {
+    state.next_session += 1;
+    let id = format!("fake-session-{:04}", state.next_session);
+    let mut meta = session_meta(&id);
+    meta.cwd = cwd;
+    meta.model = model;
+    meta.profile = profile;
+    meta
+}
+
+fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
+    let req: SessionCreateReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => return bad_request(req_id, format!("bad session.create body: {err}")),
+    };
+    if req.cwd.trim().is_empty() {
+        return bad_request(req_id, "cwd is empty".to_owned());
+    }
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let meta = fresh_meta(
+        &mut state,
+        req.cwd,
+        req.model.unwrap_or_else(|| "fake/test-model".to_owned()),
+        req.profile.unwrap_or_else(|| "default".to_owned()),
+    );
+    state.sessions.push(SessionRecord {
+        meta: meta.clone(),
+        events: Vec::new(),
+        live: LiveState::default(),
+        prompt: None,
+        state: SessionState {
+            core: CorePresence::Ready,
+            turn: TurnState::Idle,
+        },
+        status: None,
+        commands: Vec::new(),
+        active_turn: None,
+    });
+    Envelope::reply_ok(req_id, body_value(SessionCreateRes { session: meta }))
+}
+
+fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
+    let req: SessionForkReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => return bad_request(req_id, format!("bad session.fork body: {err}")),
+    };
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(src_index) = state.sessions.iter().position(|s| s.meta.id == req.sid) else {
+        return not_found(req_id, &req.sid);
+    };
+    let boundaries: Vec<i64> = {
+        let src = &state.sessions[src_index];
+        src.events
+            .iter()
+            .filter(|e| e.kind == amaretto_proto::events::TURN_ENDED)
+            .map(|e| e.seq)
+            .collect()
+    };
+    let at_seq = match req.at_seq {
+        Some(0) => 0,
+        Some(seq) if boundaries.contains(&seq) => seq,
+        Some(seq) => {
+            return bad_request(
+                req_id,
+                format!("fork point must be a turn boundary (seq {seq})"),
+            );
+        }
+        None => boundaries.last().copied().unwrap_or(0),
+    };
+    let (
+        events,
+        src_cwd,
+        src_model,
+        src_profile,
+        src_title,
+        src_parent,
+        src_kind,
+        state_of_src,
+        status,
+        commands,
+    ) = {
+        let src = &state.sessions[src_index];
+        (
+            src.events
+                .iter()
+                .filter(|e| e.seq <= at_seq)
+                .cloned()
+                .collect::<Vec<Event>>(),
+            src.meta.cwd.clone(),
+            src.meta.model.clone(),
+            src.meta.profile.clone(),
+            src.meta.title.clone(),
+            src.meta.parent_id.clone(),
+            src.meta.kind.clone(),
+            src.state,
+            src.status.clone(),
+            src.commands.clone(),
+        )
+    };
+    let mut meta = fresh_meta(&mut state, src_cwd, src_model, src_profile);
+    meta.last_seq = at_seq;
+    meta.title = Some(format!(
+        "fork of {}",
+        src_title.as_deref().unwrap_or(&req.sid)
+    ));
+    meta.parent_id = src_parent;
+    meta.kind = src_kind;
+    meta.forked_from = Some(ForkedFrom {
+        sid: req.sid.clone(),
+        seq: at_seq,
+    });
+    state.sessions.push(SessionRecord {
+        meta: meta.clone(),
+        events,
+        live: LiveState::default(),
+        prompt: None,
+        state: state_of_src,
+        status,
+        commands,
+        active_turn: None,
+    });
+    Envelope::reply_ok(req_id, body_value(SessionForkRes { session: meta }))
+}
+
+fn handle_status(inner: &Inner, req_id: u64) -> Envelope {
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let active_cores = state
+        .sessions
+        .iter()
+        .filter(|s| s.state.core == CorePresence::Ready)
+        .count();
+    Envelope::reply_ok(
+        req_id,
+        body_value(DaemonStatusRes {
+            pid: i64::from(std::process::id()),
+            version: inner.scenario.daemon.clone(),
+            uptime_s: inner.started.elapsed().as_secs(),
+            clients: u64::try_from(state.clients.len()).unwrap_or(0),
+            active_cores: u64::try_from(active_cores).unwrap_or(0),
+            config_error: None,
+            providers: inner.scenario.providers.clone(),
+            uploads_in_flight: 0,
+            session_procs_running: 0,
+            children_running: 0,
+            models: inner.scenario.models.clone(),
+        }),
+    )
+}
+
+fn senders_attached(state: &State, sid: &str) -> Vec<UnboundedSender<Envelope>> {
+    state
+        .clients
+        .iter()
+        .filter(|c| c.attached.as_deref() == Some(sid))
+        .map(|c| c.tx.clone())
+        .collect()
+}
+
+fn broadcast_to(senders: &[UnboundedSender<Envelope>], frame: &Envelope) {
+    for tx in senders {
+        let _ = tx.send(frame.clone());
+    }
+}
+
+fn state_notif(sid: &str, state_value: SessionState) -> Envelope {
+    Envelope::notify(
+        amaretto_proto::client::STATE,
+        Some(sid.to_owned()),
+        body_value(StateNotif { state: state_value }),
+    )
+}
+
+fn event_notif(sid: &str, event: &Event) -> Envelope {
+    Envelope::notify(
+        amaretto_proto::client::EVENT,
+        Some(sid.to_owned()),
+        body_value(EventNotif {
+            event: event.clone(),
+        }),
+    )
+}
+
+async fn handle_session_frame(
+    inner: &std::sync::Arc<Inner>,
+    client_id: u64,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    frame: &Envelope,
+) {
+    let Some(sid) = frame.sid.clone() else {
+        let _ = tx.send(bad_request(req_id, "missing sid".to_owned()));
+        return;
+    };
+    match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => {
+            handle_attach(inner, client_id, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_DETACH => {
+            {
+                let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+                if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
+                    client.attached = None;
+                }
+            }
+            let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+        }
+        amaretto_proto::client::SESSION_INPUT => {
+            let req: SessionInputReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.input body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_input(inner, tx, req_id, &sid, req.text, false);
+        }
+        amaretto_proto::client::SESSION_STEER => {
+            let req: SessionSteerReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.steer body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_input(inner, tx, req_id, &sid, req.text, true);
+        }
+        amaretto_proto::client::SESSION_COMMAND => {
+            let req: SessionCommandReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.command body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_command(inner, tx, req_id, &sid, &req.text);
+        }
+        amaretto_proto::client::SESSION_RESPOND => {
+            let req: SessionRespondReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.respond body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_respond(inner, tx, req_id, &sid, &req);
+        }
+        amaretto_proto::client::SESSION_INTERRUPT => {
+            handle_interrupt(inner, tx, req_id, &sid);
+        }
+        _ => {}
+    }
+}
+
+fn handle_attach(
+    inner: &Inner,
+    client_id: u64,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionAttachReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(req_id, format!("bad attach body: {err}")));
+            return;
+        }
+    };
+    let result = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        let Some(record) = find_session(&mut state, sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        let limit = usize::try_from(req.replay_limit.min(2000)).unwrap_or(2000);
+        let events: Vec<Event> = if limit == 0 {
+            Vec::new()
+        } else {
+            let start = record.events.len().saturating_sub(limit);
+            record.events[start..].to_vec()
+        };
+        SessionAttachRes {
+            session: record.meta.clone(),
+            events,
+            live: record.live.clone(),
+            prompt: record.prompt.clone(),
+            state: record.state,
+            status: record.status.clone(),
+            commands: record.commands.clone(),
+        }
+    };
+    {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
+            client.attached = Some(sid.to_owned());
+        }
+    }
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(result)));
+}
+
+fn handle_input(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    text: String,
+    steer: bool,
+) {
+    if text.trim().is_empty() {
+        let _ = tx.send(bad_request(req_id, "input text is empty".to_owned()));
+        return;
+    }
+    let (events, senders, running_turn) = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        state.next_turn += 1;
+        let turn_id = format!("t-{:016x}", state.next_turn);
+        let Some(record) = find_session(&mut state, sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        let was_running = record.active_turn.is_some();
+        record.active_turn = Some(turn_id.clone());
+        record.state.turn = TurnState::Running;
+
+        let mut events = Vec::new();
+        events.push(commit_event(
+            record,
+            amaretto_proto::events::USER_MESSAGE.to_owned(),
+            body_value(UserMessagePayload {
+                content: vec![IrBlock::Text { text: text.clone() }],
+                steer,
+            }),
+        ));
+        events.push(commit_event(
+            record,
+            amaretto_proto::events::TURN_STARTED.to_owned(),
+            body_value(TurnStartedPayload {
+                turn_id: turn_id.clone(),
+                trigger: "input".to_owned(),
+                wait_id: None,
+            }),
+        ));
+        for scripted in &inner.scenario.input_events {
+            events.push(commit_event(
+                record,
+                scripted.kind.clone(),
+                scripted.payload.clone(),
+            ));
+        }
+        let silent = matches!(inner.scenario.input_reply, InputReply::Silent);
+        if !silent {
+            let reply_text = match &inner.scenario.input_reply {
+                InputReply::Echo | InputReply::Silent => format!("echo: {text}"),
+                InputReply::Fixed(fixed) => fixed.clone(),
+            };
+            events.push(commit_event(
+                record,
+                amaretto_proto::events::ASSISTANT_MESSAGE.to_owned(),
+                body_value(AssistantMessagePayload {
+                    provider: "fake".to_owned(),
+                    model: "test-model".to_owned(),
+                    message_id: None,
+                    content: vec![IrBlock::Text { text: reply_text }],
+                    stop_reason: "end_turn".to_owned(),
+                    usage: Usage::default(),
+                    interrupted: false,
+                    usage_raw: None,
+                    request_sha256: None,
+                    tail_sha256: None,
+                    request_blob: None,
+                }),
+            ));
+            events.push(commit_event(
+                record,
+                amaretto_proto::events::TURN_ENDED.to_owned(),
+                body_value(TurnEndedPayload {
+                    turn_id: turn_id.clone(),
+                    reason: "end_turn".to_owned(),
+                    detail: None,
+                    wait: None,
+                }),
+            ));
+            record.active_turn = None;
+            record.state.turn = TurnState::Idle;
+        }
+        let senders = senders_attached(&state, sid);
+        (events, senders, was_running)
+    };
+
+    if steer {
+        let delivered_as = if running_turn {
+            SteerDeliveredAs::Steer
+        } else {
+            SteerDeliveredAs::Input
+        };
+        let _ = tx.send(Envelope::reply_ok(
+            req_id,
+            body_value(SessionSteerRes { delivered_as }),
+        ));
+    } else {
+        let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+    }
+    let running = SessionState {
+        core: CorePresence::Ready,
+        turn: TurnState::Running,
+    };
+    broadcast_to(&senders, &state_notif(sid, running));
+    for event in &events {
+        broadcast_to(&senders, &event_notif(sid, event));
+    }
+    if !matches!(inner.scenario.input_reply, InputReply::Silent) {
+        let idle = SessionState {
+            core: CorePresence::Ready,
+            turn: TurnState::Idle,
+        };
+        broadcast_to(&senders, &state_notif(sid, idle));
+    }
+}
+
+fn handle_command(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    text: &str,
+) {
+    if !text.starts_with('/') {
+        let _ = tx.send(bad_request(
+            req_id,
+            "command must start with '/'".to_owned(),
+        ));
+        return;
+    }
+    {
+        let state = inner.state.lock().expect("fake daemon state lock poisoned");
+        if !state.sessions.iter().any(|s| s.meta.id == sid) {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        }
+    }
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+}
+
+fn handle_respond(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    req: &SessionRespondReq,
+) {
+    // Take-before-reply: the first valid response wins, exactly
+    // like the real daemon's pending-prompt take.
+    let outcome = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        let Some(record) = find_session(&mut state, sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        match record.prompt.clone() {
+            None => (false, None, None, Vec::new()),
+            Some(prompt) if prompt.prompt_id != req.prompt_id => (false, None, None, Vec::new()),
+            Some(prompt)
+                if !prompt.choices.iter().any(|choice| choice.id == req.choice)
+                    && req.choice != "__text" =>
+            {
+                (false, None, None, Vec::new())
+            }
+            Some(prompt) => {
+                let tool_call_id = prompt.tool_call_id.clone();
+                record.prompt = None;
+                record.state.turn = if record.active_turn.is_some() {
+                    TurnState::Running
+                } else {
+                    TurnState::Idle
+                };
+                let event = commit_event(
+                    record,
+                    amaretto_proto::events::APPROVAL_RESOLVED.to_owned(),
+                    body_value(ApprovalResolvedPayload {
+                        prompt_id: req.prompt_id.clone(),
+                        tool_call_id,
+                        choice: req.choice.clone(),
+                    }),
+                );
+                let state_value = record.state;
+                let senders = senders_attached(&state, sid);
+                (true, Some(event), Some(state_value), senders)
+            }
+        }
+    };
+    let (accepted, event, state_value, senders) = outcome;
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionRespondRes { accepted }),
+    ));
+    if accepted {
+        if let Some(event) = &event {
+            broadcast_to(&senders, &event_notif(sid, event));
+        }
+        broadcast_to(
+            &senders,
+            &Envelope::notify(
+                amaretto_proto::client::PROMPT_RESOLVED,
+                Some(sid.to_owned()),
+                body_value(PromptResolvedNotif {
+                    prompt_id: req.prompt_id.clone(),
+                    choice: req.choice.clone(),
+                }),
+            ),
+        );
+        if let Some(state_value) = state_value {
+            broadcast_to(&senders, &state_notif(sid, state_value));
+        }
+    }
+}
+
+fn handle_interrupt(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+    let outcome = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        let Some(record) = find_session(&mut state, sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        match record.active_turn.take() {
+            None => (None, Vec::new()),
+            Some(turn_id) => {
+                record.state.turn = TurnState::Idle;
+                let event = commit_event(
+                    record,
+                    amaretto_proto::events::TURN_ENDED.to_owned(),
+                    body_value(TurnEndedPayload {
+                        turn_id,
+                        reason: "interrupted".to_owned(),
+                        detail: None,
+                        wait: None,
+                    }),
+                );
+                let senders = senders_attached(&state, sid);
+                (Some(event), senders)
+            }
+        }
+    };
+    let (event, senders) = outcome;
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+    if let Some(event) = &event {
+        broadcast_to(&senders, &event_notif(sid, event));
+        let idle = SessionState {
+            core: CorePresence::Ready,
+            turn: TurnState::Idle,
+        };
+        broadcast_to(&senders, &state_notif(sid, idle));
+    }
+}

@@ -469,6 +469,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fake-amaretto"
+version = "0.2.2"
+dependencies = [
+ "proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "fake-codex"
 version = "0.2.2"
 dependencies = [

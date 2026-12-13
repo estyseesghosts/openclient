@@ -23,6 +23,7 @@ members = [
   "crates/transport",
   "tools/bench",
   "tools/core-consumer",
+  "tools/fake-amaretto",
   "tools/fake-codex",
   "tools/fake-server",
   "tools/openapi-inventory",

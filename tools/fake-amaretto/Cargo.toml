@@ -1,0 +1,23 @@
+[package]
+name = "fake-amaretto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A deterministic, scriptable stand-in for the Amaretto daemon, used by tests."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net"] }

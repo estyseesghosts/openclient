@@ -1,0 +1,342 @@
+//! Scenario configuration for `FakeDaemon`.
+//!
+//! A scenario is plain data. It names the sessions the daemon starts
+//! with, what an input round-trip replies, and which extra events
+//! land between the user message and the assistant message. Tests
+//! build one, hand it to the daemon, and then drive it further with
+//! the broadcast helpers on `FakeDaemon`.
+
+use amaretto_proto::client::CommandInfo;
+use amaretto_proto::client::CorePresence;
+use amaretto_proto::client::ModelStatus;
+use amaretto_proto::client::Prompt;
+use amaretto_proto::client::ProviderStatus;
+use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionState;
+use amaretto_proto::client::Status;
+use amaretto_proto::client::TurnState;
+use amaretto_proto::events::AssistantMessagePayload;
+use amaretto_proto::events::Event;
+use amaretto_proto::events::IrBlock;
+use amaretto_proto::events::TurnEndedPayload;
+use amaretto_proto::events::TurnStartedPayload;
+use amaretto_proto::events::Usage;
+use amaretto_proto::events::UserMessagePayload;
+use amaretto_proto::live::LiveState;
+use serde_json::Value;
+
+/// Fixed timestamp used for events the daemon invents.
+pub const FAKE_TS: &str = "2026-01-01T00:00:00.000Z";
+
+/// What the daemon says back after a `session.input`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum InputReply {
+    /// Reply with `echo: <input>`.
+    #[default]
+    Echo,
+    /// Reply with this exact assistant text.
+    Fixed(String),
+    /// Append the events, leave the turn running, and send no
+    /// assistant message. Pair with `session.interrupt` tests.
+    Silent,
+}
+
+/// One extra event scripted into an input round-trip.
+///
+/// The daemon assigns the next seq and a deterministic timestamp
+/// when the event lands, so a scenario never has to predict seqs
+/// for events it did not author ahead of time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptedEvent {
+    /// Event kind, from the constants in `amaretto_proto::events`.
+    pub kind: String,
+    /// Kind-specific payload object.
+    pub payload: Value,
+}
+
+impl ScriptedEvent {
+    /// Scripts an event of `kind` carrying `payload`.
+    #[must_use]
+    pub fn new(kind: impl Into<String>, payload: Value) -> Self {
+        Self {
+            kind: kind.into(),
+            payload,
+        }
+    }
+}
+
+/// The attach snapshot and starting state of one scripted session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionScenario {
+    /// Session metadata returned by list, create, attach and fork.
+    pub meta: SessionMeta,
+    /// Committed events, replayed in seq order on attach.
+    pub events: Vec<Event>,
+    /// Folded live state returned on attach.
+    pub live: LiveState,
+    /// Pending prompt returned on attach, if any.
+    pub prompt: Option<Prompt>,
+    /// Core and turn state returned on attach.
+    pub state: SessionState,
+    /// Last reported status returned on attach, if any.
+    pub status: Option<Status>,
+    /// Commands returned on attach.
+    pub commands: Vec<CommandInfo>,
+    /// Turn left open at startup, for interrupt scenarios. The id
+    /// is what a later `session.interrupt` closes.
+    pub active_turn: Option<String>,
+}
+
+impl SessionScenario {
+    /// A session with the given metadata and idle defaults.
+    #[must_use]
+    pub fn new(meta: SessionMeta) -> Self {
+        Self {
+            meta,
+            events: Vec::new(),
+            live: LiveState::default(),
+            prompt: None,
+            state: SessionState {
+                core: CorePresence::Ready,
+                turn: TurnState::Idle,
+            },
+            status: None,
+            commands: Vec::new(),
+            active_turn: None,
+        }
+    }
+
+    /// Adds one committed event to the attach snapshot.
+    #[must_use]
+    pub fn event(mut self, event: Event) -> Self {
+        self.events.push(event);
+        self
+    }
+
+    /// Sets the folded live state returned on attach.
+    #[must_use]
+    pub fn live(mut self, live: LiveState) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Sets the pending prompt returned on attach.
+    #[must_use]
+    pub fn prompt(mut self, prompt: Prompt) -> Self {
+        self.prompt = Some(prompt);
+        self
+    }
+
+    /// Sets the core and turn state returned on attach.
+    #[must_use]
+    pub fn state(mut self, state: SessionState) -> Self {
+        self.state = state;
+        self
+    }
+
+    /// Sets the last reported status returned on attach.
+    #[must_use]
+    pub fn status(mut self, status: Status) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Sets the commands returned on attach.
+    #[must_use]
+    pub fn commands(mut self, commands: Vec<CommandInfo>) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// Leaves turn `turn_id` running, awaiting an interrupt.
+    #[must_use]
+    pub fn active_turn(mut self, turn_id: impl Into<String>) -> Self {
+        self.active_turn = Some(turn_id.into());
+        self.state.turn = TurnState::Running;
+        self
+    }
+}
+
+/// Everything a `FakeDaemon` starts with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scenario {
+    /// Daemon description reported by the hello reply.
+    pub daemon: String,
+    /// Sessions the daemon starts with.
+    pub sessions: Vec<SessionScenario>,
+    /// Providers reported by `daemon.status`.
+    pub providers: Vec<ProviderStatus>,
+    /// Models reported by `daemon.status`.
+    pub models: Vec<ModelStatus>,
+    /// What `session.input` answers with.
+    pub input_reply: InputReply,
+    /// Extra events appended on every input, between the user
+    /// message and the assistant reply, in order.
+    pub input_events: Vec<ScriptedEvent>,
+}
+
+impl Default for Scenario {
+    fn default() -> Self {
+        Self {
+            daemon: format!("amaretto-daemon/{}", amaretto_proto::VERSION),
+            sessions: Vec::new(),
+            providers: Vec::new(),
+            models: Vec::new(),
+            input_reply: InputReply::Echo,
+            input_events: Vec::new(),
+        }
+    }
+}
+
+impl Scenario {
+    /// Adds one scripted session.
+    #[must_use]
+    pub fn with_session(mut self, session: SessionScenario) -> Self {
+        self.sessions.push(session);
+        self
+    }
+
+    /// Adds one model to the `daemon.status` reply.
+    #[must_use]
+    pub fn with_model(mut self, model: ModelStatus) -> Self {
+        self.models.push(model);
+        self
+    }
+
+    /// Adds one provider to the `daemon.status` reply.
+    #[must_use]
+    pub fn with_provider(mut self, provider: ProviderStatus) -> Self {
+        self.providers.push(provider);
+        self
+    }
+
+    /// Sets what `session.input` answers with.
+    #[must_use]
+    pub fn with_input_reply(mut self, reply: InputReply) -> Self {
+        self.input_reply = reply;
+        self
+    }
+
+    /// Scripts one extra event into every input round-trip.
+    #[must_use]
+    pub fn with_input_event(mut self, event: ScriptedEvent) -> Self {
+        self.input_events.push(event);
+        self
+    }
+
+    /// Sets the daemon description reported by the hello reply.
+    #[must_use]
+    pub fn with_daemon(mut self, daemon: impl Into<String>) -> Self {
+        self.daemon = daemon.into();
+        self
+    }
+}
+
+/// Metadata for a scripted session with deterministic timestamps.
+///
+/// The id is whatever the test wants (`"s-1"` is fine); the fake
+/// never validates ULID shape.
+#[must_use]
+pub fn session_meta(id: &str) -> SessionMeta {
+    SessionMeta {
+        id: id.to_owned(),
+        cwd: "/tmp/fake-amaretto".to_owned(),
+        title: Some(format!("fake {id}")),
+        created_at: FAKE_TS.to_owned(),
+        updated_at: FAKE_TS.to_owned(),
+        model: "fake/test-model".to_owned(),
+        profile: "default".to_owned(),
+        last_seq: 0,
+        parent_id: None,
+        kind: "main".to_owned(),
+        label: None,
+        forked_from: None,
+        agent: None,
+        worktree: None,
+        wait: None,
+    }
+}
+
+/// A `user-message` event at `seq`.
+#[must_use]
+pub fn user_message_event(seq: i64, text: &str) -> Event {
+    let payload = UserMessagePayload {
+        content: vec![IrBlock::Text {
+            text: text.to_owned(),
+        }],
+        steer: false,
+    };
+    event(seq, amaretto_proto::events::USER_MESSAGE, payload)
+}
+
+/// An `assistant-message` event at `seq`.
+#[must_use]
+pub fn assistant_message_event(seq: i64, text: &str) -> Event {
+    assistant_message_event_from(seq, "fake/test-model", text)
+}
+
+/// An `assistant-message` event at `seq` for one `provider/model`.
+#[must_use]
+pub fn assistant_message_event_from(seq: i64, model_ref: &str, text: &str) -> Event {
+    let (provider, model) = model_ref.split_once('/').unwrap_or(("fake", model_ref));
+    let payload = AssistantMessagePayload {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        message_id: None,
+        content: vec![IrBlock::Text {
+            text: text.to_owned(),
+        }],
+        stop_reason: "end_turn".to_owned(),
+        usage: Usage::default(),
+        interrupted: false,
+        usage_raw: None,
+        request_sha256: None,
+        tail_sha256: None,
+        request_blob: None,
+    };
+    event(seq, amaretto_proto::events::ASSISTANT_MESSAGE, payload)
+}
+
+/// A `turn-started` event at `seq`.
+#[must_use]
+pub fn turn_started_event(seq: i64, turn_id: &str) -> Event {
+    let payload = TurnStartedPayload {
+        turn_id: turn_id.to_owned(),
+        trigger: "input".to_owned(),
+        wait_id: None,
+    };
+    event(seq, amaretto_proto::events::TURN_STARTED, payload)
+}
+
+/// A `turn-ended` event at `seq` with one `reason`
+/// (`end_turn`, `interrupted`, ...).
+#[must_use]
+pub fn turn_ended_event(seq: i64, turn_id: &str, reason: &str) -> Event {
+    let payload = TurnEndedPayload {
+        turn_id: turn_id.to_owned(),
+        reason: reason.to_owned(),
+        detail: None,
+        wait: None,
+    };
+    event(seq, amaretto_proto::events::TURN_ENDED, payload)
+}
+
+/// A bare event at `seq` from a typed payload.
+#[must_use]
+pub fn event<T: serde::Serialize>(seq: i64, kind: &str, payload: T) -> Event {
+    Event {
+        seq,
+        ts: deterministic_ts(seq),
+        kind: kind.to_owned(),
+        payload: serde_json::to_value(payload)
+            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
+    }
+}
+
+/// Deterministic timestamp for an invented event: the fake epoch
+/// plus `seq` seconds.
+#[must_use]
+pub fn deterministic_ts(seq: i64) -> String {
+    let seconds = seq.rem_euclid(3600);
+    format!("2026-01-01T00:{:02}:{:02}.000Z", seconds / 60, seconds % 60)
+}
