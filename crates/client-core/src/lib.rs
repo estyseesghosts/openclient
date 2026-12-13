@@ -161,7 +161,6 @@ pub use local_command::ModelChoice;
 pub use local_command::PlanRequest;
 pub use mention::mention_token;
 pub use mention::mentionable_agents;
-pub use mention::server_file_uri;
 pub use mention::server_file_uri_with_dialect;
 pub use navigation::navigation_eligible;
 pub use navigation::NavigationActionId;

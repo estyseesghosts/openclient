@@ -69,7 +69,7 @@ pub fn server_file_uri_with_dialect(
 /// serving a harness that did not report the OpenCode URI dialect must use
 /// `server_file_uri_with_dialect`, which fails closed for them.
 #[must_use]
-pub fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
+fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
     if relative.split(['/', '\\']).any(|part| part == "..") {
         return None;
     }
