@@ -99,6 +99,7 @@ use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
 use amaretto_proto::client::SessionMcpListRes;
 use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionModelSetRes;
 use amaretto_proto::client::SessionQueueCancelReq;
 use amaretto_proto::client::SessionQueueCancelRes;
 use amaretto_proto::client::SessionQueueListRes;
@@ -186,6 +187,10 @@ struct SessionRecord {
     active_turn: Option<String>,
     // --- ws-adapt-catalog section: see SessionScenario. ---
     agents: Vec<AgentInfo>,
+    // Selections recorded by session.agent.set / session.model.set;
+    // applied to meta when the next user message arrives.
+    pending_agent: Option<String>,
+    pending_model: Option<String>,
     mcp_servers: Vec<McpServerInfo>,
     goal: SessionGoalRes,
     goal_mounted: bool,
@@ -298,6 +303,8 @@ impl FakeDaemon {
                 commands: session.commands.clone(),
                 active_turn: session.active_turn.clone(),
                 agents: session.agents.clone(),
+                pending_agent: None,
+                pending_model: None,
                 mcp_servers: session.mcp_servers.clone(),
                 goal: session.goal.clone(),
                 goal_mounted: session.goal_mounted,
@@ -903,6 +910,7 @@ async fn dispatch(
         // --- ws-adapt-catalog section: catalog surfaces. ---
         | amaretto_proto::client::SESSION_AGENTS_LIST
         | amaretto_proto::client::SESSION_AGENT_SET
+        | amaretto_proto::client::SESSION_MODEL_SET
         | amaretto_proto::client::SESSION_MCP_LIST
         | amaretto_proto::client::SESSION_GOAL_GET
         | amaretto_proto::client::SESSION_GOAL_SET
@@ -1204,6 +1212,8 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         commands: Vec::new(),
         active_turn: None,
         agents: Vec::new(),
+        pending_agent: None,
+        pending_model: None,
         mcp_servers: Vec::new(),
         goal: SessionGoalRes {
             text: None,
@@ -1311,6 +1321,8 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         commands,
         active_turn: None,
         agents: src_agents,
+        pending_agent: None,
+        pending_model: None,
         mcp_servers: src_mcp_servers,
         goal: SessionGoalRes {
             text: None,
@@ -1472,6 +1484,20 @@ async fn handle_session_frame(
         // --- ws-adapt-catalog section: catalog surfaces. ---
         amaretto_proto::client::SESSION_AGENTS_LIST => {
             handle_agents_list(inner, tx, req_id, &sid);
+        }
+        amaretto_proto::client::SESSION_MODEL_SET => {
+            let req: amaretto_proto::client::SessionModelSetReq =
+                match serde_json::from_value(frame.body.clone()) {
+                    Ok(req) => req,
+                    Err(err) => {
+                        let _ = tx.send(bad_request(
+                            req_id,
+                            format!("bad session.model.set body: {err}"),
+                        ));
+                        return;
+                    }
+                };
+            handle_model_set(inner, tx, req_id, &sid, &req.model);
         }
         amaretto_proto::client::SESSION_AGENT_SET => {
             let req: SessionAgentSetReq = match serde_json::from_value(frame.body.clone()) {
@@ -1674,6 +1700,9 @@ fn handle_input(
             return;
         };
         let was_running = record.active_turn.is_some();
+        if !steer {
+            apply_pending_selections(record);
+        }
         record.active_turn = Some(turn_id.clone());
         record.state.turn = TurnState::Running;
 
@@ -1990,12 +2019,55 @@ fn handle_agent_set(
         ));
         return;
     }
+    // A switch is recorded, never applied at once: the agent in effect
+    // stays until the next user message (see apply_pending_selections).
+    let active = record.meta.agent.clone();
     let reply = SessionAgentSetRes {
-        agent: definition.name.clone(),
+        agent: active.clone().unwrap_or_else(|| "build".to_owned()),
         moo: definition.mode.clone(),
+        pending_agent: (active.as_deref() != Some(definition.name.as_str()))
+            .then(|| definition.name.clone()),
     };
-    record.meta.agent = Some(definition.name.clone());
+    record.pending_agent = reply.pending_agent.clone();
     let _ = tx.send(Envelope::reply_ok(req_id, body_value(reply)));
+}
+
+fn handle_model_set(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    model: &str,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if model.trim().is_empty() {
+        let _ = tx.send(bad_request(req_id, "model must not be empty".to_owned()));
+        return;
+    }
+    let active = record.meta.model.clone();
+    let pending_model = (active != model).then(|| model.to_owned());
+    record.pending_model = pending_model.clone();
+    let reply = SessionModelSetRes {
+        model: active,
+        pending_model,
+    };
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(reply)));
+}
+
+/// Applies the selections recorded by `session.agent.set` and
+/// `session.model.set`. Only a user message starts them: a steer
+/// joins the running turn and leaves them recorded.
+fn apply_pending_selections(record: &mut SessionRecord) {
+    if let Some(agent) = record.pending_agent.take() {
+        record.meta.agent = Some(agent);
+    }
+    if let Some(model) = record.pending_model.take() {
+        record.meta.model = model;
+    }
 }
 
 fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
@@ -2409,6 +2481,8 @@ fn handle_checkpoint_rewind(
                 commands,
                 active_turn: None,
                 agents: src_agents,
+                pending_agent: None,
+                pending_model: None,
                 mcp_servers: src_mcp_servers,
                 goal: SessionGoalRes {
                     text: None,

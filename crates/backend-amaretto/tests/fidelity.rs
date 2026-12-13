@@ -69,6 +69,8 @@ fn parent_status() -> Status {
         tool_style: String::new(),
         steer_queued: 0,
         variant: None,
+        pending_model: None,
+        pending_agent: None,
         deferred_queued: 0,
         goal: None,
     }

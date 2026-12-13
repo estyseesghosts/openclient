@@ -168,6 +168,8 @@ fn fake_status() -> amaretto_proto::client::Status {
         tool_style: String::new(),
         steer_queued: 0,
         variant: None,
+        pending_model: None,
+        pending_agent: None,
         deferred_queued: 0,
         goal: None,
     }
@@ -233,8 +235,14 @@ async fn agents_catalog_maps_definitions_and_switching_is_exact() {
         .switch_agent(&op_target, "plan")
         .await
         .expect("switch to plan");
+    // The switch is recorded: the session keeps its agent until the
+    // next user message applies the selection.
     let record = connection.session(&session_key).await.expect("session");
-    assert_eq!(record.agent.as_deref(), Some("plan"));
+    assert_ne!(
+        record.agent.as_deref(),
+        Some("plan"),
+        "switch applied at once"
+    );
 
     // A subagent-only definition and an unknown name are the
     // daemon's bad_request, surfaced as InvalidRequest, and an
@@ -254,10 +262,10 @@ async fn agents_catalog_maps_definitions_and_switching_is_exact() {
         .expect_err("blank agent");
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     let record = connection.session(&session_key).await.expect("session");
-    assert_eq!(
+    assert_ne!(
         record.agent.as_deref(),
         Some("plan"),
-        "refusals changed nothing"
+        "refusals must not apply a switch"
     );
     daemon.shutdown().await;
 }
@@ -765,5 +773,43 @@ async fn usage_limits_stay_unadvertised_because_amaretto_tracks_no_windows() {
         .await
         .expect_err("usage limits");
     assert_eq!(error.kind, ErrorKind::Incompatible);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_switch_is_recorded_with_its_variant_and_never_applied_at_once() {
+    let session = SessionScenario::new(session_meta(SID));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_key = key(server);
+    let op_target = target(&session_key);
+    assert!(connection.supports(Feature::ModelSelection));
+
+    // The variant rides the wire as provider/model#variant, the form
+    // the daemon validates. The recorded switch leaves the session's
+    // model as it was until the next user message.
+    let before = connection.session(&session_key).await.expect("session");
+    let requested = harness_api::ModelRef {
+        id: "test-model".to_owned(),
+        provider_id: "fake".to_owned(),
+        variant: Some("cheap".to_owned()),
+    };
+    connection
+        .management()
+        .switch_model(&op_target, &requested)
+        .await
+        .expect("model switch recorded");
+    let after = connection.session(&session_key).await.expect("session");
+    assert_eq!(after.model, before.model, "the switch applied at once");
+
+    // Selecting the active model is a no-op the adapter accepts.
+    let active = before.model.clone().expect("session model");
+    connection
+        .management()
+        .switch_model(&op_target, &active)
+        .await
+        .expect("active model accepted");
     daemon.shutdown().await;
 }

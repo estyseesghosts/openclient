@@ -730,11 +730,11 @@ async fn advertised_features_match_the_tested_surfaces() {
         Feature::Jobs,
         Feature::BackgroundTools,
         Feature::Shell,
+        Feature::ModelSelection,
     ] {
         assert!(connection.supports(feature), "{feature:?} advertised");
     }
     for feature in [
-        Feature::ModelSelection,
         Feature::SideQuestions,
         Feature::NativeReview,
         Feature::HistoryRevert,
