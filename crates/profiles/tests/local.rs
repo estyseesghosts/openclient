@@ -286,6 +286,7 @@ fn an_existing_manual_profile_is_not_rebound_implicitly() {
             server,
             &ServerProfile {
                 codex: None,
+                amaretto: None,
                 harness: storage_redb::HarnessKind::OpenCode,
                 alias: Some("Manual".into()),
                 endpoint: "https://example.test:8443".into(),
@@ -445,6 +446,7 @@ fn a_version_one_profile_migrates_when_one_source_is_healthy() {
             server,
             &ServerProfile {
                 codex: None,
+                amaretto: None,
                 harness: storage_redb::HarnessKind::OpenCode,
                 alias: Some("Local OpenCode".into()),
                 endpoint: "http://127.0.0.1:4096/".into(),
@@ -494,6 +496,7 @@ fn two_healthy_sources_surface_a_source_choice_instead_of_guessing() {
             server,
             &ServerProfile {
                 codex: None,
+                amaretto: None,
                 harness: storage_redb::HarnessKind::OpenCode,
                 alias: Some("Local OpenCode".into()),
                 endpoint: "http://127.0.0.1:4096/".into(),
@@ -536,6 +539,7 @@ fn migration_preserves_cached_sessions_and_drafts() {
             server,
             &ServerProfile {
                 codex: None,
+                amaretto: None,
                 harness: storage_redb::HarnessKind::OpenCode,
                 alias: Some("Local OpenCode".into()),
                 endpoint: "http://127.0.0.1:4096/".into(),

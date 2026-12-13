@@ -111,6 +111,7 @@ pub fn add_codex_profile(store: &Store, request: &CodexRequest) -> Result<Server
                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
             }),
         codex: Some(launch),
+        amaretto: None,
     };
     let snapshot = store.profile_snapshot(server)?;
     store.compare_and_put_profile(server, &snapshot, &profile)?;

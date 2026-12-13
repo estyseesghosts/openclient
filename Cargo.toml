@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/backend-amaretto",
   "crates/backend-codex",
   "crates/backend-opencode",
   "crates/client-core",
@@ -36,6 +37,7 @@ license = "MIT OR Apache-2.0"
 authors = ["terezi <jules@foxtails.me>"]
 
 [workspace.dependencies]
+backend-amaretto = { path = "crates/backend-amaretto" }
 backend-codex = { path = "crates/backend-codex" }
 backend-opencode = { path = "crates/backend-opencode" }
 client-core = { path = "crates/client-core" }

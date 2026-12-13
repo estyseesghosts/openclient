@@ -33,6 +33,7 @@ pub use queue::QueuedState;
 pub use queue::QUEUE_FILE_LIMIT;
 pub use queue::QUEUE_LIMIT;
 pub use queue::QUEUE_TEXT_LIMIT;
+pub use record::AmarettoLaunchRecord;
 pub use record::AttachmentDescriptor;
 pub use record::CachePut;
 pub use record::CodexLaunchRecord;

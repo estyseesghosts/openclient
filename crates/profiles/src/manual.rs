@@ -111,6 +111,7 @@ pub fn pair_manual_at(
     let auth_ref = password.as_ref().map(|_| reference.as_str().to_owned());
     let profile = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: alias
             .filter(|value| !value.trim().is_empty())
@@ -301,6 +302,7 @@ mod tests {
         let server = ensure_manual_server_id(&store).expect("identity");
         let profile = |endpoint: &str, auth_ref: &str| ServerProfile {
             codex: None,
+            amaretto: None,
             harness: storage_redb::HarnessKind::OpenCode,
             alias: None,
             endpoint: endpoint.into(),
@@ -409,6 +411,7 @@ mod tests {
             .expect("credential");
         let profile = ServerProfile {
             codex: None,
+            amaretto: None,
             harness: storage_redb::HarnessKind::Codex,
             alias: None,
             endpoint: "https://example.test".into(),
@@ -482,6 +485,7 @@ mod tests {
         let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
         let old = ServerProfile {
             codex: None,
+            amaretto: None,
             harness: storage_redb::HarnessKind::OpenCode,
             alias: None,
             endpoint: "https://example.test".into(),

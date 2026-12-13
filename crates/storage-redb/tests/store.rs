@@ -166,6 +166,7 @@ fn profile_roundtrip_stores_no_credentials() {
 
     let profile = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: Some("Work · Laboratoire".into()),
         endpoint: "https://example.test:8443/prefix".into(),
@@ -194,6 +195,7 @@ fn profiles_lists_every_paired_server_without_credentials() {
     let manual = ServerId::new();
     let profile = |alias: &str, endpoint: &str, local: bool| ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: Some(alias.into()),
         endpoint: endpoint.into(),
@@ -452,6 +454,7 @@ fn clearing_the_cache_keeps_drafts_profiles_and_sessions() {
             server,
             &ServerProfile {
                 codex: None,
+                amaretto: None,
                 harness: storage_redb::HarnessKind::OpenCode,
                 alias: None,
                 endpoint: "https://example.test".into(),
@@ -716,6 +719,7 @@ fn forgetting_a_server_deletes_only_its_records_transactionally() {
                 server,
                 &ServerProfile {
                     codex: None,
+                    amaretto: None,
                     harness: storage_redb::HarnessKind::OpenCode,
                     alias: Some(alias.into()),
                     endpoint: "https://example.test".into(),
@@ -1082,6 +1086,7 @@ fn profile_harness_cannot_change_for_an_existing_server() {
     let server = ServerId::new();
     let mut profile = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: Some("original".into()),
         endpoint: "https://example.test".into(),
@@ -1114,6 +1119,7 @@ fn stale_profile_updates_and_unpair_cannot_replace_a_new_binding() {
     let server = ServerId::new();
     let old = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: None,
         endpoint: "https://example.test".into(),
@@ -1155,6 +1161,7 @@ fn pending_unpair_blocks_blind_profile_writes_and_forget() {
     let server = ServerId::new();
     let profile = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: None,
         endpoint: "https://example.test".into(),

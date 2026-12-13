@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 harness-api.workspace = true
+backend-amaretto.workspace = true
 backend-codex.workspace = true
 backend-opencode.workspace = true
 identity.workspace = true

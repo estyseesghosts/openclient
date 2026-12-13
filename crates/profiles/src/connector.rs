@@ -23,7 +23,7 @@ pub enum ProfileConnector {
     Configured(Arc<dyn Connector>),
     /// The requested identity is absent from storage.
     Missing,
-    /// The Codex control socket path cannot be resolved from this profile.
+    /// The daemon socket path cannot be resolved from this profile.
     NeedsExternalSetup,
 }
 
@@ -57,6 +57,12 @@ pub fn registered_connector(
         }
         HarnessKind::Codex => {
             let Some(connector) = crate::codex_connector(store, server)? else {
+                return Ok(ProfileConnector::NeedsExternalSetup);
+            };
+            Ok(ProfileConnector::Configured(connector))
+        }
+        HarnessKind::Amaretto => {
+            let Some(connector) = crate::amaretto_connector(store, server)? else {
                 return Ok(ProfileConnector::NeedsExternalSetup);
             };
             Ok(ProfileConnector::Configured(connector))

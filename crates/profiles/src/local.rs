@@ -252,6 +252,9 @@ pub enum ProfileError {
     /// A Codex profile was refused.
     #[error(transparent)]
     Codex(#[from] crate::CodexProfileError),
+    /// An Amaretto profile was refused.
+    #[error(transparent)]
+    Amaretto(#[from] crate::AmarettoProfileError),
     /// The binding or credential operation failed.
     #[error("local service binding failed: {0}")]
     Local(#[from] LocalProfileError),
@@ -591,6 +594,7 @@ fn persist(
     let source = prepared.binding().source();
     let record = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: stored
             .and_then(|profile| profile.alias.clone())

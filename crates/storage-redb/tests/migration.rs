@@ -80,6 +80,7 @@ fn schema(path: &Path) -> u64 {
 fn profile() -> ServerProfile {
     ServerProfile {
         codex: None,
+        amaretto: None,
         harness: HarnessKind::OpenCode,
         alias: Some("old".into()),
         endpoint: "https://example.test".into(),

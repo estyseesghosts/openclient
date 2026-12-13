@@ -4,6 +4,7 @@
 //! the transport. It has no rendering dependencies: the desktop shell asks for
 //! a [`ResolvedServer`] and uses it to start a supervisor.
 
+mod amaretto;
 mod attach;
 mod codex;
 mod connector;
@@ -13,6 +14,10 @@ mod pairing;
 mod probe;
 mod registry;
 
+pub use amaretto::{
+    add_amaretto_profile, add_amaretto_request, amaretto_connector, amaretto_profiles,
+    AmarettoProfileError, AmarettoRequest,
+};
 pub use attach::{
     after_probe, local_state, plan_attach, probe_reason, AttachRefusal, AttachRequest, AttachStep,
     LocalState, StartPermission,

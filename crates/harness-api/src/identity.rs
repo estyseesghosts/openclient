@@ -14,6 +14,7 @@ use serde::Serializer;
 pub enum HarnessKind {
     OpenCode,
     Codex,
+    Amaretto,
 }
 
 /// The immutable harness assignment for a locally generated server identity.

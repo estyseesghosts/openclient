@@ -1,0 +1,23 @@
+[package]
+name = "backend-amaretto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Amaretto daemon socket adapter (skeleton)."
+
+[lints]
+workspace = true
+
+[dependencies]
+amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+harness-api.workspace = true
+identity.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }

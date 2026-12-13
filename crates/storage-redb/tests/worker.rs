@@ -178,6 +178,7 @@ async fn shutdown_keeps_profiles_drafts_and_cached_messages_consistent() {
             server,
             storage_redb::ServerProfile {
                 codex: None,
+                amaretto: None,
                 harness: storage_redb::HarnessKind::OpenCode,
                 alias: Some("Worker profile".into()),
                 endpoint: "https://example.test".into(),
@@ -402,6 +403,7 @@ fn large_message(id: &str, order_ms: i64, body_bytes: usize) -> MessageRecord {
 fn profile() -> ServerProfile {
     ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: Some("live".into()),
         endpoint: "https://example.test".into(),

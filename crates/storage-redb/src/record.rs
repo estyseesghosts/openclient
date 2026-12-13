@@ -41,7 +41,9 @@ pub struct ProfileSnapshot {
 /// Version 2 adds [`ServerProfile::local_source`]. Version 3 adds the harness
 /// discriminator; versions 1 and 2 decode as OpenCode. Version 3 requires
 /// the discriminator. Schema version 3 adds the unpair journal and profile generations.
-pub const PROFILE_VERSION: u16 = 3;
+/// Version 4 adds [`ServerProfile::amaretto`]; versions 1 to 3 decode with it
+/// absent, and version 4 requires the harness discriminator like version 3.
+pub const PROFILE_VERSION: u16 = 4;
 
 /// Durable profile-removal intent. Secrets remain in the platform store.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -154,6 +156,21 @@ pub struct ServerProfile {
     /// [`Self::endpoint`] is empty: Codex is a child process, not an address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex: Option<CodexLaunchRecord>,
+    /// How to reach Amaretto. Present exactly for Amaretto profiles, whose
+    /// [`Self::endpoint`] is empty: Amaretto is a local daemon socket, not
+    /// an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amaretto: Option<AmarettoLaunchRecord>,
+}
+
+/// The Amaretto daemon a person chose. It holds no credential.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AmarettoLaunchRecord {
+    /// Absolute path of the daemon Unix socket.
+    pub socket: String,
+    /// Directory a started session would use.
+    #[serde(default)]
+    pub working_directory: String,
 }
 
 /// The Codex installation a person chose. It holds no credential.
@@ -443,7 +460,48 @@ mod profile_version_tests {
 
     #[test]
     fn the_profile_version_bumps_without_changing_the_schema_version() {
-        assert_eq!(PROFILE_VERSION, 3);
+        assert_eq!(PROFILE_VERSION, 4);
         assert_eq!(SCHEMA_VERSION, 3, "profile generations add a table");
+    }
+
+    #[test]
+    fn amaretto_profile_roundtrips_at_version_four() {
+        let profile = ServerProfile {
+            harness: crate::HarnessKind::Amaretto,
+            alias: Some("Amaretto".into()),
+            endpoint: String::new(),
+            local: true,
+            local_installation: None,
+            local_source: None,
+            auth_ref: None,
+            allow_plaintext: false,
+            paired_at_ms: 11,
+            codex: None,
+            amaretto: Some(AmarettoLaunchRecord {
+                socket: "/run/user/1000/amaretto.sock".into(),
+                working_directory: "/home/terezi/work".into(),
+            }),
+        };
+        let bytes = encode(PROFILE_VERSION, &profile).expect("encode");
+        let decoded = decode_profile(&bytes).expect("decode");
+        assert_eq!(decoded, profile);
+    }
+
+    #[test]
+    fn legacy_profiles_decode_without_an_amaretto_record() {
+        let legacy = serde_json::json!({
+            "harness": "open_code",
+            "alias": "Local OpenCode",
+            "endpoint": "http://127.0.0.1:4096/",
+            "local": true,
+            "paired_at_ms": 7
+        });
+        for version in [1u16, 2, 3] {
+            let bytes = encode(version, &legacy).expect("encode legacy");
+            let decoded = decode_profile(&bytes).expect("legacy decodes");
+            assert_eq!(decoded.harness, crate::HarnessKind::OpenCode);
+            assert_eq!(decoded.amaretto, None);
+            assert_eq!(decoded.codex, None);
+        }
     }
 }

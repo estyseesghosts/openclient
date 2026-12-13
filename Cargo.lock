@@ -113,6 +113,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-amaretto"
+version = "0.2.2"
+dependencies = [
+ "harness-api",
+ "identity",
+ "proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "backend-codex"
 version = "0.2.2"
 dependencies = [
@@ -1286,6 +1299,7 @@ dependencies = [
 name = "profiles"
 version = "0.2.2"
 dependencies = [
+ "backend-amaretto",
  "backend-codex",
  "backend-opencode",
  "fake-opencode",
@@ -1313,6 +1327,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "proto"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

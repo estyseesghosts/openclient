@@ -534,6 +534,7 @@ mod tests {
     fn profile(endpoint: &str, paired_at_ms: i64) -> ServerProfile {
         ServerProfile {
             codex: None,
+            amaretto: None,
             harness: storage_redb::HarnessKind::OpenCode,
             alias: Some(endpoint.to_owned()),
             endpoint: endpoint.to_owned(),

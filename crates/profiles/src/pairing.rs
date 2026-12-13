@@ -200,6 +200,7 @@ pub async fn pair(
     let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
     let profile = ServerProfile {
         codex: None,
+        amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         alias: Some(alias),
         endpoint: normalized,
