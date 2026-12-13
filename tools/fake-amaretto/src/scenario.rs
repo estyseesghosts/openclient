@@ -340,3 +340,83 @@ pub fn deterministic_ts(seq: i64) -> String {
     let seconds = seq.rem_euclid(3600);
     format!("2026-01-01T00:{:02}:{:02}.000Z", seconds / 60, seconds % 60)
 }
+
+/// A script call started at seq.
+#[must_use]
+pub fn script_call_started_event(
+    seq: i64,
+    parent_call_id: &str,
+    script_id: &str,
+    call_id: &str,
+    name: &str,
+    summary: &str,
+) -> Event {
+    event(
+        seq,
+        amaretto_proto::events::SCRIPT_CALL_STARTED,
+        amaretto_proto::events::ScriptCallStartedPayload {
+            parent_call_id: parent_call_id.to_owned(),
+            script_id: script_id.to_owned(),
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            ui: amaretto_proto::events::ToolStartedUi {
+                title: name.to_owned(),
+                summary: summary.to_owned(),
+            },
+        },
+    )
+}
+
+/// A script call result at seq.
+#[must_use]
+pub fn script_call_result_event(
+    seq: i64,
+    parent_call_id: &str,
+    script_id: &str,
+    call_id: &str,
+    name: &str,
+    content: &str,
+) -> Event {
+    event(
+        seq,
+        amaretto_proto::events::SCRIPT_CALL_RESULT,
+        amaretto_proto::events::ScriptCallResultPayload {
+            parent_call_id: parent_call_id.to_owned(),
+            script_id: script_id.to_owned(),
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            is_error: false,
+            content: content.to_owned(),
+            synthetic: false,
+            duration_ms: 1,
+            ui: amaretto_proto::events::ToolResultUi {
+                summary: "ok".to_owned(),
+                body_kind: "none".to_owned(),
+                body: String::new(),
+            },
+        },
+    )
+}
+
+/// A tool result at seq.
+#[must_use]
+pub fn tool_result_event(seq: i64, tool_call_id: &str, name: &str, content: &str) -> Event {
+    event(
+        seq,
+        amaretto_proto::events::TOOL_RESULT,
+        amaretto_proto::events::ToolResultPayload {
+            tool_call_id: tool_call_id.to_owned(),
+            name: name.to_owned(),
+            content: amaretto_proto::events::ToolResultContent::Text(content.to_owned()),
+            is_error: false,
+            blob: None,
+            synthetic: false,
+            duration_ms: 1,
+            ui: amaretto_proto::events::ToolResultUi {
+                summary: "ok".to_owned(),
+                body_kind: "none".to_owned(),
+                body: String::new(),
+            },
+        },
+    )
+}
