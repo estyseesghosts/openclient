@@ -62,6 +62,27 @@ pub(super) fn summary_from_info(
     }
 }
 
+/// Whether an incoming list entry that reports work predates an idle event
+/// already applied to `old`.
+///
+/// An idle event is stamped with the server's clock in `status_observed_ms`.
+/// A busy list entry is only newer when its own busy instant is strictly
+/// later than that stamp. An entry without a busy instant cannot prove it
+/// is newer, so it does not replace the observed idle either. List-derived
+/// state carries no stamp, so it never blocks a later list.
+fn list_predates_idle(old: &SessionSummary, incoming: &SessionSummary) -> bool {
+    if old.activity != crate::snapshot::SessionActivity::Idle
+        || old.status_observed_ms <= 0
+        || incoming.activity != crate::snapshot::SessionActivity::Busy
+    {
+        return false;
+    }
+    match incoming.busy_ms {
+        Some(busy_ms) => busy_ms <= old.status_observed_ms as f64,
+        None => true,
+    }
+}
+
 impl Actor {
     pub(super) fn create_session(
         &mut self,
@@ -534,7 +555,7 @@ impl Actor {
                 continue;
             }
             if let Some(old) = self.sessions.all.iter().find(|summary| summary.key == key) {
-                if observation.activity > started_generation {
+                if observation.activity > started_generation || list_predates_idle(old, &incoming) {
                     incoming.activity = old.activity.clone();
                     incoming.busy = old.busy;
                     incoming.busy_ms = old.busy_ms;
@@ -907,5 +928,107 @@ impl Actor {
             self.publish();
         }
         Some(children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_predates_idle;
+    use super::summary_from_info;
+    use crate::snapshot::SessionActivity;
+    use crate::snapshot::SessionSummary;
+    use harness_api::SessionRecord;
+    use identity::ProjectId;
+    use identity::ServerId;
+    use identity::SessionId;
+
+    fn list_entry(busy_ms: Option<f64>, idle_ms: Option<f64>) -> SessionSummary {
+        summary_from_info(
+            ServerId::new(),
+            SessionRecord {
+                id: SessionId::try_new("ses_list").expect("session id"),
+                parent: None,
+                project: ProjectId::try_new("prj_list").expect("project id"),
+                agent: None,
+                model: None,
+                cost: 0.0,
+                tokens: harness_api::Usage::default(),
+                outcome: None,
+                title: None,
+                directory: "/work".into(),
+                revert: None,
+                busy_ms,
+                idle_ms,
+                updated_ms: 1.0,
+                viewed: false,
+                archived: false,
+            },
+        )
+    }
+
+    /// The summary the actor holds after an idle event stamped at `observed_ms`.
+    fn observed_idle(observed_ms: i64) -> SessionSummary {
+        let mut summary = list_entry(None, Some(1.0));
+        summary.activity = SessionActivity::Idle;
+        summary.busy = false;
+        summary.status_observed_ms = observed_ms;
+        summary
+    }
+
+    #[test]
+    fn a_busy_list_entry_older_than_the_observed_idle_is_stale() {
+        let idle = observed_idle(200);
+        let stale = list_entry(Some(100.0), None);
+        assert!(
+            list_predates_idle(&idle, &stale),
+            "a busy instant before the idle event must not resurrect Busy"
+        );
+    }
+
+    #[test]
+    fn a_busy_instant_at_the_idle_stamp_is_still_stale() {
+        let idle = observed_idle(200);
+        let same_instant = list_entry(Some(200.0), None);
+        assert!(list_predates_idle(&idle, &same_instant));
+    }
+
+    #[test]
+    fn a_later_busy_turn_replaces_the_observed_idle() {
+        let idle = observed_idle(200);
+        let newer = list_entry(Some(300.0), None);
+        assert!(
+            !list_predates_idle(&idle, &newer),
+            "a turn that started after the idle is a real new turn"
+        );
+    }
+
+    #[test]
+    fn a_busy_entry_without_an_instant_cannot_prove_it_is_newer() {
+        let idle = observed_idle(200);
+        let mut unstamped = list_entry(Some(300.0), None);
+        unstamped.busy_ms = None;
+        assert!(list_predates_idle(&idle, &unstamped));
+    }
+
+    #[test]
+    fn list_derived_idle_never_blocks_a_later_busy_list() {
+        let from_list = list_entry(None, Some(1.0));
+        let busy = list_entry(Some(100.0), None);
+        assert!(
+            !list_predates_idle(&from_list, &busy),
+            "an unstamped list state carries no observation to protect"
+        );
+    }
+
+    #[test]
+    fn only_an_observed_idle_against_incoming_busy_is_protected() {
+        let idle_incoming = list_entry(None, Some(500.0));
+        assert!(!list_predates_idle(&observed_idle(200), &idle_incoming));
+
+        let mut busy_observed = observed_idle(200);
+        busy_observed.activity = SessionActivity::Busy;
+        busy_observed.busy = true;
+        let stale_busy = list_entry(Some(100.0), None);
+        assert!(!list_predates_idle(&busy_observed, &stale_busy));
     }
 }
