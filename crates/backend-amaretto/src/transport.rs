@@ -619,6 +619,27 @@ impl Transport {
         self.session_cache(sid).and_then(|cache| cache.last_seq)
     }
 
+    /// The first-seen cached session whose metadata names
+    /// `directory` as its working directory, when one is cached.
+    /// Location-keyed catalog reads (agents, MCP, file search)
+    /// bridge through a session in that directory because the
+    /// daemon answers those frames per session, never per
+    /// directory.
+    pub(crate) fn session_in_directory(&self, directory: &str) -> Option<String> {
+        let state = self.shared.lock().ok()?;
+        state
+            .order
+            .iter()
+            .find(|sid| {
+                state
+                    .sessions
+                    .get(sid.as_str())
+                    .and_then(|cache| cache.meta.as_ref())
+                    .is_some_and(|meta| meta.cwd == directory)
+            })
+            .cloned()
+    }
+
     /// The most recently pushed command list, when a frame carried one.
     pub(crate) fn last_commands(&self) -> Option<Vec<CommandInfo>> {
         let state = self.shared.lock().ok()?;

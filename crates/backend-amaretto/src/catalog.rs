@@ -1,23 +1,52 @@
 //! Translation of daemon catalog data and session metadata.
 //!
 //! Models come from `daemon.status`: each `provider/model` ref splits
-//! into a neutral provider and model id. The daemon's resolved
+//! into a neutral provider and model id, and the entry's `variants`
+//! become the model's offered variants. The daemon's resolved
 //! per-model settings (autocompact threshold, prompt caching, vision
 //! and pdf support) have no neutral slot in `ModelInfo`, so they are
 //! not invented into limits; context stays unknown rather than being
 //! confused with the compaction trigger. Commands come from the
 //! daemon's pushed command frames, cached by the transport.
+//!
+//! Session-scoped catalogs (agents, MCP servers, file search) are
+//! translated here from their per-session replies. Fields the
+//! neutral contracts have no slot for (an agent definition's mode
+//! of operation and permission mode) are dropped rather than
+//! reinterpreted, and each translation below says what was dropped
+//! and why.
 
+use amaretto_proto::client::AgentInfo as ProtoAgentInfo;
+use amaretto_proto::client::AgentKind;
+use amaretto_proto::client::GoalState as ProtoGoalState;
+use amaretto_proto::client::McpServerInfo as ProtoMcpServerInfo;
 use amaretto_proto::client::ModelStatus;
+use amaretto_proto::client::QueueEntry;
+use amaretto_proto::client::QueueKind;
+use amaretto_proto::client::SessionGoalRes;
 use amaretto_proto::client::SessionMeta;
 use amaretto_proto::client::Status;
 use amaretto_proto::client::TurnState;
+use harness_api::AgentInfo;
+use harness_api::AgentMode;
 use harness_api::BackendError;
 use harness_api::CommandInfo;
+use harness_api::Delivery;
+use harness_api::FsEntry;
+use harness_api::GoalState;
+use harness_api::GoalStatus;
+use harness_api::InboxFile;
+use harness_api::InboxTime;
+use harness_api::InboxUser;
+use harness_api::InboxUserPayload;
+use harness_api::McpServerInfo;
+use harness_api::McpStatus;
 use harness_api::ModelInfo;
 use harness_api::ModelRef;
+use harness_api::ModelVariant;
 use harness_api::SessionRecord;
 use harness_api::Usage;
+use identity::MessageId;
 use identity::ProjectId;
 use identity::SessionId;
 
@@ -35,17 +64,41 @@ pub(crate) fn split_model_ref(value: &str) -> (String, String) {
     }
 }
 
-/// The wire ref a selection names (`provider/model`).
+/// Splits a `provider/model#variant` ref. The first `#` separates
+/// the variant, matching the daemon's own split, so a model id may
+/// still contain `/`. A trailing `#` with an empty name yields no
+/// variant: the daemon refuses such a ref at creation, and an empty
+/// variant here would match nothing in any catalog.
+#[must_use]
+pub(crate) fn split_model_variant_ref(value: &str) -> (String, String, Option<String>) {
+    let (base, variant) = match value.split_once('#') {
+        Some((base, variant)) if !variant.is_empty() => (base, Some(variant.to_owned())),
+        Some((base, _)) => (base, None),
+        None => (value, None),
+    };
+    let (provider_id, id) = split_model_ref(base);
+    (provider_id, id, variant)
+}
+
+/// The wire ref a selection names (`provider/model`, with
+/// `#variant` appended when the selection carries one).
 #[must_use]
 pub(crate) fn wire_model_ref(value: &ModelRef) -> String {
-    if value.provider_id.is_empty() {
+    let base = if value.provider_id.is_empty() {
         value.id.clone()
     } else {
         format!("{}/{}", value.provider_id, value.id)
+    };
+    match &value.variant {
+        Some(variant) if !variant.is_empty() => format!("{base}#{variant}"),
+        _ => base,
     }
 }
 
-/// Translates one daemon model entry.
+/// Translates one daemon model entry. The daemon lists each
+/// model's defined variant names in sorted order; a model that
+/// defines none stays a plain entry with an empty variant list,
+/// exactly as a harness offers it.
 #[must_use]
 pub(crate) fn model_info(value: &ModelStatus, enabled: bool) -> ModelInfo {
     let (provider_id, id) = split_model_ref(&value.model_ref);
@@ -55,7 +108,13 @@ pub(crate) fn model_info(value: &ModelStatus, enabled: bool) -> ModelInfo {
         name: None,
         kind: None,
         enabled,
-        variants: Vec::new(),
+        variants: value
+            .variants
+            .iter()
+            .map(|variant| ModelVariant {
+                id: variant.clone(),
+            })
+            .collect(),
         limit: None,
     }
 }
@@ -92,14 +151,21 @@ pub(crate) fn session_record(
     let project = ProjectId::try_new(&meta.cwd)
         .or_else(|_| ProjectId::try_new(FALLBACK_PROJECT))
         .map_err(|_| BackendError::decode("a project identity is invalid"))?;
-    let (provider_id, model_id) = split_model_ref(&meta.model);
+    // The persisted selection may carry its variant as a
+    // `#variant` suffix on the meta model ref. The status frame
+    // separately names the active variant (omitted when the base
+    // model is active); the persisted suffix wins when both are
+    // present, because a cached status can be older than the meta
+    // a list reply just returned.
+    let (provider_id, model_id, meta_variant) = split_model_variant_ref(&meta.model);
+    let variant = meta_variant.or_else(|| status.and_then(|status| status.variant.clone()));
     let model = if meta.model.is_empty() {
         None
     } else {
         Some(ModelRef {
             id: model_id,
             provider_id,
-            variant: None,
+            variant,
         })
     };
     let updated_ms = crate::conversation::parse_ts_ms(&meta.updated_at).unwrap_or(0.0);
@@ -138,4 +204,152 @@ pub(crate) fn session_record(
         viewed: true,
         archived: false,
     })
+}
+
+/// Translates one agent definition from `session.agents.list`.
+/// The definition's mode of operation (`build`/`plan`/
+/// `orchestrate`), its effective permission mode and its tool
+/// restrictions have no slot in the neutral entry and are
+/// dropped: switching carries the mode with the definition, so
+/// no separate mode selection is invented here. A definition
+/// that pins a model surfaces it as a `provider/model` ref,
+/// variant suffix included when the pin carries one.
+#[must_use]
+pub(crate) fn agent_info(value: &ProtoAgentInfo) -> AgentInfo {
+    AgentInfo {
+        id: value.name.clone(),
+        name: value.name.clone(),
+        mode: match value.kind {
+            AgentKind::Primary => AgentMode::Primary,
+            AgentKind::Subagent => AgentMode::Subagent,
+        },
+        hidden: false,
+        description: if value.description.is_empty() {
+            None
+        } else {
+            Some(value.description.clone())
+        },
+        model: value.model.as_deref().map(|model| {
+            let (provider_id, id, variant) = split_model_variant_ref(model);
+            ModelRef {
+                id,
+                provider_id,
+                variant,
+            }
+        }),
+        color: None,
+    }
+}
+
+/// Translates one MCP server from `session.mcp.list`. The
+/// daemon's state words map onto the neutral states without
+/// renaming their meaning: `ready` is connected, `starting`
+/// is pending, and `failed` is failed with a neutral sentence
+/// where the daemon reported no failure text. `stopped` means
+/// configured but not started yet, which is neither disabled
+/// nor unknown to amaretto, so it stays `Unknown` here rather
+/// than being relabelled disabled. Any future state word is
+/// likewise `Unknown`, never connected. The indexed tool
+/// names have no neutral slot and are dropped.
+#[must_use]
+pub(crate) fn mcp_server_info(value: &ProtoMcpServerInfo) -> McpServerInfo {
+    McpServerInfo {
+        name: value.name.clone(),
+        status: match value.state.as_str() {
+            "ready" => McpStatus::Connected,
+            "starting" => McpStatus::Pending,
+            "failed" => McpStatus::Failed {
+                error: "amaretto reports this server as failed".to_owned(),
+            },
+            _ => McpStatus::Unknown,
+        },
+        title: None,
+        integration_id: None,
+    }
+}
+
+/// Translates one `session.goal.*` snapshot. Amaretto strikes
+/// are its continuation rounds: each unmet check is one round
+/// counted against `max_strikes`, and resume resets both, so
+/// strikes ride in the neutral rounds slot. The frames carry
+/// no goal id, so the id names the session's one goal slot,
+/// which is all a session can hold. A snapshot with no text
+/// stands for no goal, including `achieved`: a met goal was
+/// cleared by its check, so there is no standing objective to
+/// report, and inventing one from the cleared text would be
+/// fabrication.
+#[must_use]
+pub(crate) fn goal_state(session_id: &SessionId, value: &SessionGoalRes) -> Option<GoalState> {
+    let objective = value.text.as_ref()?;
+    let status = match value.state {
+        ProtoGoalState::Active => GoalStatus::Active,
+        ProtoGoalState::Paused => GoalStatus::Paused,
+        // `achieved` carries no text (handled above); if a
+        // future core sends text with it, the honest neutral
+        // reading is complete.
+        ProtoGoalState::Achieved => GoalStatus::Complete,
+        ProtoGoalState::None => return None,
+    };
+    Some(GoalState {
+        id: format!("amaretto-goal:{}", session_id.as_str()),
+        objective: objective.clone(),
+        status,
+        reason: None,
+        rounds: value.strikes,
+        max_rounds: value.max_strikes,
+    })
+}
+
+/// Translates one queued entry from `session.queue.list`.
+/// Steers become steer deliveries and deferred entries become
+/// queued deliveries. The text is the core's preview (truncated
+/// to 120 characters there), not the admitted message, so it
+/// rides in the payload as reported rather than being presented
+/// as the full text. Attachments keep their order and count;
+/// only a reported `name` surfaces, because that is the one
+/// file fact the neutral payload carries. Queue entries carry
+/// no admission time, so `created` is the listing time, the
+/// one timestamp this translation actually knows.
+pub(crate) fn inbox_user(
+    session_id: &SessionId,
+    value: &QueueEntry,
+    listed_ms: f64,
+) -> Result<InboxUser, BackendError> {
+    let id = MessageId::try_new(value.id.as_str())
+        .map_err(|_| BackendError::decode("amaretto sent an invalid queue entry id"))?;
+    let files = value
+        .attachments
+        .iter()
+        .map(|attachment| InboxFile {
+            name: attachment
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        })
+        .collect();
+    Ok(InboxUser {
+        id,
+        session_id: session_id.clone(),
+        time: InboxTime { created: listed_ms },
+        payload: InboxUserPayload {
+            text: value.text_preview.clone(),
+            files,
+        },
+        delivery: match value.kind {
+            QueueKind::Steer => Delivery::Steer,
+            QueueKind::Deferred => Delivery::Queue,
+        },
+    })
+}
+
+/// Translates one path from `session.files.search`. The
+/// daemon's walk enumerates files only, so every path it
+/// returns is a file; the search's truncation flag has no
+/// neutral slot and is dropped by the caller-facing shape.
+#[must_use]
+pub(crate) fn fs_entry(path: String) -> FsEntry {
+    FsEntry {
+        path,
+        kind: "file".to_owned(),
+    }
 }

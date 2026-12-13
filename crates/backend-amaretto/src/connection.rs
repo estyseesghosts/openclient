@@ -28,16 +28,27 @@ use amaretto_proto::client::EventNotif;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
+use amaretto_proto::client::SessionAgentSetReq;
+use amaretto_proto::client::SessionAgentSetRes;
+use amaretto_proto::client::SessionAgentsListRes;
 use amaretto_proto::client::SessionAttachReq;
 use amaretto_proto::client::SessionAttachRes;
 use amaretto_proto::client::SessionCommandReq;
 use amaretto_proto::client::SessionCreateReq;
 use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionFilesSearchReq;
+use amaretto_proto::client::SessionFilesSearchRes;
 use amaretto_proto::client::SessionForkReq;
 use amaretto_proto::client::SessionForkRes;
+use amaretto_proto::client::SessionGoalRes;
+use amaretto_proto::client::SessionGoalSetReq;
 use amaretto_proto::client::SessionInputReq;
 use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
+use amaretto_proto::client::SessionMcpListRes;
+use amaretto_proto::client::SessionQueueCancelReq;
+use amaretto_proto::client::SessionQueueCancelRes;
+use amaretto_proto::client::SessionQueueListRes;
 use amaretto_proto::client::SessionRespondReq;
 use amaretto_proto::client::SessionRespondRes;
 use amaretto_proto::client::SessionSteerReq;
@@ -55,6 +66,7 @@ use harness_api::Delivery;
 use harness_api::ErrorKind;
 use harness_api::EventSource;
 use harness_api::Feature;
+use harness_api::GoalModel;
 use harness_api::HistoryPage;
 use harness_api::HistoryQuery;
 use harness_api::HistoryRecord;
@@ -64,8 +76,11 @@ use harness_api::InboxFile;
 use harness_api::InboxTime;
 use harness_api::InboxUser;
 use harness_api::InboxUserPayload;
+use harness_api::InspectionBackend;
 use harness_api::InteractionBackend;
 use harness_api::ManagementBackend;
+use harness_api::NativeGoal;
+use harness_api::NativeGoalAction;
 use harness_api::NewSession;
 use harness_api::PageOrder;
 use harness_api::Pending;
@@ -593,6 +608,59 @@ impl AmarettoConnection {
             ))
         }
     }
+
+    /// Sends one typed request to one session and decodes its
+    /// reply. Every catalog surface below rides this helper so
+    /// the frame, session and body travel together.
+    async fn session_typed<T>(&self, sid: &str, frame: &str, body: Value) -> Result<T, BackendError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let transport = self.live_transport().await?;
+        transport.request_typed(frame, Some(sid), body).await
+    }
+
+    /// Finds a session to ask directory-keyed catalog questions
+    /// of. Amaretto answers agent, MCP and file-search frames
+    /// per session, never per directory, so a location catalog
+    /// read goes through a session in that location: a cached
+    /// one first (the first-seen), else the newest session the
+    /// daemon lists for the directory. With no session there,
+    /// there is no honest answer to give.
+    async fn session_for_directory(&self, directory: &str) -> Result<String, BackendError> {
+        let transport = self.live_transport().await?;
+        if let Some(sid) = transport.session_in_directory(directory) {
+            return Ok(sid);
+        }
+        let body = json_body(&SessionListReq {
+            cwd: Some(directory.to_owned()),
+            limit: 1,
+            parent: None,
+            include_children: false,
+            include_archived: false,
+        })?;
+        let reply: SessionListRes = transport
+            .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
+            .await?;
+        reply
+            .sessions
+            .into_iter()
+            .next()
+            .map(|meta| meta.id)
+            .ok_or_else(|| {
+                BackendError::new(
+                    ErrorKind::NotFound,
+                    "amaretto has no session in that directory to ask",
+                )
+            })
+    }
+}
+
+/// Serialises one typed request body. A serialisation failure
+/// here is our own value refusing the wire shape, so it decodes
+/// as a backend decode error rather than a transport failure.
+fn json_body<T: serde::Serialize>(value: &T) -> Result<Value, BackendError> {
+    serde_json::to_value(value).map_err(|error| BackendError::decode(error.to_string()))
 }
 
 fn now_ms() -> f64 {
@@ -1090,6 +1158,7 @@ impl SessionBackend for AmarettoConnection {
                     .as_ref()
                     .map(|parent| parent.as_str().to_owned()),
                 include_children: filter.parent.is_some(),
+                include_archived: false,
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
             let reply: SessionListRes = transport
@@ -1320,22 +1389,36 @@ impl Connection for AmarettoConnection {
         // exposes, and background shell control rides core tool
         // calls rather than client frames. Live diff bodies still
         // arrive as TurnDiff changes; that is not a Diff feature.
+        // UsageLimits stays unadvertised for a plainer reason:
+        // amaretto tracks no provider rate-limit windows anywhere,
+        // so `session.usage` carries token totals, never a limit
+        // window to report. ModelSelection likewise has no
+        // structured switch frame in the client catalogue.
         matches!(
             feature,
             Feature::Models
+                | Feature::Agents
+                | Feature::AgentSelection
+                | Feature::Mcp
                 | Feature::Commands
                 | Feature::Interactions
                 | Feature::Fork
                 | Feature::Compaction
+                | Feature::Inbox
+                | Feature::Goals
+                | Feature::FileSearch
         )
     }
 
     fn prompt_policy(&self) -> PromptPolicy {
+        // Amaretto goals count continuation rounds (unmet checks)
+        // against a strike backstop, which is the Rounds model.
         PromptPolicy::new(
             MAX_ATTACHMENT_BYTES as usize,
             ADMITTED_KINDS,
             harness_api::MentionDialect::PlainText,
         )
+        .with_goal_model(GoalModel::Rounds)
     }
 
     fn management(&self) -> &dyn ManagementBackend {
@@ -1351,6 +1434,10 @@ impl Connection for AmarettoConnection {
     }
 
     fn inbox(&self) -> &dyn InboxBackend {
+        self
+    }
+
+    fn inspection(&self) -> &dyn InspectionBackend {
         self
     }
 }
@@ -1390,6 +1477,37 @@ impl CatalogBackend for AmarettoConnection {
                     "command catalogs until the daemon pushes commands",
                 )),
             }
+        })
+    }
+
+    fn agents<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<harness_api::AgentInfo>> {
+        Box::pin(async move {
+            let sid = self.session_for_directory(directory).await?;
+            let reply: SessionAgentsListRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_AGENTS_LIST,
+                    json_body(&EmptyBody {})?,
+                )
+                .await?;
+            Ok(reply.agents.iter().map(catalog::agent_info).collect())
+        })
+    }
+
+    fn mcp_servers<'a>(
+        &'a self,
+        directory: &'a str,
+    ) -> Pending<'a, Vec<harness_api::McpServerInfo>> {
+        Box::pin(async move {
+            let sid = self.session_for_directory(directory).await?;
+            let reply: SessionMcpListRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_MCP_LIST,
+                    json_body(&EmptyBody {})?,
+                )
+                .await?;
+            Ok(reply.servers.iter().map(catalog::mcp_server_info).collect())
         })
     }
 }
@@ -1530,6 +1648,38 @@ impl InteractionBackend for AmarettoConnection {
 }
 
 impl ManagementBackend for AmarettoConnection {
+    fn switch_agent<'a>(&'a self, target: &'a OperationTarget, agent: &'a str) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            if agent.trim().is_empty() {
+                return Err(BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "the agent name must not be empty",
+                ));
+            }
+            let reply: SessionAgentSetRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_AGENT_SET,
+                    json_body(&SessionAgentSetReq {
+                        name: agent.to_owned(),
+                    })?,
+                )
+                .await?;
+            // The daemon's refusal for an unknown or subagent-only
+            // name arrives as its own bad_request above. A reply
+            // naming a different agent than the one asked for is
+            // not the switch that was requested.
+            if reply.agent != agent {
+                return Err(BackendError::new(
+                    ErrorKind::Conflict,
+                    "amaretto switched to a different agent than the one requested",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     fn fork_session<'a>(
         &'a self,
         session: &'a SessionKey,
@@ -1598,6 +1748,50 @@ impl ManagementBackend for AmarettoConnection {
 }
 
 impl InboxBackend for AmarettoConnection {
+    fn list<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<harness_api::InboxUser>> {
+        Box::pin(async move {
+            let sid = self.own_session(session)?;
+            let reply: SessionQueueListRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_QUEUE_LIST,
+                    json_body(&EmptyBody {})?,
+                )
+                .await?;
+            let listed_ms = now_ms();
+            reply
+                .entries
+                .iter()
+                .map(|entry| catalog::inbox_user(session.session(), entry, listed_ms))
+                .collect()
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        input: &'a identity::MessageId,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            let _: SessionQueueCancelRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_QUEUE_CANCEL,
+                    json_body(&SessionQueueCancelReq {
+                        id: input.as_str().to_owned(),
+                    })?,
+                )
+                .await?;
+            // A false `cancelled` means the id was unknown or
+            // the entry was already delivered. The daemon's
+            // contract makes that a no-op rather than an error,
+            // so the reply changes nothing here; callers
+            // reconcile by listing again.
+            Ok(())
+        })
+    }
+
     fn pending_compactions<'a>(
         &'a self,
         _session: &'a SessionKey,
@@ -1632,6 +1826,127 @@ impl InboxBackend for AmarettoConnection {
                 // not steered into a running turn.
                 delivery: Delivery::Queue,
             })
+        })
+    }
+}
+
+impl InspectionBackend for AmarettoConnection {
+    fn find_files<'a>(
+        &'a self,
+        directory: &'a str,
+        query: &'a str,
+        limit: u32,
+    ) -> Pending<'a, Vec<harness_api::FsEntry>> {
+        Box::pin(async move {
+            // A zero limit asks for nothing. The daemon would
+            // read it as its default page instead, so it never
+            // reaches the wire.
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let sid = self.session_for_directory(directory).await?;
+            let reply: SessionFilesSearchRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_FILES_SEARCH,
+                    json_body(&SessionFilesSearchReq {
+                        query: query.to_owned(),
+                        limit: Some(u64::from(limit)),
+                    })?,
+                )
+                .await?;
+            // The reply's truncated flag has no neutral slot;
+            // the paths are reported as returned.
+            Ok(reply.paths.into_iter().map(catalog::fs_entry).collect())
+        })
+    }
+
+    fn goal<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        _directory: &'a str,
+    ) -> Pending<'a, Option<harness_api::GoalState>> {
+        Box::pin(async move {
+            let sid = self.own_session(session)?;
+            let reply: SessionGoalRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_GOAL_GET,
+                    json_body(&EmptyBody {})?,
+                )
+                .await?;
+            Ok(catalog::goal_state(session.session(), &reply))
+        })
+    }
+
+    fn change_native_goal<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        action: &'a NativeGoalAction,
+    ) -> Pending<'a, Option<NativeGoal>> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            // Each frame replies with the snapshot after the
+            // operation, so the reply itself is the readback:
+            // there is no second read to confirm against, and
+            // none is invented.
+            let reply: SessionGoalRes = match action {
+                NativeGoalAction::Set {
+                    objective,
+                    token_budget,
+                } => {
+                    // Amaretto goals have no token budget. One
+                    // requested here is refused outright rather
+                    // than silently dropped from the objective.
+                    if token_budget.is_some() {
+                        return Err(BackendError::unsupported("goal token budgets"));
+                    }
+                    // The daemon trims only for its own emptiness
+                    // check and forwards the original text, so
+                    // the objective goes out verbatim: this
+                    // adapter is a pass-through, not an editor.
+                    if objective.trim().is_empty() {
+                        return Err(BackendError::new(
+                            ErrorKind::InvalidRequest,
+                            "the goal objective must not be empty",
+                        ));
+                    }
+                    self.session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_GOAL_SET,
+                        json_body(&SessionGoalSetReq {
+                            text: objective.clone(),
+                        })?,
+                    )
+                    .await?
+                }
+                NativeGoalAction::Pause => {
+                    self.session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_GOAL_PAUSE,
+                        json_body(&EmptyBody {})?,
+                    )
+                    .await?
+                }
+                NativeGoalAction::Resume => {
+                    self.session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_GOAL_RESUME,
+                        json_body(&EmptyBody {})?,
+                    )
+                    .await?
+                }
+                NativeGoalAction::Clear => {
+                    self.session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_GOAL_CLEAR,
+                        json_body(&EmptyBody {})?,
+                    )
+                    .await?
+                }
+                _ => return Err(BackendError::unsupported("the requested goal action")),
+            };
+            Ok(catalog::goal_state(target.session().session(), &reply).map(NativeGoal::Rounds))
         })
     }
 }

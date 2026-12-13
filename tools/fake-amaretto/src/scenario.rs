@@ -6,11 +6,16 @@
 //! build one, hand it to the daemon, and then drive it further with
 //! the broadcast helpers on `FakeDaemon`.
 
+use amaretto_proto::client::AgentInfo;
 use amaretto_proto::client::CommandInfo;
 use amaretto_proto::client::CorePresence;
+use amaretto_proto::client::GoalState as ProtoGoalState;
+use amaretto_proto::client::McpServerInfo;
 use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::Prompt;
 use amaretto_proto::client::ProviderStatus;
+use amaretto_proto::client::QueueEntry;
+use amaretto_proto::client::SessionGoalRes;
 use amaretto_proto::client::SessionMeta;
 use amaretto_proto::client::SessionState;
 use amaretto_proto::client::Status;
@@ -85,6 +90,33 @@ pub struct SessionScenario {
     /// Turn left open at startup, for interrupt scenarios. The id
     /// is what a later `session.interrupt` closes.
     pub active_turn: Option<String>,
+    // --- ws-adapt-catalog section: catalog, goal, queue and
+    // file-search scripting. Fields below belong to the catalog
+    // surfaces workstream; operations fields live elsewhere.
+    /// Agent definitions reported by `session.agents.list`.
+    pub agents: Vec<AgentInfo>,
+    /// MCP servers reported by `session.mcp.list`.
+    pub mcp_servers: Vec<McpServerInfo>,
+    /// Standing-goal snapshot reported by `session.goal.get` and
+    /// mutated by the goal set/pause/resume/clear frames.
+    pub goal: SessionGoalRes,
+    /// Whether the goal plugin answers at all. When false the
+    /// fake replies `unknown_type`, like a core without the
+    /// plugin mounted, never a made-up goal.
+    pub goal_mounted: bool,
+    /// Whether the MCP plugin answers `session.mcp.list`. When
+    /// false the fake replies `unknown_type`.
+    pub mcp_mounted: bool,
+    /// Queued steer and deferred entries reported by
+    /// `session.queue.list`; `session.queue.cancel` removes
+    /// one.
+    pub queue: Vec<QueueEntry>,
+    /// When true, queue requests reply with a `timeout` error
+    /// instead of an answer, the shape the real daemon sends
+    /// when the core does not answer a queue request in time.
+    pub queue_times_out: bool,
+    /// Root-relative paths `session.files.search` ranks.
+    pub files: Vec<String>,
 }
 
 impl SessionScenario {
@@ -103,6 +135,19 @@ impl SessionScenario {
             status: None,
             commands: Vec::new(),
             active_turn: None,
+            agents: Vec::new(),
+            mcp_servers: Vec::new(),
+            goal: SessionGoalRes {
+                text: None,
+                state: ProtoGoalState::None,
+                strikes: 0,
+                max_strikes: 3,
+            },
+            goal_mounted: true,
+            mcp_mounted: true,
+            queue: Vec::new(),
+            queue_times_out: false,
+            files: Vec::new(),
         }
     }
 
@@ -153,6 +198,67 @@ impl SessionScenario {
     pub fn active_turn(mut self, turn_id: impl Into<String>) -> Self {
         self.active_turn = Some(turn_id.into());
         self.state.turn = TurnState::Running;
+        self
+    }
+
+    // --- ws-adapt-catalog section: builders for the catalog,
+    // goal, queue and file-search scripting above. ---
+
+    /// Sets the agent definitions `session.agents.list` reports.
+    #[must_use]
+    pub fn agents(mut self, agents: Vec<AgentInfo>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Sets the MCP servers `session.mcp.list` reports.
+    #[must_use]
+    pub fn mcp_servers(mut self, servers: Vec<McpServerInfo>) -> Self {
+        self.mcp_servers = servers;
+        self
+    }
+
+    /// Sets the standing goal `session.goal.get` starts from.
+    #[must_use]
+    pub fn goal(mut self, goal: SessionGoalRes) -> Self {
+        self.goal = goal;
+        self
+    }
+
+    /// Runs the goal plugin unmounted: every goal frame replies
+    /// `unknown_type` instead of a goal snapshot.
+    #[must_use]
+    pub fn without_goal_plugin(mut self) -> Self {
+        self.goal_mounted = false;
+        self
+    }
+
+    /// Runs the MCP plugin unmounted: `session.mcp.list` replies
+    /// `unknown_type` instead of a server list.
+    #[must_use]
+    pub fn without_mcp_plugin(mut self) -> Self {
+        self.mcp_mounted = false;
+        self
+    }
+
+    /// Sets the queue entries `session.queue.list` reports.
+    #[must_use]
+    pub fn queue(mut self, entries: Vec<QueueEntry>) -> Self {
+        self.queue = entries;
+        self
+    }
+
+    /// Makes queue requests fail with a `timeout` error reply.
+    #[must_use]
+    pub fn with_queue_timeout(mut self) -> Self {
+        self.queue_times_out = true;
+        self
+    }
+
+    /// Sets the paths `session.files.search` ranks.
+    #[must_use]
+    pub fn files(mut self, paths: Vec<String>) -> Self {
+        self.files = paths;
         self
     }
 }
@@ -254,6 +360,7 @@ pub fn session_meta(id: &str) -> SessionMeta {
         agent: None,
         worktree: None,
         wait: None,
+        archived_at: None,
     }
 }
 

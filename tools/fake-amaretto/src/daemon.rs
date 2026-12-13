@@ -36,6 +36,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use amaretto_proto::client::AgentInfo;
+use amaretto_proto::client::AgentKind;
 use amaretto_proto::client::BlobAbortReq;
 use amaretto_proto::client::BlobAppendReq;
 use amaretto_proto::client::BlobAppendRes;
@@ -50,29 +52,44 @@ use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::EventNotif;
 use amaretto_proto::client::ForkedFrom;
+use amaretto_proto::client::GoalState as ProtoGoalState;
 use amaretto_proto::client::HelloReq;
 use amaretto_proto::client::HelloRes;
 use amaretto_proto::client::LiveNotif;
+use amaretto_proto::client::McpServerInfo;
 use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
+use amaretto_proto::client::QueueEntry;
+use amaretto_proto::client::SessionAgentSetReq;
+use amaretto_proto::client::SessionAgentSetRes;
+use amaretto_proto::client::SessionAgentsListRes;
 use amaretto_proto::client::SessionAttachReq;
 use amaretto_proto::client::SessionAttachRes;
 use amaretto_proto::client::SessionCommandReq;
 use amaretto_proto::client::SessionCreateReq;
 use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionFilesSearchReq;
+use amaretto_proto::client::SessionFilesSearchRes;
 use amaretto_proto::client::SessionForkReq;
 use amaretto_proto::client::SessionForkRes;
+use amaretto_proto::client::SessionGoalRes;
+use amaretto_proto::client::SessionGoalSetReq;
 use amaretto_proto::client::SessionInputReq;
 use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
+use amaretto_proto::client::SessionMcpListRes;
 use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionQueueCancelReq;
+use amaretto_proto::client::SessionQueueCancelRes;
+use amaretto_proto::client::SessionQueueListRes;
 use amaretto_proto::client::SessionRespondReq;
 use amaretto_proto::client::SessionRespondRes;
 use amaretto_proto::client::SessionState;
 use amaretto_proto::client::SessionSteerReq;
 use amaretto_proto::client::SessionSteerRes;
 use amaretto_proto::client::SessionSwitchFrame;
+use amaretto_proto::client::SessionUsageRes;
 use amaretto_proto::client::StateNotif;
 use amaretto_proto::client::Status;
 use amaretto_proto::client::StatusNotif;
@@ -142,6 +159,15 @@ struct SessionRecord {
     status: Option<Status>,
     commands: Vec<CommandInfo>,
     active_turn: Option<String>,
+    // --- ws-adapt-catalog section: see SessionScenario. ---
+    agents: Vec<AgentInfo>,
+    mcp_servers: Vec<McpServerInfo>,
+    goal: SessionGoalRes,
+    goal_mounted: bool,
+    mcp_mounted: bool,
+    queue: Vec<QueueEntry>,
+    queue_times_out: bool,
+    files: Vec<String>,
 }
 
 struct Upload {
@@ -240,6 +266,14 @@ impl FakeDaemon {
                 status: session.status.clone(),
                 commands: session.commands.clone(),
                 active_turn: session.active_turn.clone(),
+                agents: session.agents.clone(),
+                mcp_servers: session.mcp_servers.clone(),
+                goal: session.goal.clone(),
+                goal_mounted: session.goal_mounted,
+                mcp_mounted: session.mcp_mounted,
+                queue: session.queue.clone(),
+                queue_times_out: session.queue_times_out,
+                files: session.files.clone(),
             });
         }
         let inner = std::sync::Arc::new(Inner {
@@ -829,7 +863,20 @@ async fn dispatch(
         | amaretto_proto::client::SESSION_STEER
         | amaretto_proto::client::SESSION_COMMAND
         | amaretto_proto::client::SESSION_RESPOND
-        | amaretto_proto::client::SESSION_INTERRUPT => {
+        | amaretto_proto::client::SESSION_INTERRUPT
+        // --- ws-adapt-catalog section: catalog surfaces. ---
+        | amaretto_proto::client::SESSION_AGENTS_LIST
+        | amaretto_proto::client::SESSION_AGENT_SET
+        | amaretto_proto::client::SESSION_MCP_LIST
+        | amaretto_proto::client::SESSION_GOAL_GET
+        | amaretto_proto::client::SESSION_GOAL_SET
+        | amaretto_proto::client::SESSION_GOAL_PAUSE
+        | amaretto_proto::client::SESSION_GOAL_RESUME
+        | amaretto_proto::client::SESSION_GOAL_CLEAR
+        | amaretto_proto::client::SESSION_QUEUE_LIST
+        | amaretto_proto::client::SESSION_QUEUE_CANCEL
+        | amaretto_proto::client::SESSION_FILES_SEARCH
+        | amaretto_proto::client::SESSION_USAGE => {
             handle_session_frame(inner, client_id, tx, req_id, &frame).await;
             false
         }
@@ -1106,6 +1153,19 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         status: None,
         commands: Vec::new(),
         active_turn: None,
+        agents: Vec::new(),
+        mcp_servers: Vec::new(),
+        goal: SessionGoalRes {
+            text: None,
+            state: ProtoGoalState::None,
+            strikes: 0,
+            max_strikes: 3,
+        },
+        goal_mounted: true,
+        mcp_mounted: true,
+        queue: Vec::new(),
+        queue_times_out: false,
+        files: Vec::new(),
     });
     Envelope::reply_ok(req_id, body_value(SessionCreateRes { session: meta }))
 }
@@ -1149,6 +1209,9 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         state_of_src,
         status,
         commands,
+        src_agents,
+        src_mcp_servers,
+        src_files,
     ) = {
         let src = &state.sessions[src_index];
         (
@@ -1166,6 +1229,9 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
             src.state,
             src.status.clone(),
             src.commands.clone(),
+            src.agents.clone(),
+            src.mcp_servers.clone(),
+            src.files.clone(),
         )
     };
     let mut meta = fresh_meta(&mut state, src_cwd, src_model, src_profile);
@@ -1189,6 +1255,19 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         status,
         commands,
         active_turn: None,
+        agents: src_agents,
+        mcp_servers: src_mcp_servers,
+        goal: SessionGoalRes {
+            text: None,
+            state: ProtoGoalState::None,
+            strikes: 0,
+            max_strikes: 3,
+        },
+        goal_mounted: true,
+        mcp_mounted: true,
+        queue: Vec::new(),
+        queue_times_out: false,
+        files: src_files,
     });
     Envelope::reply_ok(req_id, body_value(SessionForkRes { session: meta }))
 }
@@ -1329,6 +1408,77 @@ async fn handle_session_frame(
         }
         amaretto_proto::client::SESSION_INTERRUPT => {
             handle_interrupt(inner, tx, req_id, &sid);
+        }
+        // --- ws-adapt-catalog section: catalog surfaces. ---
+        amaretto_proto::client::SESSION_AGENTS_LIST => {
+            handle_agents_list(inner, tx, req_id, &sid);
+        }
+        amaretto_proto::client::SESSION_AGENT_SET => {
+            let req: SessionAgentSetReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.agent.set body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_agent_set(inner, tx, req_id, &sid, &req.name);
+        }
+        amaretto_proto::client::SESSION_MCP_LIST => {
+            handle_mcp_list(inner, tx, req_id, &sid);
+        }
+        amaretto_proto::client::SESSION_GOAL_GET
+        | amaretto_proto::client::SESSION_GOAL_PAUSE
+        | amaretto_proto::client::SESSION_GOAL_RESUME
+        | amaretto_proto::client::SESSION_GOAL_CLEAR => {
+            handle_goal(inner, tx, req_id, &sid, &frame.t, None);
+        }
+        amaretto_proto::client::SESSION_GOAL_SET => {
+            let req: SessionGoalSetReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.goal.set body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_goal(inner, tx, req_id, &sid, &frame.t, Some(req.text));
+        }
+        amaretto_proto::client::SESSION_QUEUE_LIST => {
+            handle_queue_list(inner, tx, req_id, &sid);
+        }
+        amaretto_proto::client::SESSION_QUEUE_CANCEL => {
+            let req: SessionQueueCancelReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.queue.cancel body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_queue_cancel(inner, tx, req_id, &sid, &req.id);
+        }
+        amaretto_proto::client::SESSION_FILES_SEARCH => {
+            let req: SessionFilesSearchReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => {
+                    let _ = tx.send(bad_request(
+                        req_id,
+                        format!("bad session.files.search body: {err}"),
+                    ));
+                    return;
+                }
+            };
+            handle_files_search(inner, tx, req_id, &sid, &req);
+        }
+        amaretto_proto::client::SESSION_USAGE => {
+            handle_usage(inner, tx, req_id, &sid);
         }
         _ => {}
     }
@@ -1681,4 +1831,260 @@ fn handle_interrupt(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, 
         };
         broadcast_to(&senders, &state_notif(sid, idle));
     }
+}
+
+// -------------------------------------------------------------------
+// ws-adapt-catalog section: scripted replies for the catalog
+// surfaces (agents, MCP, goal, queue, file search, usage). The
+// shapes mirror the real daemon's contract: session-scoped
+// routing, bad_request for invalid mutations, unknown_type when
+// a plugin is unmounted, and queue cancel as a no-op for an
+// unknown id.
+
+fn handle_agents_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let mut agents = record.agents.clone();
+    agents.sort_by(|a, b| a.name.cmp(&b.name));
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionAgentsListRes { agents }),
+    ));
+}
+
+fn handle_agent_set(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    name: &str,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if name.trim().is_empty() {
+        let _ = tx.send(bad_request(
+            req_id,
+            "agent name must be a non-empty string".to_owned(),
+        ));
+        return;
+    }
+    let Some(definition) = record.agents.iter().find(|agent| agent.name == name) else {
+        let _ = tx.send(bad_request(req_id, format!("unknown agent {name:?}")));
+        return;
+    };
+    if record.meta.kind == "main" && definition.kind != AgentKind::Primary {
+        let _ = tx.send(bad_request(
+            req_id,
+            format!("agent {name:?} is subagent-only and cannot be the primary agent"),
+        ));
+        return;
+    }
+    let reply = SessionAgentSetRes {
+        agent: definition.name.clone(),
+        moo: definition.mode.clone(),
+    };
+    record.meta.agent = Some(definition.name.clone());
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(reply)));
+}
+
+fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if !record.mcp_mounted {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::UnknownType,
+            "session.mcp.list is not available: the core MCP plugin is not mounted",
+        ));
+        return;
+    }
+    let mut servers = record.mcp_servers.clone();
+    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionMcpListRes { servers }),
+    ));
+}
+
+fn handle_goal(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    frame_type: &str,
+    set_text: Option<String>,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if !record.goal_mounted {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::UnknownType,
+            &format!("{frame_type} is not available: the core-goal plugin is not mounted"),
+        ));
+        return;
+    }
+    let goal = &mut record.goal;
+    match frame_type {
+        amaretto_proto::client::SESSION_GOAL_SET => {
+            let text = set_text.unwrap_or_default();
+            if text.trim().is_empty() {
+                let _ = tx.send(bad_request(req_id, "goal text is empty".to_owned()));
+                return;
+            }
+            goal.text = Some(text);
+            goal.state = ProtoGoalState::Active;
+            goal.strikes = 0;
+        }
+        amaretto_proto::client::SESSION_GOAL_PAUSE => {
+            if goal.state == ProtoGoalState::Active {
+                goal.state = ProtoGoalState::Paused;
+            }
+        }
+        amaretto_proto::client::SESSION_GOAL_RESUME => {
+            if goal.state == ProtoGoalState::Paused {
+                goal.state = ProtoGoalState::Active;
+                goal.strikes = 0;
+            }
+        }
+        amaretto_proto::client::SESSION_GOAL_CLEAR => {
+            goal.text = None;
+            goal.state = ProtoGoalState::None;
+            goal.strikes = 0;
+        }
+        _ => {}
+    }
+    let snapshot = goal.clone();
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(snapshot)));
+}
+
+fn handle_queue_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if record.queue_times_out {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::Timeout,
+            "session.queue.list timed out waiting for the core",
+        ));
+        return;
+    }
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionQueueListRes {
+            entries: record.queue.clone(),
+        }),
+    ));
+}
+
+fn handle_queue_cancel(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    id: &str,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if record.queue_times_out {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::Timeout,
+            "session.queue.cancel timed out waiting for the core",
+        ));
+        return;
+    }
+    let before = record.queue.len();
+    record.queue.retain(|entry| entry.id != id);
+    let cancelled = record.queue.len() != before;
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionQueueCancelRes { cancelled }),
+    ));
+}
+
+/// Case-insensitive subsequence match, the real search's rule.
+fn path_matches(path: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let mut wanted = query.chars().flat_map(char::to_lowercase);
+    let mut next = wanted.next();
+    for ch in path.chars().flat_map(char::to_lowercase) {
+        if next == Some(ch) {
+            next = wanted.next();
+            if next.is_none() {
+                return true;
+            }
+        }
+    }
+    next.is_none()
+}
+
+fn handle_files_search(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    req: &SessionFilesSearchReq,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let query = req.query.trim();
+    if query.chars().count() > 512 {
+        let _ = tx.send(bad_request(
+            req_id,
+            "session.files.search query is over 512 characters".to_owned(),
+        ));
+        return;
+    }
+    let limit = match req.limit {
+        None | Some(0) => 50,
+        Some(limit) => limit.min(200),
+    };
+    let mut paths: Vec<String> = record
+        .files
+        .iter()
+        .filter(|path| path_matches(path, query))
+        .cloned()
+        .collect();
+    let truncated = u64::try_from(paths.len()).unwrap_or(u64::MAX) > limit;
+    paths.truncate(limit as usize);
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionFilesSearchRes { paths, truncated }),
+    ));
+}
+
+fn handle_usage(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionUsageRes::from_status(record.status.as_ref())),
+    ));
 }
