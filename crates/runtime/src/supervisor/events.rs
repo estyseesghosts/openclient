@@ -1,11 +1,13 @@
 //! Server event application: envelopes, queued drains and event identity.
 
 use super::{Actor, CatalogField, Input};
+use crate::snapshot::DiagnosticKind;
 use crate::snapshot::ExecutionResult;
 use crate::snapshot::SessionActivity;
 use ::interactions::FormKey;
 use ::interactions::PermissionKey;
 use harness_api::ContentUpdate;
+use harness_api::NoticeSeverity;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use identity::SessionKey;
@@ -122,6 +124,19 @@ impl Actor {
         }
     }
 
+    /// Records one benign diagnostic, keeping only the newest sixteen, and
+    /// publishes the change. Diagnostics carry no user content, only the
+    /// server's notice text or an event type name.
+    fn push_diagnostic(&mut self, kind: DiagnosticKind, text: String, at_ms: i64) {
+        self.connection
+            .diagnostics
+            .push_back(crate::snapshot::Diagnostic { kind, text, at_ms });
+        while self.connection.diagnostics.len() > 16 {
+            self.connection.diagnostics.pop_front();
+        }
+        self.publish();
+    }
+
     pub(super) async fn apply_server_event(
         &mut self,
         event: ServerEvent,
@@ -134,6 +149,19 @@ impl Actor {
         if let ServerChange::Undecodable(error) = &event.change {
             self.connection.last_error = Some(format!("event decode failure: {error}"));
             self.refresh(inputs).await;
+            return;
+        }
+        if let ServerChange::Notice { severity, text } = &event.change {
+            // The server's own error is the connection's last error, shown
+            // the way any failed request is. Info and warnings are benign
+            // and stay out of the user's face as diagnostics.
+            match severity {
+                NoticeSeverity::Error => {
+                    self.connection.last_error = Some(text.clone());
+                    self.publish();
+                }
+                _ => self.push_diagnostic(DiagnosticKind::DaemonNotice, text.clone(), created_ms),
+            }
             return;
         }
         if let ServerChange::Unknown(kind) = &event.change {
@@ -149,17 +177,7 @@ impl Actor {
                 } else {
                     format!("unrecognized server event: {kind}")
                 };
-                self.connection
-                    .diagnostics
-                    .push_back(crate::snapshot::Diagnostic {
-                        kind: crate::snapshot::DiagnosticKind::UnknownEvent,
-                        text,
-                        at_ms: created_ms,
-                    });
-                while self.connection.diagnostics.len() > 16 {
-                    self.connection.diagnostics.pop_front();
-                }
-                self.publish();
+                self.push_diagnostic(DiagnosticKind::UnknownEvent, text, created_ms);
             }
             return;
         }
