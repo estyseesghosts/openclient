@@ -7,6 +7,7 @@
 
 use harness_api::AgentInfo;
 use harness_api::AgentMode;
+use harness_api::MentionDialect;
 
 /// The token to insert for a mention, in the grammar of
 /// [`crate::file_reference`].
@@ -43,10 +44,30 @@ pub fn mentionable_agents<'a>(agents: &'a [AgentInfo], query: &str) -> Vec<&'a A
         .collect()
 }
 
-/// The server's `file:` URL for a path the server listed under `directory`.
+/// The server's `file:` URL under one mention dialect.
+///
+/// Only the OpenCode URI dialect builds a URI. Every other dialect
+/// returns `None`, so a plain-text harness never receives an OpenCode
+/// URI.
+#[must_use]
+pub fn server_file_uri_with_dialect(
+    directory: &str,
+    relative: &str,
+    dialect: MentionDialect,
+) -> Option<String> {
+    match dialect {
+        MentionDialect::OpenCodeUri => server_file_uri(directory, relative),
+        MentionDialect::PlainText => None,
+    }
+}
+
+/// The server's `file:` URL for a path the server listed under `directory`,
+/// in the OpenCode dialect.
 ///
 /// The directory is in the server's spelling, which may be Windows or POSIX
-/// whatever this machine is. A path that climbs out is refused.
+/// whatever this machine is. A path that climbs out is refused. Callers
+/// serving a harness that did not report the OpenCode URI dialect must use
+/// `server_file_uri_with_dialect`, which fails closed for them.
 #[must_use]
 pub fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
     if relative.split(['/', '\\']).any(|part| part == "..") {
@@ -86,6 +107,7 @@ pub fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
 mod tests {
     use super::mention_token;
     use super::server_file_uri;
+    use super::server_file_uri_with_dialect;
 
     #[test]
     fn tokens_parse_back_to_the_same_name() {
@@ -120,5 +142,23 @@ mod tests {
         );
         assert_eq!(server_file_uri("/srv/app", "../etc/passwd"), None);
         assert_eq!(server_file_uri("relative", "a"), None);
+        assert_eq!(
+            server_file_uri_with_dialect(
+                "/srv/app",
+                "a.rs",
+                harness_api::MentionDialect::PlainText
+            ),
+            None,
+            "a plain-text harness never receives an OpenCode URI"
+        );
+        assert_eq!(
+            server_file_uri_with_dialect(
+                "/srv/app",
+                "a.rs",
+                harness_api::MentionDialect::OpenCodeUri
+            )
+            .as_deref(),
+            Some("file:///srv/app/a.rs")
+        );
     }
 }

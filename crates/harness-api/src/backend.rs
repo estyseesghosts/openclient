@@ -791,6 +791,99 @@ pub enum Feature {
     UsageLimits,
 }
 
+/// One kind of attachment a harness admits in a prompt.
+///
+/// Classification stays with the client, which sniffs bytes instead of
+/// trusting a name; a harness only decides which sniffed kinds it takes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentKind {
+    /// PNG raster image.
+    Png,
+    /// JPEG raster image.
+    Jpeg,
+    /// GIF raster image.
+    Gif,
+    /// WebP raster image.
+    WebP,
+    /// BMP raster image.
+    Bmp,
+    /// PDF document.
+    Pdf,
+    /// UTF-8 text, including source files.
+    Text,
+}
+
+/// How typed `@` references reach a harness.
+///
+/// OpenCode reads server `file:` URIs, one-based `start`/`end` line-range
+/// queries and mention spans in UTF-16 code units. A plain-text harness
+/// reads the typed draft unchanged, with attachments travelling separately,
+/// so no URI and no span is ever built for it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MentionDialect {
+    /// Typed text is sent unchanged; no file URI or span is produced.
+    #[default]
+    PlainText,
+    /// Server `file:` URIs with a one-based `start`/`end` query, and
+    /// mention spans measured in UTF-16 code units.
+    OpenCodeUri,
+}
+
+impl MentionDialect {
+    /// Whether this dialect builds OpenCode `file:` URIs.
+    #[must_use]
+    pub const fn uses_open_code_uri(self) -> bool {
+        matches!(self, Self::OpenCodeUri)
+    }
+}
+
+/// What a harness admits in a prompt, and how typed references are sent.
+///
+/// The default refuses every attachment and sends typed text unchanged, so
+/// an adapter that reports nothing fails closed instead of inheriting
+/// another harness' numbers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PromptPolicy {
+    /// Per-attachment byte limit; zero refuses every payload.
+    pub max_attachment_bytes: usize,
+    /// Sniffed kinds the harness admits.
+    pub admitted_kinds: &'static [AttachmentKind],
+    /// How typed `@` references are sent.
+    pub mention_dialect: MentionDialect,
+}
+
+impl Default for PromptPolicy {
+    fn default() -> Self {
+        Self {
+            max_attachment_bytes: 0,
+            admitted_kinds: &[],
+            mention_dialect: MentionDialect::PlainText,
+        }
+    }
+}
+
+impl PromptPolicy {
+    /// Builds a policy from the values one harness reports.
+    #[must_use]
+    pub const fn new(
+        max_attachment_bytes: usize,
+        admitted_kinds: &'static [AttachmentKind],
+        mention_dialect: MentionDialect,
+    ) -> Self {
+        Self {
+            max_attachment_bytes,
+            admitted_kinds,
+            mention_dialect,
+        }
+    }
+
+    /// Whether this policy admits one sniffed kind.
+    #[must_use]
+    pub fn admits(self, kind: AttachmentKind) -> bool {
+        self.admitted_kinds.contains(&kind)
+    }
+}
+
 /// One connection: sessions plus whichever capabilities the adapter has.
 pub trait Connection: SessionBackend {
     /// Whether the adapter offers a feature at all. Nothing is assumed.
@@ -829,5 +922,39 @@ pub trait Connection: SessionBackend {
     /// OpenCode's clients do. No other harness inherits this.
     fn backgrounds_tools_after_steer(&self) -> bool {
         false
+    }
+    /// Attachment and mention policy for prompts sent to this harness.
+    /// The default refuses attachments and sends typed text unchanged.
+    fn prompt_policy(&self) -> PromptPolicy {
+        PromptPolicy::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AttachmentKind;
+    use super::MentionDialect;
+    use super::PromptPolicy;
+
+    #[test]
+    fn the_default_policy_refuses_attachments_and_sends_plain_text() {
+        let policy = PromptPolicy::default();
+        assert_eq!(policy.max_attachment_bytes, 0);
+        assert!(policy.admitted_kinds.is_empty());
+        assert_eq!(policy.mention_dialect, MentionDialect::PlainText);
+        assert!(!policy.mention_dialect.uses_open_code_uri());
+        assert!(!policy.admits(AttachmentKind::Png));
+        assert!(!policy.admits(AttachmentKind::Text));
+    }
+
+    #[test]
+    fn a_reported_policy_admits_only_the_kinds_it_lists() {
+        const KINDS: &[AttachmentKind] = &[AttachmentKind::Png, AttachmentKind::Text];
+        let policy = PromptPolicy::new(1024, KINDS, MentionDialect::OpenCodeUri);
+        assert_eq!(policy.max_attachment_bytes, 1024);
+        assert!(policy.admits(AttachmentKind::Png));
+        assert!(policy.admits(AttachmentKind::Text));
+        assert!(!policy.admits(AttachmentKind::Pdf));
+        assert!(policy.mention_dialect.uses_open_code_uri());
     }
 }

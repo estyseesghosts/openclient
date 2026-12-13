@@ -1071,6 +1071,12 @@ impl domain::Connection for CodexConnection {
     fn inspection(&self) -> &dyn domain::InspectionBackend {
         self
     }
+    fn prompt_policy(&self) -> domain::PromptPolicy {
+        // Codex reports no attachment limit or mention dialect of its own
+        // through this contract, so it takes the conservative default:
+        // no admitted attachments, typed text unchanged.
+        domain::PromptPolicy::default()
+    }
 }
 
 /// Reads the two policy fields Codex reported.

@@ -32,6 +32,32 @@ use crate::record;
 use crate::server_events;
 use crate::session_values;
 
+/// OpenCode's per-attachment limit for prompt file input, in bytes.
+pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// Attachment kinds OpenCode admits in a prompt, as sniffed by the client.
+const OPENCODE_ADMITTED_KINDS: &[domain::AttachmentKind] = &[
+    domain::AttachmentKind::Png,
+    domain::AttachmentKind::Jpeg,
+    domain::AttachmentKind::Gif,
+    domain::AttachmentKind::WebP,
+    domain::AttachmentKind::Bmp,
+    domain::AttachmentKind::Pdf,
+    domain::AttachmentKind::Text,
+];
+
+/// The prompt policy OpenCode connections report: its own 20 MB limit and
+/// admitted kinds, and its `file:` URI mention dialect with one-based
+/// `start`/`end` queries and UTF-16 mention spans.
+#[must_use]
+pub const fn open_code_prompt_policy() -> domain::PromptPolicy {
+    domain::PromptPolicy::new(
+        MAX_ATTACHMENT_BYTES,
+        OPENCODE_ADMITTED_KINDS,
+        domain::MentionDialect::OpenCodeUri,
+    )
+}
+
 /// Everything needed to open OpenCode connections to one service generation.
 #[derive(Clone, Debug)]
 pub struct OpenCodeConnector {
@@ -369,6 +395,9 @@ impl domain::Connection for OpenCodeConnection {
     }
     fn backgrounds_tools_after_steer(&self) -> bool {
         true
+    }
+    fn prompt_policy(&self) -> domain::PromptPolicy {
+        open_code_prompt_policy()
     }
 }
 
@@ -720,5 +749,32 @@ impl domain::InspectionBackend for OpenCodeConnection {
         action: &'a domain::NativeGoalAction,
     ) -> Pending<'a, Option<domain::NativeGoal>> {
         Box::pin(goal_action::change(&self.client, target, action))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_code_prompt_policy;
+    use super::MAX_ATTACHMENT_BYTES;
+    use harness_api::AttachmentKind;
+    use harness_api::MentionDialect;
+
+    #[test]
+    fn opencode_reports_its_20_mb_limit_and_all_current_kinds() {
+        let policy = open_code_prompt_policy();
+        assert_eq!(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
+        assert_eq!(policy.max_attachment_bytes, MAX_ATTACHMENT_BYTES);
+        for kind in [
+            AttachmentKind::Png,
+            AttachmentKind::Jpeg,
+            AttachmentKind::Gif,
+            AttachmentKind::WebP,
+            AttachmentKind::Bmp,
+            AttachmentKind::Pdf,
+            AttachmentKind::Text,
+        ] {
+            assert!(policy.admits(kind), "{kind:?}");
+        }
+        assert_eq!(policy.mention_dialect, MentionDialect::OpenCodeUri);
     }
 }

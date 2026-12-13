@@ -28,6 +28,7 @@ pub use conversation::{
     ToolContent, ToolState, ToolTarget, TurnOutcome, Usage,
 };
 
+pub use backend::AttachmentKind;
 pub use backend::BackendError;
 pub use backend::BackendInfo;
 pub use backend::CatalogBackend;
@@ -46,10 +47,12 @@ pub use backend::InspectionBackend;
 pub use backend::InteractionBackend;
 pub use backend::JobBackend;
 pub use backend::ManagementBackend;
+pub use backend::MentionDialect;
 pub use backend::NewSession;
 pub use backend::NextEvent;
 pub use backend::PageOrder;
 pub use backend::Pending;
+pub use backend::PromptPolicy;
 pub use backend::RewindBackend;
 pub use backend::SessionBackend;
 pub use backend::SessionFilter;
