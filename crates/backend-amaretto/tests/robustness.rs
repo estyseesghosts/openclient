@@ -151,6 +151,18 @@ async fn reconnect_bumps_epoch_reattaches_and_replays_missed_events() {
         "{:?}",
         page.records
     );
+    // The snapshot the reconnect re-attached carries the live
+    // delta broadcast before the drop: the daemon folded it
+    // before dropping us, and attach serves that folded state.
+    // The backend-side half of this equality (its cache equals
+    // this snapshot) is pinned in the connection unit tests.
+    let snapshot = daemon.live_state(SID).expect("daemon live state");
+    let texts: Vec<&str> = snapshot
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["partial"], "snapshot live: {snapshot:?}");
 
     let stale = target(&key, 7);
     let draft = PromptDraft {
@@ -484,8 +496,28 @@ async fn stream_reset_and_oversized_live_do_not_break_the_connection() {
             tool_name: None,
         },
     );
-    // Give the reader a moment to fold, then prove the socket still answers.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The reset replaced the folded state: the pre-reset block
+    // is gone and only the oversized post-reset delta remains,
+    // capped by the fold. broadcast_live folds synchronously, so
+    // this needs no sleep to be deterministic. The backend
+    // reader folding the same reset is pinned in the transport
+    // unit tests.
+    let live = daemon.live_state(SID).expect("daemon live state");
+    assert_eq!(live.blocks.len(), 1, "live after reset: {live:?}");
+    let text = &live.blocks[0].text;
+    assert!(
+        !text.contains("attempt one"),
+        "reset must replace state, not append: {text:.40}..."
+    );
+    assert!(
+        text.len() <= amaretto_proto::live::MAX_BLOCK_TEXT_BYTES + 3,
+        "oversized delta capped by the fold, was {} bytes",
+        text.len()
+    );
+    assert!(
+        text.starts_with('\u{2026}') && text[3..].chars().all(|c| c == 'x'),
+        "only the post-reset oversized tail remains"
+    );
     let page = connection
         .history(&key, &HistoryQuery::default())
         .await
@@ -533,4 +565,62 @@ async fn connect_does_not_starve_a_current_thread_runtime() {
         page.records
     );
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_hello_settles_first_call_and_second_call_retries() {
+    // A refused hello surfaces on the first async call with its
+    // stored decode error, and forgets the failure: the next
+    // live call redials instead of re-reading the stored error
+    // forever, and info() agrees once the redial lands.
+    let n = ERROR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let socket = std::env::temp_dir().join(format!(
+        "openclient-robust-hello-{}-{n}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("bind refusing listener");
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(Some(hello)) = amaretto_proto::codec::read_frame(&mut stream).await else {
+            return;
+        };
+        let refused = Envelope::reply_err(hello.id.unwrap_or(1), "refused", "no hello for you");
+        let _ = amaretto_proto::codec::write_frame(&mut stream, &refused).await;
+    });
+    let server = ServerId::new();
+    let connection = AmarettoConnector::new(socket.clone())
+        .connect(server, ConnectionEpoch::new(1))
+        .expect("connect dials; the hello runs async");
+    let first = connection.info().await.expect_err("refused hello fails");
+    assert_eq!(first.kind, ErrorKind::Decode, "first error: {first:?}");
+
+    let daemon = FakeDaemon::bind(
+        &socket,
+        Scenario::default().with_session(
+            SessionScenario::new(session_meta(SID)).event(user_message_event(1, "hello again")),
+        ),
+    )
+    .await
+    .expect("bind good daemon on the same socket");
+    let key = session_key(server, SID);
+    let page = connection
+        .history(&key, &HistoryQuery::default())
+        .await
+        .expect("second call redials and handshakes cleanly");
+    assert!(
+        history_texts(&page).iter().any(|t| t == "hello again"),
+        "{:?}",
+        page.records
+    );
+    let info = connection.info().await.expect("info after redial");
+    assert!(
+        info.version.starts_with("amaretto-daemon/"),
+        "info version: {}",
+        info.version
+    );
+    daemon.shutdown().await;
+    let _ = std::fs::remove_file(&socket);
 }
