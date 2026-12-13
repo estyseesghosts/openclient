@@ -224,7 +224,17 @@ mod tests {
         assert!(connection.supports(Feature::Commands));
         assert!(connection.supports(Feature::Interactions));
         assert!(!connection.supports(Feature::Agents));
-        assert!(!connection.supports(Feature::Fork));
+        assert!(connection.supports(Feature::Fork));
+        assert!(connection.supports(Feature::Compaction));
+        assert!(!connection.supports(Feature::Diff));
+        assert!(!connection.supports(Feature::Rewind));
+        assert!(!connection.supports(Feature::Jobs));
+        let policy = connection.prompt_policy();
+        assert_eq!(policy.max_attachment_bytes, 32 * 1024 * 1024);
+        assert!(policy.admits(harness_api::AttachmentKind::Png));
+        assert!(policy.admits(harness_api::AttachmentKind::Pdf));
+        assert!(!policy.admits(harness_api::AttachmentKind::Text));
+        assert!(!policy.admits(harness_api::AttachmentKind::Bmp));
         drop(connection);
         server.join().expect("server thread");
     }

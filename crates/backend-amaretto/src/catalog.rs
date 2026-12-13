@@ -104,6 +104,15 @@ pub(crate) fn session_record(
     };
     let updated_ms = crate::conversation::parse_ts_ms(&meta.updated_at).unwrap_or(0.0);
     let running = turn.is_some_and(|turn| turn != TurnState::Idle);
+    // Provider-exact cumulative totals come from Status. Its
+    // context_tokens is an estimate of the current context and is
+    // never used here: presenting it as accumulated usage would be
+    // false. Status reports cache usage for the last assistant
+    // message only; those are the only cache numbers Status offers,
+    // so they are carried as reported rather than summed into a
+    // cumulative cache total Status never claimed. Reasoning has no
+    // Status field, so it stays at the contract's empty zero rather
+    // than being invented.
     let tokens = status.map_or_else(Usage::default, |status| Usage {
         input: status.input_tokens_total as f64,
         output: status.output_tokens_total as f64,

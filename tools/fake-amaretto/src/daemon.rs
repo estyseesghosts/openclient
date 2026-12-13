@@ -35,6 +35,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use amaretto_proto::client::BlobAbortReq;
+use amaretto_proto::client::BlobAppendReq;
+use amaretto_proto::client::BlobAppendRes;
+use amaretto_proto::client::BlobBeginReq;
+use amaretto_proto::client::BlobBeginRes;
+use amaretto_proto::client::BlobCommitReq;
+use amaretto_proto::client::BlobCommitRes;
 use amaretto_proto::client::CommandInfo;
 use amaretto_proto::client::CommandsNotif;
 use amaretto_proto::client::CorePresence;
@@ -74,9 +81,11 @@ use amaretto_proto::client::ViewFrame;
 use amaretto_proto::codec::read_frame;
 use amaretto_proto::codec::write_frame;
 use amaretto_proto::codec::Envelope;
+use amaretto_proto::core::ImageInfo;
 use amaretto_proto::errors::ErrorCode;
 use amaretto_proto::events::ApprovalResolvedPayload;
 use amaretto_proto::events::AssistantMessagePayload;
+use amaretto_proto::events::CompactionPayload;
 use amaretto_proto::events::Event;
 use amaretto_proto::events::IrBlock;
 use amaretto_proto::events::NoticeLevel;
@@ -106,6 +115,20 @@ use crate::scenario::Scenario;
 /// but has no constant for this frame type; the real daemon
 /// dispatches on the literal `"session.fork"`.
 pub const SESSION_FORK: &str = "session.fork";
+/// Wire type of a blob.begin request (client -> daemon). The proto
+/// crate names the bodies but has no constant for these frame types;
+/// the real daemon dispatches on the literals.
+pub const BLOB_BEGIN: &str = "blob.begin";
+/// Wire type of a blob.append request.
+pub const BLOB_APPEND: &str = "blob.append";
+/// Wire type of a blob.commit request.
+pub const BLOB_COMMIT: &str = "blob.commit";
+/// Wire type of a blob.abort request.
+pub const BLOB_ABORT: &str = "blob.abort";
+/// Maximum declared upload size, matching the real daemon (32 MiB).
+pub const UPLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum decoded bytes in one blob.append chunk (4 MiB).
+pub const UPLOAD_CHUNK_MAX: usize = 4 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -118,6 +141,13 @@ struct SessionRecord {
     status: Option<Status>,
     commands: Vec<CommandInfo>,
     active_turn: Option<String>,
+}
+
+struct Upload {
+    client_id: u64,
+    size: u64,
+    media_type: String,
+    received: Vec<u8>,
 }
 
 struct ClientReg {
@@ -135,6 +165,8 @@ struct State {
     next_turn: u64,
     next_session: u64,
     shutdown: bool,
+    uploads: std::collections::HashMap<String, Upload>,
+    next_upload: u64,
 }
 
 struct Inner {
@@ -735,6 +767,10 @@ async fn dispatch(
             inner.shutdown.notify_waiters();
             true
         }
+        BLOB_BEGIN | BLOB_APPEND | BLOB_COMMIT | BLOB_ABORT => {
+            let _ = tx.send(handle_blob(inner, client_id, req_id, &frame));
+            false
+        }
         amaretto_proto::client::SESSION_ATTACH
         | amaretto_proto::client::SESSION_DETACH
         | amaretto_proto::client::SESSION_INPUT
@@ -754,6 +790,201 @@ async fn dispatch(
                 ));
             }
             false
+        }
+    }
+}
+
+/// Sniffs a committed upload the way the real daemon does for the
+/// common formats: magic bytes win over the declared type for the
+/// allow-listed media, else the declared type is kept. Image
+/// dimensions are read for PNG and GIF, the formats tests script.
+fn sniff_upload(bytes: &[u8], declared: &str) -> (String, Option<ImageInfo>) {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        let image = (bytes.len() >= 24).then(|| {
+            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            ImageInfo { width, height }
+        });
+        return ("image/png".to_owned(), image);
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return ("image/jpeg".to_owned(), None);
+    }
+    if bytes.starts_with(b"GIF8") {
+        let image = (bytes.len() >= 10).then(|| {
+            let width = u16::from_le_bytes([bytes[6], bytes[7]]);
+            let height = u16::from_le_bytes([bytes[8], bytes[9]]);
+            ImageInfo {
+                width: u32::from(width),
+                height: u32::from(height),
+            }
+        });
+        return ("image/gif".to_owned(), image);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ("image/webp".to_owned(), None);
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return ("application/pdf".to_owned(), None);
+    }
+    (declared.to_owned(), None)
+}
+
+/// One blob upload frame: begin, append, commit or abort, with the
+/// real daemon's caps (32 MiB total, 4 MiB per chunk, in-order
+/// offsets, per-connection ownership). Committed handles are
+/// deterministic content hashes.
+fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> Envelope {
+    use base64::Engine as _;
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    match frame.t.as_str() {
+        BLOB_BEGIN => {
+            let req: BlobBeginReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => return bad_request(req_id, format!("bad blob.begin body: {err}")),
+            };
+            if req.size > UPLOAD_MAX_BYTES {
+                return err_reply(
+                    req_id,
+                    ErrorCode::TooLarge,
+                    &format!("upload is {} bytes (limit {UPLOAD_MAX_BYTES})", req.size),
+                );
+            }
+            state.next_upload += 1;
+            let upload_id = format!("u-{:016x}", state.next_upload);
+            state.uploads.insert(
+                upload_id.clone(),
+                Upload {
+                    client_id,
+                    size: req.size,
+                    media_type: req.media_type,
+                    received: Vec::new(),
+                },
+            );
+            Envelope::reply_ok(req_id, body_value(BlobBeginRes { upload_id }))
+        }
+        BLOB_APPEND => {
+            let req: BlobAppendReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => return bad_request(req_id, format!("bad blob.append body: {err}")),
+            };
+            let chunk = match base64::prelude::BASE64_STANDARD.decode(&req.data) {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    return bad_request(req_id, format!("invalid base64 chunk: {err}"));
+                }
+            };
+            if chunk.len() > UPLOAD_CHUNK_MAX {
+                return err_reply(
+                    req_id,
+                    ErrorCode::TooLarge,
+                    &format!("chunk is {} bytes (limit {UPLOAD_CHUNK_MAX})", chunk.len()),
+                );
+            }
+            let Some(upload) = state.uploads.get_mut(&req.upload_id) else {
+                return err_reply(
+                    req_id,
+                    ErrorCode::NotFound,
+                    &format!("upload not found: {}", req.upload_id),
+                );
+            };
+            if upload.client_id != client_id {
+                return err_reply(
+                    req_id,
+                    ErrorCode::NotFound,
+                    &format!("upload not found: {}", req.upload_id),
+                );
+            }
+            if req.offset != upload.received.len() as u64 {
+                return bad_request(
+                    req_id,
+                    format!(
+                        "out-of-order chunk: offset {}, expected {}",
+                        req.offset,
+                        upload.received.len()
+                    ),
+                );
+            }
+            if upload.received.len() as u64 + chunk.len() as u64 > upload.size {
+                return err_reply(
+                    req_id,
+                    ErrorCode::TooLarge,
+                    "chunk would exceed the declared upload size",
+                );
+            }
+            upload.received.extend_from_slice(&chunk);
+            let received = upload.received.len() as u64;
+            Envelope::reply_ok(req_id, body_value(BlobAppendRes { received }))
+        }
+        BLOB_COMMIT => {
+            let req: BlobCommitReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => return bad_request(req_id, format!("bad blob.commit body: {err}")),
+            };
+            let Some(upload) = state.uploads.get(&req.upload_id) else {
+                return err_reply(
+                    req_id,
+                    ErrorCode::NotFound,
+                    &format!("upload not found: {}", req.upload_id),
+                );
+            };
+            if upload.client_id != client_id {
+                return err_reply(
+                    req_id,
+                    ErrorCode::NotFound,
+                    &format!("upload not found: {}", req.upload_id),
+                );
+            }
+            if upload.received.len() as u64 != upload.size {
+                return bad_request(
+                    req_id,
+                    format!(
+                        "upload incomplete: {} of {} bytes",
+                        upload.received.len(),
+                        upload.size
+                    ),
+                );
+            }
+            let upload = state
+                .uploads
+                .remove(&req.upload_id)
+                .expect("upload was present");
+            let (media_type, image) = sniff_upload(&upload.received, &upload.media_type);
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in &upload.received {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let size = i64::try_from(upload.received.len()).unwrap_or(i64::MAX);
+            Envelope::reply_ok(
+                req_id,
+                body_value(BlobCommitRes {
+                    handle: format!("b-{hash:016x}"),
+                    size,
+                    media_type,
+                    image,
+                }),
+            )
+        }
+        _ => {
+            let req: BlobAbortReq = match serde_json::from_value(frame.body.clone()) {
+                Ok(req) => req,
+                Err(err) => return bad_request(req_id, format!("bad blob.abort body: {err}")),
+            };
+            let owned = state
+                .uploads
+                .get(&req.upload_id)
+                .is_some_and(|upload| upload.client_id == client_id);
+            if owned {
+                state.uploads.remove(&req.upload_id);
+                Envelope::reply_ok(req_id, body_value(EmptyBody {}))
+            } else {
+                err_reply(
+                    req_id,
+                    ErrorCode::NotFound,
+                    &format!("upload not found: {}", req.upload_id),
+                )
+            }
         }
     }
 }
@@ -1231,14 +1462,45 @@ fn handle_command(
         ));
         return;
     }
-    {
+    // The reply goes first, then (for /compact) the compaction
+    // event lands, mirroring the input ordering contract above.
+    let compaction = if text.trim() == "/compact" {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        let Some(record) = find_session(&mut state, sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        let event = commit_event(
+            record,
+            amaretto_proto::events::COMPACTION.to_owned(),
+            body_value(CompactionPayload {
+                v: Some(2),
+                mode: Some("full".to_owned()),
+                range: None,
+                summary: "Fake compaction summary".to_owned(),
+                cut_seq: None,
+                focus: None,
+                rehydration: Vec::new(),
+                tokens_before_est: 0,
+                provider: "fake".to_owned(),
+                model: "test-model".to_owned(),
+                usage: Usage::default(),
+            }),
+        );
+        let senders = senders_attached(&state, sid);
+        Some((event, senders))
+    } else {
         let state = inner.state.lock().expect("fake daemon state lock poisoned");
         if !state.sessions.iter().any(|s| s.meta.id == sid) {
             let _ = tx.send(not_found(req_id, sid));
             return;
         }
-    }
+        None
+    };
     let _ = tx.send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+    if let Some((event, senders)) = compaction {
+        broadcast_to(&senders, &event_notif(sid, &event));
+    }
 }
 
 fn handle_respond(

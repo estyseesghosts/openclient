@@ -22,7 +22,13 @@ mod error;
 mod scenario;
 
 pub use daemon::FakeDaemon;
+pub use daemon::BLOB_ABORT;
+pub use daemon::BLOB_APPEND;
+pub use daemon::BLOB_BEGIN;
+pub use daemon::BLOB_COMMIT;
 pub use daemon::SESSION_FORK;
+pub use daemon::UPLOAD_CHUNK_MAX;
+pub use daemon::UPLOAD_MAX_BYTES;
 pub use error::FakeError;
 pub use scenario::assistant_message_event;
 pub use scenario::assistant_message_event_from;

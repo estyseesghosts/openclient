@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+base64.workspace = true
 harness-api.workspace = true
 identity.workspace = true
 serde.workspace = true
@@ -21,6 +22,7 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 
 [dev-dependencies]
 amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+fake-amaretto = { path = "../../tools/fake-amaretto" }
 harness-api.workspace = true
 identity.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }

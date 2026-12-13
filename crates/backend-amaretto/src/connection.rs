@@ -11,6 +11,14 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use amaretto_proto::client::Attachment as ProtoAttachment;
+use amaretto_proto::client::BlobAbortReq;
+use amaretto_proto::client::BlobAppendReq;
+use amaretto_proto::client::BlobAppendRes;
+use amaretto_proto::client::BlobBeginReq;
+use amaretto_proto::client::BlobBeginRes;
+use amaretto_proto::client::BlobCommitReq;
+use amaretto_proto::client::BlobCommitRes;
 use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::EventNotif;
@@ -19,8 +27,11 @@ use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
 use amaretto_proto::client::SessionAttachReq;
 use amaretto_proto::client::SessionAttachRes;
+use amaretto_proto::client::SessionCommandReq;
 use amaretto_proto::client::SessionCreateReq;
 use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionForkReq;
+use amaretto_proto::client::SessionForkRes;
 use amaretto_proto::client::SessionInputReq;
 use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
@@ -31,6 +42,8 @@ use amaretto_proto::client::SessionSteerRes;
 use amaretto_proto::client::StateNotif;
 use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
+use amaretto_proto::client::ViewFrame;
+use harness_api::AttachmentKind;
 use harness_api::BackendError;
 use harness_api::BackendInfo;
 use harness_api::CatalogBackend;
@@ -42,14 +55,20 @@ use harness_api::Feature;
 use harness_api::HistoryPage;
 use harness_api::HistoryQuery;
 use harness_api::HistoryRecord;
+use harness_api::InboxBackend;
+use harness_api::InboxCompaction;
+use harness_api::InboxFile;
 use harness_api::InboxTime;
 use harness_api::InboxUser;
 use harness_api::InboxUserPayload;
 use harness_api::InteractionBackend;
+use harness_api::ManagementBackend;
 use harness_api::NewSession;
 use harness_api::PageOrder;
 use harness_api::Pending;
 use harness_api::PermissionReply;
+use harness_api::PromptFileAttachment;
+use harness_api::PromptPolicy;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionBackend;
@@ -85,6 +104,37 @@ const HISTORY_REPLAY_LIMIT: u64 = 2000;
 const DEFAULT_LIST_LIMIT: u64 = 100;
 /// Hard bound on one list fetch, cursor offset included.
 const MAX_LIST_FETCH: u64 = 10_000;
+
+/// Wire type of a fork request. The proto crate names the bodies
+/// but has no constant; the daemon dispatches on the literal.
+const SESSION_FORK: &str = "session.fork";
+/// Wire types of a chunked blob upload. Same catalogue gap as fork.
+const BLOB_BEGIN: &str = "blob.begin";
+const BLOB_APPEND: &str = "blob.append";
+const BLOB_COMMIT: &str = "blob.commit";
+const BLOB_ABORT: &str = "blob.abort";
+/// Largest attachment the daemon accepts (32 MiB, DM-03).
+const MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+/// Raw bytes per blob.append chunk (4 MiB encoded fits the 8 MiB
+/// frame cap), matching the daemon's per-chunk limit.
+const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Media types the daemon's allow-list admits to a model (CT-07).
+const ADMITTED_MEDIA_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "application/pdf",
+];
+/// Attachment kinds the prompt policy reports: exactly the daemon's
+/// allow-list above, sniffed by the client before a draft is built.
+const ADMITTED_KINDS: &[AttachmentKind] = &[
+    AttachmentKind::Png,
+    AttachmentKind::Jpeg,
+    AttachmentKind::Gif,
+    AttachmentKind::WebP,
+    AttachmentKind::Pdf,
+];
 
 /// One Amaretto connection. The stream is taken on first use, when a
 /// Tokio runtime exists to spawn the reader and writer tasks.
@@ -274,6 +324,201 @@ fn cursor_offset(cursor: Option<&str>) -> Result<u64, BackendError> {
     }
 }
 
+/// One draft file attachment decoded and validated for upload.
+struct DecodedAttachment {
+    /// Inline bytes from the data URI.
+    bytes: Vec<u8>,
+    /// Declared media type from the data URI, lowercased.
+    media_type: String,
+    /// Display name the daemon stores.
+    name: String,
+}
+
+/// Decodes one PromptDraft file. Only inline base64 data URIs of an
+/// allow-listed media type under the daemon's 32 MiB cap pass;
+/// anything else fails before any frame is sent, so a draft is
+/// never half-uploaded because a later file was refused.
+fn decode_attachment(file: &PromptFileAttachment) -> Result<DecodedAttachment, BackendError> {
+    use base64::Engine as _;
+    let uri = file.uri.trim();
+    let Some(rest) = uri.strip_prefix("data:") else {
+        return Err(BackendError::unsupported(
+            "prompt file references; only inline attachments upload",
+        ));
+    };
+    let Some((header, data)) = rest.split_once(',') else {
+        return Err(BackendError::new(
+            ErrorKind::InvalidRequest,
+            "the attachment data URI has no payload",
+        ));
+    };
+    let mut parts = header.split(';');
+    let media_type = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let is_base64 = parts
+        .next_back()
+        .is_some_and(|part| part.trim().eq_ignore_ascii_case("base64"));
+    if !is_base64 {
+        return Err(BackendError::unsupported("non-base64 inline attachments"));
+    }
+    if !ADMITTED_MEDIA_TYPES.contains(&media_type.as_str()) {
+        return Err(BackendError::new(
+            ErrorKind::InvalidRequest,
+            format!("the daemon does not admit {media_type} attachments"),
+        ));
+    }
+    let bytes = base64::prelude::BASE64_STANDARD
+        .decode(data.trim())
+        .map_err(|_| {
+            BackendError::new(
+                ErrorKind::InvalidRequest,
+                "the attachment bytes are not valid base64",
+            )
+        })?;
+    if bytes.is_empty() {
+        return Err(BackendError::new(
+            ErrorKind::InvalidRequest,
+            "the attachment is empty",
+        ));
+    }
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(BackendError {
+            kind: ErrorKind::InvalidRequest,
+            status: None,
+            message: format!(
+                "the attachment is {} bytes and the daemon limit is {MAX_ATTACHMENT_BYTES}",
+                bytes.len()
+            ),
+            too_large: true,
+        });
+    }
+    let name = file
+        .name
+        .as_deref()
+        .map(|name| name.rsplit(['/', '\\']).next().unwrap_or(name).trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment")
+        .to_owned();
+    Ok(DecodedAttachment {
+        bytes,
+        media_type,
+        name,
+    })
+}
+
+/// One attachment the daemon committed, with the image dimensions
+/// it reported when it sniffed an image. The harness inbox echo
+/// has no dimension slot, so dimensions are carried here for the
+/// mapping and its tests, not invented into the prompt payload.
+struct UploadedAttachment {
+    /// Wire attachment for session.input / session.steer.
+    wire: ProtoAttachment,
+    /// Image dimensions, when the commit reported them. Mapped
+    /// from the commit for completeness; the harness prompt echo
+    /// carries names only, so nothing downstream reads this yet.
+    #[allow(dead_code)]
+    image: Option<amaretto_proto::core::ImageInfo>,
+}
+
+/// Maps one blob.commit result to the wire attachment, checking
+/// the committed size against what was declared for the upload.
+fn committed_attachment(
+    commit: &BlobCommitRes,
+    name: &str,
+    declared_size: u64,
+    image: Option<amaretto_proto::core::ImageInfo>,
+) -> Result<UploadedAttachment, BackendError> {
+    if commit.handle.is_empty() || commit.media_type.is_empty() {
+        return Err(BackendError::decode(
+            "amaretto committed an attachment with no handle or media type".to_owned(),
+        ));
+    }
+    if commit.size < 0 || commit.size as u64 != declared_size {
+        return Err(BackendError::decode(format!(
+            "amaretto committed {} bytes for a {declared_size}-byte upload",
+            commit.size
+        )));
+    }
+    Ok(UploadedAttachment {
+        wire: ProtoAttachment {
+            handle: commit.handle.clone(),
+            media_type: commit.media_type.clone(),
+            name: name.to_owned(),
+        },
+        image,
+    })
+}
+
+/// Uploads one decoded attachment through blob.begin/append/commit.
+/// A failure after begin aborts the upload best-effort so no
+/// in-flight upload is left to expire on its own.
+async fn upload_attachment(
+    transport: &Transport,
+    decoded: &DecodedAttachment,
+) -> Result<UploadedAttachment, BackendError> {
+    use base64::Engine as _;
+    let declared_size = decoded.bytes.len() as u64;
+    let begin_body = serde_json::to_value(BlobBeginReq {
+        size: declared_size,
+        media_type: decoded.media_type.clone(),
+        name: decoded.name.clone(),
+    })
+    .map_err(|error| BackendError::decode(error.to_string()))?;
+    let begin: BlobBeginRes = transport
+        .request_typed(BLOB_BEGIN, None, begin_body)
+        .await?;
+    let upload_id = begin.upload_id;
+    let abort = |transport: &Transport, upload_id: String| {
+        let transport = transport.clone();
+        async move {
+            let body =
+                serde_json::to_value(BlobAbortReq { upload_id }).unwrap_or_else(|_| json!({}));
+            let _: Result<Value, BackendError> = transport
+                .request_typed::<Value>(BLOB_ABORT, None, body)
+                .await;
+        }
+    };
+    let mut offset = 0usize;
+    while offset < decoded.bytes.len() {
+        let end = (offset + UPLOAD_CHUNK_BYTES).min(decoded.bytes.len());
+        let body = serde_json::to_value(BlobAppendReq {
+            upload_id: upload_id.clone(),
+            offset: offset as u64,
+            data: base64::prelude::BASE64_STANDARD.encode(&decoded.bytes[offset..end]),
+        })
+        .map_err(|error| BackendError::decode(error.to_string()))?;
+        let appended: BlobAppendRes = match transport.request_typed(BLOB_APPEND, None, body).await {
+            Ok(appended) => appended,
+            Err(error) => {
+                abort(transport, upload_id.clone()).await;
+                return Err(error);
+            }
+        };
+        if appended.received != end as u64 {
+            abort(transport, upload_id.clone()).await;
+            return Err(BackendError::decode(format!(
+                "amaretto received {} of {} uploaded bytes",
+                appended.received, end
+            )));
+        }
+        offset = end;
+    }
+    let commit_body = serde_json::to_value(BlobCommitReq {
+        upload_id: upload_id.clone(),
+    })
+    .map_err(|error| BackendError::decode(error.to_string()))?;
+    let commit: BlobCommitRes = match transport
+        .request_typed(BLOB_COMMIT, None, commit_body)
+        .await
+    {
+        Ok(commit) => commit,
+        Err(error) => {
+            abort(transport, upload_id).await;
+            return Err(error);
+        }
+    };
+    committed_attachment(&commit, &decoded.name, declared_size, commit.image)
+}
+
 /// Live event source: one broadcast subscription plus the stateful
 /// translator for committed events.
 struct LiveEvents {
@@ -394,11 +639,35 @@ impl LiveEvents {
                     })
                 }
             }
+            amaretto_proto::client::VIEW => {
+                // A diff view is a live, unstored notification: it
+                // names no turn, so it only becomes a TurnDiff when
+                // the translator knows the running turn for this
+                // session. Text views stay plain Other.
+                let Some(sid) = raw.sid.as_deref() else {
+                    return plain(ServerChange::Other);
+                };
+                let Ok(session_id) = SessionId::try_new(sid) else {
+                    return plain(ServerChange::Other);
+                };
+                let Ok(view) = serde_json::from_value::<ViewFrame>(raw.body) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                match (view.kind.as_str(), self.translator.current_turn(sid)) {
+                    ("diff", Some(turn)) if !view.body.is_empty() => {
+                        plain(ServerChange::TurnDiff {
+                            session: session_id,
+                            turn,
+                            diff: view.body,
+                        })
+                    }
+                    _ => plain(ServerChange::Other),
+                }
+            }
             amaretto_proto::client::LIVE
             | amaretto_proto::client::STATUS
             | amaretto_proto::client::COMMANDS
             | amaretto_proto::client::NOTICE
-            | amaretto_proto::client::VIEW
             | amaretto_proto::client::SESSION_SWITCH => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
@@ -498,6 +767,13 @@ impl SessionBackend for AmarettoConnection {
             let offset = cursor_offset(filter.cursor.as_deref())?;
             let limit = filter.limit.map_or(DEFAULT_LIST_LIMIT, u64::from);
             let fetch = (offset + limit).min(MAX_LIST_FETCH);
+            // The harness filter names a parent or asks for the root
+            // catalog; it has no separate include-children flag. A
+            // parent query is exactly a children query, so it must
+            // include subagent-kind sessions. A root query excludes
+            // them, matching the other adapters' root catalogs; the
+            // children still arrive through their parent query with
+            // SessionRecord.parent set from the daemon metadata.
             let body = serde_json::to_value(SessionListReq {
                 cwd: None,
                 limit: fetch,
@@ -517,7 +793,21 @@ impl SessionBackend for AmarettoConnection {
                 .iter()
                 .skip(usize::try_from(offset).unwrap_or(usize::MAX))
                 .take(usize::try_from(limit).unwrap_or(usize::MAX))
-                .map(|meta| catalog::session_record(meta, None, None))
+                .map(|meta| {
+                    // Enrich from the last status/state this connection
+                    // saw for the session, the same cache session()
+                    // refreshes by attach. A session never attached
+                    // or reported on keeps the empty usage rather
+                    // than numbers the daemon never sent us.
+                    let cache = transport.session_cache(&meta.id);
+                    catalog::session_record(
+                        meta,
+                        cache.as_ref().and_then(|cache| cache.status.as_ref()),
+                        cache
+                            .as_ref()
+                            .and_then(|cache| cache.state.map(|state| state.turn)),
+                    )
+                })
                 .collect::<Result<_, _>>()?;
             let covered = offset + page.len() as u64;
             let next = if total > covered {
@@ -610,9 +900,6 @@ impl SessionBackend for AmarettoConnection {
         draft: &'a harness_api::PromptDraft,
     ) -> Pending<'a, InboxUser> {
         Box::pin(async move {
-            if !draft.files.is_empty() {
-                return Err(BackendError::unsupported("prompt file attachments"));
-            }
             if !draft.agents.is_empty() {
                 return Err(BackendError::unsupported("agent mentions"));
             }
@@ -625,11 +912,27 @@ impl SessionBackend for AmarettoConnection {
             let sid = self.own_target(target)?;
             let session_id = target.session().session().clone();
             let transport = self.transport()?;
+            // Decode and validate every file before uploading any,
+            // then upload each through the blob frames. The input
+            // is only admitted once every attachment committed.
+            let mut decoded_files: Vec<DecodedAttachment> = Vec::new();
+            for file in &draft.files {
+                decoded_files.push(decode_attachment(file)?);
+            }
+            let mut attachments: Vec<ProtoAttachment> = Vec::new();
+            let mut inbox_files: Vec<InboxFile> = Vec::new();
+            for decoded in &decoded_files {
+                let uploaded = upload_attachment(&transport, decoded).await?;
+                inbox_files.push(InboxFile {
+                    name: Some(uploaded.wire.name.clone()),
+                });
+                attachments.push(uploaded.wire);
+            }
             let steer = draft.delivery == Some(Delivery::Steer);
             let (request_id, delivered) = if steer {
                 let body = serde_json::to_value(SessionSteerReq {
                     text: draft.text.clone(),
-                    attachments: Vec::new(),
+                    attachments,
                 })
                 .map_err(|error| BackendError::decode(error.to_string()))?;
                 let (id, reply): (u64, SessionSteerRes) = {
@@ -651,7 +954,7 @@ impl SessionBackend for AmarettoConnection {
             } else {
                 let body = serde_json::to_value(SessionInputReq {
                     text: draft.text.clone(),
-                    attachments: Vec::new(),
+                    attachments,
                 })
                 .map_err(|error| BackendError::decode(error.to_string()))?;
                 let (id, _) = transport
@@ -668,7 +971,7 @@ impl SessionBackend for AmarettoConnection {
                 time: InboxTime { created: now_ms() },
                 payload: InboxUserPayload {
                     text: draft.text.clone(),
-                    files: Vec::new(),
+                    files: inbox_files,
                 },
                 delivery: delivered,
             })
@@ -703,10 +1006,32 @@ impl SessionBackend for AmarettoConnection {
 
 impl Connection for AmarettoConnection {
     fn supports(&self, feature: Feature) -> bool {
+        // Diff, rewind and jobs stay unadvertised: no client-facing
+        // query answers a diff between two messages, session.rewind
+        // is a core-to-daemon frame the client catalogue never
+        // exposes, and background shell control rides core tool
+        // calls rather than client frames. Live diff bodies still
+        // arrive as TurnDiff changes; that is not a Diff feature.
         matches!(
             feature,
-            Feature::Models | Feature::Commands | Feature::Interactions
+            Feature::Models
+                | Feature::Commands
+                | Feature::Interactions
+                | Feature::Fork
+                | Feature::Compaction
         )
+    }
+
+    fn prompt_policy(&self) -> PromptPolicy {
+        PromptPolicy::new(
+            MAX_ATTACHMENT_BYTES as usize,
+            ADMITTED_KINDS,
+            harness_api::MentionDialect::PlainText,
+        )
+    }
+
+    fn management(&self) -> &dyn ManagementBackend {
+        self
     }
 
     fn catalogs(&self) -> &dyn CatalogBackend {
@@ -714,6 +1039,10 @@ impl Connection for AmarettoConnection {
     }
 
     fn interactions(&self) -> &dyn InteractionBackend {
+        self
+    }
+
+    fn inbox(&self) -> &dyn InboxBackend {
         self
     }
 }
@@ -888,6 +1217,113 @@ impl InteractionBackend for AmarettoConnection {
                 None,
             )
             .await
+        })
+    }
+}
+
+impl ManagementBackend for AmarettoConnection {
+    fn fork_session<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        before: Option<&'a identity::MessageId>,
+    ) -> Pending<'a, SessionRecord> {
+        Box::pin(async move {
+            let sid = self.own_session(session)?;
+            // The daemon forks at a turn boundary: at_seq is the
+            // last kept turn-ended seq, or null for the last one.
+            // A before-message maps to the last boundary strictly
+            // before it (0 when it is in the first turn), resolved
+            // from a replay attach. A message outside the replay
+            // is not found rather than forked at a guessed point.
+            let at_seq = match before {
+                None => None,
+                Some(message) => {
+                    let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
+                    let decoded = conversation::decode_events(session, &attach.events);
+                    let wanted = message.as_str();
+                    let target_seq = decoded
+                        .iter()
+                        .find_map(|record| match &record.record {
+                            HistoryRecord::Entry(entry) => {
+                                let by_message = entry
+                                    .message()
+                                    .is_some_and(|found| found.native() == wanted);
+                                let by_item = entry.item().native() == wanted;
+                                by_message
+                                    .then_some(record.seq)
+                                    .or_else(|| by_item.then_some(record.seq))
+                            }
+                            HistoryRecord::Diagnostic(_) => None,
+                        })
+                        .ok_or_else(|| {
+                            BackendError::new(
+                                ErrorKind::NotFound,
+                                "amaretto has no such message in the replayed history",
+                            )
+                        })?;
+                    let boundary = attach
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            event.kind == amaretto_proto::events::TURN_ENDED
+                                && event.seq < target_seq
+                        })
+                        .map(|event| event.seq)
+                        .max()
+                        .unwrap_or(0);
+                    Some(boundary)
+                }
+            };
+            let transport = self.transport()?;
+            let body = serde_json::to_value(SessionForkReq {
+                sid: sid.clone(),
+                at_seq,
+            })
+            .map_err(|error| BackendError::decode(error.to_string()))?;
+            // A non-boundary point is the daemon's explicit
+            // bad_request and surfaces as InvalidRequest through the
+            // transport mapping; it is never retried at a guessed seq.
+            let reply: SessionForkRes = transport.request_typed(SESSION_FORK, None, body).await?;
+            catalog::session_record(&reply.session, None, None)
+        })
+    }
+}
+
+impl InboxBackend for AmarettoConnection {
+    fn pending_compactions<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+    ) -> Pending<'a, Vec<InboxCompaction>> {
+        // Compaction here is a command the core runs, not a queued
+        // inbox item the daemon can list: there is no client frame
+        // that reads a compaction queue. The completion is observed
+        // as the compaction event the command produces, the same
+        // shape Codex reports for its turn-run compaction.
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn compact<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, InboxCompaction> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            let transport = self.transport()?;
+            let body = serde_json::to_value(SessionCommandReq {
+                text: "/compact".to_owned(),
+            })
+            .map_err(|error| BackendError::decode(error.to_string()))?;
+            let (request_id, _) = transport
+                .request_with_id(amaretto_proto::client::SESSION_COMMAND, Some(&sid), body)
+                .await?;
+            let native = format!("amaretto-compact-{request_id}");
+            let id = identity::MessageId::try_new(native)
+                .map_err(|_| BackendError::decode("could not name the compaction"))?;
+            Ok(InboxCompaction {
+                id,
+                session_id: target.session().session().clone(),
+                time: InboxTime { created: now_ms() },
+                // The command is admitted to the session in order,
+                // not steered into a running turn.
+                delivery: Delivery::Queue,
+            })
         })
     }
 }

@@ -13,11 +13,13 @@ workspace = true
 
 [dependencies]
 amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net"] }
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net"] }

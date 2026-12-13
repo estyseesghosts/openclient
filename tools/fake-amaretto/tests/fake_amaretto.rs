@@ -564,3 +564,222 @@ async fn create_list_fork_and_status() {
     assert!(status.providers[0].auth_configured);
     daemon.shutdown().await;
 }
+
+/// A 1x1 PNG, the fixture the real daemon's media tests use.
+const PNG_1X1: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89,
+];
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::prelude::BASE64_STANDARD.encode(bytes)
+}
+
+#[tokio::test]
+async fn blob_upload_round_trip_sniffs_and_reports_image() {
+    let daemon = FakeDaemon::start_default().await.expect("bind fake");
+    let mut client = TestClient::connect(daemon.socket_path()).await;
+    let _ = client.hello().await;
+
+    // Oversize declarations are refused with too_large.
+    let too_big = client
+        .request(
+            60,
+            fake_amaretto::BLOB_BEGIN,
+            None,
+            serde_json::json!({"size": fake_amaretto::UPLOAD_MAX_BYTES + 1, "media_type": "image/png", "name": "x.png"}),
+        )
+        .await;
+    assert_eq!(
+        too_big.body["error"]["code"],
+        serde_json::json!("too_large"),
+        "{too_big:?}"
+    );
+
+    let begin = client
+        .request(
+            61,
+            fake_amaretto::BLOB_BEGIN,
+            None,
+            serde_json::json!({"size": PNG_1X1.len(), "media_type": "application/octet-stream", "name": "pixel.png"}),
+        )
+        .await;
+    let begin: amaretto_proto::client::BlobBeginRes =
+        serde_json::from_value(begin.body["result"].clone()).expect("begin result");
+
+    // Out-of-order chunks are bad requests.
+    let bad_offset = client
+        .request(
+            62,
+            fake_amaretto::BLOB_APPEND,
+            None,
+            serde_json::json!({"upload_id": begin.upload_id, "offset": 5, "data": b64(PNG_1X1)}),
+        )
+        .await;
+    assert_eq!(
+        bad_offset.body["error"]["code"],
+        serde_json::json!("bad_request"),
+        "{bad_offset:?}"
+    );
+
+    // Committing early is incomplete.
+    let early = client
+        .request(
+            63,
+            fake_amaretto::BLOB_COMMIT,
+            None,
+            serde_json::json!({"upload_id": begin.upload_id}),
+        )
+        .await;
+    assert_eq!(
+        early.body["error"]["code"],
+        serde_json::json!("bad_request"),
+        "{early:?}"
+    );
+
+    let appended = client
+        .request(
+            64,
+            fake_amaretto::BLOB_APPEND,
+            None,
+            serde_json::json!({"upload_id": begin.upload_id, "offset": 0, "data": b64(PNG_1X1)}),
+        )
+        .await;
+    let appended: amaretto_proto::client::BlobAppendRes =
+        serde_json::from_value(appended.body["result"].clone()).expect("append result");
+    assert_eq!(appended.received, PNG_1X1.len() as u64);
+
+    let committed = client
+        .request(
+            65,
+            fake_amaretto::BLOB_COMMIT,
+            None,
+            serde_json::json!({"upload_id": begin.upload_id}),
+        )
+        .await;
+    let committed: amaretto_proto::client::BlobCommitRes =
+        serde_json::from_value(committed.body["result"].clone()).expect("commit result");
+    assert!(committed.handle.starts_with("b-"), "{}", committed.handle);
+    assert_eq!(committed.size, PNG_1X1.len() as i64);
+    assert_eq!(committed.media_type, "image/png");
+    let image = committed.image.expect("image dimensions");
+    assert_eq!((image.width, image.height), (1, 1));
+
+    // Abort drops an upload; later appends then miss it.
+    let begin2 = client
+        .request(
+            66,
+            fake_amaretto::BLOB_BEGIN,
+            None,
+            serde_json::json!({"size": 1, "media_type": "image/png", "name": "y.png"}),
+        )
+        .await;
+    let begin2: amaretto_proto::client::BlobBeginRes =
+        serde_json::from_value(begin2.body["result"].clone()).expect("begin2 result");
+    let aborted = client
+        .request(
+            67,
+            fake_amaretto::BLOB_ABORT,
+            None,
+            serde_json::json!({"upload_id": begin2.upload_id}),
+        )
+        .await;
+    assert_eq!(aborted.body["ok"], serde_json::json!(true), "{aborted:?}");
+    let gone = client
+        .request(
+            68,
+            fake_amaretto::BLOB_APPEND,
+            None,
+            serde_json::json!({"upload_id": begin2.upload_id, "offset": 0, "data": b64(&[1])}),
+        )
+        .await;
+    assert_eq!(
+        gone.body["error"]["code"],
+        serde_json::json!("not_found"),
+        "{gone:?}"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn compact_command_commits_a_compaction_event() {
+    let scenario = Scenario::default().with_session(SessionScenario::new(session_meta("s-1")));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let mut client = TestClient::connect(daemon.socket_path()).await;
+    let _ = client.hello().await;
+    let _ = client.attach("s-1", 0).await;
+
+    let reply = client
+        .request(
+            70,
+            amaretto_proto::client::SESSION_COMMAND,
+            Some("s-1"),
+            serde_json::json!({"text": "/compact"}),
+        )
+        .await;
+    assert_eq!(reply.body["ok"], serde_json::json!(true), "{reply:?}");
+    let frame = client.next("compaction event").await;
+    assert_eq!(frame.t, amaretto_proto::client::EVENT);
+    let notif: EventNotif = serde_json::from_value(frame.body).expect("event notif");
+    assert_eq!(notif.event.kind, amaretto_proto::events::COMPACTION);
+
+    let attached = client.attach("s-1", 10).await;
+    assert_eq!(attached.events.len(), 1);
+    assert_eq!(attached.events[0].kind, amaretto_proto::events::COMPACTION);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_filters_children_by_parent_and_kind() {
+    let mut child = session_meta("s-child");
+    child.parent_id = Some("s-1".to_owned());
+    child.kind = "subagent".to_owned();
+    let scenario = Scenario::default()
+        .with_session(SessionScenario::new(session_meta("s-1")))
+        .with_session(SessionScenario::new(child));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let mut client = TestClient::connect(daemon.socket_path()).await;
+    let _ = client.hello().await;
+
+    let roots = client
+        .request(
+            80,
+            amaretto_proto::client::SESSION_LIST,
+            None,
+            serde_json::to_value(SessionListReq {
+                cwd: None,
+                limit: 100,
+                parent: None,
+                include_children: false,
+            })
+            .expect("list body"),
+        )
+        .await;
+    let roots: SessionListRes =
+        serde_json::from_value(roots.body["result"].clone()).expect("roots");
+    assert_eq!(roots.sessions.len(), 1);
+    assert_eq!(roots.sessions[0].id, "s-1");
+
+    let children = client
+        .request(
+            81,
+            amaretto_proto::client::SESSION_LIST,
+            None,
+            serde_json::to_value(SessionListReq {
+                cwd: None,
+                limit: 100,
+                parent: Some("s-1".to_owned()),
+                include_children: true,
+            })
+            .expect("list body"),
+        )
+        .await;
+    let children: SessionListRes =
+        serde_json::from_value(children.body["result"].clone()).expect("children");
+    assert_eq!(children.sessions.len(), 1);
+    assert_eq!(children.sessions[0].id, "s-child");
+    assert_eq!(children.sessions[0].parent_id.as_deref(), Some("s-1"));
+    daemon.shutdown().await;
+}

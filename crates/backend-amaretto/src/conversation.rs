@@ -32,6 +32,7 @@ use amaretto_proto::events::ToolResultPayload;
 use amaretto_proto::events::ToolStartedPayload;
 use amaretto_proto::events::TurnEndedPayload;
 use amaretto_proto::events::TurnNotePayload;
+use amaretto_proto::events::TurnStartedPayload;
 use amaretto_proto::events::UserMessagePayload;
 use harness_api::AssistantContent;
 use harness_api::CompactionContent;
@@ -1146,6 +1147,11 @@ struct ToolLoc {
 #[derive(Default)]
 pub(crate) struct LiveTranslator {
     tools: HashMap<String, ToolLoc>,
+    /// Session native id to the turn currently running there,
+    /// learned from turn-started events. A diff body is only
+    /// attributed to a turn when this knows one; otherwise the
+    /// change stays a plain tool finish rather than inventing a turn.
+    turns: HashMap<String, String>,
     script_settled: HashSet<String>,
     prompts: HashMap<String, (String, amaretto_proto::client::PromptKind)>,
 }
@@ -1161,6 +1167,27 @@ impl LiveTranslator {
     ) {
         self.prompts
             .insert(prompt_id.to_owned(), (sid.to_owned(), kind));
+    }
+
+    /// The turn currently running in one session, when a
+    /// turn-started event named one and no turn-ended closed it.
+    pub(crate) fn current_turn(&self, sid: &str) -> Option<String> {
+        self.turns.get(sid).cloned()
+    }
+
+    /// The turn-diff change for a diff-bodied result, when the
+    /// body kind is `diff`, the body is non-empty, and the current
+    /// turn is known. Anything else is not a turn diff.
+    fn turn_diff(&self, session: &SessionKey, body_kind: &str, body: &str) -> Option<ServerChange> {
+        if body_kind != "diff" || body.is_empty() {
+            return None;
+        }
+        let turn = self.turns.get(session.session().as_str())?;
+        Some(ServerChange::TurnDiff {
+            session: session.session().clone(),
+            turn: turn.clone(),
+            diff: body.to_owned(),
+        })
     }
 
     /// The session and kind recorded for a prompt id, when known.
@@ -1444,21 +1471,32 @@ impl LiveTranslator {
                 match change {
                     Ok(change) => ServerEvent {
                         created,
-                        change: ServerChange::ToolFinished { session: sid },
+                        change: self
+                            .turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
+                            .unwrap_or(ServerChange::ToolFinished { session: sid }),
                         content: Some(Self::content_update(session, event, message, change)),
                     },
                     Err(_) => plain(ServerChange::Other),
                 }
             }
-            amaretto_proto::events::TURN_STARTED => plain(ServerChange::SessionStatus {
-                session: sid,
-                status: SessionStatus::Busy,
-            }),
+            amaretto_proto::events::TURN_STARTED => {
+                if let Some(payload) = payload_of::<TurnStartedPayload>(event) {
+                    if !payload.turn_id.is_empty() {
+                        self.turns
+                            .insert(session.session().as_str().to_owned(), payload.turn_id);
+                    }
+                }
+                plain(ServerChange::SessionStatus {
+                    session: sid,
+                    status: SessionStatus::Busy,
+                })
+            }
             amaretto_proto::events::TURN_ENDED => {
                 let Some(payload) = payload_of::<TurnEndedPayload>(event) else {
                     return plain(ServerChange::Undecodable(event.kind.clone()));
                 };
                 self.script_settled.clear();
+                self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
                     "interrupted" => TurnOutcome::Interrupted,
@@ -1571,7 +1609,9 @@ impl LiveTranslator {
         match change {
             Ok(change) => ServerEvent {
                 created,
-                change: ServerChange::ToolFinished { session: sid },
+                change: self
+                    .turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
+                    .unwrap_or(ServerChange::ToolFinished { session: sid }),
                 content: Some(Self::content_update(session, event, message, change)),
             },
             Err(_) => ServerEvent {
@@ -1907,6 +1947,66 @@ mod tests {
             }
         }
         assert!(saw_idle);
+    }
+
+    #[test]
+    fn live_diff_tool_result_becomes_turn_diff_only_with_a_turn() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        // No turn started: a diff body alone must not invent one.
+        translator.translate(&key, &assistant_with_execute());
+        let early = translator.translate(&key, &{
+            let mut result = tool_result(4, false, "edited");
+            result.payload = serde_json::json!({
+                "tool_call_id": "call_1",
+                "name": "execute",
+                "content": "edited",
+                "is_error": false,
+                "synthetic": false,
+                "duration_ms": 3,
+                "ui": {"summary": "edited a.rs", "body_kind": "diff", "body": "@@ a.rs\n-old\n+new"},
+            });
+            result
+        });
+        assert!(
+            matches!(early.change, ServerChange::ToolFinished { .. }),
+            "{:?}",
+            early.change
+        );
+
+        // With a running turn started, the same diff body names it.
+        translator.translate(
+            &key,
+            &event(
+                5,
+                amaretto_proto::events::TURN_STARTED,
+                TurnStartedPayload {
+                    turn_id: "t-9".to_owned(),
+                    trigger: "input".to_owned(),
+                    wait_id: None,
+                },
+            ),
+        );
+        let diff_event = translator.translate(&key, &{
+            let mut result = tool_result(6, false, "edited");
+            result.payload = serde_json::json!({
+                "tool_call_id": "call_1",
+                "name": "execute",
+                "content": "edited",
+                "is_error": false,
+                "synthetic": false,
+                "duration_ms": 3,
+                "ui": {"summary": "edited a.rs", "body_kind": "diff", "body": "@@ a.rs\n-old\n+new"},
+            });
+            result
+        });
+        match diff_event.change {
+            ServerChange::TurnDiff { turn, diff, .. } => {
+                assert_eq!(turn, "t-9");
+                assert_eq!(diff, "@@ a.rs\n-old\n+new");
+            }
+            other => panic!("expected TurnDiff, got {other:?}"),
+        }
     }
 
     #[test]
