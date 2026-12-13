@@ -1079,6 +1079,30 @@ impl LiveEvents {
                     text: notif.text,
                 })
             }
+            amaretto_proto::client::SESSION_CHANGED => {
+                // The daemon's rename, archive and delete notice, sent to
+                // every connection, so other clients see the same change
+                // the editing client did.
+                let Ok(notif) =
+                    serde_json::from_value::<amaretto_proto::client::SessionChangedNotif>(raw.body)
+                else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let Ok(session) = SessionId::try_new(&notif.session) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                plain(match notif.change {
+                    amaretto_proto::client::SessionChange::Renamed { title } => {
+                        ServerChange::SessionRenamed { session, title }
+                    }
+                    amaretto_proto::client::SessionChange::Archived { archived } => {
+                        ServerChange::SessionArchived { session, archived }
+                    }
+                    amaretto_proto::client::SessionChange::Deleted => {
+                        ServerChange::SessionDeleted { session }
+                    }
+                })
+            }
             amaretto_proto::client::LIVE if is_compaction_frame(&raw.body) => {
                 let Some(sid) = raw.sid.as_deref() else {
                     return plain(ServerChange::Undecodable(raw.t));
@@ -2206,6 +2230,62 @@ mod tests {
                 .change,
             ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
             "a failed compaction frame without a reason must not be read as success"
+        );
+    }
+
+    #[test]
+    fn session_change_notices_become_session_changes_for_every_client() {
+        let mut events = live_events();
+        let change = |body: serde_json::Value| RawNotif {
+            t: amaretto_proto::client::SESSION_CHANGED.to_owned(),
+            sid: None,
+            body,
+        };
+        let session = SessionId::try_new(SID).expect("valid sid");
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "renamed", "title": "Shared"}
+                })))
+                .change,
+            ServerChange::SessionRenamed {
+                session: session.clone(),
+                title: "Shared".to_owned(),
+            },
+        );
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "archived", "archived": true}
+                })))
+                .change,
+            ServerChange::SessionArchived {
+                session: session.clone(),
+                archived: true,
+            },
+        );
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "deleted"}
+                })))
+                .change,
+            ServerChange::SessionDeleted {
+                session: session.clone(),
+            },
+        );
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "moved"}
+                })))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::SESSION_CHANGED.to_owned()),
+            "a change kind this adapter does not know must not be dropped silently"
         );
     }
 
