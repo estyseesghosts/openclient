@@ -254,6 +254,7 @@ pub fn session_meta(id: &str) -> SessionMeta {
         agent: None,
         worktree: None,
         wait: None,
+        archived_at: None,
     }
 }
 

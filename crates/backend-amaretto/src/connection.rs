@@ -1090,6 +1090,7 @@ impl SessionBackend for AmarettoConnection {
                     .as_ref()
                     .map(|parent| parent.as_str().to_owned()),
                 include_children: filter.parent.is_some(),
+                include_archived: false,
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
             let reply: SessionListRes = transport
