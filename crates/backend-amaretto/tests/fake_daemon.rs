@@ -1,0 +1,896 @@
+//! Fake-daemon integration tests: a tokio UnixListener speaking the
+//! canonical proto codec, answering hello, attach, list, create,
+//! status and session requests with typed proto bodies.
+
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use amaretto_proto::client::CommandInfo as ProtoCommand;
+use amaretto_proto::client::CorePresence;
+use amaretto_proto::client::DaemonStatusRes;
+use amaretto_proto::client::EmptyBody;
+use amaretto_proto::client::HelloRes;
+use amaretto_proto::client::ModelStatus;
+use amaretto_proto::client::Prompt;
+use amaretto_proto::client::PromptKind;
+use amaretto_proto::client::PromptNotif;
+use amaretto_proto::client::SessionAttachRes;
+use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionInputReq;
+use amaretto_proto::client::SessionListRes;
+use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionRespondReq;
+use amaretto_proto::client::SessionRespondRes;
+use amaretto_proto::client::SessionState;
+use amaretto_proto::client::SessionSteerRes;
+use amaretto_proto::client::SteerDeliveredAs;
+use amaretto_proto::client::TurnState;
+use amaretto_proto::codec::Envelope;
+use amaretto_proto::events::AssistantMessagePayload;
+use amaretto_proto::events::Event;
+use amaretto_proto::events::IrBlock;
+use amaretto_proto::events::PromptChoice;
+use amaretto_proto::events::ScriptCallResultPayload;
+use amaretto_proto::events::ScriptCallStartedPayload;
+use amaretto_proto::events::ToolResultContent;
+use amaretto_proto::events::ToolResultPayload;
+use amaretto_proto::events::ToolResultUi;
+use amaretto_proto::events::ToolStartedUi;
+use amaretto_proto::events::TurnEndedPayload;
+use amaretto_proto::events::Usage as ProtoUsage;
+use amaretto_proto::events::UserMessagePayload;
+use amaretto_proto::live::LiveState;
+use backend_amaretto::AmarettoConnector;
+use harness_api::AnswerValue;
+use harness_api::BackendError;
+use harness_api::Connection;
+use harness_api::Connector;
+use harness_api::ContentPart;
+use harness_api::Delivery;
+use harness_api::EntryContent;
+use harness_api::ErrorKind;
+use harness_api::EventSource;
+use harness_api::Feature;
+use harness_api::HistoryQuery;
+use harness_api::InboxUser;
+use harness_api::PermissionReply;
+use harness_api::PromptDraft;
+use harness_api::ServerChange;
+use harness_api::SessionFilter;
+use harness_api::ToolState;
+use harness_api::TurnOutcome;
+use identity::BindingRevision;
+use identity::ConnectionEpoch;
+use identity::FormId;
+use identity::MessageKey;
+use identity::OperationTarget;
+use identity::PermissionId;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+use tokio::net::UnixListener;
+
+const SID: &str = "ses_test";
+const EPOCH: u64 = 7;
+
+/// One scripted daemon step: frames to send, then optionally close.
+struct Step {
+    frames: Vec<Envelope>,
+    close: bool,
+}
+
+impl Step {
+    fn send(frames: Vec<Envelope>) -> Self {
+        Self {
+            frames,
+            close: false,
+        }
+    }
+
+    fn close() -> Self {
+        Self {
+            frames: Vec::new(),
+            close: true,
+        }
+    }
+}
+
+/// A one-connection fake daemon.
+struct FakeDaemon {
+    socket: PathBuf,
+    requests: Arc<Mutex<Vec<Envelope>>>,
+}
+
+fn reply(frame: &Envelope, result: impl serde::Serialize) -> Envelope {
+    Envelope::reply_ok(
+        frame.id.expect("request id"),
+        serde_json::to_value(result).expect("result serialises"),
+    )
+}
+
+fn notify(t: &str, sid: Option<&str>, body: impl serde::Serialize) -> Envelope {
+    Envelope::notify(
+        t,
+        sid.map(str::to_owned),
+        serde_json::to_value(body).expect("body serialises"),
+    )
+}
+
+impl FakeDaemon {
+    fn start<F>(handler: F) -> Self
+    where
+        F: FnMut(&Envelope) -> Step + Send + 'static,
+    {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let socket = std::env::temp_dir().join(format!(
+            "openclient-amaretto-fake-{}-{n}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        let requests: Arc<Mutex<Vec<Envelope>>> = Arc::new(Mutex::new(Vec::new()));
+        let logged = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let mut handler = handler;
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(Some(hello)) = amaretto_proto::codec::read_frame(&mut stream).await else {
+                return;
+            };
+            assert_eq!(hello.t, amaretto_proto::client::HELLO);
+            let _ = amaretto_proto::codec::write_frame(
+                &mut stream,
+                &reply(
+                    &hello,
+                    HelloRes {
+                        protocol: amaretto_proto::PROTOCOL_VERSION,
+                        daemon: "amaretto-daemon/test".to_owned(),
+                    },
+                ),
+            )
+            .await;
+            loop {
+                let frame = match amaretto_proto::codec::read_frame(&mut stream).await {
+                    Ok(Some(frame)) => frame,
+                    _ => break,
+                };
+                logged.lock().expect("log lock").push(frame.clone());
+                let step = handler(&frame);
+                for outgoing in step.frames {
+                    if amaretto_proto::codec::write_frame(&mut stream, &outgoing)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if step.close {
+                    break;
+                }
+            }
+        });
+        Self { socket, requests }
+    }
+
+    fn received(&self) -> Vec<Envelope> {
+        self.requests.lock().expect("log lock").clone()
+    }
+
+    fn connect(&self) -> (ServerId, Arc<dyn Connection>) {
+        let server = ServerId::new();
+        let connection = AmarettoConnector::new(self.socket.clone())
+            .connect(server, ConnectionEpoch::new(EPOCH))
+            .expect("connect");
+        (server, connection)
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn meta(id: &str) -> SessionMeta {
+    SessionMeta {
+        id: id.to_owned(),
+        cwd: "/work/repo".to_owned(),
+        title: Some("Test session".to_owned()),
+        created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        updated_at: "2026-01-01T00:01:00.000Z".to_owned(),
+        model: "opencode-go/test-model-a".to_owned(),
+        profile: "default".to_owned(),
+        last_seq: 9,
+        parent_id: None,
+        kind: "main".to_owned(),
+        label: None,
+        forked_from: None,
+        agent: None,
+        worktree: None,
+        wait: None,
+    }
+}
+
+fn attach_res(
+    events: Vec<Event>,
+    prompt: Option<Prompt>,
+    turn: TurnState,
+    commands: Vec<ProtoCommand>,
+) -> SessionAttachRes {
+    SessionAttachRes {
+        session: meta(SID),
+        events,
+        live: LiveState::default(),
+        prompt,
+        state: SessionState {
+            core: CorePresence::Ready,
+            turn,
+        },
+        status: None,
+        commands,
+    }
+}
+
+fn event(seq: i64, kind: &str, payload: impl serde::Serialize) -> Event {
+    Event {
+        seq,
+        ts: "2026-01-01T00:00:00.000Z".to_owned(),
+        kind: kind.to_owned(),
+        payload: serde_json::to_value(payload).expect("payload serialises"),
+    }
+}
+
+fn user_event(seq: i64, text: &str) -> Event {
+    event(
+        seq,
+        amaretto_proto::events::USER_MESSAGE,
+        UserMessagePayload {
+            content: vec![IrBlock::Text {
+                text: text.to_owned(),
+            }],
+            steer: false,
+        },
+    )
+}
+
+fn history_events() -> Vec<Event> {
+    vec![
+        user_event(1, "run it"),
+        event(
+            2,
+            amaretto_proto::events::TURN_STARTED,
+            amaretto_proto::events::TurnStartedPayload {
+                turn_id: "t-1".to_owned(),
+                trigger: "input".to_owned(),
+                wait_id: None,
+            },
+        ),
+        event(
+            3,
+            amaretto_proto::events::ASSISTANT_MESSAGE,
+            AssistantMessagePayload {
+                provider: "opencode-go".to_owned(),
+                model: "test-model-a".to_owned(),
+                message_id: Some("msg_1".to_owned()),
+                content: vec![IrBlock::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "execute".to_owned(),
+                    input: serde_json::json!({"code": "tools.read_file({path: 'a.rs'})"}),
+                    input_raw: None,
+                }],
+                stop_reason: "tool_use".to_owned(),
+                usage: ProtoUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+                interrupted: false,
+                usage_raw: None,
+                request_sha256: None,
+                tail_sha256: None,
+                request_blob: None,
+            },
+        ),
+        event(
+            4,
+            amaretto_proto::events::SCRIPT_CALL_STARTED,
+            ScriptCallStartedPayload {
+                parent_call_id: "call_1".to_owned(),
+                script_id: "s-1".to_owned(),
+                call_id: "sc-1".to_owned(),
+                name: "read_file".to_owned(),
+                ui: ToolStartedUi {
+                    title: "Read".to_owned(),
+                    summary: "src/main.rs".to_owned(),
+                },
+            },
+        ),
+        event(
+            5,
+            amaretto_proto::events::SCRIPT_CALL_RESULT,
+            ScriptCallResultPayload {
+                parent_call_id: "call_1".to_owned(),
+                script_id: "s-1".to_owned(),
+                call_id: "sc-1".to_owned(),
+                name: "read_file".to_owned(),
+                is_error: false,
+                content: "file body".to_owned(),
+                synthetic: false,
+                duration_ms: 3,
+                ui: ToolResultUi {
+                    summary: "1 lines".to_owned(),
+                    body_kind: "none".to_owned(),
+                    body: String::new(),
+                },
+            },
+        ),
+        event(
+            6,
+            amaretto_proto::events::TOOL_RESULT,
+            ToolResultPayload {
+                tool_call_id: "call_1".to_owned(),
+                name: "execute".to_owned(),
+                content: ToolResultContent::Text("script done".to_owned()),
+                is_error: false,
+                blob: None,
+                synthetic: false,
+                duration_ms: 42,
+                ui: ToolResultUi {
+                    summary: "1 calls, ok".to_owned(),
+                    body_kind: "code".to_owned(),
+                    body: String::new(),
+                },
+            },
+        ),
+        event(
+            7,
+            amaretto_proto::events::TURN_ENDED,
+            TurnEndedPayload {
+                turn_id: "t-1".to_owned(),
+                reason: "end_turn".to_owned(),
+                detail: None,
+                wait: None,
+            },
+        ),
+    ]
+}
+
+fn approval_prompt() -> Prompt {
+    Prompt {
+        prompt_id: "p-0123456789abcdef".to_owned(),
+        tool_call_id: "call_1".to_owned(),
+        title: "Run shell command?".to_owned(),
+        detail: "cargo test".to_owned(),
+        choices: vec![
+            PromptChoice {
+                id: "approve_once".to_owned(),
+                key: "y".to_owned(),
+                label: "Allow once".to_owned(),
+            },
+            PromptChoice {
+                id: "deny".to_owned(),
+                key: "n".to_owned(),
+                label: "Deny".to_owned(),
+            },
+        ],
+        kind: PromptKind::Approval,
+        allow_text: false,
+        text_placeholder: None,
+        timeout_s: None,
+        via_child: None,
+    }
+}
+
+fn question_prompt() -> Prompt {
+    Prompt {
+        prompt_id: "p-fedcba9876543210".to_owned(),
+        tool_call_id: "call_2".to_owned(),
+        title: "Which one?".to_owned(),
+        detail: String::new(),
+        choices: vec![PromptChoice {
+            id: "c1".to_owned(),
+            key: "1".to_owned(),
+            label: "Yes".to_owned(),
+        }],
+        kind: PromptKind::Question,
+        allow_text: true,
+        text_placeholder: Some("type an answer".to_owned()),
+        timeout_s: None,
+        via_child: None,
+    }
+}
+
+fn session_key(server: ServerId) -> SessionKey {
+    SessionKey::new(server, SessionId::try_new(SID).expect("valid sid"))
+}
+
+fn target(session: &SessionKey) -> OperationTarget {
+    OperationTarget::new(
+        session.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(EPOCH),
+    )
+}
+
+async fn next_event(source: &mut Box<dyn EventSource>) -> harness_api::ServerEvent {
+    tokio::time::timeout(Duration::from_secs(5), source.next())
+        .await
+        .expect("event timeout")
+        .expect("stream open")
+        .expect("event ok")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_catalog_sessions_and_commands() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::DAEMON_STATUS => Step::send(vec![reply(
+            frame,
+            DaemonStatusRes {
+                pid: 1,
+                version: "test".to_owned(),
+                uptime_s: 3,
+                clients: 1,
+                active_cores: 0,
+                config_error: None,
+                providers: Vec::new(),
+                uploads_in_flight: 0,
+                session_procs_running: 0,
+                children_running: 0,
+                models: vec![
+                    ModelStatus {
+                        model_ref: "opencode-go/test-model-a".to_owned(),
+                        autocompact_at_tokens: Some(400_000),
+                        prompt_caching: true,
+                        vision: true,
+                        pdf: false,
+                    },
+                    ModelStatus {
+                        model_ref: "local/plain".to_owned(),
+                        autocompact_at_tokens: None,
+                        prompt_caching: false,
+                        vision: false,
+                        pdf: false,
+                    },
+                ],
+            },
+        )]),
+        amaretto_proto::client::SESSION_LIST => Step::send(vec![reply(
+            frame,
+            SessionListRes {
+                sessions: vec![meta(SID)],
+            },
+        )]),
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(
+                vec![user_event(1, "hi")],
+                None,
+                TurnState::Idle,
+                vec![ProtoCommand {
+                    name: "compact".to_owned(),
+                    args: String::new(),
+                    description: "Compact context".to_owned(),
+                    hidden: false,
+                }],
+            ),
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    assert_eq!(
+        connection.info().await.expect("info").version,
+        "amaretto-daemon/test"
+    );
+    assert!(connection.supports(Feature::Models));
+    assert!(connection.supports(Feature::Commands));
+    assert!(connection.supports(Feature::Interactions));
+    assert!(!connection.supports(Feature::Agents));
+    assert!(!connection.supports(Feature::Fork));
+
+    let models = connection
+        .catalogs()
+        .models("/work/repo")
+        .await
+        .expect("models");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].provider_id, "opencode-go");
+    assert_eq!(models[0].id, "test-model-a");
+    assert!(models[0].enabled);
+    assert_eq!(models[1].provider_id, "local");
+    let agents = connection.catalogs().agents("/work/repo").await;
+    assert!(matches!(agents, Err(error) if error.kind == ErrorKind::Incompatible));
+
+    // Commands are only known once the daemon pushes them (attach).
+    let early = connection.catalogs().commands("/work/repo").await;
+    assert!(matches!(early, Err(error) if error.kind == ErrorKind::Incompatible));
+
+    let key = session_key(server);
+    let listed = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].id.as_str(), SID);
+    assert_eq!(listed.sessions[0].directory, "/work/repo");
+    assert_eq!(listed.sessions[0].title.as_deref(), Some("Test session"));
+
+    let record = connection.session(&key).await.expect("session");
+    assert_eq!(record.id.as_str(), SID);
+    assert_eq!(record.model.expect("model").id, "test-model-a");
+
+    let new = harness_api::NewSession {
+        directory: identity::LocationKey::try_new("/work/repo").expect("location"),
+        model: None,
+        agent: None,
+        title: None,
+    };
+    let created = connection.create_session(&new).await.expect("create");
+    assert_eq!(created.id.as_str(), SID);
+
+    let history = connection
+        .history(&key, &HistoryQuery::default())
+        .await
+        .expect("history");
+    assert_eq!(history.records.len(), 1);
+
+    let commands = connection
+        .catalogs()
+        .commands("/work/repo")
+        .await
+        .expect("commands after attach");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].name, "compact");
+    assert_eq!(commands[0].description.as_deref(), Some("Compact context"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_unwraps_scripts_and_prompts_flow() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(history_events(), None, TurnState::Running, Vec::new()),
+        )]),
+        amaretto_proto::client::SESSION_INPUT => Step::send(vec![reply(frame, EmptyBody {})]),
+        amaretto_proto::client::SESSION_STEER => Step::send(vec![reply(
+            frame,
+            SessionSteerRes {
+                delivered_as: SteerDeliveredAs::Input,
+            },
+        )]),
+        amaretto_proto::client::SESSION_INTERRUPT => Step::send(vec![reply(frame, EmptyBody {})]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let page = connection
+        .history(&key, &HistoryQuery::default())
+        .await
+        .expect("history");
+    let mut saw_user = false;
+    let mut saw_idle = false;
+    let mut tool_names: Vec<String> = Vec::new();
+    let mut unwrapped: Option<(String, String, String, String)> = None;
+    for record in &page.records {
+        if let harness_api::HistoryRecord::Entry(entry) = record {
+            match &entry.content {
+                EntryContent::User { text, .. } => {
+                    assert_eq!(text, "run it");
+                    saw_user = true;
+                }
+                EntryContent::Idle { outcome, .. } => {
+                    assert_eq!(*outcome, TurnOutcome::Succeeded);
+                    saw_idle = true;
+                }
+                EntryContent::Assistant(assistant) => {
+                    assert_eq!(assistant.usage.expect("usage").input, 10.0);
+                    for part in &assistant.parts {
+                        if let ContentPart::Tool(tool) = part {
+                            tool_names.push(tool.name.clone());
+                            if tool.id == "call_1/s-1/sc-1" {
+                                let input = match &tool.state {
+                                    ToolState::Completed { input, content, .. } => {
+                                        let path = match input {
+                                            harness_api::DataValue::Object(map) => {
+                                                match map.get("path") {
+                                                    Some(harness_api::DataValue::Text(text)) => {
+                                                        text.clone()
+                                                    }
+                                                    _ => String::new(),
+                                                }
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        let body = match content.first() {
+                                            Some(harness_api::ToolContent::Text(text)) => {
+                                                text.clone()
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        (tool.id.clone(), tool.name.clone(), path, body)
+                                    }
+                                    _ => {
+                                        (String::new(), String::new(), String::new(), String::new())
+                                    }
+                                };
+                                unwrapped = Some(input);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_user && saw_idle);
+    assert_eq!(tool_names, vec!["execute", "read"]);
+    assert_eq!(
+        unwrapped,
+        Some((
+            "call_1/s-1/sc-1".to_owned(),
+            "read".to_owned(),
+            "src/main.rs".to_owned(),
+            "file body".to_owned(),
+        ))
+    );
+
+    // One message by its provider id.
+    let message = MessageKey::new(
+        key.clone(),
+        identity::MessageId::try_new("msg_1").expect("message id"),
+    );
+    let one = connection.message(&message).await.expect("one message");
+    assert!(matches!(one, harness_api::HistoryRecord::Entry(_)));
+
+    // Paging: first page holds the user record, cursor walks on.
+    let first = connection
+        .history(
+            &key,
+            &HistoryQuery {
+                limit: Some(1),
+                order: None,
+                cursor: None,
+            },
+        )
+        .await
+        .expect("first page");
+    assert_eq!(first.records.len(), 1);
+    let cursor = first.next.expect("cursor");
+    let second = connection
+        .history(
+            &key,
+            &HistoryQuery {
+                limit: Some(1),
+                order: None,
+                cursor: Some(cursor),
+            },
+        )
+        .await
+        .expect("second page");
+    assert_eq!(second.records.len(), 1);
+
+    let draft = PromptDraft {
+        text: "hello there".to_owned(),
+        ..PromptDraft::default()
+    };
+    let queued: InboxUser = connection
+        .send_prompt(&target(&key), &draft)
+        .await
+        .expect("queue prompt");
+    assert_eq!(queued.delivery, Delivery::Queue);
+    assert_eq!(queued.payload.text, "hello there");
+    assert!(queued.id.as_str().starts_with("amaretto-input-"));
+
+    let steer_draft = PromptDraft {
+        text: "steer this".to_owned(),
+        delivery: Some(Delivery::Steer),
+        ..PromptDraft::default()
+    };
+    let steered = connection
+        .send_prompt(&target(&key), &steer_draft)
+        .await
+        .expect("steer prompt");
+    // The daemon degraded the steer to ordinary input; say so.
+    assert_eq!(steered.delivery, Delivery::Queue);
+
+    assert!(connection.interrupt(&key).await.expect("interrupt"));
+
+    let sent: Vec<String> = daemon
+        .received()
+        .iter()
+        .map(|frame| frame.t.clone())
+        .collect();
+    assert!(sent.contains(&amaretto_proto::client::SESSION_INPUT.to_owned()));
+    assert!(sent.contains(&amaretto_proto::client::SESSION_STEER.to_owned()));
+    assert!(sent.contains(&amaretto_proto::client::SESSION_INTERRUPT.to_owned()));
+    let input = daemon
+        .received()
+        .into_iter()
+        .find(|frame| frame.t == amaretto_proto::client::SESSION_INPUT)
+        .expect("input frame");
+    let body: SessionInputReq = serde_json::from_value(input.body).expect("input body");
+    assert_eq!(body.text, "hello there");
+    assert_eq!(input.sid.as_deref(), Some(SID));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_prompt_is_admission_unknown_not_a_rejection() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_INPUT => Step::close(),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let draft = PromptDraft {
+        text: "hello".to_owned(),
+        ..PromptDraft::default()
+    };
+    let error: BackendError = tokio::time::timeout(
+        Duration::from_secs(10),
+        connection.send_prompt(&target(&key), &draft),
+    )
+    .await
+    .expect("prompt settles")
+    .expect_err("prompt fails");
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert!(error.kind.admission_unknown());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_prompt_live_and_reply_first_wins() {
+    let prompt = approval_prompt();
+    let accepted_once = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&accepted_once);
+    let prompt_for_handler = prompt.clone();
+    let daemon = FakeDaemon::start(move |frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![
+            reply(
+                frame,
+                attach_res(
+                    Vec::new(),
+                    Some(prompt_for_handler.clone()),
+                    TurnState::AwaitingApproval,
+                    Vec::new(),
+                ),
+            ),
+            notify(
+                amaretto_proto::client::PROMPT,
+                Some(SID),
+                PromptNotif {
+                    prompt: prompt_for_handler.clone(),
+                    sid: None,
+                    via_parent: None,
+                },
+            ),
+        ]),
+        amaretto_proto::client::SESSION_RESPOND => {
+            let first = !seen.swap(true, Ordering::SeqCst);
+            Step::send(vec![reply(frame, SessionRespondRes { accepted: first })])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let mut source = connection.events().await.expect("events");
+    let pending = connection
+        .interactions()
+        .permissions(&key)
+        .await
+        .expect("permissions");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id.as_str(), prompt.prompt_id);
+    assert_eq!(
+        pending[0].decisions,
+        vec![PermissionReply::Once, PermissionReply::Reject]
+    );
+    assert_eq!(pending[0].action, "Run shell command?");
+    assert_eq!(pending[0].resources, vec!["cargo test".to_owned()]);
+
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::PermissionAsked(request) => {
+            assert_eq!(request.id.as_str(), prompt.prompt_id);
+        }
+        other => panic!("expected PermissionAsked, got {other:?}"),
+    }
+
+    let request_id = PermissionId::try_new(&prompt.prompt_id).expect("permission id");
+    connection
+        .interactions()
+        .reply_permission(&target(&key), &request_id, PermissionReply::Once)
+        .await
+        .expect("first reply");
+    let second = connection
+        .interactions()
+        .reply_permission(&target(&key), &request_id, PermissionReply::Once)
+        .await;
+    assert!(
+        matches!(&second, Err(error) if error.kind == ErrorKind::Conflict),
+        "second response must conflict: {second:?}"
+    );
+    let responds: Vec<SessionRespondReq> = daemon
+        .received()
+        .into_iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_RESPOND)
+        .map(|frame| serde_json::from_value(frame.body).expect("respond body"))
+        .collect();
+    assert_eq!(responds.len(), 2);
+    assert_eq!(responds[0].choice, "approve_once");
+    assert_eq!(responds[0].prompt_id, prompt.prompt_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_form_live_and_text_reply() {
+    let prompt = question_prompt();
+    let prompt_for_handler = prompt.clone();
+    let daemon = FakeDaemon::start(move |frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![
+            reply(
+                frame,
+                attach_res(
+                    Vec::new(),
+                    Some(prompt_for_handler.clone()),
+                    TurnState::AwaitingAnswer,
+                    Vec::new(),
+                ),
+            ),
+            notify(
+                amaretto_proto::client::PROMPT,
+                Some(SID),
+                PromptNotif {
+                    prompt: prompt_for_handler.clone(),
+                    sid: None,
+                    via_parent: None,
+                },
+            ),
+        ]),
+        amaretto_proto::client::SESSION_RESPOND => {
+            Step::send(vec![reply(frame, SessionRespondRes { accepted: true })])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let mut source = connection.events().await.expect("events");
+    let forms = connection.interactions().forms(&key).await.expect("forms");
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0].id.as_str(), prompt.prompt_id);
+    assert_eq!(forms[0].fields.len(), 1);
+    assert_eq!(forms[0].fields[0].options.len(), 1);
+    assert_eq!(forms[0].fields[0].options[0].value, "c1");
+    assert!(forms[0].fields[0].custom);
+
+    let event = next_event(&mut source).await;
+    assert!(matches!(event.change, ServerChange::FormCreated(_)));
+
+    let form_id = FormId::try_new(&prompt.prompt_id).expect("form id");
+    let mut answer = harness_api::FormAnswer::new();
+    answer.insert(
+        "answer".to_owned(),
+        AnswerValue::Text("free words".to_owned()),
+    );
+    connection
+        .interactions()
+        .reply_form(&target(&key), &form_id, &answer)
+        .await
+        .expect("reply form");
+    let respond = daemon
+        .received()
+        .into_iter()
+        .find(|frame| frame.t == amaretto_proto::client::SESSION_RESPOND)
+        .expect("respond frame");
+    let body: SessionRespondReq = serde_json::from_value(respond.body).expect("respond body");
+    assert_eq!(body.choice, "__text");
+    assert_eq!(body.text.as_deref(), Some("free words"));
+}

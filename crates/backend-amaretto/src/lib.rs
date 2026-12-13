@@ -1,39 +1,30 @@
-//! The Amaretto implementation of the harness contract (skeleton).
+//! The Amaretto implementation of the harness contract.
 //!
 //! Connecting dials the Amaretto daemon Unix socket and completes the
-//! hello handshake from the shared amaretto proto crate. Every operation
-//! beyond reporting what the daemon said about itself is honestly
-//! unsupported until the session adapter lands. Nothing here starts a
-//! daemon: it only ever attaches to the socket in the profile.
+//! hello handshake from the shared proto crate. The post-hello stream
+//! then belongs to the transport (see `transport`), and the
+//! connection speaks sessions, history, prompts, interactions and
+//! catalogs over it. Nothing here starts a daemon: it only ever
+//! attaches to the socket in the profile.
+
+mod catalog;
+mod connection;
+mod conversation;
+mod interactions;
+mod transport;
 
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use harness_api::BackendError;
-use harness_api::BackendInfo;
-use harness_api::Connection;
 use harness_api::Connector;
 use harness_api::ErrorKind;
-use harness_api::Feature;
-use harness_api::HistoryPage;
-use harness_api::HistoryQuery;
-use harness_api::HistoryRecord;
-use harness_api::InboxUser;
-use harness_api::NewSession;
-use harness_api::Pending;
-use harness_api::PromptDraft;
-use harness_api::SessionBackend;
-use harness_api::SessionFilter;
-use harness_api::SessionPage;
-use harness_api::SessionRecord;
 use identity::ConnectionEpoch;
-use identity::MessageKey;
-use identity::OperationTarget;
 use identity::ServerId;
-use identity::SessionKey;
+
+pub use connection::AmarettoConnection;
 
 /// How long the hello handshake may block in connect.
 #[cfg(unix)]
@@ -85,9 +76,9 @@ impl AmarettoConnector {
 impl Connector for AmarettoConnector {
     fn connect(
         &self,
-        _server: ServerId,
-        _epoch: ConnectionEpoch,
-    ) -> Result<Arc<dyn Connection>, BackendError> {
+        server: ServerId,
+        epoch: ConnectionEpoch,
+    ) -> Result<Arc<dyn harness_api::Connection>, BackendError> {
         #[cfg(not(unix))]
         {
             let _ = &self.socket;
@@ -101,10 +92,12 @@ impl Connector for AmarettoConnector {
             handshake(&self.socket)
                 .map_err(HandshakeError::into_backend)
                 .map(|hello| {
-                    Arc::new(AmarettoConnection {
-                        version: hello.daemon,
-                        stream: Mutex::new(Some(hello.stream)),
-                    }) as Arc<dyn Connection>
+                    Arc::new(AmarettoConnection::new(
+                        server,
+                        epoch,
+                        hello.daemon,
+                        hello.stream,
+                    )) as Arc<dyn harness_api::Connection>
                 })
         }
     }
@@ -179,98 +172,10 @@ fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
     })
 }
 
-fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
-    Box::pin(async move { Err(BackendError::unsupported(operation)) })
-}
-
-/// One Amaretto connection. Only the hello reply is used so far; the
-/// held stream is where the session adapter will speak.
-pub struct AmarettoConnection {
-    version: String,
-    #[cfg(unix)]
-    stream: Mutex<Option<tokio::net::UnixStream>>,
-    #[cfg(not(unix))]
-    _platform: (),
-}
-
-impl std::fmt::Debug for AmarettoConnection {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AmarettoConnection")
-            .field("version", &self.version)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SessionBackend for AmarettoConnection {
-    fn info(&self) -> Pending<'_, BackendInfo> {
-        let version = self.version.clone();
-        #[cfg(unix)]
-        let stream_open = self.stream.lock().is_ok_and(|stream| stream.is_some());
-        #[cfg(not(unix))]
-        let stream_open = true;
-        Box::pin(async move {
-            if stream_open {
-                Ok(BackendInfo { version })
-            } else {
-                Err(BackendError::new(
-                    ErrorKind::Transport,
-                    "amaretto connection is closed",
-                ))
-            }
-        })
-    }
-
-    fn events(&self) -> Pending<'_, Box<dyn harness_api::EventSource>> {
-        unsupported("the live event stream")
-    }
-
-    fn list_sessions<'a>(&'a self, _filter: &'a SessionFilter) -> Pending<'a, SessionPage> {
-        unsupported("listing sessions")
-    }
-
-    fn session<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, SessionRecord> {
-        unsupported("reading one session")
-    }
-
-    fn create_session<'a>(&'a self, _new: &'a NewSession) -> Pending<'a, SessionRecord> {
-        unsupported("creating sessions")
-    }
-
-    fn history<'a>(
-        &'a self,
-        _session: &'a SessionKey,
-        _query: &'a HistoryQuery,
-    ) -> Pending<'a, HistoryPage> {
-        unsupported("reading history")
-    }
-
-    fn message<'a>(&'a self, _message: &'a MessageKey) -> Pending<'a, HistoryRecord> {
-        unsupported("reading one message")
-    }
-
-    fn send_prompt<'a>(
-        &'a self,
-        _target: &'a OperationTarget,
-        _draft: &'a PromptDraft,
-    ) -> Pending<'a, InboxUser> {
-        unsupported("sending prompts")
-    }
-
-    fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
-        unsupported("interrupting a turn")
-    }
-}
-
-impl Connection for AmarettoConnection {
-    fn supports(&self, _feature: Feature) -> bool {
-        false
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use harness_api::Feature;
 
     fn temp_socket(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("openclient-amaretto-{name}-{}", std::process::id()))
@@ -303,26 +208,23 @@ mod tests {
                 }),
             );
             amaretto_proto::codec::write_frame_blocking(&mut stream, &reply).expect("reply");
-            // Hold the stream open until the client drops its end.
             let mut byte = [0u8; 1];
             use std::io::Read as _;
             let _ = stream.read(&mut byte);
             let _ = std::fs::remove_file(&server_socket);
         });
         let connector = AmarettoConnector::new(socket);
+        let server_id = ServerId::new();
         let connection = connector
-            .connect(ServerId::new(), ConnectionEpoch::default())
+            .connect(server_id, ConnectionEpoch::default())
             .expect("connect");
         let info = connection.info().await.expect("info");
         assert_eq!(info.version, "amaretto-daemon/test");
-        for feature in harness_api::FEATURES {
-            assert!(!connection.supports(feature));
-        }
-        let error = connection
-            .list_sessions(&SessionFilter::default())
-            .await
-            .expect_err("listing is not implemented");
-        assert_eq!(error.kind, ErrorKind::Incompatible);
+        assert!(connection.supports(Feature::Models));
+        assert!(connection.supports(Feature::Commands));
+        assert!(connection.supports(Feature::Interactions));
+        assert!(!connection.supports(Feature::Agents));
+        assert!(!connection.supports(Feature::Fork));
         drop(connection);
         server.join().expect("server thread");
     }

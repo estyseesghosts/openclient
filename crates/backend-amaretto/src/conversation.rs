@@ -1,0 +1,1921 @@
+//! Translation of committed Amaretto events into canonical entries.
+//!
+//! Batch projection (history) folds a whole event slice at once: a
+//! tool call enters its assistant entry from the IR block, tool
+//! results settle it, and nested script calls are unwrapped as
+//! sibling tool parts keyed by the synthetic id
+//! `{parent_call_id}/{script_id}/{call_id}` (docs 01). The first
+//! script result wins, a started call whose parent ends settles as a
+//! synthetic failure, and a result without a started call synthesises
+//! its row from the result alone. Compaction ranges suppress the
+//! events they replace.
+//!
+//! The live translator is stateful instead: it only sees one event at
+//! a time, so it remembers which assistant message owns each tool id
+//! and reports an error (meaning re-read history) when that context
+//! is missing, for example after attaching mid-turn.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
+
+use amaretto_proto::events::AssistantMessagePayload;
+use amaretto_proto::events::CompactionPayload;
+use amaretto_proto::events::ConfigChangedPayload;
+use amaretto_proto::events::Event;
+use amaretto_proto::events::IrBlock;
+use amaretto_proto::events::NoticePayload;
+use amaretto_proto::events::ScriptCallResultPayload;
+use amaretto_proto::events::ScriptCallStartedPayload;
+use amaretto_proto::events::SkillInvokedPayload;
+use amaretto_proto::events::ToolResultPayload;
+use amaretto_proto::events::ToolStartedPayload;
+use amaretto_proto::events::TurnEndedPayload;
+use amaretto_proto::events::TurnNotePayload;
+use amaretto_proto::events::UserMessagePayload;
+use harness_api::AssistantContent;
+use harness_api::CompactionContent;
+use harness_api::CompactionReason;
+use harness_api::CompactionStatus;
+use harness_api::ContentError;
+use harness_api::ContentPart;
+use harness_api::ContentUpdate;
+use harness_api::ConversationChange;
+use harness_api::ConversationEntry;
+use harness_api::ConversationEvent;
+use harness_api::ConversationTime;
+use harness_api::DataValue;
+use harness_api::Diagnostic;
+use harness_api::EntryContent;
+use harness_api::FinishReason;
+use harness_api::HistoryRecord;
+use harness_api::ItemId;
+use harness_api::MessageId;
+use harness_api::NativeEventId;
+use harness_api::ObservedModel;
+use harness_api::ServerChange;
+use harness_api::ServerEvent;
+use harness_api::SessionStatus;
+use harness_api::ToolCall;
+use harness_api::ToolContent;
+use harness_api::ToolState;
+use harness_api::ToolTarget;
+use harness_api::TurnOutcome;
+use harness_api::Usage;
+use identity::SessionId;
+use identity::SessionKey;
+use serde_json::Value;
+
+/// One projected record plus the seq of the event that produced it.
+/// Paging keys on the seq because most events produce zero or one
+/// record and tool results only settle an earlier record.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedRecord {
+    /// Seq of the producing event.
+    pub seq: i64,
+    /// The canonical record.
+    pub record: HistoryRecord,
+}
+
+/// Message used when a parent ends with a nested call still open.
+/// This mirrors the synthetic result Amaretto's own core logs on
+/// interrupt, so the adapter and the core agree.
+const INTERRUPTED_SCRIPT_MESSAGE: &str = "Interrupted before this call completed.";
+
+/// Parses an RFC 3339 timestamp to milliseconds since the Unix epoch.
+///
+/// Accepts the daemon's `YYYY-MM-DDTHH:MM:SS.mmmZ` spelling and an
+/// explicit numeric offset. Anything else is `None`, never a guess.
+pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let number =
+        |start: usize, len: usize| -> Option<i64> { text.get(start..start + len)?.parse().ok() };
+    let year = number(0, 4)?;
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let month = number(5, 2)?;
+    let day = number(8, 2)?;
+    if !matches!(bytes.get(10), Some(b'T') | Some(b' ')) {
+        return None;
+    }
+    let hour = number(11, 2)?;
+    let minute = number(14, 2)?;
+    let second = number(17, 2)?;
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let mut rest = text.get(19..)?;
+    let mut millis: i64 = 0;
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits: String = frac.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let mut padded = digits.clone();
+        while padded.len() < 3 {
+            padded.push('0');
+        }
+        millis = padded[..3].parse().ok()?;
+        rest = &frac[digits.len()..];
+    }
+    let offset_ms: i64 = if rest == "Z" || rest.is_empty() {
+        0
+    } else {
+        let off = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))?;
+        let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
+        let (oh, om) = off.split_once(':')?;
+        sign * (oh.parse::<i64>().ok()? * 3_600_000 + om.parse::<i64>().ok()? * 60_000)
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis
+        - offset_ms;
+    Some(total as f64)
+}
+
+fn diagnostic(kind: &str, raw: &str) -> Diagnostic {
+    fn limit(text: &str) -> (&str, bool) {
+        if text.len() <= Diagnostic::MAX_FIELD_BYTES {
+            return (text, false);
+        }
+        let mut end = Diagnostic::MAX_FIELD_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&text[..end], true)
+    }
+    let (kind, kind_cut) = limit(kind);
+    let (excerpt, excerpt_cut) = limit(raw);
+    Diagnostic::new(kind.to_owned(), excerpt.to_owned(), kind_cut || excerpt_cut)
+        .expect("diagnostic fields were bounded")
+}
+
+fn data_value(value: &Value) -> DataValue {
+    match value {
+        Value::Null => DataValue::Null,
+        Value::Bool(value) => DataValue::Boolean(*value),
+        Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                DataValue::Signed(value)
+            } else if let Some(value) = value.as_u64() {
+                DataValue::Unsigned(value)
+            } else {
+                DataValue::Float(value.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(value) => DataValue::Text(value.clone()),
+        Value::Array(values) => DataValue::Sequence(values.iter().map(data_value).collect()),
+        Value::Object(values) => DataValue::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), data_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// The canonical tool name for an Amaretto catalogue name.
+fn canonical_name(original: &str) -> String {
+    match original {
+        "read_file" => "read".to_owned(),
+        "write_file" => "write".to_owned(),
+        "edit_file" => "edit".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Canonical input for a top-level call: Amaretto's `old_string` and
+/// `new_string` become projection's `oldString` and `newString`.
+fn canonical_input(value: &Value) -> DataValue {
+    match value {
+        Value::Object(values) => DataValue::Object(
+            values
+                .iter()
+                .map(|(key, value)| {
+                    let key = match key.as_str() {
+                        "old_string" => "oldString".to_owned(),
+                        "new_string" => "newString".to_owned(),
+                        other => other.to_owned(),
+                    };
+                    (key, data_value(value))
+                })
+                .collect(),
+        ),
+        other => data_value(other),
+    }
+}
+
+fn object_data(pairs: Vec<(&str, DataValue)>) -> DataValue {
+    DataValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
+/// Parses an edit diff body (`@@ <rel>` then `- `/`+ ` lines) back
+/// into `(path, old_string, new_string)`.
+fn parse_edit_diff(body: &str) -> Option<(String, String, String)> {
+    let mut lines = body.lines();
+    let header = lines.next()?;
+    let path = header.strip_prefix("@@ ")?.trim().to_owned();
+    if path.is_empty() {
+        return None;
+    }
+    let mut old_lines: Vec<&str> = Vec::new();
+    let mut new_lines: Vec<&str> = Vec::new();
+    for line in lines {
+        if let Some(text) = line.strip_prefix("- ") {
+            old_lines.push(text);
+        } else if let Some(text) = line.strip_prefix("+ ") {
+            new_lines.push(text);
+        }
+    }
+    if old_lines.is_empty() && new_lines.is_empty() {
+        return None;
+    }
+    Some((path, old_lines.join("\n"), new_lines.join("\n")))
+}
+
+/// Synthesises the minimal input a nested call can honestly carry:
+/// the started summary is the call's subject (path, pattern or
+/// command by tool), and an edit result body carries its diff.
+fn synthesized_input(canonical: &str, summary: &str, body: &str) -> DataValue {
+    if canonical == "edit" {
+        if let Some((path, old, new)) = parse_edit_diff(body) {
+            return object_data(vec![
+                ("path", DataValue::Text(path)),
+                ("oldString", DataValue::Text(old)),
+                ("newString", DataValue::Text(new)),
+            ]);
+        }
+        if summary.is_empty() {
+            return DataValue::Object(BTreeMap::new());
+        }
+        // A result summary reads "edited <rel> (+n -m)"; a started
+        // summary is the path itself. Both give the path honestly.
+        let path = summary
+            .strip_prefix("edited ")
+            .map_or(summary, |rest| rest.split(" (").next().unwrap_or(rest));
+        return object_data(vec![("path", DataValue::Text(path.to_owned()))]);
+    }
+    let key = match canonical {
+        "read" | "write" | "edit" => "path",
+        "glob" | "grep" => "pattern",
+        "shell" => "command",
+        "webfetch" => "url",
+        _ => return DataValue::Object(BTreeMap::new()),
+    };
+    if summary.is_empty() {
+        return DataValue::Object(BTreeMap::new());
+    }
+    object_data(vec![(key, DataValue::Text(summary.to_owned()))])
+}
+
+fn entry(
+    session: &SessionKey,
+    native: String,
+    event: &Event,
+    content: EntryContent,
+) -> ConversationEntry {
+    let native = if MessageId::try_new(session.clone(), native.clone()).is_ok() {
+        native
+    } else {
+        format!("event-{}", event.seq)
+    };
+    let message =
+        MessageId::try_new(session.clone(), native.clone()).expect("fallback native id is valid");
+    let item = ItemId::try_new(session.clone(), None, native).expect("fallback native id is valid");
+    ConversationEntry::new(
+        item,
+        Some(message),
+        ConversationTime {
+            created: parse_ts_ms(&event.ts),
+            ..ConversationTime::default()
+        },
+        content,
+    )
+    .expect("message and item share a session")
+}
+
+fn usage(value: &amaretto_proto::events::Usage) -> Usage {
+    Usage {
+        input: value.input_tokens as f64,
+        output: value.output_tokens as f64,
+        reasoning: 0.0,
+        cache_read: value.cache_read_input_tokens as f64,
+        cache_write: value.cache_creation_input_tokens as f64,
+    }
+}
+
+fn finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "end_turn" | "stop" => FinishReason::Stop,
+        "tool_use" => FinishReason::ToolCalls,
+        "max_tokens" | "length" => FinishReason::Length,
+        "error" => FinishReason::Error,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Other,
+    }
+}
+
+fn tool_metadata(original_name: &str, pairs: Vec<(&str, DataValue)>) -> DataValue {
+    let mut map: BTreeMap<String, DataValue> = BTreeMap::new();
+    map.insert(
+        "amaretto_name".to_owned(),
+        DataValue::Text(original_name.to_owned()),
+    );
+    for (key, value) in pairs {
+        map.insert(key.to_owned(), value);
+    }
+    DataValue::Object(map)
+}
+
+fn merge_metadata(base: &DataValue, pairs: Vec<(&str, DataValue)>) -> DataValue {
+    let mut map = match base {
+        DataValue::Object(values) => values.clone(),
+        _ => BTreeMap::new(),
+    };
+    for (key, value) in pairs {
+        map.insert(key.to_owned(), value);
+    }
+    DataValue::Object(map)
+}
+
+fn tool_part(
+    native_id: String,
+    original_name: &str,
+    input: DataValue,
+    metadata: DataValue,
+) -> ContentPart {
+    ContentPart::Tool(Box::new(ToolCall {
+        id: native_id,
+        name: canonical_name(original_name),
+        executed: false,
+        state: ToolState::Running { input, metadata },
+        time: ConversationTime::default(),
+    }))
+}
+
+fn assistant_entry(
+    session: &SessionKey,
+    event: &Event,
+    payload: &AssistantMessagePayload,
+) -> ConversationEntry {
+    let parts = payload
+        .content
+        .iter()
+        .map(|block| match block {
+            IrBlock::Text { text } => ContentPart::Text(text.clone()),
+            IrBlock::Reasoning { text, .. } => ContentPart::Reasoning {
+                text: text.clone(),
+                created: None,
+                completed: None,
+            },
+            IrBlock::ToolCall {
+                id,
+                name,
+                input,
+                input_raw,
+            } => {
+                let state = match input_raw {
+                    Some(raw) => ToolState::Streaming { input: raw.clone() },
+                    None => ToolState::Running {
+                        input: canonical_input(input),
+                        metadata: tool_metadata(name, Vec::new()),
+                    },
+                };
+                ContentPart::Tool(Box::new(ToolCall {
+                    id: id.clone(),
+                    name: canonical_name(name),
+                    executed: false,
+                    state,
+                    time: ConversationTime::default(),
+                }))
+            }
+            IrBlock::Image { .. } | IrBlock::Document { .. } => {
+                let raw = serde_json::to_string(block).unwrap_or_default();
+                ContentPart::Unknown(Some(diagnostic("ir-block", &raw)))
+            }
+        })
+        .collect();
+    let native = payload
+        .message_id
+        .clone()
+        .filter(|id| MessageId::try_new(session.clone(), id.clone()).is_ok())
+        .unwrap_or_else(|| format!("assistant-{}", event.seq));
+    entry(
+        session,
+        native,
+        event,
+        EntryContent::Assistant(Box::new(AssistantContent {
+            agent: None,
+            model: Some(ObservedModel {
+                provider: payload.provider.clone(),
+                model: payload.model.clone(),
+                variant: None,
+            }),
+            parts,
+            finish: Some(finish_reason(&payload.stop_reason)),
+            raw_finish: Some(payload.stop_reason.clone()),
+            error: None,
+            cost: None,
+            usage: Some(usage(&payload.usage)),
+        })),
+    )
+}
+
+fn tool_input_of(tool: &ToolCall) -> DataValue {
+    match &tool.state {
+        ToolState::Streaming { input } => DataValue::Text(input.clone()),
+        ToolState::Running { input, .. }
+        | ToolState::Completed { input, .. }
+        | ToolState::Error { input, .. } => input.clone(),
+        ToolState::Unknown(_) => DataValue::Null,
+    }
+}
+
+fn tool_metadata_of(tool: &ToolCall) -> DataValue {
+    match &tool.state {
+        ToolState::Running { metadata, .. }
+        | ToolState::Completed { metadata, .. }
+        | ToolState::Error { metadata, .. } => metadata.clone(),
+        ToolState::Streaming { .. } | ToolState::Unknown(_) => {
+            tool_metadata(&tool.name, Vec::new())
+        }
+    }
+}
+
+fn settle_tool(tool: &mut ToolCall, is_error: bool, content_text: &str, metadata: DataValue) {
+    let input = tool_input_of(tool);
+    tool.executed = true;
+    let content = if content_text.is_empty() {
+        Vec::new()
+    } else {
+        vec![ToolContent::Text(content_text.to_owned())]
+    };
+    tool.state = if is_error {
+        let message = if content_text.is_empty() {
+            "tool failed".to_owned()
+        } else {
+            content_text.to_owned()
+        };
+        ToolState::Error {
+            input,
+            error: ContentError {
+                kind: "tool_error".to_owned(),
+                message,
+                status: None,
+                response_body: None,
+                retry_after_ms: None,
+            },
+            content,
+            metadata,
+        }
+    } else {
+        ToolState::Completed {
+            input,
+            content,
+            metadata,
+        }
+    };
+}
+
+fn result_metadata(payload: &ToolResultPayload) -> DataValue {
+    let mut pairs: Vec<(&str, DataValue)> = vec![
+        ("summary", DataValue::Text(payload.ui.summary.clone())),
+        ("body_kind", DataValue::Text(payload.ui.body_kind.clone())),
+        ("synthetic", DataValue::Boolean(payload.synthetic)),
+        ("duration_ms", DataValue::Signed(payload.duration_ms)),
+    ];
+    if !payload.ui.body.is_empty() {
+        pairs.push(("body", DataValue::Text(payload.ui.body.clone())));
+    }
+    if let Some(blob) = &payload.blob {
+        pairs.push(("blob", DataValue::Text(blob.clone())));
+    }
+    tool_metadata(&payload.name, pairs)
+}
+
+fn script_result_metadata(payload: &ScriptCallResultPayload) -> Vec<(&str, DataValue)> {
+    let mut pairs: Vec<(&str, DataValue)> = vec![
+        ("summary", DataValue::Text(payload.ui.summary.clone())),
+        ("body_kind", DataValue::Text(payload.ui.body_kind.clone())),
+        ("synthetic", DataValue::Boolean(payload.synthetic)),
+        ("duration_ms", DataValue::Signed(payload.duration_ms)),
+    ];
+    if !payload.ui.body.is_empty() {
+        pairs.push(("body", DataValue::Text(payload.ui.body.clone())));
+    }
+    pairs
+}
+
+fn payload_of<T>(event: &Event) -> Option<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::from_value(event.payload.clone()).ok()
+}
+
+/// Events a compaction range suppresses, by seq.
+fn suppressed_seqs(events: &[Event]) -> HashSet<i64> {
+    let mut suppressed: HashSet<i64> = HashSet::new();
+    for event in events {
+        if event.kind != amaretto_proto::events::COMPACTION {
+            continue;
+        }
+        let Some(payload) = payload_of::<CompactionPayload>(event) else {
+            continue;
+        };
+        if let Some(range) = &payload.range {
+            for other in events {
+                if other.seq >= range.from_seq && other.seq <= range.to_seq {
+                    suppressed.insert(other.seq);
+                }
+            }
+        } else if let Some(cut) = payload.cut_seq {
+            for other in events {
+                if other.seq < cut && other.seq != event.seq {
+                    suppressed.insert(other.seq);
+                }
+            }
+        }
+    }
+    suppressed
+}
+
+/// Batch projector over one session's committed events.
+struct Projector<'a> {
+    session: &'a SessionKey,
+    records: Vec<DecodedRecord>,
+    /// Native tool id to record index of its assistant entry.
+    tools: HashMap<String, usize>,
+    /// Synthetic script id to record index.
+    scripts: HashMap<String, usize>,
+    /// Script ids already settled (first result wins).
+    script_settled: HashSet<String>,
+    /// Open script ids by parent tool call id.
+    script_open_by_parent: HashMap<String, Vec<String>>,
+}
+
+impl<'a> Projector<'a> {
+    fn push(&mut self, seq: i64, record: HistoryRecord) -> usize {
+        self.records.push(DecodedRecord { seq, record });
+        self.records.len() - 1
+    }
+
+    fn diagnostic(&mut self, event: &Event, kind: &str, excerpt: &str) {
+        let raw = if excerpt.is_empty() {
+            serde_json::to_string(&event.payload).unwrap_or_default()
+        } else {
+            excerpt.to_owned()
+        };
+        self.push(event.seq, HistoryRecord::Diagnostic(diagnostic(kind, &raw)));
+    }
+
+    /// Runs `f` on the tool part with this native id in record `index`.
+    fn with_tool(&mut self, index: usize, tool_id: &str, f: impl FnOnce(&mut ToolCall)) -> bool {
+        let Some(DecodedRecord {
+            record: HistoryRecord::Entry(entry),
+            ..
+        }) = self.records.get_mut(index)
+        else {
+            return false;
+        };
+        let EntryContent::Assistant(assistant) = &mut entry.content else {
+            return false;
+        };
+        for part in &mut assistant.parts {
+            if let ContentPart::Tool(tool) = part {
+                if tool.id == tool_id {
+                    f(tool);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn settle_open_scripts(&mut self, parent_call_id: &str) {
+        let Some(open) = self.script_open_by_parent.remove(parent_call_id) else {
+            return;
+        };
+        for synthetic in open {
+            if self.script_settled.contains(&synthetic) {
+                continue;
+            }
+            self.script_settled.insert(synthetic.clone());
+            if let Some(index) = self.scripts.get(&synthetic).copied() {
+                self.with_tool(index, &synthetic, |tool| {
+                    let metadata = merge_metadata(
+                        &tool_metadata_of(tool),
+                        vec![
+                            ("synthetic", DataValue::Boolean(true)),
+                            (
+                                "origin",
+                                DataValue::Text("started-without-result".to_owned()),
+                            ),
+                        ],
+                    );
+                    settle_tool(tool, true, INTERRUPTED_SCRIPT_MESSAGE, metadata);
+                });
+            }
+        }
+    }
+
+    fn settle_script_result(&mut self, event: &Event, payload: &ScriptCallResultPayload) {
+        let synthetic = format!(
+            "{}/{}/{}",
+            payload.parent_call_id, payload.script_id, payload.call_id
+        );
+        if self.script_settled.contains(&synthetic) {
+            self.diagnostic(event, "duplicate-script-call-result", &synthetic);
+            return;
+        }
+        let message = if payload.is_error {
+            if !payload.content.is_empty() {
+                payload.content.clone()
+            } else if !payload.ui.summary.is_empty() {
+                payload.ui.summary.clone()
+            } else {
+                "tool failed".to_owned()
+            }
+        } else {
+            payload.content.clone()
+        };
+        let pairs = script_result_metadata(payload);
+        let input = synthesized_input(
+            &canonical_name(&payload.name),
+            &payload.ui.summary,
+            &payload.ui.body,
+        );
+        let diff_input = if canonical_name(&payload.name) == "edit" {
+            parse_edit_diff(&payload.ui.body).map(|(path, old, new)| {
+                object_data(vec![
+                    ("path", DataValue::Text(path)),
+                    ("oldString", DataValue::Text(old)),
+                    ("newString", DataValue::Text(new)),
+                ])
+            })
+        } else {
+            None
+        };
+        if let Some(index) = self.scripts.get(&synthetic).copied() {
+            self.script_settled.insert(synthetic.clone());
+            let settled = self.with_tool(index, &synthetic, |tool| {
+                // An edit result body is richer than the started
+                // summary, so let it replace the input only when the
+                // diff actually parsed. A summary-only input may be
+                // filled from the result when the start gave none.
+                let replacement = match &diff_input {
+                    Some(diff) => Some(diff.clone()),
+                    None => match tool_input_of(tool) {
+                        DataValue::Object(ref map) if map.is_empty() => Some(input.clone()),
+                        _ => None,
+                    },
+                };
+                if let (Some(replacement), ToolState::Running { input: slot, .. }) =
+                    (replacement, &mut tool.state)
+                {
+                    *slot = replacement;
+                }
+                let metadata = merge_metadata(&tool_metadata_of(tool), pairs);
+                settle_tool(tool, payload.is_error, &message, metadata);
+            });
+            if !settled {
+                self.script_settled.remove(&synthetic);
+            }
+            return;
+        }
+        // Result without a started call: synthesise the row from the
+        // result alone, in the parent's entry when it is known.
+        self.script_settled.insert(synthetic.clone());
+        let Some(parent_index) = self.tools.get(&payload.parent_call_id).copied() else {
+            self.diagnostic(event, "script-call-result-without-parent", &synthetic);
+            return;
+        };
+        let metadata = tool_metadata(
+            &payload.name,
+            script_result_metadata(payload)
+                .into_iter()
+                .chain([(
+                    "origin",
+                    DataValue::Text("result-without-started".to_owned()),
+                )])
+                .collect::<Vec<_>>(),
+        );
+        let mut tool = ToolCall {
+            id: synthetic.clone(),
+            name: canonical_name(&payload.name),
+            executed: true,
+            state: ToolState::Running { input, metadata },
+            time: ConversationTime::default(),
+        };
+        let metadata = tool_metadata_of(&tool);
+        settle_tool(&mut tool, payload.is_error, &message, metadata);
+        let appended = self.append_tool(parent_index, &synthetic, tool);
+        if !appended {
+            self.diagnostic(event, "script-call-result-without-parent", &synthetic);
+            return;
+        }
+        self.scripts.insert(synthetic, parent_index);
+    }
+
+    fn append_tool(&mut self, index: usize, tool_id: &str, new_tool: ToolCall) -> bool {
+        let Some(DecodedRecord {
+            record: HistoryRecord::Entry(entry),
+            ..
+        }) = self.records.get_mut(index)
+        else {
+            return false;
+        };
+        let EntryContent::Assistant(assistant) = &mut entry.content else {
+            return false;
+        };
+        if assistant
+            .parts
+            .iter()
+            .any(|part| matches!(part, ContentPart::Tool(tool) if tool.id == tool_id))
+        {
+            return false;
+        }
+        assistant.parts.push(ContentPart::Tool(Box::new(new_tool)));
+        true
+    }
+
+    fn project(&mut self, event: &Event) {
+        match event.kind.as_str() {
+            amaretto_proto::events::USER_MESSAGE => {
+                let Some(payload) = payload_of::<UserMessagePayload>(event) else {
+                    self.diagnostic(event, "user-message", "");
+                    return;
+                };
+                let mut text = String::new();
+                let mut attachments = Vec::new();
+                for block in &payload.content {
+                    match block {
+                        IrBlock::Text { text: part } => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(part);
+                        }
+                        other => {
+                            if let Ok(value) = serde_json::to_value(other) {
+                                attachments.push(data_value(&value));
+                            }
+                        }
+                    }
+                }
+                let entry = entry(
+                    self.session,
+                    format!("user-{}", event.seq),
+                    event,
+                    EntryContent::User { text, attachments },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::ASSISTANT_MESSAGE => {
+                let Some(payload) = payload_of::<AssistantMessagePayload>(event) else {
+                    self.diagnostic(event, "assistant-message", "");
+                    return;
+                };
+                let entry = assistant_entry(self.session, event, &payload);
+                let index = self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+                if let Some(DecodedRecord {
+                    record: HistoryRecord::Entry(entry),
+                    ..
+                }) = self.records.get(index)
+                {
+                    if let EntryContent::Assistant(assistant) = &entry.content {
+                        for part in &assistant.parts {
+                            if let ContentPart::Tool(tool) = part {
+                                self.tools.insert(tool.id.clone(), index);
+                            }
+                        }
+                    }
+                }
+            }
+            amaretto_proto::events::TOOL_STARTED => {
+                let Some(payload) = payload_of::<ToolStartedPayload>(event) else {
+                    self.diagnostic(event, "tool-started", "");
+                    return;
+                };
+                let Some(index) = self.tools.get(&payload.tool_call_id).copied() else {
+                    self.diagnostic(event, "tool-started", &payload.tool_call_id);
+                    return;
+                };
+                self.with_tool(index, &payload.tool_call_id, |tool| {
+                    tool.name = canonical_name(&payload.name);
+                    tool.executed = true;
+                    let metadata = merge_metadata(
+                        &tool_metadata_of(tool),
+                        vec![
+                            ("ui_title", DataValue::Text(payload.ui.title.clone())),
+                            ("ui_summary", DataValue::Text(payload.ui.summary.clone())),
+                        ],
+                    );
+                    if let ToolState::Running { metadata: slot, .. } = &mut tool.state {
+                        *slot = metadata;
+                    }
+                });
+            }
+            amaretto_proto::events::TOOL_RESULT => {
+                let Some(payload) = payload_of::<ToolResultPayload>(event) else {
+                    self.diagnostic(event, "tool-result", "");
+                    return;
+                };
+                self.settle_open_scripts(&payload.tool_call_id);
+                let Some(index) = self.tools.get(&payload.tool_call_id).copied() else {
+                    self.diagnostic(event, "tool-result", &payload.tool_call_id);
+                    return;
+                };
+                let text = payload.content.text();
+                let metadata = result_metadata(&payload);
+                self.with_tool(index, &payload.tool_call_id, |tool| {
+                    settle_tool(tool, payload.is_error, &text, metadata);
+                });
+            }
+            amaretto_proto::events::SCRIPT_CALL_STARTED => {
+                let Some(payload) = payload_of::<ScriptCallStartedPayload>(event) else {
+                    self.diagnostic(event, "script-call-started", "");
+                    return;
+                };
+                let synthetic = format!(
+                    "{}/{}/{}",
+                    payload.parent_call_id, payload.script_id, payload.call_id
+                );
+                if self.scripts.contains_key(&synthetic) {
+                    self.diagnostic(event, "duplicate-script-call-started", &synthetic);
+                    return;
+                }
+                let Some(parent_index) = self.tools.get(&payload.parent_call_id).copied() else {
+                    self.diagnostic(event, "script-call-started", &synthetic);
+                    return;
+                };
+                let input =
+                    synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, "");
+                let metadata = tool_metadata(
+                    &payload.name,
+                    vec![
+                        (
+                            "parent_call_id",
+                            DataValue::Text(payload.parent_call_id.clone()),
+                        ),
+                        ("script_id", DataValue::Text(payload.script_id.clone())),
+                        ("origin", DataValue::Text("script-call".to_owned())),
+                        ("ui_title", DataValue::Text(payload.ui.title.clone())),
+                        ("ui_summary", DataValue::Text(payload.ui.summary.clone())),
+                    ],
+                );
+                let part = tool_part(synthetic.clone(), &payload.name, input, metadata);
+                let ContentPart::Tool(tool) = part else {
+                    return;
+                };
+                if self.append_tool(parent_index, &synthetic, *tool) {
+                    self.scripts.insert(synthetic.clone(), parent_index);
+                    self.script_open_by_parent
+                        .entry(payload.parent_call_id.clone())
+                        .or_default()
+                        .push(synthetic);
+                } else {
+                    self.diagnostic(event, "duplicate-script-call-started", &synthetic);
+                }
+            }
+            amaretto_proto::events::SCRIPT_CALL_RESULT => {
+                let Some(payload) = payload_of::<ScriptCallResultPayload>(event) else {
+                    self.diagnostic(event, "script-call-result", "");
+                    return;
+                };
+                self.settle_script_result(event, &payload);
+            }
+            amaretto_proto::events::TURN_ENDED => {
+                let parents: Vec<String> = self.script_open_by_parent.keys().cloned().collect();
+                for parent in parents {
+                    self.settle_open_scripts(&parent);
+                }
+                let Some(payload) = payload_of::<TurnEndedPayload>(event) else {
+                    self.diagnostic(event, "turn-ended", "");
+                    return;
+                };
+                let outcome = match payload.reason.as_str() {
+                    "end_turn" => TurnOutcome::Succeeded,
+                    "interrupted" => TurnOutcome::Interrupted,
+                    "error" => TurnOutcome::Failed,
+                    _ => TurnOutcome::Unknown,
+                };
+                let error = payload.detail.clone().map(|message| ContentError {
+                    kind: "turn_ended".to_owned(),
+                    message,
+                    status: None,
+                    response_body: None,
+                    retry_after_ms: None,
+                });
+                let entry = entry(
+                    self.session,
+                    format!("turn-ended-{}", event.seq),
+                    event,
+                    EntryContent::Idle { outcome, error },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::TURN_NOTE => {
+                let Some(payload) = payload_of::<TurnNotePayload>(event) else {
+                    self.diagnostic(event, "turn-note", "");
+                    return;
+                };
+                let entry = entry(
+                    self.session,
+                    format!("turn-note-{}", event.seq),
+                    event,
+                    EntryContent::User {
+                        text: payload.text,
+                        attachments: Vec::new(),
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::NOTICE => {
+                let Some(payload) = payload_of::<NoticePayload>(event) else {
+                    self.diagnostic(event, "notice", "");
+                    return;
+                };
+                let entry = entry(
+                    self.session,
+                    format!("notice-{}", event.seq),
+                    event,
+                    EntryContent::System {
+                        text: payload.text,
+                        description: Some(payload.level.as_str().to_owned()),
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::CONFIG_CHANGED => {
+                let Some(payload) = payload_of::<ConfigChangedPayload>(event) else {
+                    return;
+                };
+                if payload.model.is_some() {
+                    let entry = entry(
+                        self.session,
+                        format!("config-{}", event.seq),
+                        event,
+                        EntryContent::ModelSelected,
+                    );
+                    self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+                } else if let Some(agent) = payload.agent {
+                    let entry = entry(
+                        self.session,
+                        format!("config-{}", event.seq),
+                        event,
+                        EntryContent::AgentSelected {
+                            agent,
+                            previous: None,
+                        },
+                    );
+                    self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+                }
+            }
+            amaretto_proto::events::SKILL_INVOKED => {
+                let Some(payload) = payload_of::<SkillInvokedPayload>(event) else {
+                    self.diagnostic(event, "skill-invoked", "");
+                    return;
+                };
+                let entry = entry(
+                    self.session,
+                    format!("skill-{}", event.seq),
+                    event,
+                    EntryContent::Skill {
+                        id: payload.name.clone(),
+                        name: payload.name,
+                        text: payload.source,
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::COMPACTION => {
+                let Some(payload) = payload_of::<CompactionPayload>(event) else {
+                    self.diagnostic(event, "compaction", "");
+                    return;
+                };
+                let mut extra: BTreeMap<String, DataValue> = BTreeMap::new();
+                extra.insert(
+                    "tokens_before_est".to_owned(),
+                    DataValue::Signed(payload.tokens_before_est),
+                );
+                if let Some(mode) = &payload.mode {
+                    extra.insert("mode".to_owned(), DataValue::Text(mode.clone()));
+                }
+                if let Some(focus) = &payload.focus {
+                    extra.insert("focus".to_owned(), DataValue::Text(focus.clone()));
+                }
+                if !payload.rehydration.is_empty() {
+                    let text = payload
+                        .rehydration
+                        .iter()
+                        .map(|item| format!("{}: {}", item.title, item.text))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    extra.insert("rehydration".to_owned(), DataValue::Text(text));
+                }
+                let entry = entry(
+                    self.session,
+                    format!("compaction-{}", event.seq),
+                    event,
+                    EntryContent::Compaction(Box::new(CompactionContent {
+                        status: CompactionStatus::Completed,
+                        reason: CompactionReason::Unknown,
+                        summary: Some(payload.summary),
+                        error: None,
+                        cost: None,
+                        usage: Some(usage(&payload.usage)),
+                        extra,
+                    })),
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::APPROVAL_REQUESTED => {
+                let excerpt = event
+                    .payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.diagnostic(event, "approval-requested", &excerpt);
+            }
+            amaretto_proto::events::QUESTION_ASKED => {
+                let excerpt = event
+                    .payload
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.diagnostic(event, "question-asked", &excerpt);
+            }
+            amaretto_proto::events::TURN_STARTED
+            | amaretto_proto::events::APPROVAL_RESOLVED
+            | amaretto_proto::events::QUESTION_ANSWERED
+            | amaretto_proto::events::WAIT_RESOLVED
+            | amaretto_proto::events::RESOURCE_STARTED
+            | amaretto_proto::events::RESOURCE_ENDED
+            | amaretto_proto::events::MCP_SERVER_STATE
+            | amaretto_proto::events::CHECKPOINT
+            | amaretto_proto::events::UNDO
+            | amaretto_proto::events::REWIND
+            | amaretto_proto::events::PLAN_PROPOSED
+            | amaretto_proto::events::PLAN_RESOLVED
+            | amaretto_proto::events::SYS_CORE_STARTED
+            | amaretto_proto::events::SYS_CORE_EXITED
+            | amaretto_proto::events::SYS_FORKED => {
+                // Lifecycle facts with no entry shape in this contract.
+                // Approvals and questions also arrive live as prompts.
+            }
+            other => {
+                self.diagnostic(event, other, "");
+            }
+        }
+    }
+}
+
+/// Projects committed events (any order) into records in seq order.
+pub(crate) fn decode_events(session: &SessionKey, events: &[Event]) -> Vec<DecodedRecord> {
+    let mut sorted: Vec<&Event> = events.iter().collect();
+    sorted.sort_by_key(|event| event.seq);
+    let suppressed = suppressed_seqs(events);
+    let mut projector = Projector {
+        session,
+        records: Vec::new(),
+        tools: HashMap::new(),
+        scripts: HashMap::new(),
+        script_settled: HashSet::new(),
+        script_open_by_parent: HashMap::new(),
+    };
+    for event in sorted {
+        if suppressed.contains(&event.seq) && event.kind != amaretto_proto::events::COMPACTION {
+            continue;
+        }
+        // A later compaction may suppress an earlier compaction
+        // entry: its own seq is in the range, so skip it too.
+        if suppressed.contains(&event.seq)
+            && event.kind == amaretto_proto::events::COMPACTION
+            && events.iter().any(|other| {
+                other.seq > event.seq
+                    && other.kind == amaretto_proto::events::COMPACTION
+                    && payload_of::<CompactionPayload>(other).is_some_and(|payload| {
+                        payload.range.is_some_and(|range| {
+                            event.seq >= range.from_seq && event.seq <= range.to_seq
+                        })
+                    })
+            })
+        {
+            continue;
+        }
+        projector.project(event);
+    }
+    projector.records
+}
+
+/// Where a live tool id lives, learned from assistant messages.
+#[derive(Clone)]
+struct ToolLoc {
+    item: ItemId,
+    message: MessageId,
+    input: DataValue,
+}
+
+/// Stateful translator for live committed events on one connection.
+#[derive(Default)]
+pub(crate) struct LiveTranslator {
+    tools: HashMap<String, ToolLoc>,
+    script_settled: HashSet<String>,
+    prompts: HashMap<String, (String, amaretto_proto::client::PromptKind)>,
+}
+
+impl LiveTranslator {
+    /// Remembers a daemon prompt so its resolution maps to the right
+    /// permission or form change.
+    pub(crate) fn note_prompt(
+        &mut self,
+        prompt_id: &str,
+        sid: &str,
+        kind: amaretto_proto::client::PromptKind,
+    ) {
+        self.prompts
+            .insert(prompt_id.to_owned(), (sid.to_owned(), kind));
+    }
+
+    /// The session and kind recorded for a prompt id, when known.
+    pub(crate) fn prompt_kind(
+        &self,
+        prompt_id: &str,
+    ) -> Option<(String, amaretto_proto::client::PromptKind)> {
+        self.prompts.get(prompt_id).cloned()
+    }
+
+    fn content_update(
+        session: &SessionKey,
+        event: &Event,
+        message: MessageId,
+        change: ConversationChange,
+    ) -> ContentUpdate {
+        let message = identity::MessageId::try_new(message.native()).unwrap_or_else(|_| {
+            identity::MessageId::try_new("event").expect("fallback id is valid")
+        });
+        let outcome = NativeEventId::try_new(session.clone(), format!("event-{}", event.seq))
+            .map_err(|error| error.to_string())
+            .and_then(|native| {
+                ConversationEvent::new(Some(native), change)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            });
+        ContentUpdate {
+            session: session.session().clone(),
+            message,
+            streamed: false,
+            event: outcome,
+        }
+    }
+
+    fn entry_update(
+        &self,
+        session: &SessionKey,
+        event: &Event,
+        entry: ConversationEntry,
+    ) -> ContentUpdate {
+        let message = entry.message().cloned().unwrap_or_else(|| {
+            MessageId::from_upstream(
+                session.clone(),
+                &identity::MessageId::try_new(format!("event-{}", event.seq))
+                    .expect("fallback id is valid"),
+            )
+        });
+        Self::content_update(
+            session,
+            event,
+            message,
+            ConversationChange::EntryStarted(entry),
+        )
+    }
+
+    fn tool_target(loc: &ToolLoc, native: &str) -> Result<ToolTarget, String> {
+        ToolTarget::new(loc.item.clone(), loc.message.clone(), native.to_owned())
+            .map_err(|error| error.to_string())
+    }
+
+    fn register_assistant(&mut self, entry: &ConversationEntry) {
+        let (Some(item), Some(message)) = (Some(entry.item().clone()), entry.message().cloned())
+        else {
+            return;
+        };
+        if let EntryContent::Assistant(assistant) = &entry.content {
+            for part in &assistant.parts {
+                if let ContentPart::Tool(tool) = part {
+                    self.tools.insert(
+                        tool.id.clone(),
+                        ToolLoc {
+                            item: item.clone(),
+                            message: message.clone(),
+                            input: tool_input_of(tool),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn register_script(&mut self, synthetic: &str, parent: &ToolLoc, input: DataValue) {
+        self.tools.insert(
+            synthetic.to_owned(),
+            ToolLoc {
+                item: parent.item.clone(),
+                message: parent.message.clone(),
+                input,
+            },
+        );
+    }
+
+    /// Translates one committed event for one session.
+    pub(crate) fn translate(&mut self, session: &SessionKey, event: &Event) -> ServerEvent {
+        let created = parse_ts_ms(&event.ts);
+        let sid: SessionId = session.session().clone();
+        let plain = |change: ServerChange| ServerEvent {
+            created,
+            change,
+            content: None,
+        };
+        match event.kind.as_str() {
+            amaretto_proto::events::USER_MESSAGE
+            | amaretto_proto::events::TURN_NOTE
+            | amaretto_proto::events::NOTICE
+            | amaretto_proto::events::SKILL_INVOKED => {
+                let mut projector = Projector {
+                    session,
+                    records: Vec::new(),
+                    tools: HashMap::new(),
+                    scripts: HashMap::new(),
+                    script_settled: HashSet::new(),
+                    script_open_by_parent: HashMap::new(),
+                };
+                projector.project(event);
+                match projector.records.into_iter().next() {
+                    Some(DecodedRecord {
+                        record: HistoryRecord::Entry(entry),
+                        ..
+                    }) => ServerEvent {
+                        created,
+                        change: ServerChange::Other,
+                        content: Some(self.entry_update(session, event, *entry)),
+                    },
+                    _ => plain(ServerChange::Other),
+                }
+            }
+            amaretto_proto::events::ASSISTANT_MESSAGE => {
+                let Some(payload) = payload_of::<AssistantMessagePayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                let entry = assistant_entry(session, event, &payload);
+                self.register_assistant(&entry);
+                let update = self.entry_update(session, event, entry);
+                ServerEvent {
+                    created,
+                    change: ServerChange::Other,
+                    content: Some(update),
+                }
+            }
+            amaretto_proto::events::TOOL_STARTED => {
+                let Some(payload) = payload_of::<ToolStartedPayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                let Some(loc) = self.tools.get(&payload.tool_call_id).cloned() else {
+                    return ServerEvent {
+                        created,
+                        change: ServerChange::Other,
+                        content: Some(ContentUpdate {
+                            session: sid,
+                            message: identity::MessageId::try_new(format!("event-{}", event.seq))
+                                .unwrap_or_else(|_| {
+                                    identity::MessageId::try_new("event")
+                                        .expect("fallback id is valid")
+                                }),
+                            streamed: false,
+                            event: Err("tool-started without assistant context".to_owned()),
+                        }),
+                    };
+                };
+                let change = Self::tool_target(&loc, &payload.tool_call_id).map(|target| {
+                    ConversationChange::ToolCalled {
+                        target,
+                        input: loc.input.clone(),
+                        executed: true,
+                    }
+                });
+                let message = loc.message.clone();
+                ServerEvent {
+                    created,
+                    change: ServerChange::Other,
+                    content: Some(Self::content_update(
+                        session,
+                        event,
+                        message,
+                        change.unwrap_or(ConversationChange::Diagnostic(diagnostic(
+                            "tool-started",
+                            &payload.tool_call_id,
+                        ))),
+                    )),
+                }
+            }
+            amaretto_proto::events::TOOL_RESULT => {
+                let Some(payload) = payload_of::<ToolResultPayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                self.tool_result(session, event, created, &payload)
+            }
+            amaretto_proto::events::SCRIPT_CALL_STARTED => {
+                let Some(payload) = payload_of::<ScriptCallStartedPayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                let synthetic = format!(
+                    "{}/{}/{}",
+                    payload.parent_call_id, payload.script_id, payload.call_id
+                );
+                let Some(parent) = self.tools.get(&payload.parent_call_id).cloned() else {
+                    return plain(ServerChange::Other);
+                };
+                let input =
+                    synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, "");
+                self.register_script(&synthetic, &parent, input.clone());
+                let message = parent.message.clone();
+                let change = Self::tool_target(&parent, &synthetic).map(|target| {
+                    ConversationChange::ToolCalled {
+                        target,
+                        input,
+                        executed: true,
+                    }
+                });
+                match change {
+                    Ok(change) => ServerEvent {
+                        created,
+                        change: ServerChange::Other,
+                        content: Some(Self::content_update(session, event, message, change)),
+                    },
+                    Err(_) => plain(ServerChange::Other),
+                }
+            }
+            amaretto_proto::events::SCRIPT_CALL_RESULT => {
+                let Some(payload) = payload_of::<ScriptCallResultPayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                let synthetic = format!(
+                    "{}/{}/{}",
+                    payload.parent_call_id, payload.script_id, payload.call_id
+                );
+                if self.script_settled.contains(&synthetic) {
+                    return plain(ServerChange::Other);
+                }
+                let loc = match self.tools.get(&synthetic).cloned() {
+                    Some(loc) => loc,
+                    None => {
+                        let Some(parent) = self.tools.get(&payload.parent_call_id).cloned() else {
+                            return plain(ServerChange::Other);
+                        };
+                        let input = synthesized_input(
+                            &canonical_name(&payload.name),
+                            &payload.ui.summary,
+                            &payload.ui.body,
+                        );
+                        self.register_script(&synthetic, &parent, input);
+                        self.tools.get(&synthetic).cloned().unwrap_or(parent)
+                    }
+                };
+                self.script_settled.insert(synthetic.clone());
+                let text = payload.content.clone();
+                let content = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ToolContent::Text(text)]
+                };
+                let message = loc.message.clone();
+                let change = Self::tool_target(&loc, &synthetic).map(|target| {
+                    if payload.is_error {
+                        let msg = if payload.content.is_empty() {
+                            payload.ui.summary.clone()
+                        } else {
+                            payload.content.clone()
+                        };
+                        ConversationChange::ToolFailed {
+                            target,
+                            error: ContentError {
+                                kind: "tool_error".to_owned(),
+                                message: msg,
+                                status: None,
+                                response_body: None,
+                                retry_after_ms: None,
+                            },
+                            content,
+                            executed: true,
+                        }
+                    } else {
+                        ConversationChange::ToolSucceeded {
+                            target,
+                            content,
+                            executed: true,
+                        }
+                    }
+                });
+                match change {
+                    Ok(change) => ServerEvent {
+                        created,
+                        change: ServerChange::ToolFinished { session: sid },
+                        content: Some(Self::content_update(session, event, message, change)),
+                    },
+                    Err(_) => plain(ServerChange::Other),
+                }
+            }
+            amaretto_proto::events::TURN_STARTED => plain(ServerChange::SessionStatus {
+                session: sid,
+                status: SessionStatus::Busy,
+            }),
+            amaretto_proto::events::TURN_ENDED => {
+                let Some(payload) = payload_of::<TurnEndedPayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                self.script_settled.clear();
+                let outcome = match payload.reason.as_str() {
+                    "end_turn" => TurnOutcome::Succeeded,
+                    "interrupted" => TurnOutcome::Interrupted,
+                    "error" => TurnOutcome::Failed,
+                    _ => TurnOutcome::Unknown,
+                };
+                let error = payload.detail.clone().map(|message| ContentError {
+                    kind: "turn_ended".to_owned(),
+                    message,
+                    status: None,
+                    response_body: None,
+                    retry_after_ms: None,
+                });
+                let entry = entry(
+                    session,
+                    format!("turn-ended-{}", event.seq),
+                    event,
+                    EntryContent::Idle { outcome, error },
+                );
+                let update = self.entry_update(session, event, entry);
+                ServerEvent {
+                    created,
+                    change: ServerChange::SessionIdle { session: sid },
+                    content: Some(update),
+                }
+            }
+            amaretto_proto::events::COMPACTION => {
+                let mut projector = Projector {
+                    session,
+                    records: Vec::new(),
+                    tools: HashMap::new(),
+                    scripts: HashMap::new(),
+                    script_settled: HashSet::new(),
+                    script_open_by_parent: HashMap::new(),
+                };
+                projector.project(event);
+                match projector.records.into_iter().next() {
+                    Some(DecodedRecord {
+                        record: HistoryRecord::Entry(entry),
+                        ..
+                    }) => ServerEvent {
+                        created,
+                        change: ServerChange::CompactionEnded { session: sid },
+                        content: Some(self.entry_update(session, event, *entry)),
+                    },
+                    _ => plain(ServerChange::Other),
+                }
+            }
+            amaretto_proto::events::CONFIG_CHANGED => plain(ServerChange::Reload),
+            other => plain(ServerChange::Unknown(other.to_owned())),
+        }
+    }
+
+    fn tool_result(
+        &mut self,
+        session: &SessionKey,
+        event: &Event,
+        created: Option<f64>,
+        payload: &ToolResultPayload,
+    ) -> ServerEvent {
+        let sid = session.session().clone();
+        let Some(loc) = self.tools.get(&payload.tool_call_id).cloned() else {
+            return ServerEvent {
+                created,
+                change: ServerChange::Other,
+                content: Some(ContentUpdate {
+                    session: sid,
+                    message: identity::MessageId::try_new(format!("event-{}", event.seq))
+                        .unwrap_or_else(|_| {
+                            identity::MessageId::try_new("event").expect("fallback id is valid")
+                        }),
+                    streamed: false,
+                    event: Err("tool-result without assistant context".to_owned()),
+                }),
+            };
+        };
+        let text = payload.content.text();
+        let content = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![ToolContent::Text(text)]
+        };
+        let message = loc.message.clone();
+        let change = Self::tool_target(&loc, &payload.tool_call_id).map(|target| {
+            if payload.is_error {
+                ConversationChange::ToolFailed {
+                    target,
+                    error: ContentError {
+                        kind: "tool_error".to_owned(),
+                        message: if payload.content.text().is_empty() {
+                            payload.ui.summary.clone()
+                        } else {
+                            payload.content.text()
+                        },
+                        status: None,
+                        response_body: None,
+                        retry_after_ms: None,
+                    },
+                    content,
+                    executed: true,
+                }
+            } else {
+                ConversationChange::ToolSucceeded {
+                    target,
+                    content,
+                    executed: true,
+                }
+            }
+        });
+        match change {
+            Ok(change) => ServerEvent {
+                created,
+                change: ServerChange::ToolFinished { session: sid },
+                content: Some(Self::content_update(session, event, message, change)),
+            },
+            Err(_) => ServerEvent {
+                created,
+                change: ServerChange::Other,
+                content: None,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amaretto_proto::events::AssistantMessagePayload;
+    use amaretto_proto::events::IrBlock;
+    use amaretto_proto::events::ToolResultContent;
+    use amaretto_proto::events::ToolResultPayload;
+    use amaretto_proto::events::ToolResultUi;
+    use amaretto_proto::events::TurnEndedPayload;
+    use amaretto_proto::events::TurnStartedPayload;
+    use amaretto_proto::events::Usage as ProtoUsage;
+    use amaretto_proto::events::UserMessagePayload;
+    use identity::ServerId;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_test").expect("valid session id"),
+        )
+    }
+
+    fn event(seq: i64, kind: &str, payload: impl serde::Serialize) -> Event {
+        Event {
+            seq,
+            ts: "2026-01-01T00:00:00.000Z".to_owned(),
+            kind: kind.to_owned(),
+            payload: serde_json::to_value(payload).expect("payload serialises"),
+        }
+    }
+
+    fn assistant_with_execute() -> Event {
+        event(
+            3,
+            amaretto_proto::events::ASSISTANT_MESSAGE,
+            AssistantMessagePayload {
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                message_id: Some("msg_1".to_owned()),
+                content: vec![IrBlock::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "execute".to_owned(),
+                    input: serde_json::json!({"code": "tools.read_file({path: 'a.rs'})"}),
+                    input_raw: None,
+                }],
+                stop_reason: "tool_use".to_owned(),
+                usage: ProtoUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_input_tokens: 7,
+                    cache_creation_input_tokens: 2,
+                },
+                interrupted: false,
+                usage_raw: None,
+                request_sha256: None,
+                tail_sha256: None,
+                request_blob: None,
+            },
+        )
+    }
+
+    fn tool_result(seq: i64, is_error: bool, content: &str) -> Event {
+        event(
+            seq,
+            amaretto_proto::events::TOOL_RESULT,
+            ToolResultPayload {
+                tool_call_id: "call_1".to_owned(),
+                name: "execute".to_owned(),
+                content: ToolResultContent::Text(content.to_owned()),
+                is_error,
+                blob: None,
+                synthetic: false,
+                duration_ms: 42,
+                ui: ToolResultUi {
+                    summary: "1 calls, ok".to_owned(),
+                    body_kind: "code".to_owned(),
+                    body: String::new(),
+                },
+            },
+        )
+    }
+
+    fn script_started(seq: i64, call_id: &str, name: &str, summary: &str) -> Event {
+        event(
+            seq,
+            amaretto_proto::events::SCRIPT_CALL_STARTED,
+            ScriptCallStartedPayload {
+                parent_call_id: "call_1".to_owned(),
+                script_id: "s-1".to_owned(),
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                ui: amaretto_proto::events::ToolStartedUi {
+                    title: "Read".to_owned(),
+                    summary: summary.to_owned(),
+                },
+            },
+        )
+    }
+
+    fn script_result(
+        seq: i64,
+        call_id: &str,
+        name: &str,
+        is_error: bool,
+        content: &str,
+        summary: &str,
+        body: &str,
+    ) -> Event {
+        event(
+            seq,
+            amaretto_proto::events::SCRIPT_CALL_RESULT,
+            ScriptCallResultPayload {
+                parent_call_id: "call_1".to_owned(),
+                script_id: "s-1".to_owned(),
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                is_error,
+                content: content.to_owned(),
+                synthetic: false,
+                duration_ms: 3,
+                ui: ToolResultUi {
+                    summary: summary.to_owned(),
+                    body_kind: "text".to_owned(),
+                    body: body.to_owned(),
+                },
+            },
+        )
+    }
+
+    fn assistant_parts(records: &[DecodedRecord]) -> Vec<ToolCall> {
+        let mut tools = Vec::new();
+        for record in records {
+            if let HistoryRecord::Entry(entry) = &record.record {
+                if let EntryContent::Assistant(assistant) = &entry.content {
+                    for part in &assistant.parts {
+                        if let ContentPart::Tool(tool) = part {
+                            tools.push((**tool).clone());
+                        }
+                    }
+                }
+            }
+        }
+        tools
+    }
+
+    fn diagnostics(records: &[DecodedRecord]) -> Vec<String> {
+        records
+            .iter()
+            .filter_map(|record| match &record.record {
+                HistoryRecord::Diagnostic(diag) => Some(diag.kind().to_owned()),
+                HistoryRecord::Entry(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn script_calls_unwrap_with_first_result_and_synthetic_failure() {
+        let key = session();
+        let events = vec![
+            assistant_with_execute(),
+            script_started(4, "sc-1", "read_file", "src/main.rs"),
+            script_started(5, "sc-2", "shell", "cargo test"),
+            script_result(6, "sc-1", "read_file", false, "file body", "1 lines", ""),
+            script_result(7, "sc-1", "read_file", false, "second body", "1 lines", ""),
+            tool_result(8, false, "script done"),
+        ];
+        let records = decode_events(&key, &events);
+        let tools = assistant_parts(&records);
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].name, "execute");
+        // Unwrapped sibling carries the synthetic id and canonical name.
+        assert_eq!(tools[1].id, "call_1/s-1/sc-1");
+        assert_eq!(tools[1].name, "read");
+        assert_eq!(
+            tool_input_of(&tools[1]),
+            object_data(vec![("path", DataValue::Text("src/main.rs".to_owned()))])
+        );
+        assert!(
+            matches!(&tools[1].state, ToolState::Completed { content, .. }
+                if content == &[ToolContent::Text("file body".to_owned())]),
+            "first result wins"
+        );
+        // Started without a result settles synthetic-failed at parent end.
+        assert_eq!(tools[2].id, "call_1/s-1/sc-2");
+        assert_eq!(tools[2].name, "shell");
+        assert!(matches!(&tools[2].state, ToolState::Error { error, .. }
+                if error.message == INTERRUPTED_SCRIPT_MESSAGE));
+        assert_eq!(diagnostics(&records), vec!["duplicate-script-call-result"]);
+    }
+
+    #[test]
+    fn script_result_without_started_synthesises_its_row() {
+        let key = session();
+        let events = vec![
+            assistant_with_execute(),
+            script_result(
+                4,
+                "sc-9",
+                "edit_file",
+                true,
+                "boom",
+                "edited a.rs",
+                "@@ a.rs\n- old\n+ new\n",
+            ),
+            tool_result(5, false, "done"),
+        ];
+        let records = decode_events(&key, &events);
+        let tools = assistant_parts(&records);
+        let edit = tools
+            .iter()
+            .find(|tool| tool.id == "call_1/s-1/sc-9")
+            .expect("synthesised row");
+        assert_eq!(edit.name, "edit");
+        assert_eq!(
+            tool_input_of(edit),
+            object_data(vec![
+                ("path", DataValue::Text("a.rs".to_owned())),
+                ("oldString", DataValue::Text("old".to_owned())),
+                ("newString", DataValue::Text("new".to_owned())),
+            ])
+        );
+        assert!(matches!(&edit.state, ToolState::Error { .. }));
+    }
+
+    #[test]
+    fn compaction_range_suppresses_replaced_events() {
+        let key = session();
+        let user = |seq: i64, text: &str| {
+            event(
+                seq,
+                amaretto_proto::events::USER_MESSAGE,
+                UserMessagePayload {
+                    content: vec![IrBlock::Text {
+                        text: text.to_owned(),
+                    }],
+                    steer: false,
+                },
+            )
+        };
+        let compaction = event(
+            4,
+            amaretto_proto::events::COMPACTION,
+            CompactionPayload {
+                v: Some(2),
+                mode: Some("full".to_owned()),
+                range: Some(amaretto_proto::events::CompactionRange {
+                    from_seq: 1,
+                    to_seq: 3,
+                }),
+                summary: "what happened".to_owned(),
+                cut_seq: None,
+                focus: None,
+                rehydration: Vec::new(),
+                tokens_before_est: 900,
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                usage: ProtoUsage::default(),
+            },
+        );
+        let events = vec![
+            user(1, "old one"),
+            user(2, "old two"),
+            user(3, "old three"),
+            compaction,
+            user(5, "fresh"),
+        ];
+        let records = decode_events(&key, &events);
+        let texts: Vec<String> = records
+            .iter()
+            .filter_map(|record| match &record.record {
+                HistoryRecord::Entry(entry) => match &entry.content {
+                    EntryContent::User { text, .. } => Some(text.clone()),
+                    EntryContent::Compaction(content) => content.summary.clone(),
+                    _ => None,
+                },
+                HistoryRecord::Diagnostic(_) => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["what happened", "fresh"]);
+    }
+
+    #[test]
+    fn turn_ended_projects_idle_and_usage_maps() {
+        let key = session();
+        let events = vec![
+            event(
+                1,
+                amaretto_proto::events::TURN_STARTED,
+                TurnStartedPayload {
+                    turn_id: "t-1".to_owned(),
+                    trigger: "input".to_owned(),
+                    wait_id: None,
+                },
+            ),
+            assistant_with_execute(),
+            event(
+                4,
+                amaretto_proto::events::TURN_ENDED,
+                TurnEndedPayload {
+                    turn_id: "t-1".to_owned(),
+                    reason: "interrupted".to_owned(),
+                    detail: None,
+                    wait: None,
+                },
+            ),
+        ];
+        let records = decode_events(&key, &events);
+        let mut saw_idle = false;
+        for record in &records {
+            if let HistoryRecord::Entry(entry) = &record.record {
+                match &entry.content {
+                    EntryContent::Idle { outcome, .. } => {
+                        assert_eq!(*outcome, TurnOutcome::Interrupted);
+                        saw_idle = true;
+                    }
+                    EntryContent::Assistant(assistant) => {
+                        let usage = assistant.usage.expect("usage");
+                        assert_eq!(usage.input, 10.0);
+                        assert_eq!(usage.cache_read, 7.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_idle);
+    }
+
+    #[test]
+    fn timestamps_parse_daemon_spelling() {
+        assert_eq!(parse_ts_ms("1970-01-01T00:00:01.500Z"), Some(1500.0));
+        assert_eq!(
+            parse_ts_ms("2026-01-01T00:00:00.000Z"),
+            parse_ts_ms("2026-01-01T01:00:00+01:00")
+        );
+        assert_eq!(parse_ts_ms("not a timestamp"), None);
+    }
+}

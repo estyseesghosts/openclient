@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Amaretto daemon socket adapter (skeleton)."
+description = "Amaretto daemon socket adapter."
 
 [lints]
 workspace = true
@@ -20,4 +20,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 
 [dev-dependencies]
+amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+harness-api.workspace = true
+identity.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
