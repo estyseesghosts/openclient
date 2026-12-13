@@ -108,7 +108,6 @@ use harness_api::Delivery;
 use harness_api::FileDiff;
 use harness_api::InboxUser;
 use harness_api::ModelInfo;
-use harness_api::ModelRef;
 use harness_api::PermissionRequest;
 use harness_api::ServerEvent;
 use harness_api::SessionFilter;
@@ -491,8 +490,6 @@ enum Completion {
     },
     SwitchModel {
         epoch: ConnectionEpoch,
-        session: SessionKey,
-        model: ModelRef,
         completion: oneshot::Sender<Result<(), String>>,
         result: Result<(), BackendError>,
     },
