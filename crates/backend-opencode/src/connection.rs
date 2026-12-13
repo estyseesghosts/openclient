@@ -56,6 +56,8 @@ pub const fn open_code_prompt_policy() -> domain::PromptPolicy {
         OPENCODE_ADMITTED_KINDS,
         domain::MentionDialect::OpenCodeUri,
     )
+    .with_rewind_model(domain::RewindModel::StagedFiles)
+    .with_goal_model(domain::GoalModel::Rounds)
 }
 
 /// Everything needed to open OpenCode connections to one service generation.
@@ -398,6 +400,12 @@ impl domain::Connection for OpenCodeConnection {
     }
     fn prompt_policy(&self) -> domain::PromptPolicy {
         open_code_prompt_policy()
+    }
+    fn rewind_model(&self) -> domain::RewindModel {
+        domain::RewindModel::StagedFiles
+    }
+    fn goal_model(&self) -> domain::GoalModel {
+        domain::GoalModel::Rounds
     }
 }
 
@@ -754,10 +762,12 @@ impl domain::InspectionBackend for OpenCodeConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::open_code_prompt_policy;
     use super::MAX_ATTACHMENT_BYTES;
+    use super::open_code_prompt_policy;
     use harness_api::AttachmentKind;
+    use harness_api::GoalModel;
     use harness_api::MentionDialect;
+    use harness_api::RewindModel;
 
     #[test]
     fn opencode_reports_its_20_mb_limit_and_all_current_kinds() {
@@ -776,5 +786,7 @@ mod tests {
             assert!(policy.admits(kind), "{kind:?}");
         }
         assert_eq!(policy.mention_dialect, MentionDialect::OpenCodeUri);
+        assert_eq!(policy.rewind_model, RewindModel::StagedFiles);
+        assert_eq!(policy.goal_model, GoalModel::Rounds);
     }
 }

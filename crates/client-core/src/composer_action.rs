@@ -5,6 +5,9 @@
 //! It depends only on the wire enum, never on GPUI or a window.
 
 use harness_api::Delivery;
+use harness_api::Feature;
+use runtime::Capabilities;
+use runtime::Capability;
 
 /// What activating the composer's primary action does right now.
 ///
@@ -50,6 +53,16 @@ impl ComposerAction {
             Self::Steer => "Steer the running turn (Option+Return)",
         }
     }
+
+    /// Whether a harness without a durable inbox can offer this action.
+    /// Queue is the only action that needs one; Send and Steer do not.
+    #[must_use]
+    pub const fn is_offered(self, inbox_supported: bool) -> bool {
+        match self {
+            Self::Queue => inbox_supported,
+            Self::Send | Self::Steer => true,
+        }
+    }
 }
 
 /// Chooses the action from live state.
@@ -73,12 +86,47 @@ pub const fn resolve(active_execution: bool, steer_override: bool) -> ComposerAc
     }
 }
 
+/// Chooses the action when the harness may have no durable inbox.
+///
+/// Without [`Feature::Inbox`] there is nowhere to park a draft, so a busy
+/// session steers instead of queueing (the Amaretto shape); Send and Steer
+/// survive unchanged. With an inbox this is exactly [`resolve`].
+#[must_use]
+pub const fn resolve_with_inbox(
+    active_execution: bool,
+    steer_override: bool,
+    inbox_supported: bool,
+) -> ComposerAction {
+    match (active_execution, steer_override, inbox_supported) {
+        (false, _, _) => ComposerAction::Send,
+        (true, true, _) => ComposerAction::Steer,
+        (true, false, true) => ComposerAction::Queue,
+        (true, false, false) => ComposerAction::Steer,
+    }
+}
+
+/// Chooses the action from a snapshot's capabilities.
+///
+/// Only an explicitly unsupported inbox changes the answer: unknown or
+/// offline capability state keeps the durable-queue reading, matching how
+/// command classification treats a feature that is not yet known to be
+/// absent.
+#[must_use]
+pub fn resolve_for_capabilities(
+    active_execution: bool,
+    steer_override: bool,
+    capabilities: Capabilities,
+) -> ComposerAction {
+    let inbox_supported = capabilities.state(Feature::Inbox) != Capability::Unsupported;
+    resolve_with_inbox(active_execution, steer_override, inbox_supported)
+}
+
 #[cfg(test)]
 mod tests {
     use harness_api::Delivery;
 
-    use super::resolve;
     use super::ComposerAction;
+    use super::resolve;
 
     #[test]
     fn an_idle_session_sends_even_with_the_steer_modifier() {
@@ -90,6 +138,27 @@ mod tests {
     fn a_busy_session_queues_and_the_modifier_steers() {
         assert_eq!(resolve(true, false), ComposerAction::Queue);
         assert_eq!(resolve(true, true), ComposerAction::Steer);
+    }
+
+    #[test]
+    fn without_an_inbox_queue_collapses_to_steer_and_the_rest_survive() {
+        use super::resolve_with_inbox;
+
+        assert_eq!(
+            resolve_with_inbox(false, false, false),
+            ComposerAction::Send
+        );
+        assert_eq!(resolve_with_inbox(false, true, false), ComposerAction::Send);
+        assert_eq!(
+            resolve_with_inbox(true, false, false),
+            ComposerAction::Steer
+        );
+        assert_eq!(resolve_with_inbox(true, true, false), ComposerAction::Steer);
+        assert_eq!(resolve_with_inbox(true, false, true), ComposerAction::Queue);
+        assert!(!ComposerAction::Queue.is_offered(false));
+        assert!(ComposerAction::Queue.is_offered(true));
+        assert!(ComposerAction::Send.is_offered(false));
+        assert!(ComposerAction::Steer.is_offered(false));
     }
 
     #[test]

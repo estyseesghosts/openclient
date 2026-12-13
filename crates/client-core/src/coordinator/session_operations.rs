@@ -1,6 +1,5 @@
 //! Session mutations and deferred action authority.
 
-use crate::view_eligibility;
 use crate::PreparedJobCancel;
 use crate::PreparedMarkView;
 use crate::PreparedRevert;
@@ -9,13 +8,17 @@ use crate::RewindReview;
 use crate::StageConfirmation;
 use crate::ViewBlocked;
 use crate::ViewCandidate;
+use crate::view_eligibility;
+use harness_api::Feature;
 use harness_api::ModelRef;
 use harness_api::PromptDraft;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::ServerId;
 use identity::SessionKey;
+use runtime::Capability;
 use runtime::RevertAction;
+use runtime::ServerHandle;
 
 use super::ClientCoordinator;
 use crate::action_origin::DraftActionOrigin;
@@ -101,13 +104,14 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares a stage from a confirmation that still describes the review.
-    /// `None` means the selection or preview changed after it was shown.
+    /// `None` means the selection or preview changed after it was shown,
+    /// or the review's harness model does not stage file reverts.
     pub fn prepare_revert_stage(
         &mut self,
         review: &RewindReview,
         confirmation: &StageConfirmation,
     ) -> Option<Result<PreparedRevert, ActionBlocked>> {
-        review.still_holds(confirmation).then(|| {
+        (review.can_stage() && review.still_holds(confirmation)).then(|| {
             self.prepare_revert(
                 &confirmation.session,
                 RevertAction::Stage {
@@ -142,6 +146,7 @@ impl<D> ClientCoordinator<D> {
     ) -> Result<PreparedRevert, ActionBlocked> {
         let captured = self.capture_session_action(session)?;
         let (target, handle) = self.validate_session_action(captured)?;
+        require_feature(&handle, session, Feature::Rewind)?;
         let operation = self.actions.issue();
         Ok(PreparedRevert::new(
             operation,
@@ -217,6 +222,7 @@ impl<D> ClientCoordinator<D> {
     ) -> Result<PreparedQueueMutation, ActionBlocked> {
         let session = captured.session().clone();
         let (target, handle) = self.validate_session_action(captured)?;
+        require_feature(&handle, &session, Feature::Inbox)?;
         let operation = self.actions.issue();
         Ok(PreparedQueueMutation::new(
             operation, session, target, mutation, handle,
@@ -318,4 +324,22 @@ impl<D> ClientCoordinator<D> {
         }
         Ok((captured.target, captured.handle))
     }
+}
+
+/// Refuses preparation when the session's harness explicitly does not
+/// offer `feature`. Unknown capability state still prepares: the runtime
+/// revalidates against the live connection before sending, so only a
+/// declared absence is hidden here.
+fn require_feature(
+    handle: &ServerHandle,
+    session: &SessionKey,
+    feature: Feature,
+) -> Result<(), ActionBlocked> {
+    if handle.snapshot().capabilities.state(feature) == Capability::Unsupported {
+        return Err(ActionBlocked::UnsupportedFeature {
+            session: session.clone(),
+            feature,
+        });
+    }
+    Ok(())
 }

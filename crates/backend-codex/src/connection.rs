@@ -23,10 +23,10 @@ use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
 use serde::de::DeserializeOwned;
-use serde_json::json;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use serde_json::json;
 use tokio::sync::OnceCell;
+use tokio::sync::mpsc;
 
 use crate::file_uri;
 use crate::items;
@@ -1073,9 +1073,19 @@ impl domain::Connection for CodexConnection {
     }
     fn prompt_policy(&self) -> domain::PromptPolicy {
         // Codex reports no attachment limit or mention dialect of its own
-        // through this contract, so it takes the conservative default:
-        // no admitted attachments, typed text unchanged.
+        // through this contract, so it keeps the conservative prompt
+        // default: no admitted attachments, typed text unchanged. Its
+        // rewind drops later turns without touching files, and its native
+        // goal is accounted in tokens.
         domain::PromptPolicy::default()
+            .with_rewind_model(domain::RewindModel::HistoryRevert)
+            .with_goal_model(domain::GoalModel::Tokens)
+    }
+    fn rewind_model(&self) -> domain::RewindModel {
+        domain::RewindModel::HistoryRevert
+    }
+    fn goal_model(&self) -> domain::GoalModel {
+        domain::GoalModel::Tokens
     }
 }
 

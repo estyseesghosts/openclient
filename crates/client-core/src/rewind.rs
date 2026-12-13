@@ -2,9 +2,12 @@
 //!
 //! Selecting and previewing never change anything on the server. A stage can
 //! only be built from a confirmation that still names the selection and the
-//! preview the reader was shown.
+//! preview the reader was shown, and only under a harness whose reported
+//! rewind model stages files. The staged half belongs to that model; the
+//! boundary selection here is harness-generic.
 
 use harness_api::FileDiff;
+use harness_api::RewindModel;
 use identity::MessageId;
 use identity::SessionKey;
 
@@ -49,6 +52,7 @@ pub struct StageConfirmation {
 /// One session's rewind browsing.
 #[derive(Debug)]
 pub struct RewindReview {
+    model: RewindModel,
     session: SessionKey,
     boundaries: Vec<Boundary>,
     selected: usize,
@@ -60,10 +64,29 @@ pub struct RewindReview {
 impl RewindReview {
     /// Starts browsing with the newest boundary selected. `None` when the
     /// session has no user message to rewind to.
+    ///
+    /// This legacy constructor assumes the staged-file model, the reader
+    /// OpenCode serves. Callers that know the harness model should use
+    /// [`Self::new_with_model`], so a harness that does not stage can
+    /// never build a stage confirmation here.
     #[must_use]
     pub fn new(session: SessionKey, boundaries: Vec<Boundary>) -> Option<Self> {
+        Self::new_with_model(session, boundaries, RewindModel::StagedFiles)
+    }
+
+    /// Starts browsing under one harness's reported rewind model, with
+    /// the newest boundary selected. `None` when the session has no user
+    /// message to rewind to. Boundary selection and preview are generic;
+    /// only staging is gated on the model.
+    #[must_use]
+    pub fn new_with_model(
+        session: SessionKey,
+        boundaries: Vec<Boundary>,
+        model: RewindModel,
+    ) -> Option<Self> {
         let selected = boundaries.len().checked_sub(1)?;
         Some(Self {
+            model,
             session,
             boundaries,
             selected,
@@ -71,6 +94,20 @@ impl RewindReview {
             preview: RewindPreview::NotRequested,
             revision: 0,
         })
+    }
+
+    /// The rewind model this review was opened under.
+    #[must_use]
+    pub const fn model(&self) -> RewindModel {
+        self.model
+    }
+
+    /// Whether this review may stage a confirmation at all. Only a
+    /// staged-file harness may; every other model browses boundaries
+    /// without a stage behind them.
+    #[must_use]
+    pub const fn can_stage(&self) -> bool {
+        self.model.stages_files()
     }
 
     /// Owning session.
@@ -140,10 +177,12 @@ impl RewindReview {
     }
 
     /// Captures what the reader is about to confirm. Refused until the file
-    /// preview has been shown.
+    /// preview has been shown, and refused outright unless this harness
+    /// stages file reverts: a history-revert, fork-checkpoint or
+    /// no-rewind harness has no staged confirmation to capture.
     #[must_use]
     pub fn confirm(&self) -> Option<StageConfirmation> {
-        if !matches!(self.preview, RewindPreview::Files(_)) {
+        if !self.can_stage() || !matches!(self.preview, RewindPreview::Files(_)) {
             return None;
         }
         Some(StageConfirmation {
@@ -171,6 +210,8 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
+    use harness_api::RewindModel;
+
     use super::Boundary;
     use super::RewindPreview;
     use super::RewindReview;
@@ -183,6 +224,37 @@ mod tests {
             created_ms: 0,
         };
         RewindReview::new(session, vec![boundary("a"), boundary("b")]).expect("boundaries")
+    }
+
+    fn review_with_model(model: RewindModel) -> RewindReview {
+        let session = SessionKey::new(ServerId::new(), SessionId::try_new("ses_1").expect("id"));
+        let boundary = |name: &str| Boundary {
+            message: MessageId::try_new(name).expect("id"),
+            text: name.into(),
+            created_ms: 0,
+        };
+        RewindReview::new_with_model(session, vec![boundary("a"), boundary("b")], model)
+            .expect("boundaries")
+    }
+
+    #[test]
+    fn only_a_staged_files_model_can_confirm() {
+        for model in [
+            RewindModel::None,
+            RewindModel::HistoryRevert,
+            RewindModel::ForkCheckpoint,
+        ] {
+            let mut review = review_with_model(model);
+            assert!(!review.can_stage(), "{model:?} must not stage");
+            let ticket = review.begin_preview().expect("ticket");
+            review.finish_preview(&ticket, Ok(Vec::new()));
+            assert!(review.confirm().is_none(), "{model:?} confirmed a stage");
+        }
+        let mut review = review_with_model(RewindModel::StagedFiles);
+        assert!(review.can_stage());
+        let ticket = review.begin_preview().expect("ticket");
+        review.finish_preview(&ticket, Ok(Vec::new()));
+        assert!(review.confirm().is_some());
     }
 
     #[test]

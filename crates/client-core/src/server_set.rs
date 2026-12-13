@@ -76,6 +76,14 @@ pub enum ActionBlocked {
         /// Safe explanation.
         reason: String,
     },
+    /// The connected harness does not offer the feature this action needs
+    /// (a durable inbox for a queue change, staged rewind for a revert).
+    UnsupportedFeature {
+        /// Intended session.
+        session: SessionKey,
+        /// Feature the harness does not offer.
+        feature: harness_api::Feature,
+    },
 }
 
 impl fmt::Display for ActionBlocked {
@@ -128,6 +136,11 @@ impl fmt::Display for ActionBlocked {
             Self::NotOwned { session, reason } => write!(
                 formatter,
                 "the request is not owned by session {}: {reason}",
+                session.session()
+            ),
+            Self::UnsupportedFeature { session, feature } => write!(
+                formatter,
+                "session {} is on a harness without the {feature:?} feature",
                 session.session()
             ),
         }

@@ -837,11 +837,71 @@ impl MentionDialect {
     }
 }
 
-/// What a harness admits in a prompt, and how typed references are sent.
+/// How a harness rewinds a session to an earlier boundary.
 ///
-/// The default refuses every attachment and sends typed text unchanged, so
-/// an adapter that reports nothing fails closed instead of inheriting
-/// another harness' numbers.
+/// OpenCode stages a file revert and applies it on a later commit; Codex
+/// drops later turns from the conversation without touching files; a
+/// checkpoint harness forks and restores a checkpoint in one step. These
+/// are different operations sharing only the boundary a person picked, so
+/// the client gates the staged half on RewindModel::StagedFiles alone
+/// instead of assuming every harness stages.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RewindModel {
+    /// No rewind operation: boundary selection is browsing only.
+    #[default]
+    None,
+    /// A staged file revert is previewed, confirmed, then staged.
+    StagedFiles,
+    /// Later turns are dropped from history; files are not changed.
+    HistoryRevert,
+    /// Rewinding forks at the boundary and restores a checkpoint atomically.
+    ForkCheckpoint,
+}
+
+impl RewindModel {
+    /// Whether this model stages a file revert behind a confirmation.
+    #[must_use]
+    pub const fn stages_files(self) -> bool {
+        matches!(self, Self::StagedFiles)
+    }
+
+    /// Whether this model offers any rewind operation at all.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// How a harness measures progress toward a native goal.
+///
+/// A client-local plan is kept on the device either way; this describes
+/// only the server's native goal surface, so a harness reporting
+/// GoalModel::None offers no native goal command to show.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GoalModel {
+    /// The harness has no native goal.
+    #[default]
+    None,
+    /// Progress is counted in continuation rounds.
+    Rounds,
+    /// Progress is counted in tokens spent.
+    Tokens,
+}
+
+impl GoalModel {
+    /// Whether this harness offers a native goal surface at all.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// What a harness admits in a prompt, how typed references are sent, and
+/// which rewind and native-goal models it reports.
+///
+/// The default refuses every attachment, sends typed text unchanged, and
+/// reports no rewind and no native goal, so an adapter that reports
+/// nothing fails closed instead of inheriting another harness' numbers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PromptPolicy {
     /// Per-attachment byte limit; zero refuses every payload.
@@ -850,6 +910,11 @@ pub struct PromptPolicy {
     pub admitted_kinds: &'static [AttachmentKind],
     /// How typed `@` references are sent.
     pub mention_dialect: MentionDialect,
+    /// How the harness rewinds; RewindModel::None unless reported.
+    pub rewind_model: RewindModel,
+    /// How the harness measures a native goal; GoalModel::None unless
+    /// reported.
+    pub goal_model: GoalModel,
 }
 
 impl Default for PromptPolicy {
@@ -858,6 +923,8 @@ impl Default for PromptPolicy {
             max_attachment_bytes: 0,
             admitted_kinds: &[],
             mention_dialect: MentionDialect::PlainText,
+            rewind_model: RewindModel::None,
+            goal_model: GoalModel::None,
         }
     }
 }
@@ -874,7 +941,23 @@ impl PromptPolicy {
             max_attachment_bytes,
             admitted_kinds,
             mention_dialect,
+            rewind_model: RewindModel::None,
+            goal_model: GoalModel::None,
         }
+    }
+
+    /// Reports the rewind model this harness offers.
+    #[must_use]
+    pub const fn with_rewind_model(mut self, rewind_model: RewindModel) -> Self {
+        self.rewind_model = rewind_model;
+        self
+    }
+
+    /// Reports the native-goal model this harness offers.
+    #[must_use]
+    pub const fn with_goal_model(mut self, goal_model: GoalModel) -> Self {
+        self.goal_model = goal_model;
+        self
     }
 
     /// Whether this policy admits one sniffed kind.
@@ -928,13 +1011,26 @@ pub trait Connection: SessionBackend {
     fn prompt_policy(&self) -> PromptPolicy {
         PromptPolicy::default()
     }
+    /// How this harness rewinds. Defaults to the model named by the
+    /// prompt policy, which is RewindModel::None unless reported.
+    fn rewind_model(&self) -> RewindModel {
+        self.prompt_policy().rewind_model
+    }
+    /// How this harness measures a native goal. Defaults to the model
+    /// named by the prompt policy, which is GoalModel::None unless
+    /// reported.
+    fn goal_model(&self) -> GoalModel {
+        self.prompt_policy().goal_model
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::AttachmentKind;
+    use super::GoalModel;
     use super::MentionDialect;
     use super::PromptPolicy;
+    use super::RewindModel;
 
     #[test]
     fn the_default_policy_refuses_attachments_and_sends_plain_text() {
@@ -945,6 +1041,10 @@ mod tests {
         assert!(!policy.mention_dialect.uses_open_code_uri());
         assert!(!policy.admits(AttachmentKind::Png));
         assert!(!policy.admits(AttachmentKind::Text));
+        assert_eq!(policy.rewind_model, RewindModel::None);
+        assert_eq!(policy.goal_model, GoalModel::None);
+        assert!(!policy.rewind_model.is_supported());
+        assert!(!policy.goal_model.is_supported());
     }
 
     #[test]
@@ -956,5 +1056,21 @@ mod tests {
         assert!(policy.admits(AttachmentKind::Text));
         assert!(!policy.admits(AttachmentKind::Pdf));
         assert!(policy.mention_dialect.uses_open_code_uri());
+    }
+
+    #[test]
+    fn reported_rewind_and_goal_models_stay_visible() {
+        let policy = PromptPolicy::default()
+            .with_rewind_model(RewindModel::StagedFiles)
+            .with_goal_model(GoalModel::Rounds);
+        assert_eq!(policy.rewind_model, RewindModel::StagedFiles);
+        assert!(policy.rewind_model.stages_files());
+        assert!(policy.rewind_model.is_supported());
+        assert_eq!(policy.goal_model, GoalModel::Rounds);
+        assert!(policy.goal_model.is_supported());
+        assert!(!RewindModel::HistoryRevert.stages_files());
+        assert!(!RewindModel::ForkCheckpoint.stages_files());
+        assert!(RewindModel::HistoryRevert.is_supported());
+        assert!(GoalModel::Tokens.is_supported());
     }
 }

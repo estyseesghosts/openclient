@@ -8,11 +8,14 @@
 //! A renderer may paint the result however it likes, but it never invents a new
 //! identity or matches a completion to "the latest action".
 
+use harness_api::Feature;
 use identity::SessionKey;
+use runtime::Capabilities;
+use runtime::Capability;
 use runtime::RuntimeError;
 
-use crate::settlement::action_scope;
 use crate::settlement::ActionScope;
+use crate::settlement::action_scope;
 
 /// Monotonic identity of one application operation.
 ///
@@ -77,6 +80,46 @@ pub enum OperationKind {
     ModelSwitch,
     /// The session agent was switched.
     AgentSwitch,
+}
+
+impl OperationKind {
+    /// The harness feature this operation cannot run without, when one
+    /// gates it. A durable queue change needs the inbox; a harness that
+    /// only steers (no inbox) must never prepare one. Prompt, interrupt
+    /// and the session lifecycle kinds are gated at their own prepare
+    /// sites, so they name no feature here.
+    #[must_use]
+    pub const fn required_feature(self) -> Option<Feature> {
+        match self {
+            Self::Revert => Some(Feature::Rewind),
+            Self::Compaction => Some(Feature::Compaction),
+            Self::SideQuestion => Some(Feature::SideQuestions),
+            Self::QueueMutation => Some(Feature::Inbox),
+            Self::JobCancel => Some(Feature::Jobs),
+            Self::Shell => Some(Feature::Shell),
+            Self::MarkViewed => Some(Feature::ReadReceipts),
+            Self::PermissionReply | Self::FormReply | Self::FormCancel => {
+                Some(Feature::Interactions)
+            }
+            Self::LocationFormReply | Self::LocationFormCancel => Some(Feature::LocationForms),
+            Self::ModelSwitch => Some(Feature::ModelSelection),
+            Self::AgentSwitch => Some(Feature::AgentSelection),
+            Self::Prompt
+            | Self::SessionMutation
+            | Self::NamedCommand
+            | Self::CreateSession
+            | Self::Interrupt => None,
+        }
+    }
+
+    /// Whether a snapshot's capabilities support this operation. Only an
+    /// explicitly unsupported feature refuses; unknown state is left to
+    /// the runtime, which revalidates before sending.
+    #[must_use]
+    pub fn supported_by(self, capabilities: Capabilities) -> bool {
+        self.required_feature()
+            .is_none_or(|feature| capabilities.state(feature) != Capability::Unsupported)
+    }
 }
 
 /// A dispatched operation's typed result, still carrying its origin identity.
@@ -146,6 +189,28 @@ mod tests {
         );
         assert_eq!(outcome.operation, OperationId::new(17));
         assert_eq!(outcome.kind, OperationKind::Prompt);
+    }
+
+    #[test]
+    fn queue_and_revert_kinds_name_their_gating_features() {
+        use harness_api::Feature;
+        use runtime::Capabilities;
+
+        assert_eq!(
+            OperationKind::QueueMutation.required_feature(),
+            Some(Feature::Inbox)
+        );
+        assert_eq!(
+            OperationKind::Revert.required_feature(),
+            Some(Feature::Rewind)
+        );
+        assert_eq!(OperationKind::Prompt.required_feature(), None);
+        // A default snapshot declares nothing, so every feature reads as
+        // unsupported there and gated kinds refuse while ungated kinds pass.
+        let capabilities = Capabilities::default();
+        assert!(!OperationKind::QueueMutation.supported_by(capabilities));
+        assert!(!OperationKind::Revert.supported_by(capabilities));
+        assert!(OperationKind::Prompt.supported_by(capabilities));
     }
 
     #[test]

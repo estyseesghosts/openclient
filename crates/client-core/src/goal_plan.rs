@@ -4,12 +4,22 @@
 //! server, read out of assistant prose on its own, or allowed to change a task
 //! except by an explicit user action.
 
+use harness_api::GoalModel;
 use identity::SessionKey;
 use serde::Deserialize;
 use serde::Serialize;
 
 /// Version of the stored document.
 pub const GOAL_PLAN_SCHEMA: u32 = 1;
+
+/// Whether a native goal surface (the server's own goal command and
+/// status) may be shown for a harness with this goal model. The local
+/// plan in this module is kept on the device and stays available either
+/// way; only the server-owned surface hides when the model is None.
+#[must_use]
+pub const fn native_goal_available(model: GoalModel) -> bool {
+    model.is_supported()
+}
 
 /// Progress of one task, set only by the user.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -336,11 +346,22 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
-    use super::parse_steps;
     use super::GoalPlan;
     use super::PlanEdit;
     use super::PlanError;
     use super::TaskStatus;
+    use super::parse_steps;
+
+    #[test]
+    fn the_native_goal_hides_without_a_goal_model() {
+        use harness_api::GoalModel;
+
+        use super::native_goal_available;
+
+        assert!(!native_goal_available(GoalModel::None));
+        assert!(native_goal_available(GoalModel::Rounds));
+        assert!(native_goal_available(GoalModel::Tokens));
+    }
 
     fn owner(server: u128) -> SessionKey {
         SessionKey::new(

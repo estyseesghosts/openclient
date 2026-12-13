@@ -4,6 +4,8 @@
 //! server or to nobody. `/goal` is deliberately absent, because it is a native
 //! OpenCode command.
 
+use harness_api::GoalModel;
+use harness_api::ModelInfo;
 use runtime::Feature;
 
 /// One client-owned command.
@@ -212,6 +214,20 @@ impl LocalCommand {
         }
     }
 
+    /// Whether this command is offered under the given visibility facts.
+    /// `/effort` needs a model variant somewhere in the catalog and
+    /// `/queue` needs a durable inbox; every other local command is
+    /// offered regardless. The native `/goal` surface is not a local
+    /// command; see [`goal_visible`].
+    #[must_use]
+    pub const fn is_visible(self, visibility: CommandVisibility) -> bool {
+        match self {
+            Self::Effort => visibility.has_model_variants,
+            Self::Queue => visibility.has_inbox,
+            _ => true,
+        }
+    }
+
     /// Whether the command reads from or writes to the server, and so cannot
     /// run while the connection is not ready.
     #[must_use]
@@ -233,6 +249,57 @@ impl LocalCommand {
                 | Self::Export
         )
     }
+}
+
+/// The harness facts that decide which local commands are offered.
+///
+/// The default is the conservative reading: no native goal model, no
+/// model variants and no durable inbox, so `/effort`, `/queue` and the
+/// native goal surface all hide until a harness reports otherwise.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CommandVisibility {
+    /// How the harness measures a native goal.
+    pub goal_model: GoalModel,
+    /// Whether the model catalog offers at least one variant.
+    pub has_model_variants: bool,
+    /// Whether the harness has a durable server inbox.
+    pub has_inbox: bool,
+}
+
+impl CommandVisibility {
+    /// Every local command offered under these facts, in list order.
+    #[must_use]
+    pub fn visible(self) -> Vec<LocalCommand> {
+        let mut offered = Vec::new();
+        for command in LocalCommand::ALL {
+            if command.is_visible(self) {
+                offered.push(command);
+            }
+        }
+        offered
+    }
+
+    /// Whether the native goal surface may be shown under these facts.
+    #[must_use]
+    pub const fn goal_visible(self) -> bool {
+        goal_visible(self.goal_model)
+    }
+}
+
+/// Whether the server's native goal command may be shown for a harness
+/// with this goal model. `/goal` is deliberately not a local command (it
+/// belongs to the server catalog); this is the gate that hides it when
+/// the harness reports no native goal.
+#[must_use]
+pub const fn goal_visible(model: GoalModel) -> bool {
+    model.is_supported()
+}
+
+/// Whether a model catalog offers at least one variant on any model.
+/// An empty catalog has none, so `/effort` hides until variants load.
+#[must_use]
+pub fn catalog_has_variants(models: &[ModelInfo]) -> bool {
+    models.iter().any(|model| !model.variants.is_empty())
 }
 
 /// A model named on the command line.
@@ -416,6 +483,54 @@ mod tests {
         }
         assert_eq!(LocalCommand::from_name("goal"), None);
         assert_eq!(LocalCommand::from_name("server"), None);
+    }
+
+    #[test]
+    fn effort_and_queue_hide_without_variants_or_an_inbox() {
+        use harness_api::GoalModel;
+        use harness_api::ModelInfo;
+        use harness_api::ModelVariant;
+
+        use super::CommandVisibility;
+        use super::catalog_has_variants;
+        use super::goal_visible;
+
+        let hidden = CommandVisibility::default();
+        assert!(!LocalCommand::Effort.is_visible(hidden));
+        assert!(!LocalCommand::Queue.is_visible(hidden));
+        assert!(LocalCommand::Steer.is_visible(hidden));
+        assert!(!hidden.goal_visible());
+        assert!(!goal_visible(GoalModel::None));
+
+        let bare = [ModelInfo {
+            provider_id: "p".into(),
+            id: "m".into(),
+            name: None,
+            kind: None,
+            enabled: true,
+            variants: Vec::new(),
+            limit: None,
+        }];
+        assert!(!catalog_has_variants(&bare));
+        assert!(!catalog_has_variants(&[]));
+
+        let mut varianted = bare.clone();
+        varianted[0].variants = vec![ModelVariant { id: "high".into() }];
+        assert!(catalog_has_variants(&varianted));
+
+        let shown = CommandVisibility {
+            goal_model: GoalModel::Tokens,
+            has_model_variants: true,
+            has_inbox: true,
+        };
+        assert!(LocalCommand::Effort.is_visible(shown));
+        assert!(LocalCommand::Queue.is_visible(shown));
+        assert!(shown.goal_visible());
+        let offered = shown.visible();
+        assert!(offered.contains(&LocalCommand::Effort));
+        assert!(offered.contains(&LocalCommand::Queue));
+        assert!(!hidden.visible().contains(&LocalCommand::Effort));
+        assert!(!hidden.visible().contains(&LocalCommand::Queue));
     }
 
     #[test]

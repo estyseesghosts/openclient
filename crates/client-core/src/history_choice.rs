@@ -5,6 +5,7 @@
 //! must be a real, non-empty message; those checks are owned here so every
 //! renderer applies the same rule.
 
+use harness_api::RewindModel;
 use identity::MessageId;
 
 /// A candidate boundary from canonical history.
@@ -86,9 +87,12 @@ pub fn undo_plan(delivered: bool) -> UndoPlan {
 /// Whether redo may clear a staged revert.
 ///
 /// Redo clears the server's staged state; it never replays text as a turn.
+/// Only a staged-files harness has staged state to clear: a
+/// history-revert or fork-checkpoint harness restores directly, so its
+/// redo is never a staged clear.
 #[must_use]
-pub fn redo_clears(staged: bool) -> bool {
-    staged
+pub const fn redo_clears(staged: bool, model: RewindModel) -> bool {
+    staged && model.stages_files()
 }
 
 #[cfg(test)]
@@ -148,8 +152,15 @@ mod tests {
     }
 
     #[test]
-    fn redo_only_clears_a_staged_revert() {
-        assert!(redo_clears(true));
-        assert!(!redo_clears(false));
+    fn redo_only_clears_a_staged_revert_on_a_staged_files_harness() {
+        assert!(redo_clears(true, RewindModel::StagedFiles));
+        assert!(!redo_clears(false, RewindModel::StagedFiles));
+        for model in [
+            RewindModel::None,
+            RewindModel::HistoryRevert,
+            RewindModel::ForkCheckpoint,
+        ] {
+            assert!(!redo_clears(true, model), "{model:?} has no stage to clear");
+        }
     }
 }
