@@ -894,6 +894,7 @@ async fn dispatch(
             false
         }
         amaretto_proto::client::SESSION_ATTACH
+        | amaretto_proto::client::SESSION_HISTORY
         | amaretto_proto::client::SESSION_DETACH
         | amaretto_proto::client::SESSION_INPUT
         | amaretto_proto::client::SESSION_STEER
@@ -1405,6 +1406,9 @@ async fn handle_session_frame(
         amaretto_proto::client::SESSION_ATTACH => {
             handle_attach(inner, client_id, tx, req_id, &sid, &frame.body);
         }
+        amaretto_proto::client::SESSION_HISTORY => {
+            handle_history(inner, tx, req_id, &sid, &frame.body);
+        }
         amaretto_proto::client::SESSION_DETACH => {
             {
                 let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -1583,6 +1587,64 @@ async fn handle_session_frame(
         }
         _ => {}
     }
+}
+
+/// Serves one `session.history` page with the daemon's cursor semantics:
+/// `Older` reads below the cursor newest-first, `Newer` above it, and the
+/// page comes back ascending with `has_more` when anything lies beyond it.
+fn handle_history(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: amaretto_proto::client::SessionHistoryReq = match serde_json::from_value(body.clone())
+    {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(req_id, format!("bad history body: {err}")));
+            return;
+        }
+    };
+    let page = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        let Some(record) = find_session(&mut state, sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        let limit = usize::try_from(req.limit.clamp(1, 500)).unwrap_or(500);
+        let mut matching: Vec<Event> = match req.direction {
+            amaretto_proto::client::HistoryDirection::Older => record
+                .events
+                .iter()
+                .rev()
+                .filter(|e| req.cursor.is_none_or(|c| e.seq < c))
+                .take(limit + 1)
+                .cloned()
+                .collect(),
+            amaretto_proto::client::HistoryDirection::Newer => record
+                .events
+                .iter()
+                .filter(|e| req.cursor.is_none_or(|c| e.seq > c))
+                .take(limit + 1)
+                .cloned()
+                .collect(),
+        };
+        let has_more = matching.len() > limit;
+        matching.truncate(limit);
+        if matches!(
+            req.direction,
+            amaretto_proto::client::HistoryDirection::Older
+        ) {
+            matching.reverse();
+        }
+        amaretto_proto::client::SessionHistoryRes {
+            events: matching,
+            has_more,
+        }
+    };
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(page)));
 }
 
 fn handle_attach(

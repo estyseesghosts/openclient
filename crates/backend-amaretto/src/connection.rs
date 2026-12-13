@@ -109,7 +109,6 @@ use tokio::sync::broadcast;
 
 use crate::catalog;
 use crate::conversation;
-use crate::conversation::DecodedRecord;
 use crate::conversation::LiveTranslator;
 use crate::interactions;
 use crate::transport::RawNotif;
@@ -1081,48 +1080,20 @@ impl EventSource for LiveEvents {
     }
 }
 
-fn history_page(
-    decoded: Vec<DecodedRecord>,
-    query: &HistoryQuery,
-) -> Result<HistoryPage, BackendError> {
-    let descending = query.order == Some(PageOrder::Descending);
-    let cursor_seq: Option<i64> =
-        match query.cursor.as_deref() {
-            None | Some("") => None,
-            Some(text) => Some(text.parse::<i64>().map_err(|_| {
-                BackendError::new(ErrorKind::InvalidRequest, "invalid history cursor")
-            })?),
-        };
-    let mut filtered: Vec<DecodedRecord> = decoded
-        .into_iter()
-        .filter(|record| match cursor_seq {
-            None => true,
-            Some(seq) => {
-                if descending {
-                    record.seq < seq
-                } else {
-                    record.seq > seq
-                }
-            }
-        })
-        .collect();
-    if descending {
-        filtered.reverse();
+/// Page size when a history query names none. The daemon clamps any request
+/// to its own maximum, so this only shapes the common case.
+const HISTORY_PAGE_LIMIT: u32 = 200;
+
+/// Parses a history cursor. Amaretto cursors are the seq of a page edge; an
+/// absent or empty cursor starts from the appropriate end of the log.
+fn history_cursor(cursor: Option<&str>) -> Result<Option<i64>, BackendError> {
+    match cursor {
+        None | Some("") => Ok(None),
+        Some(text) => text
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| BackendError::new(ErrorKind::InvalidRequest, "invalid history cursor")),
     }
-    let limit = query.limit.map_or(usize::MAX, |limit| {
-        usize::try_from(limit).unwrap_or(usize::MAX)
-    });
-    let has_more = filtered.len() > limit;
-    let page: Vec<DecodedRecord> = filtered.into_iter().take(limit).collect();
-    let next = if has_more {
-        page.last().map(|record| record.seq.to_string())
-    } else {
-        None
-    };
-    Ok(HistoryPage {
-        records: page.into_iter().map(|record| record.record).collect(),
-        next,
-    })
 }
 
 impl SessionBackend for AmarettoConnection {
@@ -1315,10 +1286,70 @@ impl SessionBackend for AmarettoConnection {
         query: &'a HistoryQuery,
     ) -> Pending<'a, HistoryPage> {
         Box::pin(async move {
+            // Reads the whole log in server pages, not just the replay window.
+            // A server page is a bounded run of events, and folding events
+            // into records can leave it with none; the loop keeps reading
+            // until a page carries a record or the log ends, so a page with
+            // `next` set is never empty.
             let sid = self.own_session(session)?;
-            let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-            let decoded = conversation::decode_events(session, &attach.events);
-            history_page(decoded, query)
+            let descending = query.order == Some(PageOrder::Descending);
+            let mut cursor = history_cursor(query.cursor.as_deref())?;
+            let limit = u64::from(query.limit.unwrap_or(HISTORY_PAGE_LIMIT));
+            if cursor.is_none() {
+                // The first page of a view also subscribes this connection to
+                // the session's live frames, as the replay-based read did.
+                // Later cursor pages are plain reads.
+                self.attach(&sid, 0).await?;
+            }
+            let transport = self.live_transport().await?;
+            loop {
+                let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
+                    direction: if descending {
+                        amaretto_proto::client::HistoryDirection::Older
+                    } else {
+                        amaretto_proto::client::HistoryDirection::Newer
+                    },
+                    cursor,
+                    limit,
+                })
+                .map_err(|error| BackendError::decode(error.to_string()))?;
+                let reply: amaretto_proto::client::SessionHistoryRes = transport
+                    .request_typed(
+                        amaretto_proto::client::SESSION_HISTORY,
+                        Some(sid.as_str()),
+                        body,
+                    )
+                    .await?;
+                // The edge is the seq the next page continues from: the
+                // oldest event for a descending read, the newest otherwise.
+                let edge = if descending {
+                    reply.events.first()
+                } else {
+                    reply.events.last()
+                }
+                .map(|event| event.seq);
+                let mut records: Vec<HistoryRecord> =
+                    conversation::decode_events(session, &reply.events)
+                        .into_iter()
+                        .map(|record| record.record)
+                        .collect();
+                if descending {
+                    records.reverse();
+                }
+                let next = match edge {
+                    Some(seq) if reply.has_more => Some(seq),
+                    _ => None,
+                };
+                match next {
+                    Some(seq) if records.is_empty() => cursor = Some(seq),
+                    _ => {
+                        return Ok(HistoryPage {
+                            records,
+                            next: next.map(|seq| seq.to_string()),
+                        });
+                    }
+                }
+            }
         })
     }
 
