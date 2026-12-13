@@ -144,10 +144,14 @@ pub struct AmarettoConnection {
     version: Mutex<String>,
     socket: Option<PathBuf>,
     pub(crate) attached: Mutex<BTreeSet<String>>,
-    /// Job id to owning session id, as last listed or started on
-    /// this connection. `JobBackend::cancel` names only the job,
-    /// so this is how a kill finds its session envelope.
-    pub(crate) job_sessions: Mutex<HashMap<String, String>>,
+    /// Job id to the sessions holding that id, as last listed or
+    /// started on this connection. Job ids repeat across
+    /// sessions (`p1` everywhere), so the value is a set and a
+    /// multi-session id is ambiguous by construction.
+    /// `JobBackend::cancel` names only the job, so this is how a
+    /// kill finds its session envelope, or refuses to guess.
+    /// Finished jobs are pruned when observed finished.
+    pub(crate) job_sessions: Mutex<HashMap<String, BTreeSet<String>>>,
     /// Adapter-side staged rewinds by session id. Amaretto's
     /// rewind is atomic (fork plus restore in one frame), so the
     /// stage/commit split lives here until commit sends it.

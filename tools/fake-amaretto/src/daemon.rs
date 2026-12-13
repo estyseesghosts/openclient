@@ -2346,12 +2346,20 @@ fn handle_archive(
     archive: bool,
 ) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    // Like the real daemon, archiving refuses while any client
+    // is attached (unarchiving does not: an archived session
+    // cannot have attachments by construction).
+    let anyone_attached = state.clients.iter().any(|c| c.attached.contains(sid));
     let Some(record) = find_session(&mut state, sid) else {
         let _ = tx.send(not_found(req_id, sid));
         return;
     };
     if record.state.turn != TurnState::Idle || record.active_turn.is_some() {
         let _ = tx.send(busy_reply(req_id, "session has a running turn"));
+        return;
+    }
+    if archive && anyone_attached {
+        let _ = tx.send(busy_reply(req_id, "session has attached clients"));
         return;
     }
     record.meta.archived_at = archive.then(|| crate::scenario::FAKE_TS.to_owned());
@@ -2375,6 +2383,12 @@ fn handle_delete(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid
     let record = &state.sessions[index];
     if record.state.turn != TurnState::Idle || record.active_turn.is_some() {
         let _ = tx.send(busy_reply(req_id, "session has a running turn"));
+        return;
+    }
+    // Like the real daemon, deleting refuses while any client
+    // is attached, including the requester (detach first).
+    if state.clients.iter().any(|c| c.attached.contains(sid)) {
+        let _ = tx.send(busy_reply(req_id, "session has attached clients"));
         return;
     }
     if state

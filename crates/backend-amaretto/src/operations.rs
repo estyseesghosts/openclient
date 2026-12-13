@@ -13,17 +13,20 @@
 //!   to a unified patch locally, from the frame's own line kinds
 //!   and line numbers. Nothing is scraped.
 //! * `JobBackend::cancel` names only a job id, while Amaretto
-//!   jobs are addressed per session; the adapter remembers which
-//!   session each listed job belonged to, and probes attached
-//!   sessions when it does not know.
+//!   jobs are addressed per session and job ids repeat across
+//!   sessions. The adapter remembers the set of sessions holding
+//!   each running job; more than one holder is a conflict, never
+//!   a guessed kill. Finished jobs are pruned when observed.
 //! * Rewind is atomic on the daemon (fork plus restore in one
 //!   frame, reported as `ForkCheckpoint`), so the staged
 //!   stage/commit/clear split is held in adapter memory: stage
 //!   resolves and remembers a checkpoint, commit sends it. A
-//!   successful commit forks a new session; the adapter moves
-//!   its attachment to the new session and the daemon's
-//!   `session.switch` notification surfaces as `SessionCreated`.
-//!   Neither is hidden behind the source session.
+//!   successful commit forks a new session; this connection
+//!   attaches the fork (even if it never attached the source)
+//!   and the daemon's `session.switch` notification surfaces as
+//!   `SessionCreated`. The switch is a notification, not an
+//!   invalidation: the source session stays live under its old
+//!   key, by fork semantics.
 //! * `remove_shell` maps to `session.shell.kill`. Amaretto has
 //!   no forget-a-shell frame, so a killed shell stays listed as
 //!   a finished job; there is no second list to erase it from.
@@ -267,7 +270,11 @@ fn file_diff(file: &SessionDiffFile, truncated: bool) -> FileDiff {
         additions: file.additions,
         deletions: file.deletions,
         status,
-        more: truncated && !file.binary && file.hunks.is_empty(),
+        // When the daemon truncates, changed files may carry
+        // only part of their hunks; the frame has no per-file
+        // cut flag, so every non-binary file in a truncated
+        // result reports `more` rather than claiming completeness.
+        more: truncated && !file.binary,
     }
 }
 
@@ -352,37 +359,78 @@ impl AmarettoConnection {
         Ok(reply.jobs)
     }
 
+    /// Records the sessions holding each running job. Finished
+    /// jobs are pruned for this session: their ids keep
+    /// recurring across sessions, and a stale finished entry
+    /// would otherwise grow the map forever and shadow a later
+    /// running job with the same id.
     fn remember_jobs(&self, sid: &str, jobs: &[ProtoJobInfo]) {
         if let Ok(mut map) = self.job_sessions.lock() {
             for job in jobs {
-                map.insert(job.id.clone(), sid.to_owned());
+                match job.state {
+                    JobState::Running => {
+                        map.entry(job.id.clone())
+                            .or_default()
+                            .insert(sid.to_owned());
+                    }
+                    JobState::Finished => Self::forget_job_in(&mut map, &job.id, sid),
+                }
             }
         }
     }
 
-    fn forget_job(&self, job_id: &str) {
-        if let Ok(mut map) = self.job_sessions.lock() {
-            map.remove(job_id);
+    fn forget_job_in(
+        map: &mut std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+        job_id: &str,
+        sid: &str,
+    ) {
+        if let Some(owners) = map.get_mut(job_id) {
+            owners.remove(sid);
+            if owners.is_empty() {
+                map.remove(job_id);
+            }
         }
     }
 
-    /// Detaches this connection from one session when attached.
-    /// Archive and delete refuse while any client is attached,
-    /// including this one, so the adapter detaches its own
-    /// attachment first instead of failing every such call.
-    async fn detach_if_attached(&self, sid: &str) {
+    fn forget_job(&self, job_id: &str, sid: &str) {
+        if let Ok(mut map) = self.job_sessions.lock() {
+            Self::forget_job_in(&mut map, job_id, sid);
+        }
+    }
+
+    /// Detaches this connection from one session when attached,
+    /// returning whether it detached. Archive and delete refuse
+    /// while any client is attached, including this one, so the
+    /// adapter detaches its own attachment first instead of
+    /// failing every such call. A failed detach frame is an
+    /// error and leaves the local attachment in place: the
+    /// caller must not proceed as if detached.
+    async fn detach_if_attached(&self, sid: &str) -> Result<bool, BackendError> {
         let was_attached = self
             .attached
             .lock()
-            .map(|mut set| set.remove(sid))
+            .map(|set| set.contains(sid))
             .unwrap_or(false);
         if !was_attached {
-            return;
+            return Ok(false);
         }
-        if let Ok(transport) = self.live_transport().await {
-            let _: Result<serde_json::Value, BackendError> = transport
-                .request_typed(amaretto_proto::client::SESSION_DETACH, Some(sid), json!({}))
-                .await;
+        let transport = self.live_transport().await?;
+        let _: serde_json::Value = transport
+            .request_typed(amaretto_proto::client::SESSION_DETACH, Some(sid), json!({}))
+            .await?;
+        if let Ok(mut set) = self.attached.lock() {
+            set.remove(sid);
+        }
+        Ok(true)
+    }
+
+    /// Re-attaches after an archive or delete refusal restored
+    /// the pre-call state. Best effort: the refusal error is
+    /// already being returned, and a failed re-attach must not
+    /// mask it (the next read attaches again anyway).
+    async fn reattach_if_detached(&self, sid: &str, was_detached: bool) {
+        if was_detached {
+            let _: Result<SessionAttachRes, BackendError> = self.attach(sid, 0).await;
         }
     }
 
@@ -420,30 +468,49 @@ impl AmarettoConnection {
                         "amaretto rewound a different session than addressed",
                     ));
                 }
-                let was_attached = self
-                    .attached
-                    .lock()
-                    .map(|mut set| {
-                        let was = set.remove(sid);
-                        if was {
-                            set.insert(new_sid.clone());
-                        }
-                        was
-                    })
-                    .unwrap_or(false);
-                let new_session = if was_attached {
-                    match self.attach(&new_sid, 0).await {
-                        Ok(attach) => catalog::session_record(
-                            &attach.session,
-                            attach.status.as_ref(),
-                            Some(attach.state.turn),
-                        )
-                        .ok(),
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
+                // The switch is a notification, not an
+                // invalidation: the source session stays live and
+                // readable under its old key. This connection
+                // nonetheless follows the fork. That now happens
+                // unconditionally, even when this connection was
+                // never attached to the source (a direct
+                // `rewind_to_checkpoint`), so the fork is attached
+                // and reported either way. An attach failure is
+                // surfaced, not swallowed into a successful
+                // outcome that names no session: the rewind did
+                // fork, and the error says so.
+                if let Ok(mut set) = self.attached.lock() {
+                    set.remove(sid);
+                    set.insert(new_sid.clone());
+                }
+                let attach = self
+                    .attach(&new_sid, 0)
+                    .await
+                    .map_err(|error| BackendError {
+                        kind: error.kind,
+                        status: error.status,
+                        message: format!(
+                            "rewind forked {new_sid} but attaching it failed: {}",
+                            error.message
+                        ),
+                        too_large: error.too_large,
+                    })?;
+                let new_session = Some(
+                    catalog::session_record(
+                        &attach.session,
+                        attach.status.as_ref(),
+                        Some(attach.state.turn),
+                    )
+                    .map_err(|error| BackendError {
+                        kind: error.kind,
+                        status: error.status,
+                        message: format!(
+                            "rewind forked {new_sid} but its record did not decode: {}",
+                            error.message
+                        ),
+                        too_large: error.too_large,
+                    })?,
+                );
                 Ok(RewindOutcome {
                     new_session,
                     conflicts: reply.conflicts,
@@ -481,6 +548,9 @@ impl AmarettoConnection {
         let _: SessionJobsKillRes = transport
             .request_typed(amaretto_proto::client::SESSION_JOBS_KILL, Some(sid), body)
             .await?;
+        // The job is finished now (or already was): prune it so
+        // the map only ever names running jobs.
+        self.forget_job(job, sid);
         Ok(())
     }
 }
@@ -513,13 +583,28 @@ impl ManagementBackend for AmarettoConnection {
             }
             match archived {
                 Some(true) => {
-                    self.detach_if_attached(&sid).await;
-                    let transport = self.live_transport().await?;
-                    let body = serde_json::to_value(SessionArchiveReq {})
-                        .map_err(|error| BackendError::decode(error.to_string()))?;
-                    let _: SessionArchiveRes = transport
-                        .request_typed(amaretto_proto::client::SESSION_ARCHIVE, Some(&sid), body)
-                        .await?;
+                    let detached = self.detach_if_attached(&sid).await?;
+                    let archived = async {
+                        let transport = self.live_transport().await?;
+                        let body = serde_json::to_value(SessionArchiveReq {})
+                            .map_err(|error| BackendError::decode(error.to_string()))?;
+                        let _: SessionArchiveRes = transport
+                            .request_typed(
+                                amaretto_proto::client::SESSION_ARCHIVE,
+                                Some(&sid),
+                                body,
+                            )
+                            .await?;
+                        Ok::<(), BackendError>(())
+                    }
+                    .await;
+                    if let Err(error) = archived {
+                        // The daemon refused (busy turn, another
+                        // client attached): put our attachment
+                        // back so live events do not silently stop.
+                        self.reattach_if_detached(&sid, detached).await;
+                        return Err(error);
+                    }
                 }
                 Some(false) => {
                     let transport = self.live_transport().await?;
@@ -538,20 +623,31 @@ impl ManagementBackend for AmarettoConnection {
     fn delete_session<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            self.detach_if_attached(&sid).await;
-            let transport = self.live_transport().await?;
-            let body = serde_json::to_value(SessionDeleteReq {})
-                .map_err(|error| BackendError::decode(error.to_string()))?;
-            let reply: SessionDeleteRes = transport
-                .request_typed(amaretto_proto::client::SESSION_DELETE, Some(&sid), body)
-                .await?;
-            if !reply.deleted || reply.sid != sid {
-                return Err(BackendError::decode(
-                    "amaretto did not confirm deleting the addressed session",
-                ));
+            let detached = self.detach_if_attached(&sid).await?;
+            let deleted = async {
+                let transport = self.live_transport().await?;
+                let body = serde_json::to_value(SessionDeleteReq {})
+                    .map_err(|error| BackendError::decode(error.to_string()))?;
+                let reply: SessionDeleteRes = transport
+                    .request_typed(amaretto_proto::client::SESSION_DELETE, Some(&sid), body)
+                    .await?;
+                if !reply.deleted || reply.sid != sid {
+                    return Err(BackendError::decode(
+                        "amaretto did not confirm deleting the addressed session",
+                    ));
+                }
+                Ok::<(), BackendError>(())
+            }
+            .await;
+            if let Err(error) = deleted {
+                self.reattach_if_detached(&sid, detached).await;
+                return Err(error);
             }
             if let Ok(mut map) = self.job_sessions.lock() {
-                map.retain(|_, owner| owner != &sid);
+                map.retain(|_, owners| {
+                    owners.remove(sid.as_str());
+                    !owners.is_empty()
+                });
             }
             if let Ok(mut map) = self.staged_rewinds.lock() {
                 map.remove(&sid);
@@ -622,13 +718,25 @@ impl JobBackend for AmarettoConnection {
                     "job id is empty",
                 ));
             }
-            let known = self
+            let known: Vec<String> = self
                 .job_sessions
                 .lock()
                 .ok()
-                .and_then(|map| map.get(job).cloned());
-            if let Some(sid) = known {
-                return self.kill_job(&sid, job).await;
+                .and_then(|map| map.get(job).map(|set| set.iter().cloned().collect()))
+                .unwrap_or_default();
+            match known.len() {
+                1 => return self.kill_job(&known[0], job).await,
+                // Job ids repeat across sessions (`p1` in each).
+                // The contract names no session, so with two or
+                // more holders there is no qualified target to
+                // kill: refuse instead of guessing one.
+                _ if known.len() > 1 => {
+                    return Err(BackendError::new(
+                        ErrorKind::Conflict,
+                        format!("job {job:?} exists in more than one session on this connection"),
+                    ));
+                }
+                _ => {}
             }
             let attached: Vec<String> = self
                 .attached
@@ -637,10 +745,18 @@ impl JobBackend for AmarettoConnection {
                 .unwrap_or_default();
             let mut hits: Vec<String> = Vec::new();
             for sid in attached {
-                if let Ok(jobs) = self.fetch_jobs(&sid, false).await {
-                    if jobs.iter().any(|candidate| candidate.id == job) {
-                        hits.push(sid);
+                match self.fetch_jobs(&sid, false).await {
+                    Ok(jobs) => {
+                        if jobs.iter().any(|candidate| candidate.id == job) {
+                            hits.push(sid);
+                        }
                     }
+                    // A deleted session has no jobs to probe, but
+                    // a transport (or any other) failure to read a
+                    // session is not evidence the job is absent:
+                    // surface it instead of reporting NotFound.
+                    Err(error) if error.kind == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
                 }
             }
             match hits.len() {
@@ -681,7 +797,7 @@ impl JobBackend for AmarettoConnection {
                         body,
                     )
                     .await?;
-                self.forget_job(&id);
+                self.forget_job(&id, &sid);
                 self.remember_jobs(&sid, std::slice::from_ref(&reply.job));
             }
             Ok(())
@@ -743,6 +859,9 @@ impl JobBackend for AmarettoConnection {
                     "amaretto returned output for a different job",
                 ));
             }
+            if reply.finished {
+                self.forget_job(shell, &sid);
+            }
             Ok(ShellOutput {
                 text: reply.data,
                 cursor: reply.next_offset,
@@ -768,6 +887,7 @@ impl JobBackend for AmarettoConnection {
             let _: SessionShellKillRes = transport
                 .request_typed(amaretto_proto::client::SESSION_SHELL_KILL, Some(&sid), body)
                 .await?;
+            self.forget_job(shell, &sid);
             Ok(())
         })
     }
@@ -1063,6 +1183,76 @@ mod unit {
             .await
             .expect_err("empty checkpoint id");
         assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        daemon.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod direct_rewind_tests {
+    use super::*;
+    use fake_amaretto::checkpoint_info;
+    use fake_amaretto::session_meta;
+    use fake_amaretto::turn_ended_event;
+    use fake_amaretto::FakeDaemon;
+    use fake_amaretto::Scenario;
+    use fake_amaretto::SessionScenario;
+    use harness_api::SessionBackend;
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::OperationTarget;
+    use identity::ServerId;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_rewind_without_prior_attach_attaches_the_fork() {
+        let scenario = SessionScenario::new(session_meta("ses_direct"))
+            .event(turn_ended_event(1, "t-1", "end_turn"))
+            .checkpoint(checkpoint_info("cp-1", Some("t-1"), Some(1)));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+            .await
+            .expect("bind fake");
+        let server = ServerId::new();
+        let (name, stream) = crate::handshake_async(daemon.socket_path())
+            .await
+            .expect("hello");
+        let connection = AmarettoConnection::new(
+            server,
+            ConnectionEpoch::new(3),
+            name,
+            stream,
+            Some(daemon.socket_path().to_path_buf()),
+        );
+        let source = SessionKey::new(
+            server,
+            identity::SessionId::try_new("ses_direct").expect("sid"),
+        );
+        let target = OperationTarget::new(
+            source.clone(),
+            BindingRevision::new(1),
+            ConnectionEpoch::new(3),
+        );
+
+        // Never attached to the source: no session(), history or
+        // stage ran before this. The fork must still be attached
+        // and named in the outcome.
+        let outcome = connection
+            .rewind_to_checkpoint(&target, "cp-1")
+            .await
+            .expect("direct rewind");
+        let forked = outcome.new_session.expect("fork attached and named");
+        assert_ne!(forked.id.as_str(), "ses_direct");
+        assert!(outcome.conflicts.is_empty());
+
+        let fork_key = SessionKey::new(server, forked.id.clone());
+        let record = connection.session(&fork_key).await.expect("fork readable");
+        assert_eq!(record.id, forked.id);
+
+        // The switch is a notification, not an invalidation: the
+        // source session is still live under its old key.
+        let record = connection
+            .session(&source)
+            .await
+            .expect("source still live");
+        assert_eq!(record.id.as_str(), "ses_direct");
         daemon.shutdown().await;
     }
 }

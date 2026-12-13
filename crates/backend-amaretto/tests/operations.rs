@@ -132,7 +132,9 @@ fn scripted_diff() -> SessionDiffRes {
         file_count: 3,
         additions: 1,
         deletions: 1,
-        truncated: false,
+        // Truncated on purpose: the modified file carries only
+        // part of its hunks in a real cut like this.
+        truncated: true,
     }
 }
 
@@ -159,13 +161,17 @@ async fn diff_maps_structured_hunks_and_unknown_shapes() {
     assert_eq!(files[0].status, FileStatus::Modified);
     assert_eq!(files[0].additions, 1);
     assert_eq!(files[0].deletions, 1);
-    assert!(!files[0].more);
+    assert!(
+        files[0].more,
+        "a truncated diff with partial hunks must not claim completeness"
+    );
     assert_eq!(
         files[0].patch, "@@ -1,3 +1,3 @@\n ctx\n-old\n+new\n tail\n",
         "patch rendered from the frame hunks, not scraped text"
     );
     assert_eq!(files[1].status, FileStatus::Added);
     assert_eq!(files[1].patch, "", "binary files carry no hunks");
+    assert!(!files[1].more, "binary files have no hunks to truncate");
     assert_eq!(
         files[2].status,
         FileStatus::Unknown,
@@ -377,6 +383,13 @@ async fn jobs_shells_background_and_detach_lifecycle() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let session = key(server, SID);
+    // Attach, as a viewing client would: finished jobs are
+    // pruned from the remembered set, so cancelling one is found
+    // by probing the attached session.
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach");
     let jobs = connection.jobs();
 
     let listed = jobs.list(&session).await.expect("list jobs");
@@ -540,6 +553,12 @@ async fn session_editing_rename_archive_unarchive_delete() {
         .update_session(&target(&session), None, Some(true))
         .await
         .expect("archive");
+    assert!(
+        !daemon
+            .received_of_type(amaretto_proto::client::SESSION_DETACH)
+            .is_empty(),
+        "adapter detached itself before archiving (daemon refuses while attached)"
+    );
     let page = connection
         .list_sessions(&SessionFilter::default())
         .await
@@ -597,6 +616,107 @@ async fn session_editing_rename_archive_unarchive_delete() {
     daemon.shutdown().await;
 }
 
+async fn next_event(source: &mut Box<dyn harness_api::EventSource>) -> harness_api::ServerEvent {
+    tokio::time::timeout(Duration::from_secs(5), source.next())
+        .await
+        .expect("event timeout")
+        .expect("stream open")
+        .expect("event ok")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_with_duplicate_job_ids_refuses_instead_of_guessing() {
+    let a = two_turn_events()
+        .job(running_shell_job("p1", "sleep in a"))
+        .job(running_shell_job("p9", "unique to a"));
+    let b = SessionScenario::new(session_meta(OTHER)).job(running_shell_job("p1", "sleep in b"));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(a).with_session(b))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_a = key(server, SID);
+    let session_b = key(server, OTHER);
+    let jobs = connection.jobs();
+    let _ = jobs.list(&session_a).await.expect("list a");
+    let _ = jobs.list(&session_b).await.expect("list b");
+    let error = jobs.cancel("p1").await.expect_err("duplicate p1 cancel");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_JOBS_KILL)
+            .len(),
+        0,
+        "ambiguous cancel killed nothing"
+    );
+    for session in [&session_a, &session_b] {
+        let listed = jobs.list(session).await.expect("relist");
+        assert_eq!(
+            listed.iter().find(|j| j.id == "p1").expect("p1").status,
+            "running"
+        );
+    }
+    jobs.cancel("p9").await.expect("unique cancel");
+    let kills = daemon.received_of_type(amaretto_proto::client::SESSION_JOBS_KILL);
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0].sid.as_deref(), Some(SID));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_and_delete_refused_by_another_client_reattach() {
+    let daemon = FakeDaemon::start(Scenario::default().with_session(two_turn_events()))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let (server2, other_connection) = connect(&daemon).await;
+    let session2 = key(server2, SID);
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach first");
+    let _ = other_connection
+        .history(&session2, &HistoryQuery::default())
+        .await
+        .expect("attach second");
+    let mut events = connection.events().await.expect("events");
+    let attaches = |daemon: &FakeDaemon| {
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_ATTACH)
+            .len()
+    };
+    assert_eq!(attaches(&daemon), 2);
+    let error = connection
+        .management()
+        .update_session(&target(&session), None, Some(true))
+        .await
+        .expect_err("archive refused while other client attached");
+    assert_eq!(error.kind, ErrorKind::Busy);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_DETACH)
+            .len(),
+        1,
+        "adapter detached itself before asking"
+    );
+    assert_eq!(
+        attaches(&daemon),
+        3,
+        "adapter re-attached after the archive refusal"
+    );
+    let error = connection
+        .management()
+        .delete_session(&target(&session))
+        .await
+        .expect_err("delete refused while other client attached");
+    assert_eq!(error.kind, ErrorKind::Busy);
+    assert_eq!(attaches(&daemon), 4, "re-attached after delete refusal");
+    daemon.broadcast_notice(SID, amaretto_proto::events::NoticeLevel::Info, "still here");
+    let _ = next_event(&mut events).await;
+    let record = connection.session(&session).await.expect("session intact");
+    assert!(!record.archived);
+    daemon.shutdown().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advertised_features_match_the_tested_surfaces() {
     let daemon = FakeDaemon::start(Scenario::default().with_session(two_turn_events()))
