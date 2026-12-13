@@ -512,7 +512,14 @@ async fn hello_catalog_sessions_and_commands() {
     assert!(connection.supports(Feature::Models));
     assert!(connection.supports(Feature::Commands));
     assert!(connection.supports(Feature::Interactions));
-    assert!(!connection.supports(Feature::Agents));
+    assert!(connection.supports(Feature::Agents));
+    assert!(connection.supports(Feature::AgentSelection));
+    assert!(connection.supports(Feature::Mcp));
+    assert!(connection.supports(Feature::Inbox));
+    assert!(connection.supports(Feature::Goals));
+    assert!(connection.supports(Feature::FileSearch));
+    assert!(!connection.supports(Feature::UsageLimits));
+    assert!(!connection.supports(Feature::ModelSelection));
     assert!(connection.supports(Feature::Fork));
     assert!(connection.supports(Feature::Compaction));
 
@@ -525,9 +532,16 @@ async fn hello_catalog_sessions_and_commands() {
     assert_eq!(models[0].provider_id, "opencode-go");
     assert_eq!(models[0].id, "test-model-a");
     assert!(models[0].enabled);
+    assert_eq!(
+        models[0]
+            .variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        ["cheap", "deep"]
+    );
     assert_eq!(models[1].provider_id, "local");
-    let agents = connection.catalogs().agents("/work/repo").await;
-    assert!(matches!(agents, Err(error) if error.kind == ErrorKind::Incompatible));
+    assert!(models[1].variants.is_empty(), "a plain model stays plain");
 
     // Commands are only known once the daemon pushes them (attach).
     let early = connection.catalogs().commands("/work/repo").await;

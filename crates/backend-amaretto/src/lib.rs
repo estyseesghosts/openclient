@@ -402,7 +402,14 @@ mod tests {
         assert!(connection.supports(Feature::Models));
         assert!(connection.supports(Feature::Commands));
         assert!(connection.supports(Feature::Interactions));
-        assert!(!connection.supports(Feature::Agents));
+        assert!(connection.supports(Feature::Agents));
+        assert!(connection.supports(Feature::AgentSelection));
+        assert!(connection.supports(Feature::Mcp));
+        assert!(connection.supports(Feature::Inbox));
+        assert!(connection.supports(Feature::Goals));
+        assert!(connection.supports(Feature::FileSearch));
+        assert!(!connection.supports(Feature::ModelSelection));
+        assert!(!connection.supports(Feature::UsageLimits));
         assert!(connection.supports(Feature::Fork));
         assert!(connection.supports(Feature::Compaction));
         assert!(!connection.supports(Feature::Diff));
