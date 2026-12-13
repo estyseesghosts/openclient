@@ -2,6 +2,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use tempfile::TempDir;
 
@@ -11,6 +14,18 @@ use crate::secret::SecretRef;
 use crate::secret::SecretStore;
 use crate::secret::SecretStoreError;
 use crate::secret::SecretString;
+
+/// Serialises every test that writes and runs a fixture script.
+///
+/// Writing an executable file while another test thread forks can hand the
+/// fork a copy of the still-open write descriptor, so the exec that follows
+/// fails with ETXTBSY (os error 26). Holding this lock from script creation
+/// through the store calls that run it keeps those forks apart.
+static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
+
+fn exclusive_scripts() -> MutexGuard<'static, ()> {
+    SCRIPT_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Writes an executable script standing in for `secret-tool`.
 fn script(directory: &Path, body: &str) -> PathBuf {
@@ -49,6 +64,7 @@ esac"#,
 
 #[test]
 fn secrets_round_trip_through_stdin_and_never_reach_argv() {
+    let _scripts = exclusive_scripts();
     let directory = TempDir::new().expect("temporary directory");
     let store = SecretServiceStore::open_with_program(recording_tool(directory.path()))
         .expect("the recording tool opens");
@@ -84,6 +100,7 @@ fn secrets_round_trip_through_stdin_and_never_reach_argv() {
 
 #[test]
 fn a_missing_secret_tool_fails_closed() {
+    let _scripts = exclusive_scripts();
     let error = SecretServiceStore::open_with_program("/nonexistent/secret-tool")
         .expect_err("no tool, no store");
     assert!(
@@ -94,6 +111,7 @@ fn a_missing_secret_tool_fails_closed() {
 
 #[test]
 fn an_unreachable_service_fails_closed_at_open() {
+    let _scripts = exclusive_scripts();
     let directory = TempDir::new().expect("temporary directory");
     // What secret-tool prints over SSH or in a container with no session bus.
     let tool = script(
@@ -111,6 +129,7 @@ fn an_unreachable_service_fails_closed_at_open() {
 /// in a locked collection". The adapter must still report the failure.
 #[test]
 fn a_failure_reported_only_on_stderr_is_still_a_failure() {
+    let _scripts = exclusive_scripts();
     let directory = TempDir::new().expect("temporary directory");
     let tool = script(
         directory.path(),
@@ -131,6 +150,7 @@ fn a_failure_reported_only_on_stderr_is_still_a_failure() {
 /// A write that claims success but does not persist is caught by read-back.
 #[test]
 fn a_write_that_does_not_persist_is_an_error() {
+    let _scripts = exclusive_scripts();
     let directory = TempDir::new().expect("temporary directory");
     let tool = script(
         directory.path(),
@@ -147,6 +167,7 @@ fn a_write_that_does_not_persist_is_an_error() {
 
 #[test]
 fn a_failure_after_open_is_reported_without_secret_material() {
+    let _scripts = exclusive_scripts();
     let directory = TempDir::new().expect("temporary directory");
     // Lookups work (the probe passes) but the collection refuses writes, as a
     // locked keyring whose unlock prompt was dismissed does.
@@ -169,6 +190,7 @@ fn a_failure_after_open_is_reported_without_secret_material() {
 /// `SANDCAT_SECRET_SERVICE_TEST=1 cargo test -p platform-api secret_service`.
 #[test]
 fn the_session_secret_service_round_trips_when_opted_in() {
+    let _scripts = exclusive_scripts();
     if std::env::var_os("SANDCAT_SECRET_SERVICE_TEST").is_none() {
         eprintln!("skipped: set SANDCAT_SECRET_SERVICE_TEST=1 to use the session keyring");
         return;
