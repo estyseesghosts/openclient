@@ -371,7 +371,7 @@ async fn compact_command_is_observed_as_a_compaction_event() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_diff_view_maps_to_turn_diff_and_inspection_stays_unsupported() {
+async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
     let daemon = FakeDaemon::start(Scenario::default().with_session(parent_scenario()))
         .await
         .expect("bind fake");
@@ -416,13 +416,15 @@ async fn live_diff_view_maps_to_turn_diff_and_inspection_stays_unsupported() {
         other => panic!("expected TurnDiff, got {other:?}"),
     }
 
-    // No client frame answers a diff between two messages, so
-    // the inspection query itself stays unsupported.
+    // With no scripted diff the daemon answers unavailable, and
+    // the inspection query surfaces that typed failure instead
+    // of inventing an empty diff. Scripted diffs are covered in
+    // tests/operations.rs.
     let error = connection
         .inspection()
         .diff(&parent, None, None, None)
         .await
         .expect_err("inspection diff");
-    assert_eq!(error.kind, ErrorKind::Incompatible);
+    assert_eq!(error.kind, ErrorKind::ServerFailure);
     daemon.shutdown().await;
 }

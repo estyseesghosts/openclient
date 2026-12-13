@@ -1918,8 +1918,7 @@ fn handle_checkpoint_rewind(
             Some(seq) => boundaries
                 .iter()
                 .copied()
-                .filter(|b| *b < seq)
-                .last()
+                .rfind(|b| *b < seq)
                 .or_else(|| boundaries.last().copied())
                 .unwrap_or(0),
             None => boundaries.last().copied().unwrap_or(0),

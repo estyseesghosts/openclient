@@ -983,4 +983,86 @@ mod unit {
         };
         assert_eq!(render_patch(&file), "@@ -1,2 +1,2 @@\n-old\n+new\n");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inherent_checkpoint_listing_and_direct_rewind() {
+        use fake_amaretto::checkpoint_info;
+        use fake_amaretto::session_meta;
+        use fake_amaretto::turn_ended_event;
+        use fake_amaretto::FakeDaemon;
+        use fake_amaretto::Scenario;
+        use fake_amaretto::SessionScenario;
+        use identity::BindingRevision;
+        use identity::ConnectionEpoch;
+        use identity::OperationTarget;
+        use identity::ServerId;
+
+        let scenario = SessionScenario::new(session_meta("ses_direct"))
+            .event(turn_ended_event(1, "t-1", "end_turn"))
+            .checkpoint(checkpoint_info("cp-1", Some("t-1"), Some(1)))
+            .rewind_conflicts(vec!["a.txt".to_owned()]);
+        let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+            .await
+            .expect("bind fake");
+        let server = ServerId::new();
+        let (name, stream) = crate::handshake_async(daemon.socket_path())
+            .await
+            .expect("hello");
+        let connection = AmarettoConnection::new(
+            server,
+            ConnectionEpoch::new(3),
+            name,
+            stream,
+            Some(daemon.socket_path().to_path_buf()),
+        );
+        let session = SessionKey::new(
+            server,
+            identity::SessionId::try_new("ses_direct").expect("sid"),
+        );
+        let target = OperationTarget::new(
+            session.clone(),
+            BindingRevision::new(1),
+            ConnectionEpoch::new(3),
+        );
+
+        let listed = connection.list_checkpoints(&session).await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "cp-1");
+        assert_eq!(listed[0].turn_id.as_deref(), Some("t-1"));
+        assert_eq!(listed[0].seq, Some(1));
+        assert!(listed[0].created_ms > 0.0);
+
+        // Conflicts come back as an outcome, not an error: nothing
+        // was forked or restored.
+        let outcome = connection
+            .rewind_to_checkpoint(&target, "cp-1")
+            .await
+            .expect("conflicting rewind is an outcome");
+        assert!(outcome.new_session.is_none());
+        assert_eq!(outcome.conflicts, vec!["a.txt".to_owned()]);
+        assert_eq!(outcome.restored_checkpoint, "cp-1");
+
+        let missing = SessionKey::new(
+            server,
+            identity::SessionId::try_new("ses_missing").expect("sid"),
+        );
+        let error = connection
+            .list_checkpoints(&missing)
+            .await
+            .expect_err("list missing session");
+        assert_eq!(error.kind, ErrorKind::NotFound);
+
+        let error = connection
+            .rewind_to_checkpoint(&target, "cp-nope")
+            .await
+            .expect_err("rewind unknown checkpoint");
+        assert_eq!(error.kind, ErrorKind::NotFound);
+
+        let error = connection
+            .rewind_to_checkpoint(&target, "  ")
+            .await
+            .expect_err("empty checkpoint id");
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        daemon.shutdown().await;
+    }
 }
