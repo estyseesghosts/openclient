@@ -26,6 +26,7 @@ use amaretto_proto::client::BlobCommitRes;
 use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::EventNotif;
+use amaretto_proto::client::LiveNotif;
 use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
@@ -59,6 +60,7 @@ use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
 use amaretto_proto::client::ViewFrame;
 use amaretto_proto::events::NoticeLevel;
+use amaretto_proto::live::LiveFrame;
 use harness_api::AttachmentKind;
 use harness_api::BackendError;
 use harness_api::BackendInfo;
@@ -1077,12 +1079,49 @@ impl LiveEvents {
                     text: notif.text,
                 })
             }
+            amaretto_proto::client::LIVE if is_compaction_frame(&raw.body) => {
+                let Some(sid) = raw.sid.as_deref() else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let Ok(key) = self.session_key(sid) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let Ok(notif) = serde_json::from_value::<LiveNotif>(raw.body) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let session = key.session().clone();
+                match notif.live {
+                    LiveFrame::CompactionStarted => plain(ServerChange::CompactionStarted {
+                        session,
+                        input: None,
+                    }),
+                    LiveFrame::CompactionFailed { reason } => {
+                        plain(ServerChange::CompactionFailed {
+                            session,
+                            reason,
+                            input: None,
+                        })
+                    }
+                    _ => plain(ServerChange::Other),
+                }
+            }
             amaretto_proto::client::LIVE
             | amaretto_proto::client::STATUS
             | amaretto_proto::client::COMMANDS => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
+}
+
+/// Whether a `live` notification body carries a compaction frame. Other live
+/// frames are streamed content the runtime does not track, so they stay
+/// `Other` without being decoded.
+fn is_compaction_frame(body: &serde_json::Value) -> bool {
+    matches!(
+        body.pointer("/live/kind")
+            .and_then(serde_json::Value::as_str),
+        Some("compaction.started" | "compaction.failed")
+    )
 }
 
 impl EventSource for LiveEvents {
@@ -2115,6 +2154,58 @@ mod tests {
             events.translate(raw).change,
             ServerChange::Undecodable(amaretto_proto::client::NOTICE.to_owned()),
             "a notice the adapter cannot read must surface as a decode failure"
+        );
+    }
+
+    #[test]
+    fn compaction_live_frames_become_compaction_changes() {
+        let mut events = live_events();
+        let live = |body: serde_json::Value| RawNotif {
+            t: amaretto_proto::client::LIVE.to_owned(),
+            sid: Some(SID.to_owned()),
+            body,
+        };
+        let session = SessionId::try_new(SID).expect("valid sid");
+        assert_eq!(
+            events
+                .translate(live(
+                    serde_json::json!({"live": {"kind": "compaction.started"}})
+                ))
+                .change,
+            ServerChange::CompactionStarted {
+                session: session.clone(),
+                input: None,
+            },
+            "a started compaction frame must start the compaction"
+        );
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({
+                    "live": {"kind": "compaction.failed", "reason": "boom"}
+                })))
+                .change,
+            ServerChange::CompactionFailed {
+                session,
+                reason: "boom".to_owned(),
+                input: None,
+            },
+            "a failed compaction frame must keep its bare reason"
+        );
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({"live": {"kind": "stream.start"}})))
+                .change,
+            ServerChange::Other,
+            "streamed live content stays outside the runtime's compaction state"
+        );
+        assert_eq!(
+            events
+                .translate(live(
+                    serde_json::json!({"live": {"kind": "compaction.failed"}})
+                ))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
+            "a failed compaction frame without a reason must not be read as success"
         );
     }
 
