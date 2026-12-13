@@ -1892,6 +1892,7 @@ impl InboxBackend for AmarettoConnection {
             let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionCommandReq {
                 text: "/compact".to_owned(),
+                delivery: None,
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
             let (request_id, _) = transport
