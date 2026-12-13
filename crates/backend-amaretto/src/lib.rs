@@ -87,7 +87,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why the hello handshake failed, before it becomes a BackendError.
 #[derive(Debug, thiserror::Error)]
-enum HandshakeError {
+pub(crate) enum HandshakeError {
     /// The socket could not be dialled or the reply could not be read.
     #[error("amaretto handshake failed: {0}")]
     Transport(String),
@@ -97,7 +97,7 @@ enum HandshakeError {
 }
 
 impl HandshakeError {
-    fn into_backend(self) -> BackendError {
+    pub(crate) fn into_backend(self) -> BackendError {
         match self {
             Self::Transport(message) => BackendError::new(ErrorKind::Transport, message),
             Self::Decode(message) => BackendError::decode(message),
@@ -152,6 +152,7 @@ impl Connector for AmarettoConnector {
                         epoch,
                         hello.daemon,
                         hello.stream,
+                        Some(self.socket.clone()),
                     )) as Arc<dyn harness_api::Connection>
                 })
         }
@@ -160,9 +161,9 @@ impl Connector for AmarettoConnector {
 
 /// The daemon description and protocol the hello reply carried.
 #[cfg(unix)]
-struct Hello {
-    daemon: String,
-    stream: tokio::net::UnixStream,
+pub(crate) struct Hello {
+    pub(crate) daemon: String,
+    pub(crate) stream: tokio::net::UnixStream,
 }
 
 /// Dials socket, sends the hello request and reads its reply.

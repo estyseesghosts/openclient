@@ -13,6 +13,7 @@
 //! into a claim that the daemon refused the request.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -54,6 +55,18 @@ const NOTIFICATION_CAPACITY: usize = 256;
 const WRITER_CAPACITY: usize = 64;
 /// First request id this client allocates. Id 1 was the hello handshake.
 const FIRST_REQUEST_ID: u64 = 2;
+/// Maximum sessions retained in the live cache. Older sessions are
+/// evicted whole; their next attach rebuilds the snapshot.
+const MAX_CACHED_SESSIONS: usize = 128;
+/// Maximum streamed blocks retained per session. The proto fold
+/// caps each block's text; this bounds the block count itself.
+const MAX_LIVE_BLOCKS: usize = 64;
+/// Maximum running-tool tails retained per session.
+const MAX_LIVE_TOOLS: usize = 64;
+/// Maximum activity line bytes retained per session.
+const MAX_ACTIVITY_BYTES: usize = 4 * 1024;
+/// Maximum unknown event kinds retained per session as diagnostics.
+const MAX_UNKNOWN_EVENTS: usize = 32;
 
 /// One notification frame as it arrived, before typed translation.
 #[derive(Clone, Debug)]
@@ -81,12 +94,143 @@ pub(crate) struct SessionCache {
     pub status: Option<Status>,
     /// Commands the core last pushed for this session.
     pub commands: Vec<CommandInfo>,
+    /// Highest committed-event seq seen live or on attach.
+    pub last_seq: Option<i64>,
+    /// Unknown event kinds retained (bounded, arrival order) so a
+    /// future daemon event survives as a diagnostic instead of
+    /// silently vanishing.
+    pub unknown_events: Vec<String>,
 }
 
 #[derive(Default)]
-struct SharedState {
+pub(crate) struct SharedState {
     sessions: HashMap<String, SessionCache>,
+    /// Session ids in first-seen order, for bounded eviction.
+    order: VecDeque<String>,
     last_commands: Option<Vec<CommandInfo>>,
+    /// Why the reader stopped, when it stopped on a bad frame.
+    terminal_error: Option<BackendError>,
+}
+
+impl SharedState {
+    fn cache_for(&mut self, sid: &str) -> &mut SessionCache {
+        if !self.sessions.contains_key(sid) {
+            self.order.push_back(sid.to_owned());
+            while self.order.len() > MAX_CACHED_SESSIONS {
+                match self.order.pop_front() {
+                    Some(evicted) if evicted != sid => {
+                        self.sessions.remove(&evicted);
+                    }
+                    Some(_) => {
+                        self.order.push_front(sid.to_owned());
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.sessions.entry(sid.to_owned()).or_default()
+    }
+}
+
+/// Bounds one folded live state in place: block and tool counts
+/// keep the newest entries, and the activity line keeps its tail.
+fn bound_live(live: &mut LiveState) {
+    if live.blocks.len() > MAX_LIVE_BLOCKS {
+        let excess = live.blocks.len() - MAX_LIVE_BLOCKS;
+        live.blocks.drain(..excess);
+    }
+    if live.tools.len() > MAX_LIVE_TOOLS {
+        let excess = live.tools.len() - MAX_LIVE_TOOLS;
+        live.tools.drain(..excess);
+    }
+    if let Some(activity) = &live.activity {
+        if activity.len() > MAX_ACTIVITY_BYTES {
+            let mut start = activity.len() - MAX_ACTIVITY_BYTES;
+            while start < activity.len() && !activity.is_char_boundary(start) {
+                start += 1;
+            }
+            live.activity = Some(activity[start..].to_owned());
+        }
+    }
+}
+
+/// Whether an event kind this build knows. Anything else is kept
+/// as a diagnostic; plugin-prefixed kinds are the extension point.
+fn is_known_event_kind(kind: &str) -> bool {
+    use amaretto_proto::events as e;
+    if kind.starts_with(e::PLUGIN_KIND_PREFIX) {
+        return true;
+    }
+    matches!(
+        kind,
+        e::USER_MESSAGE
+            | e::TURN_STARTED
+            | e::ASSISTANT_MESSAGE
+            | e::TOOL_STARTED
+            | e::APPROVAL_REQUESTED
+            | e::APPROVAL_RESOLVED
+            | e::TOOL_RESULT
+            | e::TURN_ENDED
+            | e::COMPACTION
+            | e::CONFIG_CHANGED
+            | e::NOTICE
+            | e::TURN_NOTE
+            | e::RESOURCE_STARTED
+            | e::RESOURCE_ENDED
+            | e::SKILL_INVOKED
+            | e::MCP_SERVER_STATE
+            | e::QUESTION_ASKED
+            | e::QUESTION_ANSWERED
+            | e::WAIT_RESOLVED
+            | e::SCRIPT_CALL_STARTED
+            | e::SCRIPT_CALL_RESULT
+            | e::CHECKPOINT
+            | e::UNDO
+            | e::REWIND
+            | e::PLAN_PROPOSED
+            | e::PLAN_RESOLVED
+            | e::SYS_CORE_STARTED
+            | e::SYS_CORE_EXITED
+            | e::SYS_FORKED
+    )
+}
+
+fn note_unknown(cache: &mut SessionCache, kind: &str) {
+    if !is_known_event_kind(kind) {
+        cache.unknown_events.push(kind.to_owned());
+        let excess = cache
+            .unknown_events
+            .len()
+            .saturating_sub(MAX_UNKNOWN_EVENTS);
+        if excess > 0 {
+            cache.unknown_events.drain(..excess);
+        }
+    }
+}
+
+/// Translates a frame-level reader failure. An oversize frame is
+/// the daemon too-large shape; malformed JSON is a decode
+/// failure; a truncated or failed stream is transport loss. All
+/// three are admission-unknown: none proves the daemon refused.
+fn frame_failure(error: &amaretto_proto::codec::FrameError) -> BackendError {
+    use amaretto_proto::codec::FrameError;
+    match error {
+        FrameError::Oversize(len) => BackendError {
+            kind: ErrorKind::Unknown,
+            status: None,
+            message: format!("amaretto sent a {len}-byte frame over the size limit"),
+            too_large: true,
+        },
+        FrameError::BadFrame(detail) => BackendError::decode(format!(
+            "amaretto sent a malformed frame: {}",
+            bounded(detail)
+        )),
+        FrameError::ZeroLength => BackendError::decode("amaretto sent a zero-length frame"),
+        FrameError::Truncated | FrameError::Io(_) => {
+            BackendError::new(ErrorKind::Transport, "amaretto connection closed mid-frame")
+        }
+    }
 }
 
 /// A reply body, already translated for the harness contract.
@@ -117,6 +261,7 @@ fn bounded(text: &str) -> String {
 fn daemon_error(code: &str, message: &str) -> BackendError {
     let text = bounded(message);
     match code {
+        "bad_frame" => BackendError::decode(text),
         "bad_request" => BackendError::new(ErrorKind::InvalidRequest, text),
         "not_found" | "provider_not_found" => BackendError::new(ErrorKind::NotFound, text),
         "busy" => BackendError::new(ErrorKind::Busy, text),
@@ -167,8 +312,15 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
                 &frame.sid,
                 serde_json::from_value::<EventNotif>(frame.body.clone()),
             ) {
-                let cache = state.sessions.entry(sid.clone()).or_default();
+                let cache = state.cache_for(sid);
+                cache.last_seq = Some(
+                    cache
+                        .last_seq
+                        .map_or(notif.event.seq, |seen| seen.max(notif.event.seq)),
+                );
+                note_unknown(cache, &notif.event.kind);
                 amaretto_proto::live::on_event(&mut cache.live, &notif.event);
+                bound_live(&mut cache.live);
             }
         }
         amaretto_proto::client::LIVE => {
@@ -176,8 +328,9 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
                 &frame.sid,
                 serde_json::from_value::<LiveNotif>(frame.body.clone()),
             ) {
-                let cache = state.sessions.entry(sid.clone()).or_default();
+                let cache = state.cache_for(sid);
                 amaretto_proto::live::fold(&mut cache.live, &notif.live);
+                bound_live(&mut cache.live);
             }
         }
         amaretto_proto::client::PROMPT => {
@@ -188,7 +341,7 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
                     .or_else(|| notif.sid.clone())
                     .or_else(|| notif.prompt.via_child.clone())
                     .unwrap_or_default();
-                state.sessions.entry(key).or_default().prompt = Some(notif.prompt);
+                state.cache_for(&key).prompt = Some(notif.prompt);
             }
         }
         amaretto_proto::client::PROMPT_RESOLVED => {
@@ -209,7 +362,7 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
                 &frame.sid,
                 serde_json::from_value::<StateNotif>(frame.body.clone()),
             ) {
-                state.sessions.entry(sid.clone()).or_default().state = Some(notif.state);
+                state.cache_for(sid).state = Some(notif.state);
             }
         }
         amaretto_proto::client::STATUS => {
@@ -217,14 +370,14 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
                 &frame.sid,
                 serde_json::from_value::<StatusNotif>(frame.body.clone()),
             ) {
-                state.sessions.entry(sid.clone()).or_default().status = Some(notif.status);
+                state.cache_for(sid).status = Some(notif.status);
             }
         }
         amaretto_proto::client::COMMANDS => {
             if let Ok(notif) = serde_json::from_value::<CommandsNotif>(frame.body.clone()) {
                 state.last_commands = Some(notif.commands.clone());
                 if let Some(sid) = &frame.sid {
-                    state.sessions.entry(sid.clone()).or_default().commands = notif.commands;
+                    state.cache_for(sid).commands = notif.commands;
                 }
             }
         }
@@ -235,12 +388,25 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
 impl Transport {
     /// Splits the post-hello stream and spawns the reader and writer.
     pub(crate) fn spawn(stream: UnixStream) -> Self {
+        Self::spawn_with_shared(stream, Arc::new(Mutex::new(SharedState::default())))
+    }
+
+    /// The cache shared across reconnect generations of one connection.
+    pub(crate) fn shared_state(&self) -> Arc<Mutex<SharedState>> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Like spawn, but inherits a previous generation cache so a
+    /// reconnect keeps seq memory and retained diagnostics.
+    pub(crate) fn spawn_with_shared(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> Self {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (writer_tx, mut writer_rx) = mpsc::channel::<Envelope>(WRITER_CAPACITY);
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let shared = Arc::new(Mutex::new(SharedState::default()));
+        if let Ok(mut state) = shared.lock() {
+            state.terminal_error = None;
+        }
         let closed = Arc::new(AtomicBool::new(false));
         {
             let closed = Arc::clone(&closed);
@@ -263,31 +429,42 @@ impl Transport {
             let notif_tx = notif_tx.clone();
             tokio::spawn(async move {
                 let mut read_half = read_half;
-                while let Ok(Some(frame)) = amaretto_proto::codec::read_frame(&mut read_half).await
-                {
-                    if frame.t == "reply" {
-                        if let Some(id) = frame.id {
-                            let waiter = pending.lock().ok().and_then(|mut map| map.remove(&id));
-                            if let Some(waiter) = waiter {
-                                let _ = waiter.send(decode_reply(&frame.body));
+                let terminal: BackendError = loop {
+                    match amaretto_proto::codec::read_frame(&mut read_half).await {
+                        Ok(Some(frame)) => {
+                            if frame.t == "reply" {
+                                if let Some(id) = frame.id {
+                                    let waiter =
+                                        pending.lock().ok().and_then(|mut map| map.remove(&id));
+                                    if let Some(waiter) = waiter {
+                                        let _ = waiter.send(decode_reply(&frame.body));
+                                    }
+                                }
+                                continue;
                             }
+                            update_shared(&shared, &frame);
+                            let _ = notif_tx.send(RawNotif {
+                                t: frame.t.clone(),
+                                sid: frame.sid.clone(),
+                                body: frame.body.clone(),
+                            });
                         }
-                        continue;
+                        Ok(None) => {
+                            break BackendError::new(
+                                ErrorKind::Transport,
+                                "amaretto connection closed",
+                            );
+                        }
+                        Err(error) => break frame_failure(&error),
                     }
-                    update_shared(&shared, &frame);
-                    let _ = notif_tx.send(RawNotif {
-                        t: frame.t.clone(),
-                        sid: frame.sid.clone(),
-                        body: frame.body.clone(),
-                    });
+                };
+                if let Ok(mut state) = shared.lock() {
+                    state.terminal_error = Some(terminal.clone());
                 }
                 closed.store(true, Ordering::SeqCst);
                 if let Ok(mut map) = pending.lock() {
                     for (_, waiter) in map.drain() {
-                        let _ = waiter.send(Err(BackendError::new(
-                            ErrorKind::Transport,
-                            "amaretto connection closed",
-                        )));
+                        let _ = waiter.send(Err(terminal.clone()));
                     }
                 }
             });
@@ -307,6 +484,14 @@ impl Transport {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Why the reader stopped, when it stopped on a bad frame or EOF.
+    pub(crate) fn terminal_error(&self) -> Option<BackendError> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|state| state.terminal_error.clone())
+    }
+
     /// Subscribes to future notification frames.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<RawNotif> {
         self.notifications.subscribe()
@@ -322,11 +507,27 @@ impl Transport {
         sid: Option<&str>,
         body: Value,
     ) -> Result<(u64, Value), BackendError> {
+        self.request_with_timeout(t, sid, body, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Sends one request with an explicit reply budget. Settlement
+    /// is first-wins: a reply that loses the race (timeout, lost
+    /// ack, or a duplicate) can never settle the waiter twice, and
+    /// a late or duplicate reply finds no waiter and is dropped.
+    /// A timeout or a lost ack is admission-unknown, never a claim
+    /// that the daemon refused the request.
+    pub(crate) async fn request_with_timeout(
+        &self,
+        t: &str,
+        sid: Option<&str>,
+        body: Value,
+        budget: Duration,
+    ) -> Result<(u64, Value), BackendError> {
         if self.is_closed() {
-            return Err(BackendError::new(
-                ErrorKind::Transport,
-                "amaretto connection is closed",
-            ));
+            return Err(self.terminal_error().unwrap_or_else(|| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection is closed")
+            }));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -346,7 +547,7 @@ impl Transport {
                 "amaretto connection is closed",
             ));
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+        match tokio::time::timeout(budget, rx).await {
             Ok(Ok(reply)) => reply.map(|value| (id, value)),
             Ok(Err(_)) => Err(BackendError::new(
                 ErrorKind::Transport,
@@ -385,9 +586,22 @@ impl Transport {
             return;
         };
         state.last_commands = Some(attach.commands.clone());
-        let cache = state.sessions.entry(sid.to_owned()).or_default();
+        let cache = state.cache_for(sid);
         cache.meta = Some(attach.session.clone());
-        cache.live = attach.live.clone();
+        let mut live = attach.live.clone();
+        bound_live(&mut live);
+        cache.live = live;
+        let attach_seq = attach
+            .events
+            .iter()
+            .map(|event| event.seq)
+            .max()
+            .unwrap_or(attach.session.last_seq);
+        let seen = attach.session.last_seq.max(attach_seq);
+        cache.last_seq = Some(cache.last_seq.map_or(seen, |prev| prev.max(seen)));
+        for event in &attach.events {
+            note_unknown(cache, &event.kind);
+        }
         cache.prompt = attach.prompt.clone();
         cache.state = Some(attach.state);
         cache.status = attach.status.clone();
@@ -400,9 +614,237 @@ impl Transport {
         state.sessions.get(sid).cloned()
     }
 
+    /// Highest committed seq seen for one session, when any frame named it.
+    pub(crate) fn last_seen_seq(&self, sid: &str) -> Option<i64> {
+        self.session_cache(sid).and_then(|cache| cache.last_seq)
+    }
+
     /// The most recently pushed command list, when a frame carried one.
     pub(crate) fn last_commands(&self) -> Option<Vec<CommandInfo>> {
         let state = self.shared.lock().ok()?;
         state.last_commands.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amaretto_proto::codec::FrameError;
+    use amaretto_proto::errors::ALL_ERROR_CODES;
+    use amaretto_proto::live::LiveBlock;
+    use tokio::io::AsyncWriteExt as _;
+
+    fn expected_kind(code: &str) -> ErrorKind {
+        match code {
+            "bad_frame" => ErrorKind::Decode,
+            "bad_request" => ErrorKind::InvalidRequest,
+            "unknown_type" | "protocol_mismatch" | "is_directory" | "binary" => {
+                ErrorKind::Incompatible
+            }
+            "not_found" | "provider_not_found" => ErrorKind::NotFound,
+            "busy" => ErrorKind::Busy,
+            "outside_roots" | "conflict" => ErrorKind::Conflict,
+            "too_large" => ErrorKind::Unknown,
+            "timeout" => ErrorKind::Timeout,
+            "cancelled" => ErrorKind::Cancelled,
+            "auth_missing" | "forbidden_header" | "forbidden_destination" => ErrorKind::Forbidden,
+            "io" | "http" | "core_unavailable" | "unavailable" | "internal" => {
+                ErrorKind::ServerFailure
+            }
+            _ => ErrorKind::Unknown,
+        }
+    }
+
+    #[test]
+    fn every_daemon_error_code_maps_to_a_kind() {
+        for code in ALL_ERROR_CODES {
+            let error = daemon_error(code.as_str(), "detail");
+            assert_eq!(error.kind, expected_kind(code.as_str()), "{code}");
+            assert_eq!(error.too_large, code.as_str() == "too_large", "{code}");
+        }
+        let unknown = daemon_error("some_future_code", "detail");
+        assert_eq!(unknown.kind, ErrorKind::Unknown);
+        assert!(unknown.kind.admission_unknown());
+    }
+
+    #[test]
+    fn frame_failures_map_without_panicking() {
+        let oversize = frame_failure(&FrameError::Oversize(9_000_000));
+        assert!(oversize.too_large);
+        assert_eq!(oversize.kind, ErrorKind::Unknown);
+        let bad = frame_failure(&FrameError::BadFrame("not json".to_owned()));
+        assert_eq!(bad.kind, ErrorKind::Decode);
+        assert_eq!(
+            frame_failure(&FrameError::ZeroLength).kind,
+            ErrorKind::Decode
+        );
+        assert_eq!(
+            frame_failure(&FrameError::Truncated).kind,
+            ErrorKind::Transport
+        );
+    }
+
+    #[test]
+    fn live_cache_is_bounded_and_keeps_the_newest() {
+        let mut state = SharedState::default();
+        for index in 0..(MAX_CACHED_SESSIONS + 10) {
+            state.cache_for(&format!("s-{index}"));
+        }
+        assert_eq!(state.sessions.len(), MAX_CACHED_SESSIONS);
+        assert!(!state.sessions.contains_key("s-0"));
+        assert!(state.sessions.contains_key("s-10"));
+        let mut live = LiveState {
+            activity: Some("x".repeat(MAX_ACTIVITY_BYTES * 2)),
+            blocks: (0..100u32)
+                .map(|block_index| LiveBlock {
+                    block_index,
+                    block_type: "text".to_owned(),
+                    text: "t".to_owned(),
+                    tool_name: None,
+                })
+                .collect(),
+            tools: Vec::new(),
+            tasks: Vec::new(),
+        };
+        bound_live(&mut live);
+        assert_eq!(live.blocks.len(), MAX_LIVE_BLOCKS);
+        assert_eq!(live.blocks[0].block_index, 36);
+        assert!(live.activity.expect("activity").len() <= MAX_ACTIVITY_BYTES);
+    }
+
+    #[test]
+    fn unknown_events_are_retained_and_seq_is_tracked() {
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let frame = Envelope::notify(
+            amaretto_proto::client::EVENT,
+            Some("s-1".to_owned()),
+            serde_json::json!({"event": {"seq": 7, "ts": "2026-01-01T00:00:07.000Z", "kind": "future.thing", "payload": {}}}),
+        );
+        update_shared(&shared, &frame);
+        let state = shared.lock().expect("lock");
+        let cache = state.sessions.get("s-1").expect("cache");
+        assert_eq!(cache.last_seq, Some(7));
+        assert_eq!(cache.unknown_events, vec!["future.thing".to_owned()]);
+    }
+
+    async fn server_reads_one(stream: &mut UnixStream) -> Envelope {
+        amaretto_proto::codec::read_frame(stream)
+            .await
+            .expect("server read")
+            .expect("one frame")
+    }
+
+    #[tokio::test]
+    async fn request_timeout_is_admission_unknown_and_late_reply_is_dropped() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("pair");
+        let transport = Transport::spawn(client_stream);
+        let server = tokio::spawn(async move {
+            let request = server_reads_one(&mut server_stream).await;
+            let id = request.id.expect("id");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let late = Envelope::reply_ok(id, serde_json::json!({"late": true}));
+            amaretto_proto::codec::write_frame(&mut server_stream, &late)
+                .await
+                .expect("late write");
+            let second = server_reads_one(&mut server_stream).await;
+            let id2 = second.id.expect("id2");
+            let ok = Envelope::reply_ok(id2, serde_json::json!({"second": true}));
+            amaretto_proto::codec::write_frame(&mut server_stream, &ok)
+                .await
+                .expect("ok write");
+        });
+        let error = transport
+            .request_with_timeout(
+                "daemon.status",
+                None,
+                serde_json::json!({}),
+                Duration::from_millis(40),
+            )
+            .await
+            .expect_err("timeout");
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert!(error.kind.admission_unknown());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let (_, value) = tokio::time::timeout(
+            Duration::from_secs(5),
+            transport.request_with_id("daemon.status", None, serde_json::json!({})),
+        )
+        .await
+        .expect("second settles")
+        .expect("second ok");
+        assert_eq!(value["second"], serde_json::json!(true));
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn lost_ack_is_admission_unknown_and_first_reply_wins() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("pair");
+        let transport = Transport::spawn(client_stream);
+        let server = tokio::spawn(async move {
+            let request = server_reads_one(&mut server_stream).await;
+            let id = request.id.expect("id");
+            for value in ["one", "two"] {
+                let reply = Envelope::reply_ok(id, serde_json::json!({"value": value}));
+                amaretto_proto::codec::write_frame(&mut server_stream, &reply)
+                    .await
+                    .expect("write");
+            }
+            let second = server_reads_one(&mut server_stream).await;
+            let id2 = second.id.expect("id2");
+            drop(server_stream);
+            let _ = id2;
+        });
+        let (_, value) = transport
+            .request_with_id("daemon.status", None, serde_json::json!({}))
+            .await
+            .expect("first wins");
+        assert_eq!(value["value"], serde_json::json!("one"));
+        let error = transport
+            .request_with_id("daemon.status", None, serde_json::json!({}))
+            .await
+            .expect_err("lost ack");
+        assert!(error.kind.admission_unknown(), "{error:?}");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn oversized_and_malformed_frames_become_errors_not_panics() {
+        for mode in ["oversize", "malformed"] {
+            let (client_stream, server_stream) = UnixStream::pair().expect("pair");
+            let transport = Transport::spawn(client_stream);
+            let server = tokio::spawn(async move {
+                let mut held = server_stream;
+                let _request = server_reads_one(&mut held).await;
+                if mode == "oversize" {
+                    let len = (amaretto_proto::codec::MAX_FRAME as u32) + 1;
+                    held.write_all(&len.to_be_bytes()).await.expect("header");
+                } else {
+                    let payload = b"not json";
+                    held.write_all(&(payload.len() as u32).to_be_bytes())
+                        .await
+                        .expect("header");
+                    held.write_all(payload).await.expect("payload");
+                }
+                held.flush().await.expect("flush");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            let error = transport
+                .request_with_id("daemon.status", None, serde_json::json!({}))
+                .await
+                .expect_err("frame failure");
+            if mode == "oversize" {
+                assert!(error.too_large, "{error:?}");
+                assert_eq!(error.kind, ErrorKind::Unknown);
+            } else {
+                assert_eq!(error.kind, ErrorKind::Decode, "{error:?}");
+            }
+            assert!(error.kind.admission_unknown());
+            let again = transport
+                .request_with_id("daemon.status", None, serde_json::json!({}))
+                .await
+                .expect_err("terminal");
+            assert_eq!(again.kind, error.kind);
+            server.await.expect("server task");
+        }
     }
 }
