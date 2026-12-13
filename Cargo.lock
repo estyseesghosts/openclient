@@ -116,6 +116,8 @@ dependencies = [
 name = "backend-amaretto"
 version = "0.2.2"
 dependencies = [
+ "base64 0.22.1",
+ "fake-amaretto",
  "harness-api",
  "identity",
  "proto",
@@ -472,6 +474,7 @@ dependencies = [
 name = "fake-amaretto"
 version = "0.2.2"
 dependencies = [
+ "base64 0.22.1",
  "proto",
  "serde",
  "serde_json",
