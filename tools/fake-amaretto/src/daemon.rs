@@ -153,6 +153,7 @@ use crate::scenario::deterministic_ts;
 use crate::scenario::session_meta;
 use crate::scenario::InputReply;
 use crate::scenario::Scenario;
+use crate::scenario::SessionScenario;
 
 /// Wire type of a fork request. The proto crate names the bodies
 /// but has no constant for this frame type; the real daemon
@@ -281,37 +282,7 @@ impl FakeDaemon {
             source,
         })?;
 
-        let mut records = Vec::with_capacity(scenario.sessions.len());
-        for session in &scenario.sessions {
-            let mut events = session.events.clone();
-            events.sort_by_key(|event| event.seq);
-            let mut meta = session.meta.clone();
-            let last_seq = events.last().map_or(meta.last_seq, |event| event.seq);
-            meta.last_seq = meta.last_seq.max(last_seq);
-            records.push(SessionRecord {
-                meta,
-                events,
-                live: session.live.clone(),
-                prompt: session.prompt.clone(),
-                state: session.state,
-                status: session.status.clone(),
-                commands: session.commands.clone(),
-                active_turn: session.active_turn.clone(),
-                agents: session.agents.clone(),
-                mcp_servers: session.mcp_servers.clone(),
-                goal: session.goal.clone(),
-                goal_mounted: session.goal_mounted,
-                mcp_mounted: session.mcp_mounted,
-                queue: session.queue.clone(),
-                queue_times_out: session.queue_times_out,
-                files: session.files.clone(),
-                diff: session.diff.clone(),
-                checkpoints: session.checkpoints.clone(),
-                jobs: session.jobs.clone(),
-                job_outputs: session.job_outputs.clone(),
-                rewind_conflicts: session.rewind_conflicts.clone(),
-            });
-        }
+        let records: Vec<SessionRecord> = scenario.sessions.iter().map(session_record).collect();
         let inner = std::sync::Arc::new(Inner {
             scenario,
             state: Mutex::new(State {
@@ -655,6 +626,13 @@ impl FakeDaemon {
         };
         self.broadcast_event(sid, &event);
         Some(event)
+    }
+
+    /// Adds a session to the running daemon, as a parent's spawn does. Nothing
+    /// is broadcast; a caller that needs the adapter to notice it pairs this
+    /// with an event on the parent.
+    pub fn add_session(&self, session: &SessionScenario) {
+        self.lock().sessions.push(session_record(session));
     }
 
     /// Sets the pending prompt of a session and broadcasts it.
@@ -2844,4 +2822,36 @@ fn handle_delete(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid
             warnings: Vec::new(),
         }),
     ));
+}
+
+/// Builds the daemon's record for one scripted session.
+fn session_record(session: &SessionScenario) -> SessionRecord {
+    let mut events = session.events.clone();
+    events.sort_by_key(|event| event.seq);
+    let mut meta = session.meta.clone();
+    let last_seq = events.last().map_or(meta.last_seq, |event| event.seq);
+    meta.last_seq = meta.last_seq.max(last_seq);
+    SessionRecord {
+        meta,
+        events,
+        live: session.live.clone(),
+        prompt: session.prompt.clone(),
+        state: session.state,
+        status: session.status.clone(),
+        commands: session.commands.clone(),
+        active_turn: session.active_turn.clone(),
+        agents: session.agents.clone(),
+        mcp_servers: session.mcp_servers.clone(),
+        goal: session.goal.clone(),
+        goal_mounted: session.goal_mounted,
+        mcp_mounted: session.mcp_mounted,
+        queue: session.queue.clone(),
+        queue_times_out: session.queue_times_out,
+        files: session.files.clone(),
+        diff: session.diff.clone(),
+        checkpoints: session.checkpoints.clone(),
+        jobs: session.jobs.clone(),
+        job_outputs: session.job_outputs.clone(),
+        rewind_conflicts: session.rewind_conflicts.clone(),
+    }
 }
