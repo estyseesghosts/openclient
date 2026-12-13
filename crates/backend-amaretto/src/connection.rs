@@ -26,6 +26,7 @@ use amaretto_proto::client::BlobCommitRes;
 use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::EventNotif;
+use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
@@ -57,6 +58,7 @@ use amaretto_proto::client::StateNotif;
 use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
 use amaretto_proto::client::ViewFrame;
+use amaretto_proto::events::NoticeLevel;
 use harness_api::AttachmentKind;
 use harness_api::BackendError;
 use harness_api::BackendInfo;
@@ -82,6 +84,7 @@ use harness_api::ManagementBackend;
 use harness_api::NativeGoal;
 use harness_api::NativeGoalAction;
 use harness_api::NewSession;
+use harness_api::NoticeSeverity;
 use harness_api::PageOrder;
 use harness_api::Pending;
 use harness_api::PermissionReply;
@@ -1057,10 +1060,26 @@ impl LiveEvents {
                     _ => plain(ServerChange::Undecodable(raw.t)),
                 }
             }
+            amaretto_proto::client::NOTICE => {
+                // The text is the daemon's own wording. The runtime decides
+                // what a severity means to the person, so nothing is dropped
+                // here.
+                let Ok(notif) = serde_json::from_value::<NoticeNotif>(raw.body) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let severity = match notif.level {
+                    NoticeLevel::Info => NoticeSeverity::Info,
+                    NoticeLevel::Warn => NoticeSeverity::Warning,
+                    NoticeLevel::Error => NoticeSeverity::Error,
+                };
+                plain(ServerChange::Notice {
+                    severity,
+                    text: notif.text,
+                })
+            }
             amaretto_proto::client::LIVE
             | amaretto_proto::client::STATUS
-            | amaretto_proto::client::COMMANDS
-            | amaretto_proto::client::NOTICE => plain(ServerChange::Other),
+            | amaretto_proto::client::COMMANDS => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
@@ -2048,6 +2067,56 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     const SID: &str = "ses_test";
+
+    fn live_events() -> LiveEvents {
+        let (_sender, receiver) = tokio::sync::broadcast::channel::<RawNotif>(1);
+        LiveEvents {
+            server: identity::ServerId::new(),
+            receiver,
+            translator: LiveTranslator::default(),
+        }
+    }
+
+    #[test]
+    fn a_daemon_notice_keeps_its_severity_and_text() {
+        let mut events = live_events();
+        let cases = [
+            ("error", NoticeSeverity::Error),
+            ("warn", NoticeSeverity::Warning),
+            ("info", NoticeSeverity::Info),
+        ];
+        for (level, severity) in cases {
+            let raw = RawNotif {
+                t: amaretto_proto::client::NOTICE.to_owned(),
+                sid: None,
+                body: serde_json::json!({"level": level, "text": "core exited"}),
+            };
+            let event = events.translate(raw);
+            assert_eq!(
+                event.change,
+                ServerChange::Notice {
+                    severity,
+                    text: "core exited".to_owned(),
+                },
+                "a {level} notice must keep its severity and its text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_notice_without_a_level_is_undecodable_not_dropped() {
+        let mut events = live_events();
+        let raw = RawNotif {
+            t: amaretto_proto::client::NOTICE.to_owned(),
+            sid: None,
+            body: serde_json::json!({"text": "no severity"}),
+        };
+        assert_eq!(
+            events.translate(raw).change,
+            ServerChange::Undecodable(amaretto_proto::client::NOTICE.to_owned()),
+            "a notice the adapter cannot read must surface as a decode failure"
+        );
+    }
 
     fn block_texts(live: &amaretto_proto::live::LiveState) -> Vec<String> {
         live.blocks.iter().map(|block| block.text.clone()).collect()
