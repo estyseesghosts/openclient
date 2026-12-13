@@ -5,11 +5,13 @@ use crate::PreparedJobCancel;
 use crate::PreparedMarkView;
 use crate::PreparedRevert;
 use crate::PreparedShell;
+use crate::RewindReview;
 use crate::ViewBlocked;
 use crate::ViewCandidate;
 use harness_api::Feature;
 use harness_api::ModelRef;
 use harness_api::PromptDraft;
+use harness_api::RewindModel;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::ServerId;
@@ -103,54 +105,67 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares a stage of the boundary the reader confirmed.
     ///
-    /// The confirmation itself is harness dialect and is captured by the
-    /// caller: a staged-files harness only hands over the session and
-    /// boundary from a confirmation that still describes its shown
-    /// preview (OpenCode's is `backend_opencode::StagedConfirmation`).
-    /// Preparation still refuses outright when the connected harness
-    /// does not offer staged rewind.
+    /// The confirmation is harness dialect and is captured by the caller
+    /// (OpenCode's is `backend_opencode::StagedConfirmation`), but
+    /// preparation re-checks it here rather than trusting the caller:
+    /// `None` when the harness' reported rewind `model` does not stage
+    /// files, when the selected boundary's preview has not been shown,
+    /// or when `boundary` is no longer the review's selection. Only a
+    /// confirmation that still describes what was shown may stage, and
+    /// only on a staged-files harness, even one that also reports
+    /// `Feature::Rewind`.
     pub fn prepare_revert_stage(
         &mut self,
-        session: &SessionKey,
+        review: &RewindReview,
         boundary: MessageId,
-    ) -> Result<PreparedRevert, ActionBlocked> {
-        self.prepare_revert(session, RevertAction::Stage { boundary })
+        model: RewindModel,
+    ) -> Option<Result<PreparedRevert, ActionBlocked>> {
+        let still_holds = model.stages_files()
+            && review.preview_shown()
+            && review
+                .selected()
+                .is_some_and(|selected| selected.message == boundary);
+        still_holds
+            .then(|| self.prepare_revert(review.session(), RevertAction::Stage { boundary }, model))
     }
 
     /// Prepares a commit of the staged boundary the reader was shown, or a
-    /// clear. Stages go through [`Self::prepare_revert_stage`].
+    /// clear. Stages go through [`Self::prepare_revert_stage`]. Both
+    /// refuse on a harness whose reported rewind `model` does not stage
+    /// files: there is no staged state to commit or clear there.
     pub fn prepare_revert_commit(
         &mut self,
         session: &SessionKey,
         boundary: MessageId,
+        model: RewindModel,
     ) -> Result<PreparedRevert, ActionBlocked> {
-        self.prepare_revert(session, RevertAction::Commit { boundary })
+        self.prepare_revert(session, RevertAction::Commit { boundary }, model)
     }
 
     /// Prepares cancellation of the staged revert.
     pub fn prepare_revert_clear(
         &mut self,
         session: &SessionKey,
+        model: RewindModel,
     ) -> Result<PreparedRevert, ActionBlocked> {
-        self.prepare_revert(session, RevertAction::Clear)
+        self.prepare_revert(session, RevertAction::Clear, model)
     }
 
     fn prepare_revert(
         &mut self,
         session: &SessionKey,
         action: RevertAction,
+        model: RewindModel,
     ) -> Result<PreparedRevert, ActionBlocked> {
         let captured = self.capture_session_action(session)?;
         let (target, handle) = self.validate_session_action(captured)?;
         require_feature(&handle, session, Feature::Rewind)?;
         let operation = self.actions.issue();
-        Ok(PreparedRevert::new(
-            operation,
-            session.clone(),
-            target,
-            action,
-            handle,
-        ))
+        PreparedRevert::new_gated(operation, session.clone(), target, action, handle, model)
+            .ok_or_else(|| ActionBlocked::UnsupportedFeature {
+                session: session.clone(),
+                feature: Feature::Rewind,
+            })
     }
 
     /// Prepares a read receipt for one idle transition the reader saw.
@@ -219,21 +234,10 @@ impl<D> ClientCoordinator<D> {
         let session = captured.session().clone();
         let (target, handle) = self.validate_session_action(captured)?;
         require_feature(&handle, &session, Feature::Inbox)?;
-        let inbox_supported =
-            handle.snapshot().capabilities.state(Feature::Inbox) != Capability::Unsupported;
         let operation = self.actions.issue();
-        PreparedQueueMutation::new_gated(
-            operation,
-            session.clone(),
-            target,
-            mutation,
-            handle,
-            inbox_supported,
-        )
-        .ok_or(ActionBlocked::UnsupportedFeature {
-            session,
-            feature: Feature::Inbox,
-        })
+        Ok(PreparedQueueMutation::new(
+            operation, session, target, mutation, handle,
+        ))
     }
 
     /// Prepares creation on the named server and captures the selected route.

@@ -799,7 +799,12 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
     let stage = |harness: &mut Harness| {
         harness
             .client
-            .prepare_revert_stage(confirmation.session(), confirmation.boundary().clone())
+            .prepare_revert_stage(
+                &review,
+                confirmation.boundary().clone(),
+                backend_opencode::open_code_prompt_policy().rewind_model,
+            )
+            .expect("still holds")
             .expect("prepare")
     };
     let outcome = stage(&mut harness)
@@ -845,7 +850,10 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
         .await;
     let cleared = harness
         .client
-        .prepare_revert_clear(&key)
+        .prepare_revert_clear(
+            &key,
+            backend_opencode::open_code_prompt_policy().rewind_model,
+        )
         .expect("prepare clear")
         .dispatch()
         .await

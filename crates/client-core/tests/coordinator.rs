@@ -411,15 +411,41 @@ async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
     );
 
     let boundary = identity::MessageId::try_new("msg_a").expect("message id");
+    let model = backend_opencode::open_code_prompt_policy().rewind_model;
+    let mut review = client_core::RewindReview::new(
+        a.clone(),
+        vec![client_core::Boundary {
+            message: boundary.clone(),
+            text: "first".into(),
+            created_ms: 0,
+        }],
+    )
+    .expect("boundary");
+    let ticket = review.begin_preview().expect("ticket");
+    review.finish_preview(&ticket, Ok(Vec::new()));
+    // The fake harness reports Feature::Rewind, but under a
+    // fork-checkpoint model there is no stage to prepare: refused
+    // before anything is captured against the session.
+    assert!(
+        client
+            .prepare_revert_stage(
+                &review,
+                boundary.clone(),
+                harness_api::RewindModel::ForkCheckpoint
+            )
+            .is_none(),
+        "a fork-checkpoint model staged a revert"
+    );
     let stage = client
-        .prepare_revert_stage(&a, boundary.clone())
+        .prepare_revert_stage(&review, boundary.clone(), model)
+        .expect("still holds")
         .expect("staged-rewind harness prepares a stage");
     assert_eq!(
         stage.dispatch().await.kind,
         client_core::OperationKind::Revert
     );
     let clear = client
-        .prepare_revert_clear(&a)
+        .prepare_revert_clear(&a, model)
         .expect("staged-rewind harness prepares a clear");
     assert_eq!(
         clear.dispatch().await.kind,
