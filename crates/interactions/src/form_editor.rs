@@ -22,7 +22,14 @@ use crate::InteractionError;
 use crate::LocationFormKey;
 
 /// Kinds this client can present and validate.
-const SUPPORTED_KINDS: [&str; 5] = ["string", "number", "integer", "boolean", "multiselect"];
+const SUPPORTED_KINDS: [&str; 6] = [
+    "string",
+    "number",
+    "integer",
+    "boolean",
+    "select",
+    "multiselect",
+];
 
 /// One editable answer value, before submission.
 #[derive(Clone, Debug, PartialEq)]
@@ -189,8 +196,12 @@ impl FormEditorState {
     }
 
     /// Sets a free-text value.
+    ///
+    /// A select field takes free text here too, for its custom-text
+    /// answer when it allows one; validation still rejects text it did
+    /// not declare.
     pub fn set_text(&mut self, key: &str, value: String) -> Result<(), InteractionError> {
-        self.require_kind(key, "string")?;
+        self.require_kinds(key, &["string", "select"], "string or select")?;
         self.values.insert(key.to_owned(), FormValue::Text(value));
         Ok(())
     }
@@ -218,9 +229,9 @@ impl FormEditorState {
         Ok(())
     }
 
-    /// Selects one declared option for a string field.
+    /// Selects one declared option for a string or select field.
     pub fn set_selection(&mut self, key: &str, value: String) -> Result<(), InteractionError> {
-        let field = self.require_kind(key, "string")?;
+        let field = self.require_kinds(key, &["string", "select"], "string or select")?;
         self.require_option(field, &value)?;
         self.values
             .insert(key.to_owned(), FormValue::Selection(value));
@@ -359,6 +370,15 @@ impl FormEditorState {
     }
 
     fn require_kind(&self, key: &str, kind: &str) -> Result<&FormField, InteractionError> {
+        self.require_kinds(key, &[kind], kind)
+    }
+
+    fn require_kinds(
+        &self,
+        key: &str,
+        kinds: &[&str],
+        expected: &str,
+    ) -> Result<&FormField, InteractionError> {
         self.ensure_editable()?;
         let field = self
             .field(key)
@@ -371,10 +391,10 @@ impl FormEditorState {
                 kind: field.kind.clone(),
             });
         }
-        if field.kind != kind {
+        if !kinds.contains(&field.kind.as_str()) {
             return Err(InteractionError::WrongType {
                 key: key.to_owned(),
-                expected: kind.to_owned(),
+                expected: expected.to_owned(),
             });
         }
         Ok(field)
@@ -640,6 +660,84 @@ mod tests {
             })
         );
         assert!(editor.value("mode").is_none());
+    }
+
+    #[test]
+    fn a_select_field_takes_a_declared_choice_or_custom_text() {
+        let body = r#"{
+          "id": "frm_editor",
+          "sessionID": "ses_editor",
+          "title": "Continue?",
+          "fields": [
+            {"key":"answer","type":"select","required":true,
+             "options":[{"value":"approve","label":"Approve"},
+                        {"value":"reject","label":"Reject"}]}
+          ]
+        }"#;
+        let mut editor = FormEditorState::new(key(), &form(body));
+        assert!(editor.unsupported_fields().next().is_none());
+        assert_eq!(
+            editor.set_selection("answer", "maybe".into()),
+            Err(InteractionError::InvalidOption {
+                key: "answer".into(),
+                option: "maybe".into()
+            })
+        );
+        editor
+            .set_selection("answer", "approve".into())
+            .expect("a declared choice should be accepted");
+        let answer = editor.begin_submit().expect("answer should validate");
+        assert_eq!(
+            answer.get("answer"),
+            Some(&AnswerValue::Text("approve".into()))
+        );
+
+        let custom_body = r#"{
+          "id": "frm_editor",
+          "sessionID": "ses_editor",
+          "title": "Continue?",
+          "fields": [
+            {"key":"answer","type":"select","required":true,"custom":true,
+             "options":[{"value":"approve","label":"Approve"},
+                        {"value":"reject","label":"Reject"}]}
+          ]
+        }"#;
+        let mut editor = FormEditorState::new(key(), &form(custom_body));
+        editor
+            .set_text("answer", "my own answer".into())
+            .expect("custom text should be accepted");
+        let answer = editor.begin_submit().expect("answer should validate");
+        assert_eq!(
+            answer.get("answer"),
+            Some(&AnswerValue::Text("my own answer".into()))
+        );
+    }
+
+    #[test]
+    fn set_text_stores_unoffered_text_on_a_non_custom_select_but_submission_rejects_it() {
+        // The setter/validator asymmetry is deliberate: set_text is the free-text
+        // entry point and stores what was typed, exactly as it does for a
+        // string field with options. Validation, not the setter, is what
+        // rejects text the field did not declare.
+        let body = r#"{
+          "id": "frm_editor",
+          "sessionID": "ses_editor",
+          "title": "Continue?",
+          "fields": [
+            {"key":"answer","type":"select","required":true,
+             "options":[{"value":"approve","label":"Approve"},
+                        {"value":"reject","label":"Reject"}]}
+          ]
+        }"#;
+        let mut editor = FormEditorState::new(key(), &form(body));
+        assert_eq!(editor.set_text("answer", "maybe".into()), Ok(()));
+        let expected = InteractionError::InvalidOption {
+            key: "answer".into(),
+            option: "maybe".into(),
+        };
+        assert_eq!(editor.validate(), Err(expected.clone()));
+        assert_eq!(editor.begin_submit(), Err(expected));
+        assert_eq!(editor.submission(), FormSubmissionState::Editing);
     }
 
     #[test]
