@@ -412,6 +412,17 @@ impl FakeDaemon {
         );
     }
 
+    /// The folded live state for `sid`, as an attach snapshot
+    /// would carry it right now, when the session exists.
+    pub fn live_state(&self, sid: &str) -> Option<LiveState> {
+        let state = self.lock();
+        state
+            .sessions
+            .iter()
+            .find(|record| record.meta.id == sid)
+            .map(|record| record.live.clone())
+    }
+
     /// Enqueues a `prompt` notification for clients attached to `sid`.
     pub fn broadcast_prompt(&self, sid: &str, prompt: &amaretto_proto::client::Prompt) {
         self.notify_session(
