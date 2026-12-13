@@ -12,11 +12,13 @@ use harness_api::NewSession;
 use harness_api::NextEvent;
 use harness_api::Pending;
 use harness_api::PromptDraft;
+use harness_api::PromptPolicy;
 use harness_api::SessionBackend;
 use harness_api::SessionFilter;
 use harness_api::SessionPage;
 use harness_api::SessionRecord;
 use identity::ConnectionEpoch;
+use identity::MessageId;
 use identity::MessageKey;
 use identity::OperationTarget;
 use identity::ServerId;
@@ -31,6 +33,12 @@ pub type Sent = Arc<Mutex<Vec<String>>>;
 #[derive(Debug)]
 pub struct Minimal {
     pub sent: Sent,
+    /// The prompt policy this fake reports to the supervisor.
+    pub policy: PromptPolicy,
+    /// Whether `Feature::Fork` is offered (and fork calls recorded).
+    pub supports_fork: bool,
+    /// The `before` boundary of every fork this fake was asked to make.
+    pub forked: Arc<Mutex<Vec<Option<MessageId>>>>,
 }
 
 impl Connector for Minimal {
@@ -41,12 +49,18 @@ impl Connector for Minimal {
     ) -> Result<Arc<dyn Connection>, BackendError> {
         Ok(Arc::new(MinimalConnection {
             sent: Arc::clone(&self.sent),
+            policy: self.policy,
+            supports_fork: self.supports_fork,
+            forked: Arc::clone(&self.forked),
         }))
     }
 }
 
 struct MinimalConnection {
     sent: Sent,
+    policy: PromptPolicy,
+    supports_fork: bool,
+    forked: Arc<Mutex<Vec<Option<MessageId>>>>,
 }
 
 /// A stream that stays open and never reports anything.
@@ -143,4 +157,29 @@ impl SessionBackend for MinimalConnection {
     }
 }
 
-impl Connection for MinimalConnection {}
+impl Connection for MinimalConnection {
+    fn supports(&self, feature: harness_api::Feature) -> bool {
+        self.supports_fork && feature == harness_api::Feature::Fork
+    }
+
+    fn prompt_policy(&self) -> PromptPolicy {
+        self.policy
+    }
+
+    fn management(&self) -> &dyn harness_api::ManagementBackend {
+        self
+    }
+}
+
+impl harness_api::ManagementBackend for MinimalConnection {
+    fn fork_session<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        before: Option<&'a MessageId>,
+    ) -> Pending<'a, SessionRecord> {
+        self.forked.lock().expect("forks").push(before.cloned());
+        let mut forked = record();
+        forked.id = SessionId::try_new("ses_forked").expect("session id");
+        ready(Ok(forked))
+    }
+}

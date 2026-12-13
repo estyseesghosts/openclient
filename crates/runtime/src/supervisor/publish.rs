@@ -556,6 +556,7 @@ impl Actor {
             .connected(self.connection.client.is_some());
         let signature = PublicationSignature {
             capabilities,
+            prompt_policy: self.connection.prompt_policy,
             jobs: jobs.clone(),
             revert: (revert_phase.clone(), staged),
             goal: goal.clone(),
@@ -629,6 +630,7 @@ impl Actor {
             mcp_servers: self.catalogs.mcp_shared.clone(),
             location_catalogs: self.catalogs.locations_shared.clone(),
             capabilities,
+            prompt_policy: self.connection.prompt_policy,
             compaction,
             goal,
             jobs,

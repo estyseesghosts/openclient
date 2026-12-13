@@ -165,6 +165,7 @@ mod tests {
             mcp_servers: Arc::from(Vec::new()),
             location_catalogs: std::sync::Arc::from(Vec::new()),
             capabilities: Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
             inbox: Arc::from(Vec::new()),
             compaction: None,
             goal: Default::default(),
