@@ -117,6 +117,31 @@ separate per-call detach in the harness contract; that
 blanket call is the trait method the contract offers, and it
 is wired to `session.jobs.detach` as specified.
 
+Subagents are jobs too, and the daemon's job list does not name
+them. Its `session.jobs.list` answers only shells and calls, so
+`list` appends the parent's child sessions, read from
+`session.list` with the parent filter. Each becomes a job of kind
+`subagent` whose id is the child's session id, whose title is the
+child's label, and whose `child_session_id` names the child, so
+the runtime's child watch and the client's open-child action use
+it as they use an OpenCode subagent. Status comes from the
+child's own state. A child whose core is starting, or whose turn
+is running, waiting for an answer, or waiting on a registered
+wait, is `running`. An idle child reports the reason its last
+turn ended: `end_turn` is `completed`, `error` is `error`,
+`interrupted` is `cancelled`, and any other reason is `unknown`,
+never a guessed outcome. A child the connection is not subscribed
+to is attached once to read that state, which subscribes it; a
+subscribed child's live state is trusted, and its last turn is
+read again only when its event seq has moved. Cancelling a
+subagent job interrupts that child session, and the daemon
+answers with an `interrupted` turn end for it. The daemon's
+`resource-started` and `resource-ended` events for a child are
+the spawn and end hints: they map to the same `ToolCalled` and
+`ToolFinished` changes a tool call gives, so the parent's job
+list is re-read at those moments. Other resource kinds, such as
+processes, carry no job change.
+
 The tests are `jobs_shells_background_and_detach_lifecycle`,
 covering the list mapping, output paging by daemon offset,
 unknown jobs as `NotFound`, cancelling a running shell and
@@ -124,7 +149,11 @@ the typed success of cancelling a finished one, and both
 backgrounding passes, plus
 `cancel_with_duplicate_job_ids_refuses_instead_of_guessing`,
 which lists `p1` in two sessions and asserts the cancel
-conflicts with zero kill frames sent.
+conflicts with zero kill frames sent. The subagent cases are
+`subagent_children_list_as_jobs_with_their_lifecycle_word`,
+`a_running_child_that_finishes_is_relisted_as_completed`,
+`cancelling_a_child_job_interrupts_that_child` and
+`child_spawn_and_end_are_the_parents_job_re_read_hints`.
 
 ## Shell: advertised, with a kill caveat
 

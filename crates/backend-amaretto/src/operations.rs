@@ -31,6 +31,7 @@
 //!   no forget-a-shell frame, so a killed shell stays listed as
 //!   a finished job; there is no second list to erase it from.
 
+use amaretto_proto::client::CorePresence;
 use amaretto_proto::client::JobExit;
 use amaretto_proto::client::JobInfo as ProtoJobInfo;
 use amaretto_proto::client::JobKind;
@@ -59,12 +60,19 @@ use amaretto_proto::client::SessionJobsListReq;
 use amaretto_proto::client::SessionJobsListRes;
 use amaretto_proto::client::SessionJobsOutputReq;
 use amaretto_proto::client::SessionJobsOutputRes;
+use amaretto_proto::client::SessionListReq;
+use amaretto_proto::client::SessionListRes;
+use amaretto_proto::client::SessionMeta;
 use amaretto_proto::client::SessionRenameReq;
 use amaretto_proto::client::SessionShellKillRes;
 use amaretto_proto::client::SessionShellRunReq;
 use amaretto_proto::client::SessionShellRunRes;
+use amaretto_proto::client::SessionState;
 use amaretto_proto::client::SessionUnarchiveReq;
 use amaretto_proto::client::SessionUnarchiveRes;
+use amaretto_proto::client::TurnState;
+use amaretto_proto::events::Event;
+use amaretto_proto::events::TurnEndedPayload;
 use harness_api::BackendError;
 use harness_api::ErrorKind;
 use harness_api::FileDiff;
@@ -87,6 +95,7 @@ use serde_json::json;
 const SESSION_FORK: &str = "session.fork";
 
 use crate::catalog;
+use crate::connection::json_body;
 use crate::connection::AmarettoConnection;
 use crate::connection::HISTORY_REPLAY_LIMIT;
 use crate::conversation;
@@ -733,12 +742,167 @@ impl ManagementBackend for AmarettoConnection {
         })
     }
 }
+
+/// Session kind the daemon gives a child (subagent) session.
+const SUBAGENT_KIND: &str = "subagent";
+/// Largest number of child sessions one job read lists, newest first.
+const MAX_SUBAGENT_JOBS: u64 = 64;
+/// Events replayed to read a child's last ended turn. That turn's
+/// turn-ended event is the newest event of the turn, so it sits in the
+/// tail of the replay unless the child has started a newer turn, and a
+/// newer turn is reported as running instead.
+const SUBAGENT_OUTCOME_REPLAY: u64 = 256;
+
+/// Whether a child session is still doing work: its core is starting,
+/// or its turn is running, waiting for an answer, or waiting on a
+/// registered wait.
+fn subagent_running(state: SessionState) -> bool {
+    match state.core {
+        CorePresence::Starting => true,
+        CorePresence::Ready => state.turn != TurnState::Idle,
+        CorePresence::NoCore | CorePresence::Exited => false,
+    }
+}
+
+/// The reason the newest turn-ended event of a child's log gave.
+fn last_turn_reason(events: &[Event]) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find(|event| event.kind == amaretto_proto::events::TURN_ENDED)
+        .and_then(|event| serde_json::from_value::<TurnEndedPayload>(event.payload.clone()).ok())
+        .map(|payload| payload.reason)
+}
+
+/// Job lifecycle word for a child that is not running, from the reason
+/// its last ended turn gave. A reason this build does not name stays
+/// `unknown`; an outcome is never guessed.
+fn subagent_outcome_status(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("end_turn") => "completed",
+        Some("interrupted") => "cancelled",
+        Some("error") => "error",
+        _ => "unknown",
+    }
+}
+
+/// One child session as a subagent job. The child's session id is the
+/// job id and its qualified child target, and its label is the title.
+fn subagent_job(meta: &SessionMeta, status: &str) -> JobInfo {
+    JobInfo {
+        id: meta.id.clone(),
+        kind: SUBAGENT_KIND.to_owned(),
+        status: status.to_owned(),
+        title: meta.label.clone().or_else(|| meta.title.clone()),
+        command: None,
+        description: None,
+        shell_id: None,
+        child_session_id: Some(meta.id.clone()),
+    }
+}
+
+impl AmarettoConnection {
+    /// The subagent jobs of one parent session. The daemon's job list
+    /// holds only shells and calls, so children come from the session
+    /// list, which the daemon answers for a parent filter.
+    async fn subagent_jobs(&self, parent: &str) -> Result<Vec<JobInfo>, BackendError> {
+        let transport = self.live_transport().await?;
+        let body = json_body(&SessionListReq {
+            cwd: None,
+            limit: MAX_SUBAGENT_JOBS,
+            parent: Some(parent.to_owned()),
+            include_children: true,
+            include_archived: false,
+        })?;
+        let reply: SessionListRes = transport
+            .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
+            .await?;
+        let mut jobs = Vec::new();
+        for meta in reply
+            .sessions
+            .iter()
+            .filter(|meta| meta.kind == SUBAGENT_KIND)
+        {
+            let status = match self.subagent_status(&meta.id).await {
+                Ok(status) => status,
+                // Deleted between the list and the read: no longer a job.
+                Err(error) if error.kind == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if let Ok(mut set) = self.subagents.lock() {
+                set.insert(meta.id.clone());
+            }
+            jobs.push(subagent_job(meta, status));
+        }
+        Ok(jobs)
+    }
+
+    /// The lifecycle word of one child. A subscribed child's cached
+    /// state is current, because the daemon pushes its state changes;
+    /// an unsubscribed child is attached once, which subscribes it. The
+    /// reason of an idle child's last turn is read from its own replayed
+    /// log and reused while the child's seq is unchanged.
+    async fn subagent_status(&self, child: &str) -> Result<&'static str, BackendError> {
+        let transport = self.live_transport().await?;
+        let subscribed = self.attached.lock().is_ok_and(|set| set.contains(child));
+        if subscribed {
+            if let Some(state) = transport.session_cache(child).and_then(|cache| cache.state) {
+                if subagent_running(state) {
+                    return Ok("running");
+                }
+                let cached = self
+                    .subagent_outcomes
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(child).cloned());
+                if let (Some(seq), Some((cached_seq, reason))) =
+                    (transport.last_seen_seq(child), cached)
+                {
+                    if cached_seq == seq {
+                        return Ok(subagent_outcome_status(reason.as_deref()));
+                    }
+                }
+            }
+        }
+        let attach = self.attach(child, SUBAGENT_OUTCOME_REPLAY).await?;
+        if subagent_running(attach.state) {
+            return Ok("running");
+        }
+        let reason = last_turn_reason(&attach.events);
+        let seq = transport
+            .last_seen_seq(child)
+            .or_else(|| attach.events.iter().map(|event| event.seq).max());
+        if let Some(seq) = seq {
+            if let Ok(mut map) = self.subagent_outcomes.lock() {
+                map.insert(child.to_owned(), (seq, reason.clone()));
+            }
+        }
+        Ok(subagent_outcome_status(reason.as_deref()))
+    }
+
+    /// Interrupts one child session, which ends its running turn. The
+    /// daemon answers with a turn-ended `interrupted` for that child.
+    async fn interrupt_subagent(&self, child: &str) -> Result<(), BackendError> {
+        let transport = self.live_transport().await?;
+        let _: serde_json::Value = transport
+            .request_typed(
+                amaretto_proto::client::SESSION_INTERRUPT,
+                Some(child),
+                json!({}),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
 impl JobBackend for AmarettoConnection {
     fn list<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<JobInfo>> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
             let jobs = self.fetch_jobs(&sid, false).await?;
-            Ok(jobs.iter().map(job_info).collect())
+            let mut listed: Vec<JobInfo> = jobs.iter().map(job_info).collect();
+            listed.extend(self.subagent_jobs(&sid).await?);
+            Ok(listed)
         })
     }
 
@@ -749,6 +913,12 @@ impl JobBackend for AmarettoConnection {
                     ErrorKind::InvalidRequest,
                     "job id is empty",
                 ));
+            }
+            // A subagent job is its child session: interrupting that
+            // session ends the child's turn. Shell and call ids never
+            // match a session id listed here.
+            if self.subagents.lock().is_ok_and(|set| set.contains(job)) {
+                return self.interrupt_subagent(job).await;
             }
             let known: Vec<String> = self
                 .job_sessions

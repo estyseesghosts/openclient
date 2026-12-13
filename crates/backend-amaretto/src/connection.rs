@@ -167,6 +167,15 @@ pub struct AmarettoConnection {
     /// kill finds its session envelope, or refuses to guess.
     /// Finished jobs are pruned when observed finished.
     pub(crate) job_sessions: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// Child (subagent) sessions this connection listed as jobs. A
+    /// child's job id is its session id, which never collides with a
+    /// shell or call id, so this set is how `JobBackend::cancel` knows
+    /// it names a subagent rather than a process.
+    pub(crate) subagents: Mutex<BTreeSet<String>>,
+    /// The reason a child's last ended turn gave, keyed by child
+    /// session id, with the event seq it was read at. A read is reused
+    /// only while the child's seq is unchanged.
+    pub(crate) subagent_outcomes: Mutex<HashMap<String, (i64, Option<String>)>>,
     /// Adapter-side staged rewinds by session id. Amaretto's
     /// rewind is atomic (fork plus restore in one frame), so the
     /// stage/commit split lives here until commit sends it.
@@ -286,6 +295,8 @@ impl AmarettoConnection {
             socket,
             attached: Mutex::new(BTreeSet::new()),
             job_sessions: Mutex::new(HashMap::new()),
+            subagents: Mutex::new(BTreeSet::new()),
+            subagent_outcomes: Mutex::new(HashMap::new()),
             staged_rewinds: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
@@ -311,6 +322,8 @@ impl AmarettoConnection {
             socket,
             attached: Mutex::new(BTreeSet::new()),
             job_sessions: Mutex::new(HashMap::new()),
+            subagents: Mutex::new(BTreeSet::new()),
+            subagent_outcomes: Mutex::new(HashMap::new()),
             staged_rewinds: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),

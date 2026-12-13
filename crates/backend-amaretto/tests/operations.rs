@@ -7,11 +7,15 @@
 
 use std::time::Duration;
 
+use amaretto_proto::client::CorePresence;
 use amaretto_proto::client::SessionDiffFile;
 use amaretto_proto::client::SessionDiffHunk;
 use amaretto_proto::client::SessionDiffLine;
 use amaretto_proto::client::SessionDiffLineKind;
 use amaretto_proto::client::SessionDiffRes;
+use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionState;
+use amaretto_proto::client::TurnState;
 use amaretto_proto::core::DiffStatus;
 use backend_amaretto::AmarettoConnector;
 use fake_amaretto::assistant_message_event;
@@ -41,6 +45,7 @@ use identity::OperationTarget;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
+use serde_json::json;
 
 const SID: &str = "ses_ops";
 const OTHER: &str = "ses_other";
@@ -622,6 +627,251 @@ async fn next_event(source: &mut Box<dyn harness_api::EventSource>) -> harness_a
         .expect("event timeout")
         .expect("stream open")
         .expect("event ok")
+}
+
+const RUN: &str = "ses_child_running";
+const CANCEL: &str = "ses_child_cancel";
+const DONE: &str = "ses_child_done";
+const FAILED: &str = "ses_child_failed";
+const CUT: &str = "ses_child_cut";
+
+/// A child session of `SID`, labelled the way the daemon labels one.
+fn child_meta(id: &str, label: &str) -> SessionMeta {
+    let mut meta = session_meta(id);
+    meta.kind = "subagent".to_owned();
+    meta.parent_id = Some(SID.to_owned());
+    meta.label = Some(label.to_owned());
+    meta
+}
+
+/// The parent with one shell, and five children: two still running
+/// (one ready to be finished, one to be cancelled), one completed, one
+/// failed and one interrupted.
+fn subagent_scenario() -> Scenario {
+    let running = SessionScenario::new(child_meta(RUN, "index the docs"))
+        .state(SessionState {
+            core: CorePresence::Ready,
+            turn: TurnState::Running,
+        })
+        .active_turn("t-run");
+    let cancel = SessionScenario::new(child_meta(CANCEL, "scan the cache"))
+        .state(SessionState {
+            core: CorePresence::Ready,
+            turn: TurnState::Running,
+        })
+        .active_turn("t-cancel");
+    let done = SessionScenario::new(child_meta(DONE, "summarize the log"))
+        .event(user_message_event(1, "summarize the log"))
+        .event(assistant_message_event(2, "The log has three errors."))
+        .event(turn_ended_event(3, "t-done", "end_turn"));
+    let failed = SessionScenario::new(child_meta(FAILED, "run the migration"))
+        .event(user_message_event(1, "run the migration"))
+        .event(turn_ended_event(2, "t-failed", "error"));
+    let cut = SessionScenario::new(child_meta(CUT, "walk the tree"))
+        .event(user_message_event(1, "walk the tree"))
+        .event(turn_ended_event(2, "t-cut", "interrupted"));
+    Scenario::default()
+        .with_session(two_turn_events().job(running_shell_job("p1", "sleep 60")))
+        .with_session(running)
+        .with_session(cancel)
+        .with_session(done)
+        .with_session(failed)
+        .with_session(cut)
+}
+
+/// The listed job with this id, or a panic that names what was listed.
+fn listed_job<'a>(listed: &'a [harness_api::JobInfo], id: &str) -> &'a harness_api::JobInfo {
+    listed
+        .iter()
+        .find(|job| job.id == id)
+        .unwrap_or_else(|| panic!("no job {id} in {listed:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_children_list_as_jobs_with_their_lifecycle_word() {
+    let daemon = FakeDaemon::start(subagent_scenario())
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    // Attach the parent, as a viewing client does.
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach parent");
+
+    let listed = connection.jobs().list(&session).await.expect("list jobs");
+    assert_eq!(listed_job(&listed, "p1").kind, "shell");
+    for (id, label, status) in [
+        (RUN, "index the docs", "running"),
+        (CANCEL, "scan the cache", "running"),
+        (DONE, "summarize the log", "completed"),
+        (FAILED, "run the migration", "error"),
+        (CUT, "walk the tree", "cancelled"),
+    ] {
+        let job = listed_job(&listed, id);
+        assert_eq!(job.kind, "subagent", "{id}");
+        assert_eq!(job.status, status, "{id}");
+        assert_eq!(job.title.as_deref(), Some(label), "{id}");
+        assert_eq!(job.child_session_id.as_deref(), Some(id), "{id}");
+        assert_eq!(job.shell_id, None, "{id}");
+    }
+
+    // Opening the child is the child's own session, qualified to this
+    // server and parented to the session that spawned it.
+    let child = connection
+        .session(&key(server, DONE))
+        .await
+        .expect("open child");
+    assert_eq!(child.parent.as_ref().map(|id| id.as_str()), Some(SID));
+    // The child's result is its own final assistant text.
+    let page = connection
+        .history(&key(server, DONE), &HistoryQuery::default())
+        .await
+        .expect("child history");
+    let answered = page.records.iter().any(|record| {
+        matches!(
+            record,
+            harness_api::HistoryRecord::Entry(entry)
+                if matches!(
+                    &entry.content,
+                    harness_api::EntryContent::Assistant(assistant)
+                        if assistant.parts.iter().any(|part| matches!(
+                            part,
+                            harness_api::ContentPart::Text(text)
+                                if text == "The log has three errors."
+                        ))
+                )
+        )
+    });
+    assert!(answered, "the child's final answer is in its history");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_child_that_finishes_is_relisted_as_completed() {
+    let daemon = FakeDaemon::start(subagent_scenario())
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach parent");
+    let jobs = connection.jobs();
+    let first = jobs.list(&session).await.expect("list running");
+    assert_eq!(listed_job(&first, RUN).status, "running");
+
+    // The child's turn ends and the daemon says so on the child's stream.
+    daemon
+        .append_event(
+            RUN,
+            amaretto_proto::events::TURN_ENDED,
+            json!({"turn_id": "t-run", "reason": "end_turn"}),
+        )
+        .expect("append turn end");
+    daemon.broadcast_state(
+        RUN,
+        SessionState {
+            core: CorePresence::Ready,
+            turn: TurnState::Idle,
+        },
+    );
+    let second = jobs.list(&session).await.expect("relist");
+    assert_eq!(listed_job(&second, RUN).status, "completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_child_job_interrupts_that_child() {
+    let daemon = FakeDaemon::start(subagent_scenario())
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach parent");
+    let jobs = connection.jobs();
+    assert_eq!(
+        listed_job(&jobs.list(&session).await.expect("list"), CANCEL).status,
+        "running"
+    );
+
+    jobs.cancel(CANCEL).await.expect("interrupt the child");
+    let listed = jobs.list(&session).await.expect("relist");
+    assert_eq!(listed_job(&listed, CANCEL).status, "cancelled");
+    // The parent's shell is untouched by a child cancel.
+    assert_eq!(listed_job(&listed, "p1").status, "running");
+}
+
+/// The re-read hints (`ToolCalled`, `ToolFinished`) of one source, up to
+/// and including the first `ToolFinished`.
+async fn hints_until_finished(source: &mut Box<dyn harness_api::EventSource>) -> Vec<ServerChange> {
+    let mut hints = Vec::new();
+    for _ in 0..10 {
+        let change = next_event(source).await.change;
+        let finished = matches!(change, ServerChange::ToolFinished { .. });
+        if matches!(
+            change,
+            ServerChange::ToolCalled { .. } | ServerChange::ToolFinished { .. }
+        ) {
+            hints.push(change);
+        }
+        if finished {
+            return hints;
+        }
+    }
+    panic!("no ToolFinished hint in {hints:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_spawn_and_end_are_the_parents_job_re_read_hints() {
+    let daemon = FakeDaemon::start(subagent_scenario())
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach parent");
+    let mut source = connection.events().await.expect("event source");
+
+    // A process start is not a job change for a child; the child's
+    // spawn and end are, as tool calls are for OpenCode.
+    daemon
+        .append_event(
+            SID,
+            amaretto_proto::events::RESOURCE_STARTED,
+            json!({"kind": "proc", "id": "p2", "name": "build"}),
+        )
+        .expect("proc start");
+    daemon
+        .append_event(
+            SID,
+            amaretto_proto::events::RESOURCE_STARTED,
+            json!({"kind": "child", "id": RUN, "name": "index the docs"}),
+        )
+        .expect("child start");
+    daemon
+        .append_event(
+            SID,
+            amaretto_proto::events::RESOURCE_ENDED,
+            json!({"kind": "child", "id": RUN, "outcome": "stopped"}),
+        )
+        .expect("child end");
+
+    let hints = hints_until_finished(&mut source).await;
+    assert_eq!(hints.len(), 2, "{hints:?}");
+    assert!(
+        matches!(&hints[0], ServerChange::ToolCalled { session } if session.as_str() == SID),
+        "{hints:?}"
+    );
+    assert!(
+        matches!(&hints[1], ServerChange::ToolFinished { session } if session.as_str() == SID),
+        "{hints:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
