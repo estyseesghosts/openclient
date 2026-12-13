@@ -201,7 +201,7 @@ pub use read_receipt::ViewCandidate;
 pub use rewind::Boundary;
 pub use rewind::RewindPreview;
 pub use rewind::RewindReview;
-pub use rewind::StageConfirmation;
+
 /// Authoritative verification for requests whose ancestry the bounded
 /// catalog cannot prove; [`request_ownership`] stays the synchronous,
 /// catalog-only predicate and returns `Unknown` for exactly those requests.

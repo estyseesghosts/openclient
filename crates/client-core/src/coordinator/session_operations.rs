@@ -5,8 +5,6 @@ use crate::PreparedJobCancel;
 use crate::PreparedMarkView;
 use crate::PreparedRevert;
 use crate::PreparedShell;
-use crate::RewindReview;
-use crate::StageConfirmation;
 use crate::ViewBlocked;
 use crate::ViewCandidate;
 use harness_api::Feature;
@@ -103,22 +101,20 @@ impl<D> ClientCoordinator<D> {
         ))
     }
 
-    /// Prepares a stage from a confirmation that still describes the review.
-    /// `None` means the selection or preview changed after it was shown,
-    /// or the review's harness model does not stage file reverts.
+    /// Prepares a stage of the boundary the reader confirmed.
+    ///
+    /// The confirmation itself is harness dialect and is captured by the
+    /// caller: a staged-files harness only hands over the session and
+    /// boundary from a confirmation that still describes its shown
+    /// preview (OpenCode's is `backend_opencode::StagedConfirmation`).
+    /// Preparation still refuses outright when the connected harness
+    /// does not offer staged rewind.
     pub fn prepare_revert_stage(
         &mut self,
-        review: &RewindReview,
-        confirmation: &StageConfirmation,
-    ) -> Option<Result<PreparedRevert, ActionBlocked>> {
-        (review.can_stage() && review.still_holds(confirmation)).then(|| {
-            self.prepare_revert(
-                &confirmation.session,
-                RevertAction::Stage {
-                    boundary: confirmation.boundary.clone(),
-                },
-            )
-        })
+        session: &SessionKey,
+        boundary: MessageId,
+    ) -> Result<PreparedRevert, ActionBlocked> {
+        self.prepare_revert(session, RevertAction::Stage { boundary })
     }
 
     /// Prepares a commit of the staged boundary the reader was shown, or a

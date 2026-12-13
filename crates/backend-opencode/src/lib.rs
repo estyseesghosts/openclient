@@ -5,6 +5,7 @@ mod conversation;
 mod goal_action;
 mod interactions;
 mod record;
+mod rewind;
 mod server_events;
 mod session_values;
 
@@ -31,6 +32,8 @@ pub use interactions::form_info;
 pub use interactions::permission_request;
 pub use interactions::wire_form_answer;
 pub use interactions::wire_permission_reply;
+pub use rewind::can_stage;
+pub use rewind::StagedConfirmation;
 pub use server_events::server_event;
 pub use server_events::session_status;
 pub use session_values::delivery;

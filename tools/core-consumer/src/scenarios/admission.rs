@@ -780,15 +780,26 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
     .expect("boundary");
     let ticket = review.begin_preview().expect("ticket");
     review.finish_preview(&ticket, Ok(Vec::new()));
-    let confirmation = review.confirm().expect("previewed");
+    let confirmation = backend_opencode::StagedConfirmation::capture(
+        key.clone(),
+        boundary.clone(),
+        review.revision(),
+        review.preview_shown(),
+        backend_opencode::open_code_prompt_policy().rewind_model,
+    )
+    .expect("previewed");
     // Previewing changed nothing.
     assert!(harness.state(0).lock().await.config.revert_steps.is_empty());
 
+    assert!(confirmation.still_holds(
+        &key,
+        review.revision(),
+        &review.selected().expect("boundary").message
+    ));
     let stage = |harness: &mut Harness| {
         harness
             .client
-            .prepare_revert_stage(&review, &confirmation)
-            .expect("still holds")
+            .prepare_revert_stage(confirmation.session(), confirmation.boundary().clone())
             .expect("prepare")
     };
     let outcome = stage(&mut harness)
