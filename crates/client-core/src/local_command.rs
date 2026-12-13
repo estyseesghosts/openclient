@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_and_queue_hide_without_variants_or_an_inbox() {
+    fn effort_queue_and_rewind_hide_without_variants_inbox_or_rewind() {
         use harness_api::GoalModel;
         use harness_api::ModelInfo;
         use harness_api::ModelVariant;

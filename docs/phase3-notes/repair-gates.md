@@ -18,9 +18,9 @@ conversions stay in `client-core`, exactly as classified. Everything
 that turns a typed reference into server wire data now takes the
 harness' reported dialect: `reference_uri_with_dialect` and
 `draft_references_with_policy` are the only public doors, and the
-unconditional `reference_uri`, `draft_references`, and
-`server_file_uri` wrappers are gone, the last two with their
-re-exports. `with_line_range` is crate-private now, since appending
+unconditional `reference_uri` and `draft_references` wrappers
+are gone, and `server_file_uri` lost its crate re-export.
+`with_line_range` is crate-private now, since appending
 OpenCode's `start`/`end` query is OpenCode dialect and nothing
 outside the crate needs to do it.
 
@@ -44,21 +44,24 @@ Capturing one requires a shown preview and a staged-files rewind
 model, and a captured confirmation stops holding as soon as the
 revision or the selection moves. A fork-checkpoint harness like
 Amaretto has no stage behind its confirmation, so it simply never
-captures one. The coordinator's `prepare_revert_stage` takes the
-confirmed session and boundary instead of a review and a
-confirmation, and still refuses when the connected harness does not
-offer `Feature::Rewind`. The composition point is the caller: the
-core-consumer scenario now captures the confirmation from the
-OpenCode backend and hands the pair to the coordinator, which is the
-shape a frontend follows. `redo_clears` in `history_choice` was
-already gated on the staged-files model and stays as it was.
+captures one. The coordinator does not take the confirmation's word
+for any of this. `prepare_revert_stage` re-checks the review, the
+boundary, the shown preview, and the harness' reported rewind model
+before preparing, and refuses outright on a model that does not
+stage files, even one that also reports `Feature::Rewind`. Commit
+and clear go through the same model gate. The caller still captures
+the confirmation from the OpenCode backend, which is the shape a
+frontend follows, but preparation holds its own line. `redo_clears`
+in `history_choice` was already gated on the staged-files model and
+stays as it was.
 
 ## The queue family
 
-`PreparedQueueMutation` has no ungated constructor left. The plain
-constructor is gone, and the coordinator prepares through
-`new_gated` with the snapshot's inbox state, behind the existing
-`Feature::Inbox` refusal in `require_feature`. `OperationKind` and
+The coordinator prepares queue mutations behind one gate, the
+`Feature::Inbox` refusal in `require_feature`. The plain
+constructor is crate-private and reachable only past that gate, and
+the public `new_gated` remains the gate for anyone constructing
+directly. `OperationKind` and
 `QueueMutation` already named their gates, and `composer_action`
 already collapsed Queue onto Steer without an inbox, so those needed
 tests rather than surgery.
@@ -95,3 +98,14 @@ already there. `backend-amaretto` is untouched, as instructed, and
 it needed nothing: it already reports a plain-text prompt policy and
 offers neither the inbox nor staged rewind, so every gate above
 already fails closed for it.
+
+## Known pre-existing failures
+
+Three failures pre-date this stack and reproduce on clean `main`.
+Workspace clippy with `-D warnings` fails on dead-code errors in
+`platform-api`. Four `local-service` CLI-detection tests fail.
+And under `--no-fail-fast`, `protocol-v2`'s
+`operations::tests::retained_v230_fixture_keeps_its_original_hash`
+fails. None of those crates is touched here, and none is fixed here,
+because each belongs to its own owner. Everything this stack
+touched verifies clean.

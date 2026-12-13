@@ -508,7 +508,8 @@ pub struct RefusedReference {
 /// Builds the server references for every `@` in a draft, under a
 /// harness' reported prompt policy.
 ///
-/// The OpenCode URI dialect builds file URIs with one-based `start`/`end` queries and mention spans in
+/// The OpenCode URI dialect builds file URIs with one-based
+/// `start`/`end` queries and mention spans in
 /// UTF-16 code units. A plain-text dialect extracts nothing: the result
 /// carries no file or agent attachments, and the caller sends the typed
 /// text unchanged. No OpenCode URI or span is ever built for it.
@@ -605,10 +606,9 @@ mod dialect_tests {
         let references =
             super::draft_references_with_policy(text, "/srv/app", &agents, PromptPolicy::default())
                 .expect("plain text extracts no references");
-        assert!(references.files.is_empty(), "{references:?}");
-        assert!(references.agents.is_empty(), "{references:?}");
-        // The caller sends the draft text itself, unchanged.
-        assert_eq!(text, "ask @reviewer to read @src/a.rs");
+        assert_eq!(references, super::DraftReferences::default());
+        // Nothing was extracted, so the caller sends the typed text
+        // itself, unchanged: `text` is not consumed or rewritten here.
     }
 
     #[test]
