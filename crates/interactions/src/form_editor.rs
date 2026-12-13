@@ -714,6 +714,33 @@ mod tests {
     }
 
     #[test]
+    fn set_text_stores_unoffered_text_on_a_non_custom_select_but_submission_rejects_it() {
+        // The setter/validator asymmetry is deliberate: set_text is the free-text
+        // entry point and stores what was typed, exactly as it does for a
+        // string field with options. Validation, not the setter, is what
+        // rejects text the field did not declare.
+        let body = r#"{
+          "id": "frm_editor",
+          "sessionID": "ses_editor",
+          "title": "Continue?",
+          "fields": [
+            {"key":"answer","type":"select","required":true,
+             "options":[{"value":"approve","label":"Approve"},
+                        {"value":"reject","label":"Reject"}]}
+          ]
+        }"#;
+        let mut editor = FormEditorState::new(key(), &form(body));
+        assert_eq!(editor.set_text("answer", "maybe".into()), Ok(()));
+        let expected = InteractionError::InvalidOption {
+            key: "answer".into(),
+            option: "maybe".into(),
+        };
+        assert_eq!(editor.validate(), Err(expected.clone()));
+        assert_eq!(editor.begin_submit(), Err(expected));
+        assert_eq!(editor.submission(), FormSubmissionState::Editing);
+    }
+
+    #[test]
     fn a_missing_required_field_blocks_submission() {
         let mut editor = FormEditorState::new(key(), &form(TYPED));
         assert_eq!(
