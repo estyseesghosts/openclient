@@ -219,10 +219,21 @@ impl<D> ClientCoordinator<D> {
         let session = captured.session().clone();
         let (target, handle) = self.validate_session_action(captured)?;
         require_feature(&handle, &session, Feature::Inbox)?;
+        let inbox_supported =
+            handle.snapshot().capabilities.state(Feature::Inbox) != Capability::Unsupported;
         let operation = self.actions.issue();
-        Ok(PreparedQueueMutation::new(
-            operation, session, target, mutation, handle,
-        ))
+        PreparedQueueMutation::new_gated(
+            operation,
+            session.clone(),
+            target,
+            mutation,
+            handle,
+            inbox_supported,
+        )
+        .ok_or(ActionBlocked::UnsupportedFeature {
+            session,
+            feature: Feature::Inbox,
+        })
     }
 
     /// Prepares creation on the named server and captures the selected route.

@@ -299,22 +299,6 @@ pub struct PreparedQueueMutation {
 }
 
 impl PreparedQueueMutation {
-    pub(crate) fn new(
-        operation: OperationId,
-        session: SessionKey,
-        target: OperationTarget,
-        mutation: QueueMutation,
-        handle: ServerHandle,
-    ) -> Self {
-        Self {
-            operation,
-            session,
-            target,
-            mutation,
-            handle,
-        }
-    }
-
     /// Builds the queue mutation only when the harness has a durable
     /// inbox. Without one nothing is prepared; the steer path carries
     /// the draft instead.
@@ -327,9 +311,13 @@ impl PreparedQueueMutation {
         handle: ServerHandle,
         inbox_supported: bool,
     ) -> Option<Self> {
-        mutation
-            .is_supported(inbox_supported)
-            .then(|| Self::new(operation, session, target, mutation, handle))
+        mutation.is_supported(inbox_supported).then(|| Self {
+            operation,
+            session,
+            target,
+            mutation,
+            handle,
+        })
     }
 
     /// Dispatches once and returns the runtime's classified outcome.

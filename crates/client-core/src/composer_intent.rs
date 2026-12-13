@@ -523,7 +523,14 @@ mod tests {
             catalog: CommandCatalog::Unavailable,
             ..ready(&[])
         };
-        for text in ["/revert", "/diff", "/goal ship it", "!ls"] {
+        for text in [
+            "/revert",
+            "/rewind",
+            "/queue",
+            "/diff",
+            "/goal ship it",
+            "!ls",
+        ] {
             assert!(
                 matches!(
                     classify(text, context),
@@ -536,6 +543,23 @@ mod tests {
             classify("/resume", context),
             ComposerIntent::LocalCommand(LocalInvocation::Sessions)
         );
+        // Steering into the running turn survives without an inbox.
+        assert_eq!(
+            classify("/steer keep going", context),
+            ComposerIntent::LocalCommand(LocalInvocation::Steer("keep going".into()))
+        );
+        // The supported list hides what this harness cannot carry out.
+        let offered: Vec<String> = super::supported_commands(
+            CommandCatalog::Unavailable,
+            runtime::Capabilities::default(),
+        )
+        .into_iter()
+        .map(|suggestion| suggestion.name)
+        .collect();
+        for hidden in ["rewind", "revert", "queue", "effort"] {
+            assert!(!offered.iter().any(|name| name == hidden), "{hidden}");
+        }
+        assert!(offered.iter().any(|name| name == "steer"));
         assert_eq!(
             classify("//revert", context),
             ComposerIntent::Prompt("/revert".into())
