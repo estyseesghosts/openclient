@@ -1,7 +1,12 @@
 //! The Amaretto implementation of the harness contract.
 //!
-//! Connecting dials the Amaretto daemon Unix socket and completes the
-//! hello handshake from the shared proto crate. The post-hello stream
+//! Connecting dials the Amaretto daemon Unix socket. With a Tokio
+//! runtime present, the hello handshake from the shared proto crate
+//! runs as a spawned task and the connection awaits it on first use,
+//! so a caller on a current-thread runtime never blocks its only
+//! thread while an in-process daemon needs it; with no runtime,
+//! connect completes the handshake blocking, as it always has. The
+//! post-hello stream
 //! then belongs to the transport (see `transport`), and the
 //! connection speaks sessions, history, prompts, interactions and
 //! catalogs over it. Nothing here starts a daemon: it only ever
@@ -81,7 +86,9 @@ fn default_socket_path_from(
     Ok(path)
 }
 
-/// How long the hello handshake may block in connect.
+/// How long one hello exchange may take. Caps the async handshake
+/// and the reconnect dial, and sets the socket timeouts on the
+/// blocking fallback used only when no runtime is present.
 #[cfg(unix)]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -113,7 +120,9 @@ pub struct AmarettoConnector {
 
 impl AmarettoConnector {
     /// Attaches to the daemon listening on socket. Building the connector
-    /// dials nothing; connect performs the handshake.
+    /// dials nothing; connect dials the socket, and on a Tokio runtime
+    /// the hello handshake completes async on first use instead of
+    /// inside connect.
     #[must_use]
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
