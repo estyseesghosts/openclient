@@ -446,6 +446,118 @@ fn multiselect_requires_declared_string_options() {
 }
 
 #[test]
+fn select_requires_a_declared_option_unless_custom_text_is_allowed() {
+    fn choice(custom: bool) -> FormField {
+        let mut select = field("answer", "select", true);
+        select.custom = custom;
+        select.options = vec![
+            harness_api::FormOption {
+                value: "approve".into(),
+                label: "Approve".into(),
+                description: None,
+            },
+            harness_api::FormOption {
+                value: "reject".into(),
+                label: "Reject".into(),
+                description: None,
+            },
+        ];
+        select
+    }
+
+    let fields = vec![choice(false)];
+    let mut answer = FormAnswer::new();
+    answer.insert("answer".into(), AnswerValue::Text("approve".into()));
+    assert_eq!(validate_form_answer(&fields, &answer), Ok(()));
+
+    answer.insert("answer".into(), AnswerValue::Text("maybe".into()));
+    assert_eq!(
+        validate_form_answer(&fields, &answer),
+        Err(InteractionError::InvalidOption {
+            key: "answer".into(),
+            option: "maybe".into()
+        })
+    );
+
+    answer.insert("answer".into(), AnswerValue::List(vec!["approve".into()]));
+    assert!(matches!(
+        validate_form_answer(&fields, &answer),
+        Err(InteractionError::WrongType { .. })
+    ));
+
+    // A required select with no declared options has no valid answer.
+    let fields = vec![field("answer", "select", true)];
+    answer.insert("answer".into(), AnswerValue::Text("approve".into()));
+    assert_eq!(
+        validate_form_answer(&fields, &answer),
+        Err(InteractionError::InvalidOption {
+            key: "answer".into(),
+            option: "approve".into()
+        })
+    );
+
+    // Custom text is accepted only where the field declares it.
+    let fields = vec![choice(true)];
+    answer.insert("answer".into(), AnswerValue::Text("my own answer".into()));
+    assert_eq!(validate_form_answer(&fields, &answer), Ok(()));
+}
+
+#[test]
+fn a_select_question_reaches_dispatch_through_the_store() {
+    // This is the path the coordinator takes: the store validates the
+    // answer and reserves dispatch. A choice the prompt offered must
+    // survive it; one it did not must not.
+    let key = session(ServerId::new());
+    let epoch = ConnectionEpoch::new(1);
+    let binding = BindingRevision::new(1);
+    let mut store = InteractionStore::new();
+    let mut question = form("Continue?");
+    question.fields = vec![{
+        let mut select = field("answer", "select", true);
+        select.options = vec![harness_api::FormOption {
+            value: "approve".into(),
+            label: "Approve".into(),
+            description: None,
+        }];
+        select
+    }];
+    let pending = store.upsert_form(key.clone(), epoch, binding, question);
+    let target = target(&key, epoch, binding);
+
+    let offered = FormAnswer::from([("answer".into(), AnswerValue::Text("approve".into()))]);
+    store
+        .begin_form_answer(&pending, &target, offered)
+        .expect("an offered choice should validate and reserve dispatch");
+
+    let mut store = InteractionStore::new();
+    let pending = store.upsert_form(
+        key.clone(),
+        epoch,
+        binding,
+        FormInfo {
+            fields: vec![{
+                let mut select = field("answer", "select", true);
+                select.options = vec![harness_api::FormOption {
+                    value: "approve".into(),
+                    label: "Approve".into(),
+                    description: None,
+                }];
+                select
+            }],
+            ..form("Continue?")
+        },
+    );
+    let unoffered = FormAnswer::from([("answer".into(), AnswerValue::Text("maybe".into()))]);
+    assert_eq!(
+        store.begin_form_answer(&pending, &target, unoffered),
+        Err(InteractionError::InvalidOption {
+            key: "answer".into(),
+            option: "maybe".into()
+        })
+    );
+}
+
+#[test]
 fn two_forms_in_one_session_are_answered_independently() {
     let key = session(ServerId::new());
     let epoch = ConnectionEpoch::new(1);

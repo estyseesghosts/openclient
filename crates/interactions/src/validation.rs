@@ -17,8 +17,11 @@ use harness_api::FormField;
 /// Every supplied value is checked against its declared type, including
 /// optional fields: an optional field may be omitted, but a supplied value of
 /// the wrong type is rejected. Multiselect values must be strings drawn from
-/// the declared options. Unknown field kinds are rejected when required or
-/// when a value was supplied because this client cannot claim schema validity.
+/// the declared options. A `select` value must be one declared option, or
+/// free text where the field allows custom values; a select with no declared
+/// options and no custom text has no valid answer. Unknown field kinds are
+/// rejected when required or when a value was supplied because this client
+/// cannot claim schema validity.
 /// Extra answer keys are rejected so a typo cannot silently submit a field the
 /// server will ignore.
 pub fn validate_form_answer(
@@ -139,15 +142,18 @@ fn validate_active_answer(
             continue;
         };
         match field.kind.as_str() {
-            "string" => {
+            "string" | "select" => {
                 let AnswerValue::Text(text) = value else {
                     return Err(InteractionError::WrongType {
                         key: field.key.clone(),
-                        expected: "string".into(),
+                        expected: field.kind.clone(),
                     });
                 };
+                // A string with no declared options is free text. A select
+                // always names a choice, so with no declared options and no
+                // custom text nothing it could carry is valid.
                 if !field.custom
-                    && !field.options.is_empty()
+                    && (field.kind == "select" || !field.options.is_empty())
                     && !field.options.iter().any(|option| option.value == *text)
                 {
                     return Err(InteractionError::InvalidOption {
