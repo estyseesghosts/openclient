@@ -423,9 +423,10 @@ async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
     .expect("boundary");
     let ticket = review.begin_preview().expect("ticket");
     review.finish_preview(&ticket, Ok(Vec::new()));
-    // The fake harness reports Feature::Rewind, but under a
-    // fork-checkpoint model there is no stage to prepare: refused
-    // before anything is captured against the session.
+    // Both backend-staged models prepare through the same stage/commit
+    // mechanism; they differ only in what commit does on the harness.
+    // (Prepared here, not dispatched: the dispatch below exercises the
+    // staged-files model this fake actually reports.)
     assert!(
         client
             .prepare_revert_stage(
@@ -433,8 +434,19 @@ async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
                 boundary.clone(),
                 harness_api::RewindModel::ForkCheckpoint
             )
+            .is_some(),
+        "a fork-checkpoint model must prepare its backend stage"
+    );
+    // A history-revert model has no backend stage to prepare.
+    assert!(
+        client
+            .prepare_revert_stage(
+                &review,
+                boundary.clone(),
+                harness_api::RewindModel::HistoryRevert
+            )
             .is_none(),
-        "a fork-checkpoint model staged a revert"
+        "a history-revert model staged a revert"
     );
     let stage = client
         .prepare_revert_stage(&review, boundary.clone(), model)
@@ -451,6 +463,54 @@ async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
         clear.dispatch().await.kind,
         client_core::OperationKind::Revert
     );
+
+    // The same preparations derived from the reported policy: the
+    // snapshot carries OpenCode's values, so no caller-supplied model
+    // is needed and nothing assumes them.
+    assert_eq!(
+        client.prompt_policy(&a),
+        Some(backend_opencode::open_code_prompt_policy())
+    );
+    assert_eq!(
+        client.rewind_model(&a),
+        Some(harness_api::RewindModel::StagedFiles)
+    );
+    let derived = client
+        .prepare_rewind(&review, boundary.clone())
+        .expect("boundary still selected")
+        .expect("reported staged model prepares a stage");
+    assert!(
+        matches!(derived, client_core::PreparedRewind::Staged(_)),
+        "a staged-files harness must stage, not fork"
+    );
+    assert!(matches!(
+        derived.dispatch().await,
+        client_core::PreparedRewindOutcome::Staged(outcome)
+            if outcome.kind == client_core::OperationKind::Revert
+    ));
+    let derived_clear = client
+        .prepare_revert_clear_reported(&a)
+        .expect("reported staged model prepares a clear");
+    assert_eq!(
+        derived_clear.dispatch().await.kind,
+        client_core::OperationKind::Revert
+    );
+    // Mentions derive the OpenCode URI dialect from the same snapshot.
+    let references = client
+        .draft_references(
+            &a,
+            "read @src/a.rs#1-2 please",
+            "/srv/repo",
+            &std::collections::HashSet::new(),
+        )
+        .expect("opencode dialect builds references");
+    assert_eq!(references.files.len(), 1);
+    assert!(
+        references.files[0].uri.contains("src/a.rs"),
+        "unexpected uri: {}",
+        references.files[0].uri
+    );
+    assert!(references.files[0].mention.is_some());
 
     handle
         .send(ServerCommand::Shutdown)
@@ -524,4 +584,344 @@ async fn a_view_receipt_is_prepared_only_for_an_unseen_idle_transition() {
         .await
         .expect("shutdown");
     fake.shutdown();
+}
+
+/// A harness reporting the non-OpenCode values: plain-text mentions and
+/// a fork-checkpoint rewind. Sessions, a plain fork (which a rewind
+/// must never use), and the backend rewind stage/commit are offered,
+/// and every rewind call is recorded.
+mod plain_fork {
+    use harness_api::BackendInfo;
+    use harness_api::Connection;
+    use harness_api::Connector;
+    use harness_api::EventSource;
+    use harness_api::HistoryPage;
+    use harness_api::HistoryQuery;
+    use harness_api::HistoryRecord;
+    use harness_api::ManagementBackend;
+    use harness_api::NewSession;
+    use harness_api::NextEvent;
+    use harness_api::Pending;
+    use harness_api::PromptDraft;
+    use harness_api::PromptPolicy;
+    use harness_api::RevertState;
+    use harness_api::RewindBackend;
+    use harness_api::SessionBackend;
+    use harness_api::SessionFilter;
+    use harness_api::SessionPage;
+    use harness_api::SessionRecord;
+    use identity::ConnectionEpoch;
+    use identity::MessageId;
+    use identity::MessageKey;
+    use identity::OperationTarget;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    pub type Forks = Arc<Mutex<Vec<Option<MessageId>>>>;
+    /// Backend rewind calls, in order: `stage:<message>`, `commit`, `clear`.
+    pub type Rewinds = Arc<Mutex<Vec<String>>>;
+
+    #[derive(Debug)]
+    pub struct PlainFork {
+        pub forks: Forks,
+        pub rewinds: Rewinds,
+    }
+
+    struct ConnectionImpl {
+        forks: Forks,
+        rewinds: Rewinds,
+    }
+
+    struct Silent;
+
+    impl EventSource for Silent {
+        fn next(&mut self) -> NextEvent<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn ready<'a, T: Send + 'a>(value: Result<T, harness_api::BackendError>) -> Pending<'a, T> {
+        Box::pin(async move { value })
+    }
+
+    fn record(id: &str) -> SessionRecord {
+        SessionRecord {
+            id: SessionId::try_new(id).expect("session id"),
+            parent: None,
+            project: identity::ProjectId::try_new("prj_plain").expect("project id"),
+            agent: None,
+            model: None,
+            cost: 0.0,
+            tokens: harness_api::Usage::default(),
+            outcome: None,
+            title: Some("plain".into()),
+            directory: "/srv/repo".into(),
+            revert: None,
+            busy_ms: None,
+            idle_ms: Some(1.0),
+            updated_ms: 1.0,
+            viewed: false,
+            archived: false,
+        }
+    }
+
+    impl Connector for PlainFork {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, harness_api::BackendError> {
+            Ok(Arc::new(ConnectionImpl {
+                forks: Arc::clone(&self.forks),
+                rewinds: Arc::clone(&self.rewinds),
+            }))
+        }
+    }
+
+    impl SessionBackend for ConnectionImpl {
+        fn info(&self) -> Pending<'_, BackendInfo> {
+            ready(Ok(BackendInfo {
+                version: "plain-1".into(),
+            }))
+        }
+        fn events(&self) -> Pending<'_, Box<dyn EventSource>> {
+            ready(Ok(Box::new(Silent) as Box<dyn EventSource>))
+        }
+        fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage> {
+            ready(Ok(SessionPage {
+                sessions: if filter.parent.is_none() {
+                    vec![record("ses_plain")]
+                } else {
+                    Vec::new()
+                },
+                next: None,
+            }))
+        }
+        fn session<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, SessionRecord> {
+            ready(Ok(record("ses_plain")))
+        }
+        fn create_session<'a>(&'a self, _new: &'a NewSession) -> Pending<'a, SessionRecord> {
+            ready(Err(harness_api::BackendError::unsupported(
+                "creating sessions",
+            )))
+        }
+        fn history<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _query: &'a HistoryQuery,
+        ) -> Pending<'a, HistoryPage> {
+            ready(Ok(HistoryPage {
+                records: Vec::new(),
+                next: None,
+            }))
+        }
+        fn message<'a>(&'a self, _message: &'a MessageKey) -> Pending<'a, HistoryRecord> {
+            ready(Err(harness_api::BackendError::unsupported(
+                "reading one message",
+            )))
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            _target: &'a OperationTarget,
+            _draft: &'a PromptDraft,
+        ) -> Pending<'a, harness_api::InboxUser> {
+            ready(Err(harness_api::BackendError::unsupported("prompts")))
+        }
+        fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+            ready(Ok(false))
+        }
+    }
+
+    impl Connection for ConnectionImpl {
+        fn supports(&self, feature: harness_api::Feature) -> bool {
+            matches!(
+                feature,
+                harness_api::Feature::Fork | harness_api::Feature::Rewind
+            )
+        }
+
+        fn prompt_policy(&self) -> PromptPolicy {
+            PromptPolicy::default().with_rewind_model(harness_api::RewindModel::ForkCheckpoint)
+        }
+
+        fn management(&self) -> &dyn ManagementBackend {
+            self
+        }
+
+        fn rewind(&self) -> &dyn RewindBackend {
+            self
+        }
+    }
+
+    /// The backend stage/commit split a fork-checkpoint harness drives
+    /// its real rewind through: stage resolves and remembers the
+    /// boundary (here, a checkpoint id), commit is where the fork and
+    /// restore happen on the harness.
+    impl RewindBackend for ConnectionImpl {
+        fn stage<'a>(
+            &'a self,
+            _target: &'a OperationTarget,
+            boundary: &'a MessageId,
+        ) -> Pending<'a, RevertState> {
+            self.rewinds
+                .lock()
+                .expect("rewinds")
+                .push(format!("stage:{boundary}"));
+            ready(Ok(RevertState {
+                message_id: boundary.clone(),
+                snapshot: Some("cp-1".into()),
+                files: Vec::new(),
+            }))
+        }
+
+        fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+            self.rewinds.lock().expect("rewinds").push("commit".into());
+            ready(Ok(()))
+        }
+
+        fn clear<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+            self.rewinds.lock().expect("rewinds").push("clear".into());
+            ready(Ok(()))
+        }
+    }
+
+    impl ManagementBackend for ConnectionImpl {
+        fn fork_session<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            before: Option<&'a MessageId>,
+        ) -> Pending<'a, SessionRecord> {
+            self.forks.lock().expect("forks").push(before.cloned());
+            ready(Ok(record("ses_forked")))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
+    let forks = plain_fork::Forks::default();
+    let rewinds = plain_fork::Rewinds::default();
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_plain").expect("session id"));
+    let handle = runtime::spawn(SupervisorConfig {
+        server,
+        connection: runtime::ConnectionSpec {
+            connector: Arc::new(plain_fork::PlainFork {
+                forks: Arc::clone(&forks),
+                rewinds: Arc::clone(&rewinds),
+            }),
+        },
+        initial_session: Some(a.clone()),
+        storage: None,
+        residency: runtime::ResidencyBudget::default(),
+    });
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    assert_eq!(
+        snapshot.mention_dialect(),
+        harness_api::MentionDialect::PlainText
+    );
+    assert_eq!(
+        snapshot.rewind_model(),
+        harness_api::RewindModel::ForkCheckpoint
+    );
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+
+    // Mentions: the reported plain-text dialect builds no URI and no
+    // span; the typed text is what the caller sends, unchanged.
+    let policy = client.prompt_policy(&a).expect("reported policy");
+    assert_eq!(
+        policy.mention_dialect,
+        harness_api::MentionDialect::PlainText
+    );
+    assert_eq!(policy.max_attachment_bytes, 0);
+    let text = "ask @reviewer to read @src/a.rs#1-2";
+    let references = client
+        .draft_references(
+            &a,
+            text,
+            "/srv/repo",
+            &std::collections::HashSet::from(["reviewer".to_owned()]),
+        )
+        .expect("plain text extracts nothing");
+    assert_eq!(
+        references,
+        client_core::file_reference::DraftReferences::default()
+    );
+
+    // Rewind: derived preparation stages through the backend mechanism
+    // the fork-checkpoint harness actually implements, and only the
+    // commit (where that harness forks and restores) rewrites anything.
+    // A plain session fork is available on this harness and must not be
+    // used: it would copy the conversation and restore no files.
+    let boundary = identity::MessageId::try_new("msg_1").expect("message id");
+    let mut review = client_core::RewindReview::new(
+        a.clone(),
+        vec![client_core::Boundary {
+            message: boundary.clone(),
+            text: "first".into(),
+            created_ms: 0,
+        }],
+    )
+    .expect("boundary");
+    let ticket = review.begin_preview().expect("ticket");
+    review.finish_preview(&ticket, Ok(Vec::new()));
+    let prepared = client
+        .prepare_rewind(&review, boundary.clone())
+        .expect("boundary still selected")
+        .expect("reported fork-checkpoint model prepares a rewind");
+    assert!(
+        matches!(prepared, client_core::PreparedRewind::Staged(_)),
+        "a fork-checkpoint harness must stage through its backend, not plain-fork"
+    );
+    match prepared.dispatch().await {
+        client_core::PreparedRewindOutcome::Staged(outcome) => {
+            assert_eq!(outcome.kind, client_core::OperationKind::Revert);
+            assert_eq!(outcome.session.as_ref(), Some(&a));
+            assert_eq!(
+                outcome.result.expect("stage outcome"),
+                runtime::CommandOutcome::Succeeded
+            );
+        }
+        _ => panic!("expected the backend stage outcome, got a different path"),
+    }
+    assert_eq!(
+        *rewinds.lock().expect("rewinds"),
+        vec!["stage:msg_1".to_owned()],
+        "staging resolved the boundary through the backend"
+    );
+    assert!(
+        forks.lock().expect("forks").is_empty(),
+        "staging must not plain-fork the session"
+    );
+    let commit = client
+        .prepare_revert_commit_reported(&a, boundary.clone())
+        .expect("reported fork-checkpoint model prepares its commit");
+    assert_eq!(
+        commit.dispatch().await.result.expect("commit outcome"),
+        runtime::CommandOutcome::Succeeded
+    );
+    assert_eq!(
+        *rewinds.lock().expect("rewinds"),
+        vec!["stage:msg_1".to_owned(), "commit".to_owned()],
+        "the commit is where this harness forks and restores"
+    );
+    assert!(
+        forks.lock().expect("forks").is_empty(),
+        "the rewind never used a plain session fork"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
 }

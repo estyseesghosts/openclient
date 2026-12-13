@@ -417,6 +417,7 @@ fn family_snapshot(sessions: Vec<runtime::SessionSummary>) -> runtime::ServerSna
         mcp_servers: Arc::from(Vec::new()),
         location_catalogs: std::sync::Arc::from(Vec::new()),
         capabilities: runtime::Capabilities::default(),
+        prompt_policy: harness_api::PromptPolicy::default(),
         inbox: Arc::from(Vec::new()),
         queue: None,
         turn_work: None,

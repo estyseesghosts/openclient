@@ -9,9 +9,12 @@ use harness_api::CommandInfo;
 use harness_api::FormInfo;
 use harness_api::InboxUser;
 use harness_api::McpServerInfo;
+use harness_api::MentionDialect;
 use harness_api::ModelInfo;
 use harness_api::ModelRef;
 use harness_api::PermissionRequest;
+use harness_api::PromptPolicy;
+use harness_api::RewindModel;
 use harness_api::SessionOutcome;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
@@ -635,6 +638,15 @@ pub struct ServerSnapshot {
     pub location_catalogs: Arc<[LocationCatalog]>,
     /// Feature availability learned from this server.
     pub capabilities: Capabilities,
+    /// Prompt admission, mention dialect and rewind model this harness
+    /// reported for the current connection generation.
+    ///
+    /// Before a connection reports one, and for a harness that reports
+    /// nothing, this is the fail-closed default: no attachments, typed
+    /// text unchanged, no rewind. Frontends derive mention building and
+    /// rewind preparation from it instead of assuming another harness'
+    /// dialect.
+    pub prompt_policy: PromptPolicy,
     /// Not-yet-delivered user inputs for the active session, oldest first.
     pub inbox: Arc<[InboxUser]>,
     /// Client-owned queue of the open conversation, once it has been read.
@@ -802,6 +814,24 @@ pub struct LocationCatalog {
 }
 
 impl ServerSnapshot {
+    /// The prompt policy this harness reported for this connection.
+    #[must_use]
+    pub const fn prompt_policy(&self) -> PromptPolicy {
+        self.prompt_policy
+    }
+
+    /// How this harness rewinds, as reported on its prompt policy.
+    #[must_use]
+    pub const fn rewind_model(&self) -> RewindModel {
+        self.prompt_policy.rewind_model
+    }
+
+    /// How typed `@` references reach this harness.
+    #[must_use]
+    pub const fn mention_dialect(&self) -> MentionDialect {
+        self.prompt_policy.mention_dialect
+    }
+
     /// Cached catalogs for one location, if any were requested.
     #[must_use]
     pub fn catalog_for_location(

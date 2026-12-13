@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 impl Actor {
     pub(super) async fn connect(&mut self, inputs: &mut mpsc::Receiver<Input>) {
         self.connection.status = ConnectionStatus::Connecting;
+        self.connection.prompt_policy = harness_api::PromptPolicy::default();
         for summary in &self.sessions.all {
             if self.ledger.was_materialized(&summary.key) {
                 self.ledger.mark_dirty(&summary.key);
@@ -70,6 +71,13 @@ impl Actor {
             }
         };
         self.connection.version = Some(info.version.clone());
+        // The reported rewind and goal models win over the policy's own
+        // fields, so an adapter reporting either accessor directly (and
+        // not via `prompt_policy`) is still published faithfully.
+        self.connection.prompt_policy = client
+            .prompt_policy()
+            .with_rewind_model(client.rewind_model())
+            .with_goal_model(client.goal_model());
         for feature in harness_api::FEATURES {
             self.catalogs
                 .capabilities

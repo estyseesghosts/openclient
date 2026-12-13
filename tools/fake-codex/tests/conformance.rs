@@ -55,6 +55,10 @@ async fn start(kind: Kind) -> Server {
         }
         Kind::Minimal => Arc::new(Minimal {
             sent: Sent::default(),
+            policy: harness_api::PromptPolicy::default(),
+            supports_fork: false,
+            forked: std::sync::Arc::default(),
+            rewind_model: None,
         }),
         Kind::OpenCode => {
             let config = fake_opencode::server::FakeConfig::default();

@@ -54,6 +54,7 @@ impl Actor {
                 epoch: ConnectionEpoch::INITIAL,
                 status: ConnectionStatus::Connecting,
                 version: None,
+                prompt_policy: harness_api::PromptPolicy::default(),
                 server_now_ms: 0,
                 client: None,
                 pump: None,

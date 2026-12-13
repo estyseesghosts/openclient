@@ -54,6 +54,19 @@ impl ServerHandle {
         self.server
     }
 
+    /// The prompt policy the connected harness reported, from the latest
+    /// published snapshot; the fail-closed default until it reports one.
+    #[must_use]
+    pub fn prompt_policy(&self) -> harness_api::PromptPolicy {
+        self.snapshot().prompt_policy
+    }
+
+    /// How the connected harness rewinds, as reported on its prompt policy.
+    #[must_use]
+    pub fn rewind_model(&self) -> harness_api::RewindModel {
+        self.snapshot().rewind_model()
+    }
+
     /// Whether two handles send commands to the same supervisor instance.
     #[must_use]
     pub fn same_supervisor(&self, other: &Self) -> bool {
@@ -932,6 +945,7 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
         mcp_servers: Arc::from(Vec::new()),
         location_catalogs: std::sync::Arc::from(Vec::new()),
         capabilities: Capabilities::default(),
+        prompt_policy: harness_api::PromptPolicy::default(),
         inbox: Arc::from(Vec::new()),
         active: None,
         compaction: None,

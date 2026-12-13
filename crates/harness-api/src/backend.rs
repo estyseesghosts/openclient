@@ -841,7 +841,8 @@ impl MentionDialect {
 ///
 /// OpenCode stages a file revert and applies it on a later commit; Codex
 /// drops later turns from the conversation without touching files; a
-/// checkpoint harness forks and restores a checkpoint in one step. These
+/// checkpoint harness resolves a checkpoint when a rewind is staged and
+/// forks and restores it when that rewind commits. These
 /// are different operations sharing only the boundary a person picked, so
 /// the client gates the staged half on RewindModel::StagedFiles alone
 /// instead of assuming every harness stages.
@@ -854,7 +855,9 @@ pub enum RewindModel {
     StagedFiles,
     /// Later turns are dropped from history; files are not changed.
     HistoryRevert,
-    /// Rewinding forks at the boundary and restores a checkpoint atomically.
+    /// Staging resolves the boundary's checkpoint; committing forks at
+    /// the boundary and restores that checkpoint. A plain session fork
+    /// is not this operation and never substitutes for it.
     ForkCheckpoint,
 }
 

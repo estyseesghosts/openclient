@@ -98,6 +98,13 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
         minimal_server,
         Arc::new(Minimal {
             sent: Arc::clone(&sent),
+            policy: harness_api::PromptPolicy::default()
+                .with_rewind_model(harness_api::RewindModel::ForkCheckpoint),
+            supports_fork: false,
+            forked: Arc::default(),
+            // Deliberately diverges from the policy's ForkCheckpoint:
+            // the accessor value is the one the snapshot must publish.
+            rewind_model: Some(harness_api::RewindModel::StagedFiles),
         }),
     ));
 
@@ -118,6 +125,42 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
     assert_ne!(
         first_ready.capabilities.state(Feature::Compaction),
         Capability::Unsupported
+    );
+    // Each server publishes the prompt policy its own harness reported:
+    // OpenCode's URI dialect and staged rewind for the fake OpenCode
+    // servers, and the minimal fake's fail-closed default below.
+    assert_eq!(
+        first_ready.prompt_policy,
+        backend_opencode::open_code_prompt_policy()
+    );
+    assert_eq!(
+        first_ready.rewind_model(),
+        harness_api::RewindModel::StagedFiles
+    );
+    assert_eq!(
+        first_ready.mention_dialect(),
+        harness_api::MentionDialect::OpenCodeUri
+    );
+    assert_eq!(
+        minimal_ready.prompt_policy.mention_dialect,
+        harness_api::MentionDialect::PlainText
+    );
+    // The minimal fake's `rewind_model()` accessor deliberately
+    // diverges from its policy's ForkCheckpoint field, and the accessor
+    // wins in the published snapshot while the rest of the policy
+    // (plain-text dialect) is published as reported.
+    assert_eq!(
+        minimal_ready.rewind_model(),
+        harness_api::RewindModel::StagedFiles
+    );
+    assert_eq!(
+        minimal_ready.prompt_policy,
+        harness_api::PromptPolicy::default()
+            .with_rewind_model(harness_api::RewindModel::StagedFiles)
+    );
+    assert_eq!(
+        minimal.rewind_model(),
+        harness_api::RewindModel::StagedFiles
     );
     for feature in harness_api::FEATURES {
         assert_eq!(

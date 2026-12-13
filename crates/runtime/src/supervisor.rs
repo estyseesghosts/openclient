@@ -577,6 +577,7 @@ enum Completion {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PublicationSignature {
     capabilities: crate::snapshot::Capabilities,
+    prompt_policy: harness_api::PromptPolicy,
     jobs: crate::snapshot::JobsState,
     revert: (
         Option<crate::snapshot::RevertPhase>,
@@ -634,6 +635,9 @@ struct ConnectionState {
     epoch: ConnectionEpoch,
     status: ConnectionStatus,
     version: Option<String>,
+    /// Prompt policy reported by `client` for this generation; the
+    /// fail-closed default until a connection reports one.
+    prompt_policy: harness_api::PromptPolicy,
     /// Latest server-reported event time, in epoch milliseconds. Zero until the
     /// server sends one; the UI must not substitute the local clock.
     server_now_ms: i64,

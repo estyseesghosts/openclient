@@ -87,12 +87,57 @@ pub fn undo_plan(delivered: bool) -> UndoPlan {
 /// Whether redo may clear a staged revert.
 ///
 /// Redo clears the server's staged state; it never replays text as a turn.
-/// Only a staged-files harness has staged state to clear: a
-/// history-revert or fork-checkpoint harness restores directly, so its
-/// redo is never a staged clear.
+/// Only a staged-files harness has server-staged state to clear: other
+/// models take effect at their own commit and are not cleared by redo.
 #[must_use]
 pub const fn redo_clears(staged: bool, model: RewindModel) -> bool {
     staged && model.stages_files()
+}
+
+/// The rewind path a reported model takes.
+///
+/// Pure routing, so a frontend can show the right confirmation without
+/// preparing anything: staged files and fork-checkpoint both go through
+/// the backend stage/commit mechanism (staging resolves what commit
+/// will do, and only commit rewrites files or forks), a history-revert
+/// harness drops later turns, and `None` offers no rewind at all. The
+/// two backend-staged routes differ in what commit does, not in how the
+/// client prepares it: a staged-files commit applies the staged file
+/// revert, a fork-checkpoint commit forks and restores a checkpoint.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RewindRoute {
+    /// No rewind operation: boundary selection is browsing only.
+    None,
+    /// Stage a file revert, then commit it.
+    Staged,
+    /// Stage resolves the boundary's checkpoint; commit forks at the
+    /// boundary and restores it. Never a plain session fork.
+    ForkCheckpoint,
+    /// Drop later turns from history; files are not changed.
+    HistoryRevert,
+}
+
+impl RewindRoute {
+    /// Whether preparation goes through the backend stage/commit
+    /// mechanism (`RevertAction::Stage`, then `Commit`) rather than a
+    /// direct history drop. Both backend-staged routes prepare the
+    /// same way; they differ only in what the harness does at commit.
+    #[must_use]
+    pub const fn uses_backend_stage(self) -> bool {
+        matches!(self, Self::Staged | Self::ForkCheckpoint)
+    }
+
+    /// The preparation path for a harness-reported rewind model.
+    #[must_use]
+    pub const fn from_model(model: RewindModel) -> Self {
+        match model {
+            RewindModel::None => Self::None,
+            RewindModel::StagedFiles => Self::Staged,
+            RewindModel::ForkCheckpoint => Self::ForkCheckpoint,
+            RewindModel::HistoryRevert => Self::HistoryRevert,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +194,26 @@ mod tests {
     fn queued_and_delivered_undo_are_distinct() {
         assert_eq!(undo_plan(false), UndoPlan::LocalTakeBack);
         assert_eq!(undo_plan(true), UndoPlan::InterruptThenStage);
+    }
+
+    #[test]
+    fn each_model_routes_to_its_own_preparation_path() {
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::None),
+            RewindRoute::None
+        );
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::StagedFiles),
+            RewindRoute::Staged
+        );
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::ForkCheckpoint),
+            RewindRoute::ForkCheckpoint
+        );
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::HistoryRevert),
+            RewindRoute::HistoryRevert
+        );
     }
 
     #[test]
