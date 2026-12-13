@@ -42,6 +42,9 @@ pub struct Minimal {
     /// A `rewind_model()` accessor value diverging from `policy`'s own
     /// field, when set: the accessor is what the snapshot must publish.
     pub rewind_model: Option<harness_api::RewindModel>,
+    /// When set, rewind is offered and a committed rewind forks into this
+    /// session, as a fork-checkpoint harness does.
+    pub fork_on_commit: Option<SessionId>,
 }
 
 impl Connector for Minimal {
@@ -56,6 +59,7 @@ impl Connector for Minimal {
             supports_fork: self.supports_fork,
             forked: Arc::clone(&self.forked),
             rewind_model: self.rewind_model,
+            fork_on_commit: self.fork_on_commit.clone(),
         }))
     }
 }
@@ -66,6 +70,7 @@ struct MinimalConnection {
     supports_fork: bool,
     forked: Arc<Mutex<Vec<Option<MessageId>>>>,
     rewind_model: Option<harness_api::RewindModel>,
+    fork_on_commit: Option<SessionId>,
 }
 
 /// A stream that stays open and never reports anything.
@@ -164,7 +169,8 @@ impl SessionBackend for MinimalConnection {
 
 impl Connection for MinimalConnection {
     fn supports(&self, feature: harness_api::Feature) -> bool {
-        self.supports_fork && feature == harness_api::Feature::Fork
+        (self.supports_fork && feature == harness_api::Feature::Fork)
+            || (self.fork_on_commit.is_some() && feature == harness_api::Feature::Rewind)
     }
 
     fn prompt_policy(&self) -> PromptPolicy {
@@ -176,6 +182,10 @@ impl Connection for MinimalConnection {
     }
 
     fn management(&self) -> &dyn harness_api::ManagementBackend {
+        self
+    }
+
+    fn rewind(&self) -> &dyn harness_api::RewindBackend {
         self
     }
 }
@@ -190,5 +200,27 @@ impl harness_api::ManagementBackend for MinimalConnection {
         let mut forked = record();
         forked.id = SessionId::try_new("ses_forked").expect("session id");
         ready(Ok(forked))
+    }
+}
+
+impl harness_api::RewindBackend for MinimalConnection {
+    fn stage<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        boundary: &'a MessageId,
+    ) -> Pending<'a, harness_api::RevertState> {
+        ready(Ok(harness_api::RevertState {
+            message_id: boundary.clone(),
+            snapshot: Some("cp-1".into()),
+            files: Vec::new(),
+        }))
+    }
+
+    fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
+        ready(Ok(self.fork_on_commit.clone()))
+    }
+
+    fn clear<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        ready(Ok(()))
     }
 }

@@ -777,9 +777,9 @@ mod plain_fork {
             }))
         }
 
-        fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
             self.rewinds.lock().expect("rewinds").push("commit".into());
-            ready(Ok(()))
+            ready(Ok(None))
         }
 
         fn clear<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
@@ -888,7 +888,7 @@ async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
             assert_eq!(outcome.kind, client_core::OperationKind::Revert);
             assert_eq!(outcome.session.as_ref(), Some(&a));
             assert_eq!(
-                outcome.result.expect("stage outcome"),
+                outcome.result.expect("stage outcome").command,
                 runtime::CommandOutcome::Succeeded
             );
         }
@@ -907,7 +907,12 @@ async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
         .prepare_revert_commit_reported(&a, boundary.clone())
         .expect("reported fork-checkpoint model prepares its commit");
     assert_eq!(
-        commit.dispatch().await.result.expect("commit outcome"),
+        commit
+            .dispatch()
+            .await
+            .result
+            .expect("commit outcome")
+            .command,
         runtime::CommandOutcome::Succeeded
     );
     assert_eq!(

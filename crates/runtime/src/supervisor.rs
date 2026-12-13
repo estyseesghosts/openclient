@@ -431,8 +431,14 @@ enum Completion {
         epoch: ConnectionEpoch,
         session: SessionKey,
         action: crate::commands::RevertAction,
-        completion: oneshot::Sender<CommandOutcome>,
-        result: Result<Option<harness_api::RevertState>, BackendError>,
+        completion: oneshot::Sender<crate::commands::RevertOutcome>,
+        result: Result<
+            (
+                Option<harness_api::RevertState>,
+                Option<identity::SessionId>,
+            ),
+            BackendError,
+        >,
     },
     RemoveShell {
         completion: oneshot::Sender<Result<(), String>>,

@@ -552,6 +552,32 @@ pub enum RevertAction {
     Clear,
 }
 
+/// What one revert step settled as: its command outcome, and the session a
+/// committed fork-checkpoint rewind created.
+///
+/// `forked` is set only when a commit forked the conversation. The source
+/// session stays live under its own key, so the caller decides whether to
+/// follow the fork.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevertOutcome {
+    /// The step's command outcome.
+    pub command: CommandOutcome,
+    /// The session the committed rewind forked, if any.
+    pub forked: Option<SessionKey>,
+}
+
+impl RevertOutcome {
+    /// A step that forked nothing.
+    #[must_use]
+    pub fn new(command: CommandOutcome) -> Self {
+        Self {
+            command,
+            forked: None,
+        }
+    }
+}
+
 /// One request against a client-owned queue.
 #[derive(Clone, Debug)]
 pub enum QueueRequest {
@@ -769,7 +795,7 @@ pub enum ServerCommand {
         /// The step to perform.
         action: RevertAction,
         /// Completion channel.
-        completion: oneshot::Sender<CommandOutcome>,
+        completion: oneshot::Sender<RevertOutcome>,
     },
     /// Queue a compaction of the targeted session.
     Compact {
