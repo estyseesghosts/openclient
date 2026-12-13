@@ -632,6 +632,7 @@ mod tests {
     use amaretto_proto::codec::FrameError;
     use amaretto_proto::errors::ALL_ERROR_CODES;
     use amaretto_proto::live::LiveBlock;
+    use amaretto_proto::live::LiveTool;
     use tokio::io::AsyncWriteExt as _;
 
     fn expected_kind(code: &str) -> ErrorKind {
@@ -703,13 +704,68 @@ mod tests {
                     tool_name: None,
                 })
                 .collect(),
-            tools: Vec::new(),
+            tools: (0..100u32)
+                .map(|index| LiveTool {
+                    tool_call_id: format!("call-{index}"),
+                    tail: "t".to_owned(),
+                })
+                .collect(),
             tasks: Vec::new(),
         };
         bound_live(&mut live);
         assert_eq!(live.blocks.len(), MAX_LIVE_BLOCKS);
         assert_eq!(live.blocks[0].block_index, 36);
+        assert_eq!(live.tools.len(), MAX_LIVE_TOOLS);
+        assert_eq!(live.tools[0].tool_call_id, "call-36");
+        assert_eq!(live.tools[64 - 1].tool_call_id, "call-99");
         assert!(live.activity.expect("activity").len() <= MAX_ACTIVITY_BYTES);
+    }
+
+    #[test]
+    fn stream_reset_replaces_folded_live_state() {
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let live_frame = |live: amaretto_proto::live::LiveFrame| {
+            Envelope::notify(
+                amaretto_proto::client::LIVE,
+                Some("s-1".to_owned()),
+                serde_json::to_value(amaretto_proto::client::LiveNotif { live })
+                    .expect("live notif serialises"),
+            )
+        };
+        let delta = |text: &str| {
+            live_frame(amaretto_proto::live::LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "text".to_owned(),
+                text: text.to_owned(),
+                tool_name: None,
+            })
+        };
+        update_shared(&shared, &delta("attempt one"));
+        {
+            let state = shared.lock().expect("lock");
+            let cache = state.sessions.get("s-1").expect("cache");
+            assert_eq!(cache.live.blocks.len(), 1);
+            assert_eq!(cache.live.blocks[0].text, "attempt one");
+        }
+        update_shared(
+            &shared,
+            &live_frame(amaretto_proto::live::LiveFrame::StreamReset),
+        );
+        update_shared(&shared, &delta("after reset"));
+        let state = shared.lock().expect("lock");
+        let cache = state.sessions.get("s-1").expect("cache");
+        assert_eq!(
+            cache.live.blocks.len(),
+            1,
+            "reset replaced the folded blocks, not appended to them: {:?}",
+            cache.live.blocks
+        );
+        assert_eq!(cache.live.blocks[0].text, "after reset");
+        assert!(
+            !cache.live.blocks[0].text.contains("attempt one"),
+            "pre-reset text must be gone: {:?}",
+            cache.live.blocks[0].text
+        );
     }
 
     #[test]
