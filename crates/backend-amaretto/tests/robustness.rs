@@ -493,3 +493,44 @@ async fn stream_reset_and_oversized_live_do_not_break_the_connection() {
     assert!(page.records.is_empty());
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn connect_does_not_starve_a_current_thread_runtime() {
+    // Regression: the hello exchange used to run as blocking std
+    // socket I/O inside connect. Called inline from an async actor
+    // on a current-thread runtime with an in-process daemon, the
+    // blocking read starved the only thread that could answer the
+    // hello, and the connection never became ready. Connect now
+    // dials and spawns the async exchange; first use awaits it.
+    let daemon = FakeDaemon::start(Scenario::default().with_session(
+        SessionScenario::new(session_meta(SID)).event(user_message_event(1, "hello")),
+    ))
+    .await
+    .expect("bind fake");
+    let server = ServerId::new();
+    let connection = AmarettoConnector::new(daemon.socket_path().to_path_buf())
+        .connect(server, ConnectionEpoch::new(1))
+        .expect("connect returns without completing the hello inline");
+    let info = tokio::time::timeout(Duration::from_secs(10), connection.info())
+        .await
+        .expect("info settles")
+        .expect("info reports the daemon");
+    assert_eq!(
+        info.version,
+        format!("amaretto-daemon/{}", amaretto_proto::VERSION)
+    );
+    let key = session_key(server, SID);
+    let page = tokio::time::timeout(
+        Duration::from_secs(10),
+        connection.history(&key, &HistoryQuery::default()),
+    )
+    .await
+    .expect("history settles")
+    .expect("history after async hello");
+    assert!(
+        history_texts(&page).iter().any(|t| t == "hello"),
+        "{:?}",
+        page.records
+    );
+    daemon.shutdown().await;
+}
