@@ -1,0 +1,757 @@
+//! Operations adapter tests over the scriptable fake daemon:
+//! diffs, checkpoints and rewind, jobs and shells, and session
+//! editing, each happy path plus the error shapes the daemon
+//! actually answers.
+
+#![cfg(unix)]
+
+use std::time::Duration;
+
+use amaretto_proto::client::SessionDiffFile;
+use amaretto_proto::client::SessionDiffHunk;
+use amaretto_proto::client::SessionDiffLine;
+use amaretto_proto::client::SessionDiffLineKind;
+use amaretto_proto::client::SessionDiffRes;
+use amaretto_proto::core::DiffStatus;
+use backend_amaretto::AmarettoConnector;
+use fake_amaretto::assistant_message_event;
+use fake_amaretto::checkpoint_info;
+use fake_amaretto::finished_shell_job;
+use fake_amaretto::job;
+use fake_amaretto::running_shell_job;
+use fake_amaretto::session_meta;
+use fake_amaretto::turn_ended_event;
+use fake_amaretto::turn_started_event;
+use fake_amaretto::user_message_event;
+use fake_amaretto::FakeDaemon;
+use fake_amaretto::Scenario;
+use fake_amaretto::SessionScenario;
+use harness_api::Connection;
+use harness_api::Connector;
+use harness_api::ErrorKind;
+use harness_api::Feature;
+use harness_api::FileStatus;
+use harness_api::HistoryQuery;
+use harness_api::ServerChange;
+use harness_api::SessionFilter;
+use identity::BindingRevision;
+use identity::ConnectionEpoch;
+use identity::MessageId;
+use identity::OperationTarget;
+use identity::ServerId;
+use identity::SessionId;
+use identity::SessionKey;
+
+const SID: &str = "ses_ops";
+const OTHER: &str = "ses_other";
+const EPOCH: u64 = 7;
+
+fn key(server: ServerId, sid: &str) -> SessionKey {
+    SessionKey::new(server, SessionId::try_new(sid).expect("valid sid"))
+}
+
+fn target(session: &SessionKey) -> OperationTarget {
+    OperationTarget::new(
+        session.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(EPOCH),
+    )
+}
+
+async fn connect(daemon: &FakeDaemon) -> (ServerId, std::sync::Arc<dyn Connection>) {
+    let server = ServerId::new();
+    let connection = AmarettoConnector::new(daemon.socket_path().to_path_buf())
+        .connect(server, ConnectionEpoch::new(EPOCH))
+        .expect("connect");
+    (server, connection)
+}
+
+/// Two turns of history: user-2 (t-1), user-6 (t-2).
+fn two_turn_events() -> SessionScenario {
+    SessionScenario::new(session_meta(SID))
+        .event(turn_started_event(1, "t-1"))
+        .event(user_message_event(2, "first"))
+        .event(assistant_message_event(3, "one"))
+        .event(turn_ended_event(4, "t-1", "end_turn"))
+        .event(turn_started_event(5, "t-2"))
+        .event(user_message_event(6, "second"))
+        .event(assistant_message_event(7, "two"))
+        .event(turn_ended_event(8, "t-2", "end_turn"))
+}
+
+fn scripted_diff() -> SessionDiffRes {
+    let line = |kind, text: &str, old, new| SessionDiffLine {
+        kind,
+        text: text.to_owned(),
+        old_lineno: old,
+        new_lineno: new,
+    };
+    SessionDiffRes {
+        from_checkpoint: "cp-1".to_owned(),
+        to_checkpoint: "working".to_owned(),
+        files: vec![
+            SessionDiffFile {
+                path: "src/main.rs".to_owned(),
+                status: DiffStatus::Modified,
+                old_path: None,
+                binary: false,
+                additions: 1,
+                deletions: 1,
+                hunks: vec![SessionDiffHunk {
+                    old_start: 1,
+                    old_lines: 3,
+                    new_start: 1,
+                    new_lines: 3,
+                    lines: vec![
+                        line(SessionDiffLineKind::Context, "ctx", Some(1), Some(1)),
+                        line(SessionDiffLineKind::Deleted, "old", Some(2), None),
+                        line(SessionDiffLineKind::Added, "new", None, Some(2)),
+                        line(SessionDiffLineKind::Context, "tail", Some(3), Some(3)),
+                    ],
+                }],
+            },
+            SessionDiffFile {
+                path: "assets/logo.png".to_owned(),
+                status: DiffStatus::Added,
+                old_path: None,
+                binary: true,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+            },
+            SessionDiffFile {
+                path: "src/renamed.rs".to_owned(),
+                status: DiffStatus::Renamed,
+                old_path: Some("src/old.rs".to_owned()),
+                binary: false,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+            },
+        ],
+        file_count: 3,
+        additions: 1,
+        deletions: 1,
+        // Truncated on purpose: the modified file carries only
+        // part of its hunks in a real cut like this.
+        truncated: true,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_maps_structured_hunks_and_unknown_shapes() {
+    let plain = SessionScenario::new(session_meta(OTHER)).event(user_message_event(1, "plain"));
+    let daemon = FakeDaemon::start(
+        Scenario::default()
+            .with_session(two_turn_events().diff(scripted_diff()))
+            .with_session(plain),
+    )
+    .await
+    .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+
+    let files = connection
+        .inspection()
+        .diff(&session, None, None, Some(1))
+        .await
+        .expect("diff");
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].file, "src/main.rs");
+    assert_eq!(files[0].status, FileStatus::Modified);
+    assert_eq!(files[0].additions, 1);
+    assert_eq!(files[0].deletions, 1);
+    assert!(
+        files[0].more,
+        "a truncated diff with partial hunks must not claim completeness"
+    );
+    assert_eq!(
+        files[0].patch, "@@ -1,3 +1,3 @@\n ctx\n-old\n+new\n tail\n",
+        "patch rendered from the frame hunks, not scraped text"
+    );
+    assert_eq!(files[1].status, FileStatus::Added);
+    assert_eq!(files[1].patch, "", "binary files carry no hunks");
+    assert!(!files[1].more, "binary files have no hunks to truncate");
+    assert_eq!(
+        files[2].status,
+        FileStatus::Unknown,
+        "renames have no harness word and must not claim Modified"
+    );
+
+    // A from-message resolves to its seq in the request frame.
+    let from = MessageId::try_new("user-2").expect("message id");
+    connection
+        .inspection()
+        .diff(&session, Some(&from), None, None)
+        .await
+        .expect("diff from message");
+    let frames = daemon.received_of_type(amaretto_proto::client::SESSION_DIFF);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1].body["from_seq"], serde_json::json!(2));
+    assert_eq!(frames[0].body["context_lines"], serde_json::json!(1));
+
+    // Unknown boundary message: refused before any diff frame.
+    let missing = MessageId::try_new("user-99").expect("message id");
+    let error = connection
+        .inspection()
+        .diff(&session, Some(&missing), None, None)
+        .await
+        .expect_err("diff from missing message");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_DIFF)
+            .len(),
+        2
+    );
+
+    // A session with no scripted diff answers unavailable, which
+    // surfaces as a server failure, never an empty success.
+    let other = key(server, OTHER);
+    let error = connection
+        .inspection()
+        .diff(&other, None, None, None)
+        .await
+        .expect_err("unscripted diff");
+    assert_eq!(error.kind, ErrorKind::ServerFailure);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_stage_commit_forks_and_the_switch_is_visible() {
+    let scenario = two_turn_events()
+        .checkpoint(checkpoint_info("cp-t2-b", Some("t-2"), Some(7)))
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .checkpoint(checkpoint_info("cp-t1", Some("t-1"), Some(3)));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let mut events = connection.events().await.expect("events");
+
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    let staged = connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage");
+    assert_eq!(staged.message_id, boundary);
+    assert_eq!(
+        staged.snapshot.as_deref(),
+        Some("cp-t2-a"),
+        "stage resolves the first checkpoint of the boundary turn"
+    );
+
+    // The staged state is what session reads report.
+    let record = connection.session(&session).await.expect("session");
+    let revert = record.revert.expect("staged revert reported");
+    assert_eq!(revert.message_id, boundary);
+
+    connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect("commit forks");
+
+    // The daemon forked a new session; the source still exists.
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(page.sessions.len(), 2, "source plus forked session");
+    assert!(page.sessions.iter().any(|s| s.id.as_str() == SID));
+    assert!(page.sessions.iter().any(|s| s.id.as_str() != SID));
+
+    // The switch notification arrives as SessionCreated, so the
+    // fork is never hidden behind the source session.
+    let mut saw_created = false;
+    for _ in 0..16 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("event timeout")
+            .expect("stream open")
+            .expect("event ok");
+        if matches!(event.change, ServerChange::SessionCreated) {
+            saw_created = true;
+            break;
+        }
+    }
+    assert!(saw_created, "session.switch surfaced as SessionCreated");
+
+    // The stage is consumed: a second commit conflicts locally
+    // and sends no further rewind frame.
+    let frames_before = daemon
+        .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+        .len();
+    let error = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect_err("second commit");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+            .len(),
+        frames_before
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_conflicts_keep_the_stage_until_cleared() {
+    let scenario = two_turn_events()
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .rewind_conflicts(vec!["src/main.rs".to_owned()]);
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage");
+
+    let error = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect_err("conflicting commit");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error.message.contains("src/main.rs"),
+        "conflict names the blocking file: {}",
+        error.message
+    );
+
+    // Nothing forked, and the stage survives for clear or retry.
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(page.sessions.len(), 1);
+    let record = connection.session(&session).await.expect("session");
+    assert!(record.revert.is_some(), "stage kept after conflict");
+
+    connection
+        .rewind()
+        .clear(&target(&session))
+        .await
+        .expect("clear");
+    let record = connection.session(&session).await.expect("session");
+    assert!(record.revert.is_none());
+    let error = connection
+        .rewind()
+        .clear(&target(&session))
+        .await
+        .expect_err("second clear");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+
+    // Staging an unknown boundary refuses without touching the
+    // checkpoint list outcome.
+    let missing = MessageId::try_new("user-99").expect("boundary");
+    let error = connection
+        .rewind()
+        .stage(&target(&session), &missing)
+        .await
+        .expect_err("stage missing boundary");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_shells_background_and_detach_lifecycle() {
+    let mut call42 = job("42", amaretto_proto::client::JobKind::Call, "cargo test");
+    call42.name = Some("tests".to_owned());
+    let scenario = two_turn_events()
+        .job(running_shell_job("p1", "sleep 60"))
+        .job(finished_shell_job("p2", "echo done"))
+        .job(call42)
+        .job(job(
+            "43",
+            amaretto_proto::client::JobKind::Call,
+            "cargo build",
+        ))
+        .job_output("p1", "hello\nworld\n")
+        .job_output("p2", "done\n");
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    // Attach, as a viewing client would: finished jobs are
+    // pruned from the remembered set, so cancelling one is found
+    // by probing the attached session.
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach");
+    let jobs = connection.jobs();
+
+    let listed = jobs.list(&session).await.expect("list jobs");
+    assert_eq!(listed.len(), 4);
+    let p1 = listed.iter().find(|j| j.id == "p1").expect("p1");
+    assert_eq!(p1.kind, "shell");
+    assert_eq!(p1.status, "running");
+    assert_eq!(p1.shell_id.as_deref(), Some("p1"));
+    let p2 = listed.iter().find(|j| j.id == "p2").expect("p2");
+    assert_eq!(p2.status, "completed");
+    let call = listed.iter().find(|j| j.id == "42").expect("call 42");
+    assert_eq!(call.kind, "call");
+    assert_eq!(call.title.as_deref(), Some("tests"));
+
+    // Output paging follows the daemon offsets.
+    let page = jobs
+        .shell_output(&session, None, "p1", Some(0), None)
+        .await
+        .expect("output p1");
+    assert_eq!(page.text, "hello\nworld\n");
+    assert_eq!(page.cursor, 12);
+    assert_eq!(page.size, 12);
+    let page = jobs
+        .shell_output(&session, None, "p1", Some(6), Some(5))
+        .await
+        .expect("output page");
+    assert_eq!(page.text, "world");
+    let error = jobs
+        .shell_output(&session, None, "p99", None, None)
+        .await
+        .expect_err("output unknown job");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+
+    // Listed jobs can be cancelled by id alone; a finished job
+    // is a typed success, an unknown id is not found.
+    jobs.cancel("p1").await.expect("cancel running shell");
+    let listed = jobs.list(&session).await.expect("list after kill");
+    assert_eq!(
+        listed.iter().find(|j| j.id == "p1").expect("p1").status,
+        "cancelled"
+    );
+    jobs.cancel("p2")
+        .await
+        .expect("cancel finished is typed ok");
+    let error = jobs.cancel("p99").await.expect_err("cancel unknown");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+
+    // Backgrounding promotes every running call, exactly once.
+    jobs.background_tools(&target(&session))
+        .await
+        .expect("background calls");
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_JOBS_DETACH)
+            .len(),
+        2
+    );
+    jobs.background_tools(&target(&session))
+        .await
+        .expect("background again is a no-op");
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_JOBS_DETACH)
+            .len(),
+        2,
+        "already-detached jobs are not promoted twice"
+    );
+    let listed = jobs.list(&session).await.expect("list after detach");
+    assert!(listed.iter().any(|j| j.id == "p3" && j.kind == "call"));
+    assert!(listed.iter().any(|j| j.id == "p4" && j.kind == "call"));
+
+    // User shells run as ordinary session jobs and can be killed.
+    let error = jobs
+        .run_shell(&target(&session), "   ")
+        .await
+        .expect_err("empty shell command");
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    jobs.run_shell(&target(&session), "echo hi")
+        .await
+        .expect("run shell");
+    let listed = jobs.list(&session).await.expect("list after run");
+    let shell = listed
+        .iter()
+        .find(|j| j.command.as_deref() == Some("echo hi"))
+        .expect("user shell listed");
+    assert_eq!(shell.kind, "shell");
+    assert_eq!(shell.status, "running");
+    let shell_id = shell.id.clone();
+    jobs.remove_shell(&session, None, &shell_id)
+        .await
+        .expect("kill user shell");
+    let listed = jobs.list(&session).await.expect("list after shell kill");
+    assert_eq!(
+        listed
+            .iter()
+            .find(|j| j.id == shell_id)
+            .expect("shell")
+            .status,
+        "cancelled",
+        "shell.kill leaves a finished row; amaretto has no forget frame"
+    );
+    let error = jobs
+        .remove_shell(&session, None, "p99")
+        .await
+        .expect_err("kill unknown shell");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_editing_rename_archive_unarchive_delete() {
+    let mut child_meta = session_meta("ses_child");
+    child_meta.parent_id = Some(SID.to_owned());
+    child_meta.kind = "subagent".to_owned();
+    let daemon = FakeDaemon::start(
+        Scenario::default()
+            .with_session(two_turn_events())
+            .with_session(SessionScenario::new(child_meta))
+            .with_session(SessionScenario::new(session_meta(OTHER))),
+    )
+    .await
+    .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let management = connection.management();
+
+    // Delete refuses while children exist.
+    let error = management
+        .delete_session(&target(&session))
+        .await
+        .expect_err("delete with children");
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+
+    // Rename trims and stores; empty titles refuse before a frame.
+    let frames = daemon
+        .received_of_type(amaretto_proto::client::SESSION_RENAME)
+        .len();
+    let error = management
+        .update_session(&target(&session), Some("   "), None)
+        .await
+        .expect_err("empty rename");
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_RENAME)
+            .len(),
+        frames,
+        "empty rename sent no frame"
+    );
+    management
+        .update_session(&target(&session), Some("  New name  "), None)
+        .await
+        .expect("rename");
+    let record = connection.session(&session).await.expect("session");
+    assert_eq!(record.title.as_deref(), Some("New name"));
+    assert!(!record.archived);
+
+    // Archive: listed with archived state, readable through the
+    // list fallback because attach refuses while archived.
+    management
+        .update_session(&target(&session), None, Some(true))
+        .await
+        .expect("archive");
+    assert!(
+        !daemon
+            .received_of_type(amaretto_proto::client::SESSION_DETACH)
+            .is_empty(),
+        "adapter detached itself before archiving (daemon refuses while attached)"
+    );
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list archived");
+    let archived = page
+        .sessions
+        .iter()
+        .find(|s| s.id.as_str() == SID)
+        .expect("archived session still listed by the adapter");
+    assert!(archived.archived);
+    let record = connection.session(&session).await.expect("archived read");
+    assert!(record.archived);
+
+    management
+        .update_session(&target(&session), None, Some(false))
+        .await
+        .expect("unarchive");
+    let record = connection.session(&session).await.expect("session");
+    assert!(!record.archived);
+
+    // Delete removes for good: gone from the list, not found after.
+    let other = key(server, OTHER);
+    management
+        .delete_session(&target(&other))
+        .await
+        .expect("delete other");
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list after delete");
+    assert!(!page.sessions.iter().any(|s| s.id.as_str() == OTHER));
+    let error = connection.session(&other).await.expect_err("deleted read");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    let error = management
+        .delete_session(&target(&other))
+        .await
+        .expect_err("second delete");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+
+    // With the child gone the parent deletes too.
+    let child = key(server, "ses_child");
+    management
+        .delete_session(&target(&child))
+        .await
+        .expect("delete child");
+    management
+        .delete_session(&target(&session))
+        .await
+        .expect("delete parent");
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("final list");
+    assert!(page.sessions.is_empty());
+    daemon.shutdown().await;
+}
+
+async fn next_event(source: &mut Box<dyn harness_api::EventSource>) -> harness_api::ServerEvent {
+    tokio::time::timeout(Duration::from_secs(5), source.next())
+        .await
+        .expect("event timeout")
+        .expect("stream open")
+        .expect("event ok")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_with_duplicate_job_ids_refuses_instead_of_guessing() {
+    let a = two_turn_events()
+        .job(running_shell_job("p1", "sleep in a"))
+        .job(running_shell_job("p9", "unique to a"));
+    let b = SessionScenario::new(session_meta(OTHER)).job(running_shell_job("p1", "sleep in b"));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(a).with_session(b))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_a = key(server, SID);
+    let session_b = key(server, OTHER);
+    let jobs = connection.jobs();
+    let _ = jobs.list(&session_a).await.expect("list a");
+    let _ = jobs.list(&session_b).await.expect("list b");
+    let error = jobs.cancel("p1").await.expect_err("duplicate p1 cancel");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_JOBS_KILL)
+            .len(),
+        0,
+        "ambiguous cancel killed nothing"
+    );
+    for session in [&session_a, &session_b] {
+        let listed = jobs.list(session).await.expect("relist");
+        assert_eq!(
+            listed.iter().find(|j| j.id == "p1").expect("p1").status,
+            "running"
+        );
+    }
+    jobs.cancel("p9").await.expect("unique cancel");
+    let kills = daemon.received_of_type(amaretto_proto::client::SESSION_JOBS_KILL);
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0].sid.as_deref(), Some(SID));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_and_delete_refused_by_another_client_reattach() {
+    let daemon = FakeDaemon::start(Scenario::default().with_session(two_turn_events()))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let (server2, other_connection) = connect(&daemon).await;
+    let session2 = key(server2, SID);
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach first");
+    let _ = other_connection
+        .history(&session2, &HistoryQuery::default())
+        .await
+        .expect("attach second");
+    let mut events = connection.events().await.expect("events");
+    let attaches = |daemon: &FakeDaemon| {
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_ATTACH)
+            .len()
+    };
+    assert_eq!(attaches(&daemon), 2);
+    let error = connection
+        .management()
+        .update_session(&target(&session), None, Some(true))
+        .await
+        .expect_err("archive refused while other client attached");
+    assert_eq!(error.kind, ErrorKind::Busy);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_DETACH)
+            .len(),
+        1,
+        "adapter detached itself before asking"
+    );
+    assert_eq!(
+        attaches(&daemon),
+        3,
+        "adapter re-attached after the archive refusal"
+    );
+    let error = connection
+        .management()
+        .delete_session(&target(&session))
+        .await
+        .expect_err("delete refused while other client attached");
+    assert_eq!(error.kind, ErrorKind::Busy);
+    assert_eq!(attaches(&daemon), 4, "re-attached after delete refusal");
+    daemon.broadcast_notice(SID, amaretto_proto::events::NoticeLevel::Info, "still here");
+    let _ = next_event(&mut events).await;
+    let record = connection.session(&session).await.expect("session intact");
+    assert!(!record.archived);
+    daemon.shutdown().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advertised_features_match_the_tested_surfaces() {
+    let daemon = FakeDaemon::start(Scenario::default().with_session(two_turn_events()))
+        .await
+        .expect("bind fake");
+    let (_server, connection) = connect(&daemon).await;
+    for feature in [
+        Feature::SessionEditing,
+        Feature::Diff,
+        Feature::Rewind,
+        Feature::Jobs,
+        Feature::BackgroundTools,
+        Feature::Shell,
+    ] {
+        assert!(connection.supports(feature), "{feature:?} advertised");
+    }
+    for feature in [
+        Feature::ModelSelection,
+        Feature::SideQuestions,
+        Feature::NativeReview,
+        Feature::HistoryRevert,
+        Feature::UsageLimits,
+    ] {
+        assert!(!connection.supports(feature), "{feature:?} refused");
+    }
+    assert_eq!(
+        connection.rewind_model(),
+        harness_api::RewindModel::ForkCheckpoint
+    );
+    // History reads still work beside the new surfaces.
+    let session = key(_server, SID);
+    let page = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("history");
+    assert!(!page.records.is_empty());
+    daemon.shutdown().await;
+}

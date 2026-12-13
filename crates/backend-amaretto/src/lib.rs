@@ -16,6 +16,7 @@ mod catalog;
 mod connection;
 mod conversation;
 mod interactions;
+mod operations;
 mod transport;
 
 use std::path::Path;
@@ -30,6 +31,8 @@ use identity::ConnectionEpoch;
 use identity::ServerId;
 
 pub use connection::AmarettoConnection;
+pub use operations::CheckpointInfo;
+pub use operations::RewindOutcome;
 
 /// Why the default daemon socket path could not be resolved.
 pub type SocketPathError = amaretto_proto::paths::PathError;
@@ -412,9 +415,16 @@ mod tests {
         assert!(!connection.supports(Feature::UsageLimits));
         assert!(connection.supports(Feature::Fork));
         assert!(connection.supports(Feature::Compaction));
-        assert!(!connection.supports(Feature::Diff));
-        assert!(!connection.supports(Feature::Rewind));
-        assert!(!connection.supports(Feature::Jobs));
+        assert!(connection.supports(Feature::Diff));
+        assert!(connection.supports(Feature::Rewind));
+        assert!(connection.supports(Feature::Jobs));
+        assert!(connection.supports(Feature::BackgroundTools));
+        assert!(connection.supports(Feature::Shell));
+        assert!(connection.supports(Feature::SessionEditing));
+        assert_eq!(
+            connection.rewind_model(),
+            harness_api::RewindModel::ForkCheckpoint
+        );
         let policy = connection.prompt_policy();
         assert_eq!(policy.max_attachment_bytes, 32 * 1024 * 1024);
         assert!(policy.admits(harness_api::AttachmentKind::Png));
