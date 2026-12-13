@@ -8,6 +8,7 @@
 //! inside the transport instead of becoming provisional rows.
 
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -33,8 +34,6 @@ use amaretto_proto::client::SessionAttachRes;
 use amaretto_proto::client::SessionCommandReq;
 use amaretto_proto::client::SessionCreateReq;
 use amaretto_proto::client::SessionCreateRes;
-use amaretto_proto::client::SessionForkReq;
-use amaretto_proto::client::SessionForkRes;
 use amaretto_proto::client::SessionInputReq;
 use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
@@ -42,6 +41,7 @@ use amaretto_proto::client::SessionRespondReq;
 use amaretto_proto::client::SessionRespondRes;
 use amaretto_proto::client::SessionSteerReq;
 use amaretto_proto::client::SessionSteerRes;
+use amaretto_proto::client::SessionSwitchFrame;
 use amaretto_proto::client::StateNotif;
 use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
@@ -102,15 +102,12 @@ use crate::transport::Transport;
 
 /// How many events one history read asks the daemon to replay. The
 /// daemon caps attach replays at this same bound (2000).
-const HISTORY_REPLAY_LIMIT: u64 = 2000;
+pub(crate) const HISTORY_REPLAY_LIMIT: u64 = 2000;
 /// Default session list page when the caller names no limit.
 const DEFAULT_LIST_LIMIT: u64 = 100;
 /// Hard bound on one list fetch, cursor offset included.
 const MAX_LIST_FETCH: u64 = 10_000;
 
-/// Wire type of a fork request. The proto crate names the bodies
-/// but has no constant; the daemon dispatches on the literal.
-const SESSION_FORK: &str = "session.fork";
 /// Wire types of a chunked blob upload. Same catalogue gap as fork.
 const BLOB_BEGIN: &str = "blob.begin";
 const BLOB_APPEND: &str = "blob.append";
@@ -142,11 +139,19 @@ const ADMITTED_KINDS: &[AttachmentKind] = &[
 /// One Amaretto connection. The stream is taken on first use, when a
 /// Tokio runtime exists to spawn the reader and writer tasks.
 pub struct AmarettoConnection {
-    server: ServerId,
+    pub(crate) server: ServerId,
     epoch: Mutex<ConnectionEpoch>,
     version: Mutex<String>,
     socket: Option<PathBuf>,
-    attached: Mutex<BTreeSet<String>>,
+    pub(crate) attached: Mutex<BTreeSet<String>>,
+    /// Job id to owning session id, as last listed or started on
+    /// this connection. `JobBackend::cancel` names only the job,
+    /// so this is how a kill finds its session envelope.
+    pub(crate) job_sessions: Mutex<HashMap<String, String>>,
+    /// Adapter-side staged rewinds by session id. Amaretto's
+    /// rewind is atomic (fork plus restore in one frame), so the
+    /// stage/commit split lives here until commit sends it.
+    pub(crate) staged_rewinds: Mutex<HashMap<String, crate::operations::StagedRewind>>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -261,6 +266,8 @@ impl AmarettoConnection {
             version: Mutex::new(version),
             socket,
             attached: Mutex::new(BTreeSet::new()),
+            job_sessions: Mutex::new(HashMap::new()),
+            staged_rewinds: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -284,6 +291,8 @@ impl AmarettoConnection {
             version: Mutex::new(String::new()),
             socket,
             attached: Mutex::new(BTreeSet::new()),
+            job_sessions: Mutex::new(HashMap::new()),
+            staged_rewinds: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -402,7 +411,7 @@ impl AmarettoConnection {
     /// asking the daemon to replay from the last seq seen. A
     /// session the daemon no longer knows is forgotten locally
     /// instead of failing the whole reconnect.
-    async fn live_transport(&self) -> Result<Transport, BackendError> {
+    pub(crate) async fn live_transport(&self) -> Result<Transport, BackendError> {
         #[cfg(unix)]
         self.resolve_pending_hello().await?;
         if let Ok(transport) = self.transport() {
@@ -489,7 +498,7 @@ impl AmarettoConnection {
             Ok(transport)
         }
     }
-    fn own_session(&self, session: &SessionKey) -> Result<String, BackendError> {
+    pub(crate) fn own_session(&self, session: &SessionKey) -> Result<String, BackendError> {
         if session.server() != self.server {
             return Err(BackendError::new(
                 ErrorKind::InvalidRequest,
@@ -499,7 +508,7 @@ impl AmarettoConnection {
         Ok(session.session().as_str().to_owned())
     }
 
-    fn own_target(&self, target: &OperationTarget) -> Result<String, BackendError> {
+    pub(crate) fn own_target(&self, target: &OperationTarget) -> Result<String, BackendError> {
         if target.expected_connection() != self.current_epoch()? {
             return Err(BackendError::new(
                 ErrorKind::Conflict,
@@ -533,7 +542,11 @@ impl AmarettoConnection {
     }
 
     /// Attaches to one session and caches the snapshot on success.
-    async fn attach(&self, sid: &str, replay_limit: u64) -> Result<SessionAttachRes, BackendError> {
+    pub(crate) async fn attach(
+        &self,
+        sid: &str,
+        replay_limit: u64,
+    ) -> Result<SessionAttachRes, BackendError> {
         let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionAttachReq {
             replay_limit,
@@ -950,11 +963,27 @@ impl LiveEvents {
                     _ => plain(ServerChange::Other),
                 }
             }
+            amaretto_proto::client::SESSION_SWITCH => {
+                // A rewind (or other daemon fork-and-switch) created
+                // a new session for this client. The harness has no
+                // switch-to change variant, so the honest closest
+                // signal is SessionCreated, which makes the runtime
+                // re-list and surface the forked session instead of
+                // hiding it behind the source session.
+                match serde_json::from_value::<SessionSwitchFrame>(raw.body) {
+                    Ok(frame)
+                        if SessionId::try_new(&frame.to_sid).is_ok()
+                            && SessionId::try_new(&frame.from_sid).is_ok() =>
+                    {
+                        plain(ServerChange::SessionCreated)
+                    }
+                    _ => plain(ServerChange::Undecodable(raw.t)),
+                }
+            }
             amaretto_proto::client::LIVE
             | amaretto_proto::client::STATUS
             | amaretto_proto::client::COMMANDS
-            | amaretto_proto::client::NOTICE
-            | amaretto_proto::client::SESSION_SWITCH => plain(ServerChange::Other),
+            | amaretto_proto::client::NOTICE => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
@@ -1090,13 +1119,18 @@ impl SessionBackend for AmarettoConnection {
                     .as_ref()
                     .map(|parent| parent.as_str().to_owned()),
                 include_children: filter.parent.is_some(),
+                // The harness filter has no archived flag, so ask
+                // for archived rows too and carry the daemon's
+                // archived_at as SessionRecord.archived; hiding
+                // them here would make archived state unobservable.
+                include_archived: true,
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
             let reply: SessionListRes = transport
                 .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
                 .await?;
             let total = reply.sessions.len() as u64;
-            let page: Vec<SessionRecord> = reply
+            let mut page: Vec<SessionRecord> = reply
                 .sessions
                 .iter()
                 .skip(usize::try_from(offset).unwrap_or(usize::MAX))
@@ -1117,6 +1151,9 @@ impl SessionBackend for AmarettoConnection {
                     )
                 })
                 .collect::<Result<_, _>>()?;
+            for record in &mut page {
+                record.revert = self.staged_revert(record.id.as_str());
+            }
             let covered = offset + page.len() as u64;
             let next = if total > covered {
                 Some(covered.to_string())
@@ -1133,12 +1170,42 @@ impl SessionBackend for AmarettoConnection {
     fn session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, SessionRecord> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
-            let attach = self.attach(&sid, 0).await?;
-            catalog::session_record(
-                &attach.session,
-                attach.status.as_ref(),
-                Some(attach.state.turn),
-            )
+            match self.attach(&sid, 0).await {
+                Ok(attach) => {
+                    let mut record = catalog::session_record(
+                        &attach.session,
+                        attach.status.as_ref(),
+                        Some(attach.state.turn),
+                    )?;
+                    record.revert = self.staged_revert(&sid);
+                    Ok(record)
+                }
+                Err(error) if error.kind == ErrorKind::Busy => {
+                    // An archived session refuses attach with busy
+                    // but stays listable. Read it from the list
+                    // (which carries archived_at) instead of
+                    // reporting an archived session as unreadable.
+                    let transport = self.live_transport().await?;
+                    let body = serde_json::to_value(SessionListReq {
+                        cwd: None,
+                        limit: MAX_LIST_FETCH,
+                        parent: None,
+                        include_children: true,
+                        include_archived: true,
+                    })
+                    .map_err(|error| BackendError::decode(error.to_string()))?;
+                    let reply: SessionListRes = transport
+                        .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
+                        .await?;
+                    let Some(meta) = reply.sessions.iter().find(|meta| meta.id == sid) else {
+                        return Err(error);
+                    };
+                    let mut record = catalog::session_record(meta, None, None)?;
+                    record.revert = self.staged_revert(&sid);
+                    Ok(record)
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -1314,12 +1381,10 @@ impl SessionBackend for AmarettoConnection {
 
 impl Connection for AmarettoConnection {
     fn supports(&self, feature: Feature) -> bool {
-        // Diff, rewind and jobs stay unadvertised: no client-facing
-        // query answers a diff between two messages, session.rewind
-        // is a core-to-daemon frame the client catalogue never
-        // exposes, and background shell control rides core tool
-        // calls rather than client frames. Live diff bodies still
-        // arrive as TurnDiff changes; that is not a Diff feature.
+        // Every feature listed here has a tested frame mapping in
+        // `operations` (or the modules above it); see
+        // docs/backend-amaretto/04-adapter-operations.md. Anything
+        // not listed stays unadvertised and reports unsupported.
         matches!(
             feature,
             Feature::Models
@@ -1327,15 +1392,24 @@ impl Connection for AmarettoConnection {
                 | Feature::Interactions
                 | Feature::Fork
                 | Feature::Compaction
+                | Feature::SessionEditing
+                | Feature::Diff
+                | Feature::Rewind
+                | Feature::Jobs
+                | Feature::BackgroundTools
+                | Feature::Shell
         )
     }
 
     fn prompt_policy(&self) -> PromptPolicy {
+        // Amaretto rewinds by forking at a turn boundary and
+        // restoring a checkpoint atomically; it never stages.
         PromptPolicy::new(
             MAX_ATTACHMENT_BYTES as usize,
             ADMITTED_KINDS,
             harness_api::MentionDialect::PlainText,
         )
+        .with_rewind_model(harness_api::RewindModel::ForkCheckpoint)
     }
 
     fn management(&self) -> &dyn ManagementBackend {
@@ -1351,6 +1425,18 @@ impl Connection for AmarettoConnection {
     }
 
     fn inbox(&self) -> &dyn InboxBackend {
+        self
+    }
+
+    fn jobs(&self) -> &dyn harness_api::JobBackend {
+        self
+    }
+
+    fn rewind(&self) -> &dyn harness_api::RewindBackend {
+        self
+    }
+
+    fn inspection(&self) -> &dyn harness_api::InspectionBackend {
         self
     }
 }
@@ -1525,74 +1611,6 @@ impl InteractionBackend for AmarettoConnection {
                 None,
             )
             .await
-        })
-    }
-}
-
-impl ManagementBackend for AmarettoConnection {
-    fn fork_session<'a>(
-        &'a self,
-        session: &'a SessionKey,
-        before: Option<&'a identity::MessageId>,
-    ) -> Pending<'a, SessionRecord> {
-        Box::pin(async move {
-            let sid = self.own_session(session)?;
-            // The daemon forks at a turn boundary: at_seq is the
-            // last kept turn-ended seq, or null for the last one.
-            // A before-message maps to the last boundary strictly
-            // before it (0 when it is in the first turn), resolved
-            // from a replay attach. A message outside the replay
-            // is not found rather than forked at a guessed point.
-            let at_seq = match before {
-                None => None,
-                Some(message) => {
-                    let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-                    let decoded = conversation::decode_events(session, &attach.events);
-                    let wanted = message.as_str();
-                    let target_seq = decoded
-                        .iter()
-                        .find_map(|record| match &record.record {
-                            HistoryRecord::Entry(entry) => {
-                                let by_message = entry
-                                    .message()
-                                    .is_some_and(|found| found.native() == wanted);
-                                let by_item = entry.item().native() == wanted;
-                                by_message
-                                    .then_some(record.seq)
-                                    .or_else(|| by_item.then_some(record.seq))
-                            }
-                            HistoryRecord::Diagnostic(_) => None,
-                        })
-                        .ok_or_else(|| {
-                            BackendError::new(
-                                ErrorKind::NotFound,
-                                "amaretto has no such message in the replayed history",
-                            )
-                        })?;
-                    let boundary = attach
-                        .events
-                        .iter()
-                        .filter(|event| {
-                            event.kind == amaretto_proto::events::TURN_ENDED
-                                && event.seq < target_seq
-                        })
-                        .map(|event| event.seq)
-                        .max()
-                        .unwrap_or(0);
-                    Some(boundary)
-                }
-            };
-            let transport = self.live_transport().await?;
-            let body = serde_json::to_value(SessionForkReq {
-                sid: sid.clone(),
-                at_seq,
-            })
-            .map_err(|error| BackendError::decode(error.to_string()))?;
-            // A non-boundary point is the daemon's explicit
-            // bad_request and surfaces as InvalidRequest through the
-            // transport mapping; it is never retried at a guessed seq.
-            let reply: SessionForkRes = transport.request_typed(SESSION_FORK, None, body).await?;
-            catalog::session_record(&reply.session, None, None)
         })
     }
 }

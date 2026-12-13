@@ -8,9 +8,12 @@
 
 use amaretto_proto::client::CommandInfo;
 use amaretto_proto::client::CorePresence;
+use amaretto_proto::client::JobInfo;
 use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::Prompt;
 use amaretto_proto::client::ProviderStatus;
+use amaretto_proto::client::SessionCheckpointInfo;
+use amaretto_proto::client::SessionDiffRes;
 use amaretto_proto::client::SessionMeta;
 use amaretto_proto::client::SessionState;
 use amaretto_proto::client::Status;
@@ -85,6 +88,21 @@ pub struct SessionScenario {
     /// Turn left open at startup, for interrupt scenarios. The id
     /// is what a later `session.interrupt` closes.
     pub active_turn: Option<String>,
+    // --- Operations section (diff, checkpoints, jobs, rewinding):
+    // scripted replies for the frames the operations adapter speaks.
+    /// Scripted `session.diff` reply; `None` answers `unavailable`,
+    /// like a daemon with no checkpoints taken yet.
+    pub diff: Option<SessionDiffRes>,
+    /// Scripted `session.checkpoints.list` entries, newest first
+    /// as the real daemon sends them.
+    pub checkpoints: Vec<SessionCheckpointInfo>,
+    /// Scripted `session.jobs.list` rows, in list order.
+    pub jobs: Vec<JobInfo>,
+    /// Scripted retained output per job id for `session.jobs.output`.
+    pub job_outputs: std::collections::HashMap<String, String>,
+    /// Files a scripted `session.checkpoint.rewind` reports as
+    /// conflicts while `force` is false; empty forks cleanly.
+    pub rewind_conflicts: Vec<String>,
 }
 
 impl SessionScenario {
@@ -103,6 +121,11 @@ impl SessionScenario {
             status: None,
             commands: Vec::new(),
             active_turn: None,
+            diff: None,
+            checkpoints: Vec::new(),
+            jobs: Vec::new(),
+            job_outputs: std::collections::HashMap::new(),
+            rewind_conflicts: Vec::new(),
         }
     }
 
@@ -145,6 +168,42 @@ impl SessionScenario {
     #[must_use]
     pub fn commands(mut self, commands: Vec<CommandInfo>) -> Self {
         self.commands = commands;
+        self
+    }
+
+    /// Scripts the `session.diff` reply for this session.
+    #[must_use]
+    pub fn diff(mut self, diff: SessionDiffRes) -> Self {
+        self.diff = Some(diff);
+        self
+    }
+
+    /// Adds one scripted checkpoint (list order is the caller's).
+    #[must_use]
+    pub fn checkpoint(mut self, checkpoint: SessionCheckpointInfo) -> Self {
+        self.checkpoints.push(checkpoint);
+        self
+    }
+
+    /// Adds one scripted background job.
+    #[must_use]
+    pub fn job(mut self, job: JobInfo) -> Self {
+        self.jobs.push(job);
+        self
+    }
+
+    /// Scripts retained output for one job id.
+    #[must_use]
+    pub fn job_output(mut self, id: impl Into<String>, text: impl Into<String>) -> Self {
+        self.job_outputs.insert(id.into(), text.into());
+        self
+    }
+
+    /// Scripts rewind conflicts: while `force` is false a rewind
+    /// answers `conflicts_no_fork` naming these paths.
+    #[must_use]
+    pub fn rewind_conflicts(mut self, conflicts: Vec<String>) -> Self {
+        self.rewind_conflicts = conflicts;
         self
     }
 
@@ -254,6 +313,7 @@ pub fn session_meta(id: &str) -> SessionMeta {
         agent: None,
         worktree: None,
         wait: None,
+        archived_at: None,
     }
 }
 
@@ -396,6 +456,69 @@ pub fn script_call_result_event(
             },
         },
     )
+}
+
+// --- Operations section: constructors for scripted replies. ---
+
+/// A scripted checkpoint entry. `seq`/`turn_id` are the handles
+/// `session.diff` and `session.checkpoint.rewind` accept.
+#[must_use]
+pub fn checkpoint_info(
+    checkpoint_id: &str,
+    turn_id: Option<&str>,
+    seq: Option<i64>,
+) -> SessionCheckpointInfo {
+    SessionCheckpointInfo {
+        checkpoint_id: checkpoint_id.to_owned(),
+        tree: format!("tree-{checkpoint_id}"),
+        commit: format!("commit-{checkpoint_id}"),
+        reason: "turn".to_owned(),
+        label: None,
+        created_at: FAKE_TS.to_owned(),
+        turn_id: turn_id.map(str::to_owned),
+        seq,
+    }
+}
+
+/// A scripted running shell job.
+#[must_use]
+pub fn running_shell_job(id: &str, command: &str) -> JobInfo {
+    job(id, amaretto_proto::client::JobKind::Shell, command)
+}
+
+/// A scripted finished shell job with a clean exit.
+#[must_use]
+pub fn finished_shell_job(id: &str, command: &str) -> JobInfo {
+    let mut job = running_shell_job(id, command);
+    job.state = amaretto_proto::client::JobState::Finished;
+    job.finished_at = Some(FAKE_TS.to_owned());
+    job.exit = Some(amaretto_proto::client::JobExit {
+        exit_code: Some(0),
+        signal: None,
+        timed_out: false,
+        killed: false,
+        dropped_bytes: 0,
+        tail: String::new(),
+    });
+    job
+}
+
+/// A scripted job row with running defaults.
+#[must_use]
+pub fn job(id: &str, kind: amaretto_proto::client::JobKind, command: &str) -> JobInfo {
+    JobInfo {
+        id: id.to_owned(),
+        kind,
+        state: amaretto_proto::client::JobState::Running,
+        command: command.to_owned(),
+        argv: Vec::new(),
+        name: None,
+        cwd: "/tmp/fake-amaretto".to_owned(),
+        pid: 4242,
+        started_at: FAKE_TS.to_owned(),
+        finished_at: None,
+        exit: None,
+    }
 }
 
 /// A tool result at seq.

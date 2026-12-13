@@ -52,27 +52,52 @@ use amaretto_proto::client::EventNotif;
 use amaretto_proto::client::ForkedFrom;
 use amaretto_proto::client::HelloReq;
 use amaretto_proto::client::HelloRes;
+use amaretto_proto::client::JobInfo;
+use amaretto_proto::client::JobKind;
+use amaretto_proto::client::JobState;
 use amaretto_proto::client::LiveNotif;
 use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
+use amaretto_proto::client::SessionArchiveRes;
 use amaretto_proto::client::SessionAttachReq;
 use amaretto_proto::client::SessionAttachRes;
+use amaretto_proto::client::SessionCheckpointRewindReq;
+use amaretto_proto::client::SessionCheckpointRewindRes;
+use amaretto_proto::client::SessionCheckpointsListReq;
+use amaretto_proto::client::SessionCheckpointsListRes;
 use amaretto_proto::client::SessionCommandReq;
 use amaretto_proto::client::SessionCreateReq;
 use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionDeleteRes;
+use amaretto_proto::client::SessionDiffReq;
+use amaretto_proto::client::SessionDiffRes;
 use amaretto_proto::client::SessionForkReq;
 use amaretto_proto::client::SessionForkRes;
 use amaretto_proto::client::SessionInputReq;
+use amaretto_proto::client::SessionJobsDetachReq;
+use amaretto_proto::client::SessionJobsDetachRes;
+use amaretto_proto::client::SessionJobsKillReq;
+use amaretto_proto::client::SessionJobsKillRes;
+use amaretto_proto::client::SessionJobsListReq;
+use amaretto_proto::client::SessionJobsListRes;
+use amaretto_proto::client::SessionJobsOutputReq;
+use amaretto_proto::client::SessionJobsOutputRes;
 use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
 use amaretto_proto::client::SessionMeta;
+use amaretto_proto::client::SessionRenameReq;
+use amaretto_proto::client::SessionRenameRes;
 use amaretto_proto::client::SessionRespondReq;
 use amaretto_proto::client::SessionRespondRes;
+use amaretto_proto::client::SessionShellKillRes;
+use amaretto_proto::client::SessionShellRunReq;
+use amaretto_proto::client::SessionShellRunRes;
 use amaretto_proto::client::SessionState;
 use amaretto_proto::client::SessionSteerReq;
 use amaretto_proto::client::SessionSteerRes;
 use amaretto_proto::client::SessionSwitchFrame;
+use amaretto_proto::client::SessionUnarchiveRes;
 use amaretto_proto::client::StateNotif;
 use amaretto_proto::client::Status;
 use amaretto_proto::client::StatusNotif;
@@ -142,6 +167,12 @@ struct SessionRecord {
     status: Option<Status>,
     commands: Vec<CommandInfo>,
     active_turn: Option<String>,
+    // Operations section (scripted diff/checkpoint/job replies).
+    diff: Option<SessionDiffRes>,
+    checkpoints: Vec<amaretto_proto::client::SessionCheckpointInfo>,
+    jobs: Vec<JobInfo>,
+    job_outputs: std::collections::HashMap<String, String>,
+    rewind_conflicts: Vec<String>,
 }
 
 struct Upload {
@@ -240,6 +271,11 @@ impl FakeDaemon {
                 status: session.status.clone(),
                 commands: session.commands.clone(),
                 active_turn: session.active_turn.clone(),
+                diff: session.diff.clone(),
+                checkpoints: session.checkpoints.clone(),
+                jobs: session.jobs.clone(),
+                job_outputs: session.job_outputs.clone(),
+                rewind_conflicts: session.rewind_conflicts.clone(),
             });
         }
         let inner = std::sync::Arc::new(Inner {
@@ -829,7 +865,20 @@ async fn dispatch(
         | amaretto_proto::client::SESSION_STEER
         | amaretto_proto::client::SESSION_COMMAND
         | amaretto_proto::client::SESSION_RESPOND
-        | amaretto_proto::client::SESSION_INTERRUPT => {
+        | amaretto_proto::client::SESSION_INTERRUPT
+        | amaretto_proto::client::SESSION_DIFF
+        | amaretto_proto::client::SESSION_CHECKPOINTS_LIST
+        | amaretto_proto::client::SESSION_CHECKPOINT_REWIND
+        | amaretto_proto::client::SESSION_JOBS_LIST
+        | amaretto_proto::client::SESSION_JOBS_OUTPUT
+        | amaretto_proto::client::SESSION_JOBS_KILL
+        | amaretto_proto::client::SESSION_JOBS_DETACH
+        | amaretto_proto::client::SESSION_SHELL_RUN
+        | amaretto_proto::client::SESSION_SHELL_KILL
+        | amaretto_proto::client::SESSION_RENAME
+        | amaretto_proto::client::SESSION_ARCHIVE
+        | amaretto_proto::client::SESSION_UNARCHIVE
+        | amaretto_proto::client::SESSION_DELETE => {
             handle_session_frame(inner, client_id, tx, req_id, &frame).await;
             false
         }
@@ -1059,6 +1108,7 @@ fn handle_list(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
                 .is_none_or(|p| meta.parent_id.as_deref() == Some(p))
         })
         .filter(|meta| req.include_children || meta.kind != "subagent")
+        .filter(|meta| req.include_archived || meta.archived_at.is_none())
         .collect();
     sessions.sort_by(|a, b| {
         b.updated_at
@@ -1106,6 +1156,11 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         status: None,
         commands: Vec::new(),
         active_turn: None,
+        diff: None,
+        checkpoints: Vec::new(),
+        jobs: Vec::new(),
+        job_outputs: std::collections::HashMap::new(),
+        rewind_conflicts: Vec::new(),
     });
     Envelope::reply_ok(req_id, body_value(SessionCreateRes { session: meta }))
 }
@@ -1189,6 +1244,11 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         status,
         commands,
         active_turn: None,
+        diff: None,
+        checkpoints: Vec::new(),
+        jobs: Vec::new(),
+        job_outputs: std::collections::HashMap::new(),
+        rewind_conflicts: Vec::new(),
     });
     Envelope::reply_ok(req_id, body_value(SessionForkRes { session: meta }))
 }
@@ -1330,6 +1390,47 @@ async fn handle_session_frame(
         amaretto_proto::client::SESSION_INTERRUPT => {
             handle_interrupt(inner, tx, req_id, &sid);
         }
+        // Operations section: scripted diff/checkpoint/job/session
+        // editing replies, each in its own handler below.
+        amaretto_proto::client::SESSION_DIFF => {
+            handle_diff(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_CHECKPOINTS_LIST => {
+            handle_checkpoints_list(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_CHECKPOINT_REWIND => {
+            handle_checkpoint_rewind(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_JOBS_LIST => {
+            handle_jobs_list(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_JOBS_OUTPUT => {
+            handle_jobs_output(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_JOBS_KILL => {
+            handle_jobs_kill(inner, tx, req_id, &sid, &frame.body, false);
+        }
+        amaretto_proto::client::SESSION_SHELL_KILL => {
+            handle_jobs_kill(inner, tx, req_id, &sid, &frame.body, true);
+        }
+        amaretto_proto::client::SESSION_JOBS_DETACH => {
+            handle_jobs_detach(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_SHELL_RUN => {
+            handle_shell_run(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_RENAME => {
+            handle_rename(inner, tx, req_id, &sid, &frame.body);
+        }
+        amaretto_proto::client::SESSION_ARCHIVE => {
+            handle_archive(inner, tx, req_id, &sid, true);
+        }
+        amaretto_proto::client::SESSION_UNARCHIVE => {
+            handle_archive(inner, tx, req_id, &sid, false);
+        }
+        amaretto_proto::client::SESSION_DELETE => {
+            handle_delete(inner, tx, req_id, &sid);
+        }
         _ => {}
     }
 }
@@ -1355,6 +1456,10 @@ fn handle_attach(
             let _ = tx.send(not_found(req_id, sid));
             return;
         };
+        if record.meta.archived_at.is_some() {
+            let _ = tx.send(err_reply(req_id, ErrorCode::Busy, "session is archived"));
+            return;
+        }
         let limit = usize::try_from(req.replay_limit.min(2000)).unwrap_or(2000);
         let from_seq = body
             .get("from_seq")
@@ -1681,4 +1786,616 @@ fn handle_interrupt(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, 
         };
         broadcast_to(&senders, &state_notif(sid, idle));
     }
+}
+
+// --- Operations section: scripted replies for diff, checkpoints,
+// rewinding, jobs, shells and session editing. These mirror the
+// real daemon's typed outcomes where tests can observe them
+// (conflicts_no_fork, already_finished, already_detached, archived
+// attach refusal); the snapshot/file machinery itself is inert.
+
+fn busy_reply(id: u64, message: &str) -> Envelope {
+    err_reply(id, ErrorCode::Busy, message)
+}
+
+fn handle_diff(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionDiffReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(req_id, format!("bad session.diff body: {err}")));
+            return;
+        }
+    };
+    if req.turn_id.is_some() && (req.from_seq.is_some() || req.to_seq.is_some()) {
+        let _ = tx.send(bad_request(
+            req_id,
+            "a turn and a seq range cannot both name the diff range".to_owned(),
+        ));
+        return;
+    }
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    match &record.diff {
+        Some(diff) => {
+            let _ = tx.send(Envelope::reply_ok(req_id, body_value(diff.clone())));
+        }
+        None => {
+            let _ = tx.send(err_reply(
+                req_id,
+                ErrorCode::Unavailable,
+                "checkpoints are unavailable",
+            ));
+        }
+    }
+}
+
+fn handle_checkpoints_list(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionCheckpointsListReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.checkpoints.list body: {err}"),
+            ));
+            return;
+        }
+    };
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let limit = usize::try_from(req.limit.unwrap_or(50).min(500)).unwrap_or(50);
+    let checkpoints: Vec<_> = record.checkpoints.iter().take(limit).cloned().collect();
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionCheckpointsListRes { checkpoints }),
+    ));
+}
+
+fn handle_checkpoint_rewind(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionCheckpointRewindReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.checkpoint.rewind body: {err}"),
+            ));
+            return;
+        }
+    };
+    let outcome = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        let Some(src_index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
+            let _ = tx.send(not_found(req_id, sid));
+            return;
+        };
+        let src = &state.sessions[src_index];
+        if src.state.turn != TurnState::Idle || src.active_turn.is_some() {
+            let _ = tx.send(busy_reply(req_id, "session has a running turn"));
+            return;
+        }
+        let Some(checkpoint) = src
+            .checkpoints
+            .iter()
+            .find(|c| c.checkpoint_id == req.checkpoint_id)
+        else {
+            let _ = tx.send(err_reply(
+                req_id,
+                ErrorCode::NotFound,
+                &format!("checkpoint not found: {}", req.checkpoint_id),
+            ));
+            return;
+        };
+        let boundaries: Vec<i64> = src
+            .events
+            .iter()
+            .filter(|e| e.kind == amaretto_proto::events::TURN_ENDED)
+            .map(|e| e.seq)
+            .collect();
+        let derived = match checkpoint.seq {
+            Some(seq) => boundaries
+                .iter()
+                .copied()
+                .filter(|b| *b < seq)
+                .last()
+                .or_else(|| boundaries.last().copied())
+                .unwrap_or(0),
+            None => boundaries.last().copied().unwrap_or(0),
+        };
+        let fork_seq = req.fork_seq.unwrap_or(derived);
+        if req.fork_seq.is_some() && fork_seq != 0 && !boundaries.contains(&fork_seq) {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("fork point must be a turn boundary (seq {fork_seq})"),
+            ));
+            return;
+        }
+        if !req.force && !src.rewind_conflicts.is_empty() {
+            SessionCheckpointRewindRes {
+                operation: "conflicts_no_fork".to_owned(),
+                source_sid: sid.to_owned(),
+                new_sid: None,
+                fork_seq,
+                restored_checkpoint: req.checkpoint_id.clone(),
+                restored: false,
+                conflicts: src.rewind_conflicts.clone(),
+                new_checkpoint: None,
+            }
+        } else {
+            let (events, cwd, model, profile, state_of_src, status, commands) = {
+                let src = &state.sessions[src_index];
+                (
+                    src.events
+                        .iter()
+                        .filter(|e| e.seq <= fork_seq)
+                        .cloned()
+                        .collect::<Vec<Event>>(),
+                    src.meta.cwd.clone(),
+                    src.meta.model.clone(),
+                    src.meta.profile.clone(),
+                    src.state,
+                    src.status.clone(),
+                    src.commands.clone(),
+                )
+            };
+            let mut meta = fresh_meta(&mut state, cwd, model, profile);
+            meta.last_seq = fork_seq;
+            meta.title = Some(format!("rewind of {sid}"));
+            meta.forked_from = Some(ForkedFrom {
+                sid: sid.to_owned(),
+                seq: fork_seq,
+            });
+            let new_sid = meta.id.clone();
+            // The source log gains a rewind event and is never
+            // truncated, like the real daemon.
+            let rewind_event = commit_event(
+                &mut state.sessions[src_index],
+                amaretto_proto::events::REWIND.to_owned(),
+                serde_json::json!({
+                    "checkpoint_id": req.checkpoint_id,
+                    "new_sid": new_sid,
+                    "fork_seq": fork_seq,
+                }),
+            );
+            let senders = senders_attached(&state, sid);
+            state.sessions.push(SessionRecord {
+                meta: meta.clone(),
+                events,
+                live: LiveState::default(),
+                prompt: None,
+                state: state_of_src,
+                status,
+                commands,
+                active_turn: None,
+                diff: None,
+                checkpoints: Vec::new(),
+                jobs: Vec::new(),
+                job_outputs: std::collections::HashMap::new(),
+                rewind_conflicts: Vec::new(),
+            });
+            let _ = tx.send(Envelope::reply_ok(
+                req_id,
+                body_value(SessionCheckpointRewindRes {
+                    operation: "forked_new_session".to_owned(),
+                    source_sid: sid.to_owned(),
+                    new_sid: Some(new_sid.clone()),
+                    fork_seq,
+                    restored_checkpoint: req.checkpoint_id.clone(),
+                    restored: true,
+                    conflicts: Vec::new(),
+                    new_checkpoint: Some("cp-restored".to_owned()),
+                }),
+            ));
+            broadcast_to(&senders, &event_notif(sid, &rewind_event));
+            broadcast_to(
+                &senders,
+                &Envelope::notify(
+                    amaretto_proto::client::SESSION_SWITCH,
+                    Some(sid.to_owned()),
+                    body_value(SessionSwitchFrame {
+                        from_sid: sid.to_owned(),
+                        to_sid: new_sid,
+                        reason: "rewind".to_owned(),
+                    }),
+                ),
+            );
+            return;
+        }
+    };
+    let _ = tx.send(Envelope::reply_ok(req_id, body_value(outcome)));
+}
+
+fn handle_jobs_list(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionJobsListReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.jobs.list body: {err}"),
+            ));
+            return;
+        }
+    };
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let jobs = record
+        .jobs
+        .iter()
+        .filter(|job| req.kind.is_none_or(|kind| job.kind == kind))
+        .filter(|job| !req.running_only || job.state == JobState::Running)
+        .cloned()
+        .collect();
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionJobsListRes { jobs }),
+    ));
+}
+
+fn finished_job(job: &mut JobInfo) {
+    job.state = JobState::Finished;
+    job.finished_at = Some(crate::scenario::FAKE_TS.to_owned());
+    job.exit = Some(amaretto_proto::client::JobExit {
+        exit_code: None,
+        signal: None,
+        timed_out: false,
+        killed: true,
+        dropped_bytes: 0,
+        tail: String::new(),
+    });
+}
+
+fn handle_jobs_output(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionJobsOutputReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.jobs.output body: {err}"),
+            ));
+            return;
+        }
+    };
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let Some(job) = record.jobs.iter().find(|job| job.id == req.id) else {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::NotFound,
+            &format!("job not found: {}", req.id),
+        ));
+        return;
+    };
+    let all = record.job_outputs.get(&req.id).cloned().unwrap_or_default();
+    let offset = req.offset.unwrap_or(0) as usize;
+    let start = offset.min(all.len());
+    let end = match req.limit {
+        Some(limit) => (start + limit as usize).min(all.len()),
+        None => all.len(),
+    };
+    let mut start = start;
+    while start < end && !all.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = end;
+    while end > start && !all.is_char_boundary(end) {
+        end -= 1;
+    }
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionJobsOutputRes {
+            id: req.id.clone(),
+            data: all[start..end].to_owned(),
+            offset: start as u64,
+            next_offset: end as u64,
+            dropped_before: 0,
+            finished: job.state == JobState::Finished,
+            exit: job.exit.clone(),
+        }),
+    ));
+}
+
+fn handle_jobs_kill(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+    shell: bool,
+) {
+    let req: SessionJobsKillReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(req_id, format!("bad kill body: {err}")));
+            return;
+        }
+    };
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let Some(job) = record.jobs.iter_mut().find(|job| job.id == req.id) else {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::NotFound,
+            &format!("job not found: {}", req.id),
+        ));
+        return;
+    };
+    let (killed, already_finished) = if job.state == JobState::Finished {
+        (false, true)
+    } else {
+        finished_job(job);
+        (true, false)
+    };
+    if shell {
+        let _ = tx.send(Envelope::reply_ok(
+            req_id,
+            body_value(SessionShellKillRes {
+                id: req.id,
+                killed,
+                already_finished,
+            }),
+        ));
+    } else {
+        let _ = tx.send(Envelope::reply_ok(
+            req_id,
+            body_value(SessionJobsKillRes {
+                id: req.id,
+                killed,
+                already_finished,
+            }),
+        ));
+    }
+}
+
+fn handle_jobs_detach(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionJobsDetachReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.jobs.detach body: {err}"),
+            ));
+            return;
+        }
+    };
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let next_p = record
+        .jobs
+        .iter()
+        .filter_map(|job| job.id.strip_prefix('p'))
+        .filter_map(|rest| rest.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let Some(job) = record.jobs.iter_mut().find(|job| job.id == req.id) else {
+        let _ = tx.send(err_reply(
+            req_id,
+            ErrorCode::NotFound,
+            &format!("job not found: {}", req.id),
+        ));
+        return;
+    };
+    if job.state == JobState::Finished {
+        let _ = tx.send(bad_request(req_id, "job already finished".to_owned()));
+        return;
+    }
+    if req.name.is_some() {
+        job.name.clone_from(&req.name);
+    }
+    let already_detached = job.id.starts_with('p');
+    if !already_detached {
+        job.id = format!("p{next_p}");
+    }
+    let reply_job = job.clone();
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionJobsDetachRes {
+            id: reply_job.id.clone(),
+            job: reply_job,
+            already_detached,
+        }),
+    ));
+}
+
+fn handle_shell_run(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionShellRunReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.shell.run body: {err}"),
+            ));
+            return;
+        }
+    };
+    if req.command.trim().is_empty() {
+        let _ = tx.send(bad_request(req_id, "command is empty".to_owned()));
+        return;
+    }
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let next = record
+        .jobs
+        .iter()
+        .filter_map(|job| job.id.strip_prefix('p'))
+        .filter_map(|rest| rest.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let job = JobInfo {
+        id: format!("p{next}"),
+        kind: JobKind::Shell,
+        state: JobState::Running,
+        command: req.command.clone(),
+        argv: Vec::new(),
+        name: req.name.clone(),
+        cwd: req.cwd.clone().unwrap_or_else(|| record.meta.cwd.clone()),
+        pid: 4242,
+        started_at: crate::scenario::FAKE_TS.to_owned(),
+        finished_at: None,
+        exit: None,
+    };
+    record.jobs.push(job.clone());
+    record.job_outputs.entry(job.id.clone()).or_default();
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionShellRunRes { job }),
+    ));
+}
+
+fn handle_rename(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
+    let req: SessionRenameReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = tx.send(bad_request(
+                req_id,
+                format!("bad session.rename body: {err}"),
+            ));
+            return;
+        }
+    };
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        let _ = tx.send(bad_request(req_id, "title is empty or too long".to_owned()));
+        return;
+    }
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    record.meta.title = Some(title.to_owned());
+    let session = record.meta.clone();
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionRenameRes { session }),
+    ));
+}
+
+fn handle_archive(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    archive: bool,
+) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = find_session(&mut state, sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    if record.state.turn != TurnState::Idle || record.active_turn.is_some() {
+        let _ = tx.send(busy_reply(req_id, "session has a running turn"));
+        return;
+    }
+    record.meta.archived_at = archive.then(|| crate::scenario::FAKE_TS.to_owned());
+    let session = record.meta.clone();
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        if archive {
+            body_value(SessionArchiveRes { session })
+        } else {
+            body_value(SessionUnarchiveRes { session })
+        },
+    ));
+}
+
+fn handle_delete(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+    let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    };
+    let record = &state.sessions[index];
+    if record.state.turn != TurnState::Idle || record.active_turn.is_some() {
+        let _ = tx.send(busy_reply(req_id, "session has a running turn"));
+        return;
+    }
+    if state
+        .sessions
+        .iter()
+        .any(|s| s.meta.parent_id.as_deref() == Some(sid))
+    {
+        let _ = tx.send(bad_request(req_id, "session still has children".to_owned()));
+        return;
+    }
+    state.sessions.remove(index);
+    for client in &mut state.clients {
+        client.attached.remove(sid);
+    }
+    let _ = tx.send(Envelope::reply_ok(
+        req_id,
+        body_value(SessionDeleteRes {
+            sid: sid.to_owned(),
+            deleted: true,
+            warnings: Vec::new(),
+        }),
+    ));
 }

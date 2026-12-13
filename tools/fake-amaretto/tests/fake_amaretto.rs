@@ -191,6 +191,9 @@ fn test_status() -> Status {
         checkpoints: String::new(),
         tool_style: String::new(),
         steer_queued: 0,
+        variant: None,
+        deferred_queued: 0,
+        goal: None,
     }
 }
 
@@ -486,6 +489,7 @@ async fn create_list_fork_and_status() {
             prompt_caching: true,
             vision: true,
             pdf: false,
+            variants: Vec::new(),
         })
         .with_provider(ProviderStatus {
             name: "fake".to_owned(),
@@ -523,6 +527,7 @@ async fn create_list_fork_and_status() {
                 limit: 100,
                 parent: None,
                 include_children: false,
+                include_archived: false,
             })
             .expect("list body"),
         )
@@ -753,6 +758,7 @@ async fn list_filters_children_by_parent_and_kind() {
                 limit: 100,
                 parent: None,
                 include_children: false,
+                include_archived: false,
             })
             .expect("list body"),
         )
@@ -772,6 +778,7 @@ async fn list_filters_children_by_parent_and_kind() {
                 limit: 100,
                 parent: Some("s-1".to_owned()),
                 include_children: true,
+                include_archived: false,
             })
             .expect("list body"),
         )

@@ -68,6 +68,9 @@ fn parent_status() -> Status {
         checkpoints: String::new(),
         tool_style: String::new(),
         steer_queued: 0,
+        variant: None,
+        deferred_queued: 0,
+        goal: None,
     }
 }
 

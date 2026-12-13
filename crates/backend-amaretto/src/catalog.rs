@@ -136,6 +136,6 @@ pub(crate) fn session_record(
         idle_ms: (!running && turn.is_some()).then_some(updated_ms),
         updated_ms,
         viewed: true,
-        archived: false,
+        archived: meta.archived_at.is_some(),
     })
 }

@@ -217,6 +217,7 @@ fn meta(id: &str) -> SessionMeta {
         agent: None,
         worktree: None,
         wait: None,
+        archived_at: None,
     }
 }
 
@@ -465,6 +466,7 @@ async fn hello_catalog_sessions_and_commands() {
                         prompt_caching: true,
                         vision: true,
                         pdf: false,
+                        variants: Vec::new(),
                     },
                     ModelStatus {
                         model_ref: "local/plain".to_owned(),
@@ -472,6 +474,7 @@ async fn hello_catalog_sessions_and_commands() {
                         prompt_caching: false,
                         vision: false,
                         pdf: false,
+                        variants: Vec::new(),
                     },
                 ],
             },
