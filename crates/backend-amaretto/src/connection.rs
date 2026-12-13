@@ -1288,13 +1288,13 @@ impl SessionBackend for AmarettoConnection {
 
     fn create_session<'a>(&'a self, new: &'a NewSession) -> Pending<'a, SessionRecord> {
         Box::pin(async move {
-            if new.agent.is_some() {
-                return Err(BackendError::unsupported("agent selection at creation"));
-            }
             if new.title.is_some() {
                 return Err(BackendError::unsupported("session titles at creation"));
             }
             let transport = self.live_transport().await?;
+            // `session.create` has no agent field, so a chosen agent is
+            // applied right after creation, the same `session.agent.set`
+            // a later switch sends. The session exists by then.
             let body = serde_json::to_value(SessionCreateReq {
                 cwd: new.directory.as_str().to_owned(),
                 model: new.model.as_ref().map(catalog::wire_model_ref),
@@ -1305,7 +1305,28 @@ impl SessionBackend for AmarettoConnection {
             let reply: SessionCreateRes = transport
                 .request_typed(amaretto_proto::client::SESSION_CREATE, None, body)
                 .await?;
-            catalog::session_record(&reply.session, None, None)
+            let mut record = catalog::session_record(&reply.session, None, None)?;
+            if let Some(agent) = new.agent.as_deref() {
+                let sid = reply.session.id.clone();
+                match self.set_agent(&sid, agent).await {
+                    Ok(active) => record.agent = Some(active),
+                    Err(error) => {
+                        // The session is already created; say so, so the
+                        // caller reconciles by listing instead of retrying
+                        // the whole creation.
+                        return Err(BackendError {
+                            kind: error.kind,
+                            status: error.status,
+                            message: format!(
+                                "amaretto created session {sid} but could not set agent {agent}: {}",
+                                error.message
+                            ),
+                            too_large: error.too_large,
+                        });
+                    }
+                }
+            }
+            Ok(record)
         })
     }
 
@@ -1821,6 +1842,32 @@ impl InboxBackend for AmarettoConnection {
 }
 
 impl InspectionBackend for AmarettoConnection {
+    fn permission_policy<'a>(
+        &'a self,
+        directory: &'a str,
+    ) -> Pending<'a, harness_api::PermissionPolicy> {
+        Box::pin(async move {
+            let sid = self.session_for_directory(directory).await?;
+            // The mode rides the session's status. A status already
+            // cached from a status notification is used as is; otherwise
+            // one attach returns the last reported status, the same
+            // snapshot `pending_prompt` reads.
+            let transport = self.live_transport().await?;
+            let cached = transport.session_cache(&sid).and_then(|cache| cache.status);
+            let status = match cached {
+                Some(status) => Some(status),
+                None => self.attach(&sid, 0).await?.status,
+            };
+            let status = status.ok_or_else(|| {
+                BackendError::new(
+                    ErrorKind::NotFound,
+                    "amaretto has not reported this session's permission mode yet",
+                )
+            })?;
+            Ok(catalog::permission_policy(&status.permission_mode))
+        })
+    }
+
     fn find_files<'a>(
         &'a self,
         directory: &'a str,

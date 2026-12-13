@@ -31,6 +31,7 @@
 //!   no forget-a-shell frame, so a killed shell stays listed as
 //!   a finished job; there is no second list to erase it from.
 
+use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::JobExit;
 use amaretto_proto::client::JobInfo as ProtoJobInfo;
 use amaretto_proto::client::JobKind;
@@ -45,6 +46,7 @@ use amaretto_proto::client::SessionCheckpointRewindReq;
 use amaretto_proto::client::SessionCheckpointRewindRes;
 use amaretto_proto::client::SessionCheckpointsListReq;
 use amaretto_proto::client::SessionCheckpointsListRes;
+use amaretto_proto::client::SessionCommandReq;
 use amaretto_proto::client::SessionDeleteReq;
 use amaretto_proto::client::SessionDeleteRes;
 use amaretto_proto::client::SessionDiffFile;
@@ -66,6 +68,7 @@ use amaretto_proto::client::SessionShellRunRes;
 use amaretto_proto::client::SessionUnarchiveReq;
 use amaretto_proto::client::SessionUnarchiveRes;
 use harness_api::BackendError;
+use harness_api::Delivery;
 use harness_api::ErrorKind;
 use harness_api::FileDiff;
 use harness_api::FileStatus;
@@ -74,6 +77,8 @@ use harness_api::JobBackend;
 use harness_api::JobInfo;
 use harness_api::ManagementBackend;
 use harness_api::Pending;
+use harness_api::PromptAgentAttachment;
+use harness_api::PromptFileAttachment;
 use harness_api::RevertState;
 use harness_api::RewindBackend;
 use harness_api::SessionRecord;
@@ -539,6 +544,37 @@ impl AmarettoConnection {
         }
     }
 
+    /// Makes `agent` the session's active agent and returns the name the
+    /// daemon confirmed. Used by `switch_agent` and by session creation,
+    /// because `session.create` has no agent field.
+    pub(crate) async fn set_agent(&self, sid: &str, agent: &str) -> Result<String, BackendError> {
+        if agent.trim().is_empty() {
+            return Err(BackendError::new(
+                ErrorKind::InvalidRequest,
+                "the agent name must not be empty",
+            ));
+        }
+        let reply: SessionAgentSetRes = self
+            .session_typed(
+                sid,
+                amaretto_proto::client::SESSION_AGENT_SET,
+                crate::connection::json_body(&SessionAgentSetReq {
+                    name: agent.to_owned(),
+                })?,
+            )
+            .await?;
+        // The daemon's refusal for an unknown or subagent-only name
+        // arrives as its own bad_request. A reply naming a different
+        // agent than the one asked for is not the switch requested.
+        if reply.agent != agent {
+            return Err(BackendError::new(
+                ErrorKind::Conflict,
+                "amaretto switched to a different agent than the one requested",
+            ));
+        }
+        Ok(reply.agent)
+    }
+
     /// Kills one job in one session. An already-finished job is
     /// a typed success at the daemon, not an error.
     async fn kill_job(&self, sid: &str, job: &str) -> Result<(), BackendError> {
@@ -555,35 +591,69 @@ impl AmarettoConnection {
     }
 }
 
+/// Builds the slash-command line `session.command` carries. The core owns
+/// what each command means; this checks only what the wire can express.
+/// The daemon's `session.command` body is one `text` field starting with
+/// `/`, so attachments and steer delivery have no place to go. Queued
+/// delivery needs no field: the daemon admits commands to the session in
+/// order (the compaction path in `connection.rs` relies on the same rule).
+fn command_line(
+    name: &str,
+    text: &str,
+    files: &[PromptFileAttachment],
+    agents: &[PromptAgentAttachment],
+    delivery: Option<Delivery>,
+) -> Result<String, BackendError> {
+    if name.is_empty() || name.starts_with('/') || name.chars().any(char::is_whitespace) {
+        return Err(BackendError::new(
+            ErrorKind::InvalidRequest,
+            "the command name must be one word without a leading slash",
+        ));
+    }
+    if !files.is_empty() || !agents.is_empty() {
+        return Err(BackendError::unsupported(
+            "attachments on amaretto server commands",
+        ));
+    }
+    if delivery == Some(Delivery::Steer) {
+        return Err(BackendError::unsupported(
+            "steering a server command into a running turn",
+        ));
+    }
+    let arguments = text.trim();
+    if arguments.is_empty() {
+        Ok(format!("/{name}"))
+    } else {
+        Ok(format!("/{name} {arguments}"))
+    }
+}
+
 impl ManagementBackend for AmarettoConnection {
     fn switch_agent<'a>(&'a self, target: &'a OperationTarget, agent: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            if agent.trim().is_empty() {
-                return Err(BackendError::new(
-                    ErrorKind::InvalidRequest,
-                    "the agent name must not be empty",
-                ));
-            }
-            let reply: SessionAgentSetRes = self
-                .session_typed(
-                    &sid,
-                    amaretto_proto::client::SESSION_AGENT_SET,
-                    crate::connection::json_body(&SessionAgentSetReq {
-                        name: agent.to_owned(),
-                    })?,
-                )
+            self.set_agent(&sid, agent).await.map(|_| ())
+        })
+    }
+
+    fn run_command<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        name: &'a str,
+        text: &'a str,
+        files: &'a [PromptFileAttachment],
+        agents: &'a [PromptAgentAttachment],
+        delivery: Option<Delivery>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            let line = command_line(name, text, files, agents, delivery)?;
+            let body = crate::connection::json_body(&SessionCommandReq { text: line })?;
+            // The reply is an empty success. The command's output
+            // arrives as core events on the session, not in the reply.
+            let _: EmptyBody = self
+                .session_typed(&sid, amaretto_proto::client::SESSION_COMMAND, body)
                 .await?;
-            // The daemon's refusal for an unknown or subagent-only
-            // name arrives as its own bad_request above. A reply
-            // naming a different agent than the one asked for is
-            // not the switch that was requested.
-            if reply.agent != agent {
-                return Err(BackendError::new(
-                    ErrorKind::Conflict,
-                    "amaretto switched to a different agent than the one requested",
-                ));
-            }
             Ok(())
         })
     }
