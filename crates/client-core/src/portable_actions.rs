@@ -19,6 +19,7 @@ use crate::action_origin::DraftActionOrigin;
 use crate::operation::OperationId;
 use crate::operation::OperationKind;
 use crate::operation::OperationOutcome;
+use crate::session_actions::PreparedSessionMutation;
 
 /// A named command and the draft whose successful execution may clear it.
 #[must_use]
@@ -170,6 +171,90 @@ impl PreparedRevert {
             Some(self.session),
             result,
         )
+    }
+}
+
+/// A history revert captured against the owning session and server.
+///
+/// The history-revert counterpart of [`PreparedRevert`]: drops the turn
+/// holding `before` and everything after it from the conversation. Files
+/// are not changed.
+#[must_use]
+pub struct PreparedHistoryRevert {
+    operation: OperationId,
+    session: SessionKey,
+    target: OperationTarget,
+    before: MessageId,
+    handle: ServerHandle,
+}
+
+impl PreparedHistoryRevert {
+    pub(crate) fn new(
+        operation: OperationId,
+        session: SessionKey,
+        target: OperationTarget,
+        before: MessageId,
+        handle: ServerHandle,
+    ) -> Self {
+        Self {
+            operation,
+            session,
+            target,
+            before,
+            handle,
+        }
+    }
+
+    /// Dispatches once. An unknown result is reported, never retried.
+    pub async fn dispatch(self) -> OperationOutcome<runtime::SessionMutationOutcome> {
+        let result = self.handle.revert_history(self.target, self.before).await;
+        OperationOutcome::new(
+            self.operation,
+            OperationKind::SessionMutation,
+            Some(self.session),
+            result,
+        )
+    }
+}
+
+/// One rewind prepared under the model the session's harness reported.
+///
+/// A staged-files harness stages first and commits later; a
+/// fork-checkpoint harness rewinds in the one fork-and-restore step, so
+/// its preparation is the fork mutation itself; a history-revert harness
+/// drops the later turns directly. `None` is not a variant: a harness
+/// reporting no rewind model prepares nothing.
+#[must_use]
+pub enum PreparedRewind {
+    /// A staged stage step on a staged-files harness.
+    Staged(PreparedRevert),
+    /// A fork before the boundary on a fork-checkpoint harness.
+    Fork(PreparedSessionMutation),
+    /// A history drop on a history-revert harness.
+    HistoryRevert(PreparedHistoryRevert),
+}
+
+/// What a dispatched [`PreparedRewind`] settled as, by the path it took.
+#[non_exhaustive]
+pub enum PreparedRewindOutcome {
+    /// The staged step settled.
+    Staged(OperationOutcome<CommandOutcome>),
+    /// The fork settled.
+    Fork(OperationOutcome<runtime::SessionMutationOutcome>),
+    /// The history revert settled.
+    HistoryRevert(OperationOutcome<runtime::SessionMutationOutcome>),
+}
+
+impl PreparedRewind {
+    /// Dispatches once along the path this preparation captured.
+    pub async fn dispatch(self) -> PreparedRewindOutcome {
+        match self {
+            Self::Staged(step) => PreparedRewindOutcome::Staged(step.dispatch().await),
+            Self::Fork(fork) => PreparedRewindOutcome::Fork(fork.dispatch().await),
+            Self::HistoryRevert(step) => {
+                PreparedRewindOutcome::HistoryRevert(step.dispatch().await)
+            }
+        }
     }
 }
 

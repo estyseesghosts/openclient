@@ -95,6 +95,38 @@ pub const fn redo_clears(staged: bool, model: RewindModel) -> bool {
     staged && model.stages_files()
 }
 
+/// The rewind path a reported model takes.
+///
+/// Pure routing, so a frontend can show the right confirmation without
+/// preparing anything: staged files stage and commit in two steps, a
+/// fork-checkpoint harness forks and restores in one, a history-revert
+/// harness drops later turns, and `None` offers no rewind at all.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RewindRoute {
+    /// No rewind operation: boundary selection is browsing only.
+    None,
+    /// Stage a file revert, then commit it.
+    Staged,
+    /// Fork before the boundary and restore a checkpoint atomically.
+    ForkCheckpoint,
+    /// Drop later turns from history; files are not changed.
+    HistoryRevert,
+}
+
+impl RewindRoute {
+    /// The preparation path for a harness-reported rewind model.
+    #[must_use]
+    pub const fn from_model(model: RewindModel) -> Self {
+        match model {
+            RewindModel::None => Self::None,
+            RewindModel::StagedFiles => Self::Staged,
+            RewindModel::ForkCheckpoint => Self::ForkCheckpoint,
+            RewindModel::HistoryRevert => Self::HistoryRevert,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use identity::MessageId;
@@ -149,6 +181,26 @@ mod tests {
     fn queued_and_delivered_undo_are_distinct() {
         assert_eq!(undo_plan(false), UndoPlan::LocalTakeBack);
         assert_eq!(undo_plan(true), UndoPlan::InterruptThenStage);
+    }
+
+    #[test]
+    fn each_model_routes_to_its_own_preparation_path() {
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::None),
+            RewindRoute::None
+        );
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::StagedFiles),
+            RewindRoute::Staged
+        );
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::ForkCheckpoint),
+            RewindRoute::ForkCheckpoint
+        );
+        assert_eq!(
+            RewindRoute::from_model(RewindModel::HistoryRevert),
+            RewindRoute::HistoryRevert
+        );
     }
 
     #[test]

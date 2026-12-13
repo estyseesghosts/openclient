@@ -1,9 +1,13 @@
 //! Session mutations and deferred action authority.
 
+use crate::file_reference::DraftReferences;
+use crate::file_reference::RefusedReference;
 use crate::view_eligibility;
+use crate::PreparedHistoryRevert;
 use crate::PreparedJobCancel;
 use crate::PreparedMarkView;
 use crate::PreparedRevert;
+use crate::PreparedRewind;
 use crate::PreparedShell;
 use crate::RewindReview;
 use crate::ViewBlocked;
@@ -22,6 +26,7 @@ use runtime::ServerHandle;
 
 use super::ClientCoordinator;
 use crate::action_origin::DraftActionOrigin;
+use crate::history_choice::RewindRoute;
 use crate::portable_actions::PreparedCompaction;
 use crate::portable_actions::PreparedNamedCommand;
 use crate::portable_actions::PreparedQueueMutation;
@@ -103,6 +108,99 @@ impl<D> ClientCoordinator<D> {
         ))
     }
 
+    /// Builds the server references for every `@` in a draft, under the
+    /// mention dialect the session's harness reported.
+    ///
+    /// A plain-text harness extracts nothing: no URI and no UTF-16 span
+    /// is built, and the caller sends the typed text unchanged. An
+    /// unattached server falls back to the fail-closed default policy,
+    /// which is likewise plain text. Callers holding an explicit policy
+    /// keep using `draft_references_with_policy` directly.
+    pub fn draft_references(
+        &self,
+        session: &SessionKey,
+        text: &str,
+        directory: &str,
+        agents: &std::collections::HashSet<String>,
+    ) -> Result<DraftReferences, Box<RefusedReference>> {
+        let policy = self.prompt_policy(session).unwrap_or_default();
+        crate::file_reference::draft_references_with_policy(text, directory, agents, policy)
+    }
+
+    /// Prepares the rewind of the boundary the reader confirmed, under
+    /// the model the session's harness reported.
+    ///
+    /// Staged-files goes through [`Self::prepare_revert_stage`]; a
+    /// fork-checkpoint harness prepares the fork before the boundary
+    /// (its one atomic fork-and-restore step); a history-revert harness
+    /// prepares the history drop. `None` when the harness reports no
+    /// rewind model, when the server is not attached, or when
+    /// `boundary` is no longer the review's selection. The staged path
+    /// additionally requires the shown preview, as before; the atomic
+    /// paths have no staged state to preview against.
+    pub fn prepare_rewind(
+        &mut self,
+        review: &RewindReview,
+        boundary: MessageId,
+    ) -> Option<Result<PreparedRewind, ActionBlocked>> {
+        let session = review.session().clone();
+        let model = self.rewind_model(&session)?;
+        let selected = review
+            .selected()
+            .is_some_and(|selected| selected.message == boundary);
+        if !selected {
+            return None;
+        }
+        match RewindRoute::from_model(model) {
+            RewindRoute::None => None,
+            RewindRoute::Staged => self
+                .prepare_revert_stage(review, boundary, model)
+                .map(|checked| checked.map(PreparedRewind::Staged)),
+            RewindRoute::ForkCheckpoint => Some(
+                self.prepare_captured_session_mutation(
+                    self.capture_session_action(review.session()).ok()?,
+                    SessionMutation::Fork {
+                        before: Some(boundary),
+                    },
+                )
+                .map(PreparedRewind::Fork),
+            ),
+            RewindRoute::HistoryRevert => {
+                Some(self.prepare_history_revert(review.session(), boundary, model))
+            }
+        }
+    }
+
+    /// Prepares a history revert of the boundary the reader confirmed.
+    ///
+    /// Only the reported history-revert model prepares one, and only
+    /// while the harness offers `Feature::HistoryRevert`; anything else
+    /// is refused here rather than sent to a harness that cannot do it.
+    pub fn prepare_history_revert(
+        &mut self,
+        session: &SessionKey,
+        boundary: MessageId,
+        model: RewindModel,
+    ) -> Result<PreparedRewind, ActionBlocked> {
+        if !matches!(model, RewindModel::HistoryRevert) {
+            return Err(ActionBlocked::UnsupportedFeature {
+                session: session.clone(),
+                feature: Feature::HistoryRevert,
+            });
+        }
+        let captured = self.capture_session_action(session)?;
+        let (target, handle) = self.validate_session_action(captured)?;
+        require_feature(&handle, session, Feature::HistoryRevert)?;
+        let operation = self.actions.issue();
+        Ok(PreparedRewind::HistoryRevert(PreparedHistoryRevert::new(
+            operation,
+            session.clone(),
+            target,
+            boundary,
+            handle,
+        )))
+    }
+
     /// Prepares a stage of the boundary the reader confirmed.
     ///
     /// The confirmation is harness dialect and is captured by the caller
@@ -149,6 +247,33 @@ impl<D> ClientCoordinator<D> {
         model: RewindModel,
     ) -> Result<PreparedRevert, ActionBlocked> {
         self.prepare_revert(session, RevertAction::Clear, model)
+    }
+
+    /// Prepares a commit of the staged boundary under the model the
+    /// session's harness reported. An unattached server has no reported
+    /// model and refuses rather than assuming staged files.
+    pub fn prepare_revert_commit_reported(
+        &mut self,
+        session: &SessionKey,
+        boundary: MessageId,
+    ) -> Result<PreparedRevert, ActionBlocked> {
+        let model = self
+            .rewind_model(session)
+            .ok_or_else(|| ActionBlocked::ServerNotAttached(session.server()))?;
+        self.prepare_revert_commit(session, boundary, model)
+    }
+
+    /// Prepares cancellation of the staged revert under the reported
+    /// model. An unattached server refuses rather than assuming staged
+    /// files.
+    pub fn prepare_revert_clear_reported(
+        &mut self,
+        session: &SessionKey,
+    ) -> Result<PreparedRevert, ActionBlocked> {
+        let model = self
+            .rewind_model(session)
+            .ok_or_else(|| ActionBlocked::ServerNotAttached(session.server()))?;
+        self.prepare_revert_clear(session, model)
     }
 
     fn prepare_revert(

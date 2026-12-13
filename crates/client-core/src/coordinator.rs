@@ -403,6 +403,39 @@ impl<D> ClientCoordinator<D> {
             .and_then(|server| self.servers.snapshot(server))
     }
 
+    /// The prompt policy the session's harness reported, from its latest
+    /// published snapshot: attachment admission, mention dialect and
+    /// rewind model. `None` when the server is not attached; a harness
+    /// that reports nothing publishes the fail-closed default.
+    #[must_use]
+    pub fn prompt_policy(
+        &self,
+        session: &identity::SessionKey,
+    ) -> Option<harness_api::PromptPolicy> {
+        self.servers
+            .snapshot(session.server())
+            .map(|snapshot| snapshot.prompt_policy)
+    }
+
+    /// The prompt policy one attached server's harness reported.
+    #[must_use]
+    pub fn prompt_policy_for_server(
+        &self,
+        server: identity::ServerId,
+    ) -> Option<harness_api::PromptPolicy> {
+        self.servers
+            .snapshot(server)
+            .map(|snapshot| snapshot.prompt_policy)
+    }
+
+    /// How the session's harness rewinds, as it reported. `None` when the
+    /// server is not attached.
+    #[must_use]
+    pub fn rewind_model(&self, session: &identity::SessionKey) -> Option<harness_api::RewindModel> {
+        self.prompt_policy(session)
+            .map(|policy| policy.rewind_model)
+    }
+
     /// Selects one conversation without changing another server or session.
     pub fn select(
         &mut self,
