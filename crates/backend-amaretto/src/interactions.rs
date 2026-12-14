@@ -79,16 +79,15 @@ pub(crate) fn permission_request(
 ) -> Result<PermissionRequest, BackendError> {
     let id = PermissionId::try_new(&prompt.prompt_id).map_err(|_| invalid_id("permission"))?;
     let mut decisions: Vec<PermissionReply> = Vec::new();
-    let mut seen: Vec<(PermissionReply, String)> = Vec::new();
     for choice in &prompt.choices {
         if let Some(kind) = reply_kind(&choice.id) {
-            // Dedupe on (kind, choice id): the same daemon choice
-            // repeated collapses, while a distinct choice carrying
-            // the same kind still leaves the kind offered once
-            // (see the first-wins rule above).
-            if !seen.contains(&(kind, choice.id.clone())) {
-                seen.push((kind, choice.id.clone()));
-            }
+            // Dedupe on kind alone: decisions carry kinds only, so
+            // a distinct choice carrying an already-offered kind
+            // leaves that kind offered once. No (kind, choice id)
+            // set is kept: it never influenced the output, because
+            // choice_for_reply already resolves a reply to the
+            // first matching choice in prompt order (see the
+            // first-wins rule above).
             if !decisions.contains(&kind) {
                 decisions.push(kind);
             }
@@ -363,7 +362,12 @@ mod tests {
     }
 
     #[test]
-    fn distinct_choices_with_one_kind_offer_it_once_and_first_wins() {
+    // Characterization test pinning the documented first-wins
+    // rule, not a regression test: this passed before the dedupe
+    // cleanup too, because decisions were already deduped by kind
+    // and choice_for_reply already took the first match. It guards
+    // the rule against a future change, not a past bug.
+    fn pins_first_wins_rule_for_distinct_choices_sharing_a_kind() {
         let prompt = approval(&[
             ("allow_once", "Allow this once (quick)"),
             ("approve_once", "Allow once"),

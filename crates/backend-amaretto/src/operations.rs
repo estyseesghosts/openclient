@@ -1409,11 +1409,18 @@ impl AmarettoConnection {
             return Ok(Some(new_session));
         }
         if staged.checkpoint_id.trim().is_empty() {
-            // Staged conversation-only with no checkpoint available:
-            // a restoring commit has nothing to restore. Refuse
-            // before the wire instead of sending an empty id; the
-            // stage is kept so the caller can still commit it
-            // conversation-only or clear and restage it.
+            // Unreachable through the public API today: staging
+            // only records an empty checkpoint for a
+            // conversation-only stage (restoring stages refuse a
+            // boundary with no checkpoint), the flip guard above
+            // forbids committing such a stage as restoring, and a
+            // conversation-only commit returned earlier. The guard
+            // stays as an invariant check on staged state: if a
+            // future staging path ever records a restoring stage
+            // without a checkpoint, refuse before the wire instead
+            // of sending an empty id. The stage is kept so the
+            // caller can still commit it conversation-only or
+            // clear and restage it.
             return Err(BackendError::new(
                 ErrorKind::Conflict,
                 "the staged rewind has no checkpoint to restore: it was staged conversation-only with none available; commit it conversation-only or restage it",
@@ -1431,26 +1438,26 @@ impl AmarettoConnection {
             // truncated names.
             return Err(BackendError::rewind_conflict(outcome.conflicts.clone()));
         }
-        if outcome.new_session.is_some() && !outcome.conflicts.is_empty() {
-            // The daemon forks only after its dry run passes, so
-            // a forked-plus-conflicts outcome means the fork
-            // already happened. Reporting it as a blocked rewind
-            // would keep the stage and invite a force retry that
-            // forks a second session. The stage is consumed; the
-            // error names the forked session and carries the
-            // conflicting paths typed.
-            let forked = outcome
-                .new_session
-                .as_ref()
-                .map(|record| record.id.as_str().to_owned())
-                .unwrap_or_default();
-            transport.clear_staged_rewind(&sid);
-            let mut error = BackendError::rewind_conflict(outcome.conflicts.clone());
-            error.message = format!(
-                "rewind forked session {forked} but restoring files conflicted: {}",
-                error.conflicts.join(", ")
-            );
-            return Err(error);
+        if let Some(forked_record) = outcome.new_session.as_ref() {
+            if !outcome.conflicts.is_empty() {
+                // The daemon forks only after its dry run passes, so
+                // a forked-plus-conflicts outcome means the fork
+                // already happened. Reporting it as a blocked rewind
+                // would keep the stage and invite a force retry that
+                // forks a second session. The stage is consumed; the
+                // error names the forked session and carries the
+                // conflicting paths typed.
+                let forked = forked_record.id.as_str().to_owned();
+                transport.clear_staged_rewind(&sid);
+                let mut error = BackendError::rewind_conflict(outcome.conflicts.clone());
+                // Keep the fork id, but do not unbound the message:
+                // rewind_conflict already truncated each display name
+                // (untrusted wire paths), while error.conflicts keeps
+                // the exact paths. Prefixing its bounded message
+                // preserves both.
+                error.message = format!("rewind forked session {forked}, but {}", error.message);
+                return Err(error);
+            }
         }
         transport.clear_staged_rewind(&sid);
         Ok(outcome.new_session.map(|record| record.id))

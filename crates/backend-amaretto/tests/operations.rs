@@ -370,9 +370,13 @@ async fn rewind_conflicts_keep_the_stage_until_cleared() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewind_forked_plus_conflicts_names_the_fork_and_consumes_the_stage() {
+    // A long untrusted wire path: the typed conflicts payload
+    // must stay exact, but the display message must keep the
+    // bounding rewind_conflict applies (512 bytes per name).
+    let long_path = format!("{}/tail.rs", "a".repeat(600));
     let scenario = two_turn_events()
         .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
-        .rewind_forked_conflicts(vec!["src/main.rs".to_owned()]);
+        .rewind_forked_conflicts(vec![long_path.clone()]);
     let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
         .await
         .expect("bind fake");
@@ -390,7 +394,21 @@ async fn rewind_forked_plus_conflicts_names_the_fork_and_consumes_the_stage() {
         .await
         .expect_err("forked-plus-conflicts commit");
     assert_eq!(error.kind, ErrorKind::Conflict);
-    assert_eq!(error.conflicts, vec!["src/main.rs".to_owned()]);
+    assert_eq!(
+        error.conflicts,
+        vec![long_path.clone()],
+        "the typed payload keeps the exact path"
+    );
+    assert!(
+        !error.message.contains("tail.rs"),
+        "the display message stays bounded: {}",
+        error.message
+    );
+    assert!(
+        error.message.contains("a".repeat(512).as_str()),
+        "the display message shows the bounded name: {}",
+        error.message
+    );
     let page = connection
         .list_sessions(&SessionFilter::default())
         .await

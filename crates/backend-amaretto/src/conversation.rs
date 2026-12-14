@@ -2383,7 +2383,11 @@ mod tests {
             early.change
         );
 
-        // With a running turn started, the same diff body names it.
+        // A late duplicate result is the real-world case here: the
+        // first result settled and evicted the call's location, so
+        // even with a turn now running the duplicate finds no
+        // assistant context and surfaces that error instead of a
+        // TurnDiff. It must not settle the call twice.
         translator.translate(
             &key,
             &event(
@@ -2396,8 +2400,52 @@ mod tests {
                 },
             ),
         );
-        // The first result settled (and evicted) the call, so the
-        // assistant entry registers it again for the diff result.
+        let diff_event = translator.translate(&key, &{
+            let mut result = tool_result(6, false, "edited");
+            result.payload = serde_json::json!({
+                "tool_call_id": "call_1",
+                "name": "execute",
+                "content": "edited",
+                "is_error": false,
+                "synthetic": false,
+                "duration_ms": 3,
+                "ui": {"summary": "edited a.rs", "body_kind": "diff", "body": "@@ a.rs\n-old\n+new"},
+            });
+            result
+        });
+        assert!(
+            matches!(diff_event.change, ServerChange::Other),
+            "late duplicate must not become a TurnDiff: {:?}",
+            diff_event.change
+        );
+        match diff_event.content {
+            Some(update) => assert_eq!(
+                update.event,
+                Err("tool-result without assistant context".to_owned()),
+                "the no-context error drives a history re-read"
+            ),
+            None => panic!("late duplicate must surface the no-context error"),
+        }
+    }
+
+    #[test]
+    fn live_diff_tool_result_with_a_turn_becomes_turn_diff_on_first_result() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        // The honest sequence: turn starts, the assistant entry
+        // registers the call, and its first result carries the diff.
+        translator.translate(
+            &key,
+            &event(
+                1,
+                amaretto_proto::events::TURN_STARTED,
+                TurnStartedPayload {
+                    turn_id: "t-9".to_owned(),
+                    trigger: "input".to_owned(),
+                    wait_id: None,
+                },
+            ),
+        );
         translator.translate(&key, &assistant_with_execute());
         let diff_event = translator.translate(&key, &{
             let mut result = tool_result(6, false, "edited");

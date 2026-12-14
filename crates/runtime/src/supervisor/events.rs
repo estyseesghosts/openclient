@@ -749,7 +749,257 @@ impl Actor {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sessions::summary_from_info;
+    use super::super::Actor;
     use super::observation_is_stale;
+    use crate::snapshot::Capabilities;
+    use crate::snapshot::ConnectionStatus;
+    use crate::snapshot::ExecutionResult;
+    use crate::snapshot::ServerSnapshot;
+    use crate::snapshot::SessionActivity;
+    use crate::snapshot::SessionSummary;
+    use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
+    use harness_api::ExecutionPhase;
+    use harness_api::SessionRecord;
+    use harness_api::Usage;
+    use identity::ConnectionEpoch;
+    use identity::ProjectId;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use tokio::sync::watch;
+
+    /// A connector the test actor never dials: `Actor::new` only stores it.
+    #[derive(Debug)]
+    struct NeverConnector;
+
+    impl Connector for NeverConnector {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            Err(BackendError::decode("test actor never connects"))
+        }
+    }
+
+    fn busy_summary(server: ServerId, session: SessionId, stamped_ms: i64) -> SessionSummary {
+        let mut summary = summary_from_info(
+            server,
+            SessionRecord {
+                id: session,
+                parent: None,
+                project: ProjectId::try_new("prj_test").expect("project id"),
+                agent: None,
+                model: None,
+                pending_agent: None,
+                pending_model: None,
+                cost: 0.0,
+                tokens: Usage::default(),
+                outcome: None,
+                title: None,
+                directory: "/work".into(),
+                revert: None,
+                busy_ms: Some(150.0),
+                idle_ms: None,
+                updated_ms: 1.0,
+                viewed: false,
+                archived: false,
+                status_detail: None,
+            },
+        );
+        assert_eq!(summary.activity, SessionActivity::Busy);
+        summary.status_observed_ms = stamped_ms;
+        summary
+    }
+
+    /// An actor holding one busy session stamped at 200, with its
+    /// client queue armed and held as a live dispatch leaves it.
+    fn actor_with_busy_session() -> (Actor, SessionKey, SessionId) {
+        let server = ServerId::new();
+        let session = SessionId::try_new("ses_test").expect("session id");
+        let key = SessionKey::new(server, session.clone());
+        let initial = Arc::new(ServerSnapshot {
+            server,
+            epoch: ConnectionEpoch::INITIAL,
+            status: ConnectionStatus::Connecting,
+            version: None,
+            server_now_ms: 0,
+            sessions: Arc::from(Vec::new()),
+            resources: Arc::from(Vec::new()),
+            models: Arc::from(Vec::new()),
+            agents: Arc::from(Vec::new()),
+            commands: Arc::from(Vec::new()),
+            mcp_servers: Arc::from(Vec::new()),
+            location_catalogs: Arc::from(Vec::new()),
+            capabilities: Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
+            inbox: Arc::from(Vec::new()),
+            queue: None,
+            turn_work: None,
+            live: None,
+            live_revision: 0,
+            active: None,
+            revert_phase: None,
+            jobs: Default::default(),
+            goal: Default::default(),
+            compaction: None,
+            permissions: Arc::from(Vec::new()),
+            forms: Arc::from(Vec::new()),
+            location_forms: Arc::from(Vec::new()),
+            shell_outputs: Arc::from(Vec::new()),
+            last_error: None,
+            diagnostics: Arc::from(Vec::new()),
+            child_activity: BTreeMap::new(),
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        });
+        let (updates, _updates_rx) = watch::channel(initial);
+        let (inputs, _inputs_rx) = mpsc::channel(8);
+        let (completions, _completions_rx) = mpsc::channel(8);
+        let (advisories, _advisories_rx) = mpsc::channel(8);
+        let config = super::super::SupervisorConfig {
+            server,
+            connection: super::super::ConnectionSpec {
+                connector: Arc::new(NeverConnector),
+            },
+            initial_session: None,
+            storage: None,
+            residency: super::super::ResidencyBudget::default(),
+        };
+        let mut actor = Actor::new(
+            config,
+            updates,
+            inputs,
+            completions,
+            advisories,
+            Arc::new(super::super::RequestCounters::default()),
+        );
+        actor
+            .sessions
+            .all
+            .push(busy_summary(server, session.clone(), 200));
+        actor
+            .queues
+            .arm_and_hold_for_test(key.clone(), ConnectionEpoch::INITIAL);
+        (actor, key, session)
+    }
+
+    fn summary_for<'a>(actor: &'a Actor, key: &SessionKey) -> &'a SessionSummary {
+        actor
+            .sessions
+            .all
+            .iter()
+            .find(|summary| &summary.key == key)
+            .expect("test session")
+    }
+
+    #[test]
+    fn stale_activity_does_not_idle_a_newer_status_session() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.apply_session_activity(&session, SessionActivity::Idle, 100);
+        let summary = summary_for(&actor, &key);
+        assert_eq!(
+            summary.activity,
+            SessionActivity::Busy,
+            "stale idle must not apply"
+        );
+        assert!(summary.busy);
+        assert_eq!(summary.status_observed_ms, 200, "the newer stamp stands");
+    }
+
+    #[test]
+    fn newer_activity_idles_the_session() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.apply_session_activity(&session, SessionActivity::Idle, 300);
+        let summary = summary_for(&actor, &key);
+        assert_eq!(summary.activity, SessionActivity::Idle);
+        assert!(!summary.busy);
+        assert_eq!(summary.status_observed_ms, 300);
+    }
+
+    #[test]
+    fn stale_terminal_execution_does_not_idle_or_pause_the_queue() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.apply_session_execution(&session, ExecutionPhase::Failed, 100);
+        let summary = summary_for(&actor, &key);
+        assert_eq!(
+            summary.activity,
+            SessionActivity::Busy,
+            "stale failure must not idle"
+        );
+        assert_eq!(summary.last_execution, None);
+        assert_eq!(summary.status_observed_ms, 200, "the newer stamp stands");
+        assert!(
+            actor.queues.is_armed_for_test(&key),
+            "queue must not be paused by a stale execution"
+        );
+        assert!(
+            actor.queues.is_held_for_test(&key),
+            "turn end must not be consumed by a stale execution"
+        );
+    }
+
+    #[test]
+    fn newer_terminal_execution_idles_and_pauses_the_queue() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.apply_session_execution(&session, ExecutionPhase::Failed, 300);
+        let summary = summary_for(&actor, &key);
+        assert_eq!(summary.activity, SessionActivity::Idle);
+        assert_eq!(summary.last_execution, Some(ExecutionResult::Failed));
+        assert_eq!(summary.status_observed_ms, 300);
+        assert!(
+            !actor.queues.is_armed_for_test(&key),
+            "a newer failure pauses the queue (disarms it)"
+        );
+        assert!(
+            !actor.queues.is_held_for_test(&key),
+            "the turn end is consumed"
+        );
+    }
+
+    #[test]
+    fn unstamped_incoming_observations_apply_as_documented() {
+        // An event with no server time (0) cannot prove it is older
+        // than the stamp, so it applies: activity and execution both
+        // land, and the stamp becomes the unstamped 0 they carried.
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.apply_session_activity(&session, SessionActivity::Idle, 0);
+        let summary = summary_for(&actor, &key);
+        assert_eq!(
+            summary.activity,
+            SessionActivity::Idle,
+            "unstamped idle applies"
+        );
+        assert_eq!(summary.status_observed_ms, 0);
+
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.apply_session_execution(&session, ExecutionPhase::Failed, 0);
+        let summary = summary_for(&actor, &key);
+        assert_eq!(
+            summary.activity,
+            SessionActivity::Idle,
+            "unstamped terminal execution applies"
+        );
+        assert_eq!(summary.last_execution, Some(ExecutionResult::Failed));
+        assert_eq!(summary.status_observed_ms, 0);
+        assert!(
+            !actor.queues.is_armed_for_test(&key),
+            "the queue turn end was consumed"
+        );
+    }
 
     #[test]
     fn observations_older_than_the_stamp_are_stale() {

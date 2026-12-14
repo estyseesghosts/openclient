@@ -447,6 +447,21 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
             }
         }
         amaretto_proto::client::COMMANDS => {
+            // A sid-less COMMANDS frame is dropped entirely, and
+            // that is the right call: the body carries no session
+            // id, so the envelope sid is the only attribution, and
+            // the daemon always stamps it. Guessing a session (or
+            // applying the list everywhere) would put one session's
+            // commands on another, which is exactly the stale
+            // cross-session state the per-session cache exists to
+            // prevent. Dropping loses only this update; the next
+            // stamped frame or attach repopulates the session. The
+            // prompt handling elsewhere in this function is
+            // different because the prompt body itself carries
+            // sid/via_child attribution, so its fallback is still
+            // reading the payload rather than guessing a catalog
+            // owner, and a dropped prompt would lose a required
+            // answer instead of just a stale catalog.
             if let Ok(notif) = serde_json::from_value::<CommandsNotif>(frame.body.clone()) {
                 if let Some(sid) = &frame.sid {
                     state.cache_for(sid).commands = Some(notif.commands);

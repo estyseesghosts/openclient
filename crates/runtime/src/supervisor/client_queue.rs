@@ -79,6 +79,26 @@ impl ClientQueues {
         self.armed.remove(session);
         self.held.remove(session);
     }
+
+    /// Test seam: arm and hold a queue as a live dispatch would,
+    /// so event tests can observe whether a turn end paused it.
+    #[cfg(test)]
+    pub(super) fn arm_and_hold_for_test(&mut self, session: SessionKey, epoch: ConnectionEpoch) {
+        self.armed.insert(session.clone(), epoch);
+        self.held.insert(session);
+    }
+
+    /// Test seam: whether the queue is armed (not paused/stopped).
+    #[cfg(test)]
+    pub(super) fn is_armed_for_test(&self, session: &SessionKey) -> bool {
+        self.armed.contains_key(session)
+    }
+
+    /// Test seam: whether a dispatch is still held awaiting its turn end.
+    #[cfg(test)]
+    pub(super) fn is_held_for_test(&self, session: &SessionKey) -> bool {
+        self.held.contains(session)
+    }
 }
 
 /// How one task left a queue.
