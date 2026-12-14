@@ -38,6 +38,17 @@ license = "MIT OR Apache-2.0"
 authors = ["terezi <jules@foxtails.me>"]
 
 [workspace.dependencies]
+# The Amaretto wire types (the `proto` crate in the Amaretto checkout).
+# Amaretto has no git remote, and its `proto` crate is not published:
+# crates.io's `proto` is an unrelated crate, so no registry or git
+# revision can be pinned yet. This single workspace entry is the one
+# place to repoint when Amaretto publishes (see
+# docs/dependency-wiring.md). The path is absolute on purpose: the old
+# per-crate `../../../../amaretto/...` paths only resolved when this
+# checkout sat four levels below a sibling Amaretto checkout, so they
+# broke in any other workspace location. An absolute path builds from
+# any location on this machine and fails loudly everywhere else.
+amaretto-proto = { package = "proto", path = "/home/terezi/workdir/amaretto/crates/proto" }
 backend-amaretto = { path = "crates/backend-amaretto" }
 backend-codex = { path = "crates/backend-codex" }
 backend-opencode = { path = "crates/backend-opencode" }

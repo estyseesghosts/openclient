@@ -1,7 +1,9 @@
 # OpenClient contributor instructions
 
 - Read `CODE-STYLE.md`, `PROJECT-RULES.md`, and the applicable architecture
-  documents before changing Rust code.
+  documents before changing Rust code. For the one cross-repository
+  dependency (the Amaretto wire crate), read `docs/dependency-wiring.md`
+  before touching its entry in the root `Cargo.toml`.
 - Follow the project Rust guide and the
   [Google Rust Style Guide](https://google.github.io/styleguide/rust/).
 - OpenClient owns the shared harness contracts, adapters, runtime, client
