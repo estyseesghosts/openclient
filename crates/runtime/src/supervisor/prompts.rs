@@ -313,6 +313,15 @@ impl Actor {
                         // Task 6: only after the steer is admitted. A plain
                         // Send resolves to Steer on the wire, but it is only a
                         // steer when the session was already executing.
+                        // An admitted prompt changes the session's queue, and
+                        // a steer lands in the running turn. Re-read the
+                        // authoritative inbox rather than guess its state.
+                        self.invalidate_inbox(&session);
+                        if self.sessions.active_key.as_ref() == Some(&session) {
+                            if let Some(client) = self.connection.client.clone() {
+                                self.request_inbox(client, session.clone());
+                            }
+                        }
                         let admitted_steer = inbox.delivery == Delivery::Steer
                             && self
                                 .sessions

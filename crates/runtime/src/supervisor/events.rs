@@ -258,7 +258,7 @@ impl Actor {
                 self.interactions.store.remove_form(&key);
                 self.publish();
             }
-            ServerChange::InboxEnqueued { session } => {
+            ServerChange::InboxEnqueued { session } | ServerChange::InboxChanged { session } => {
                 let key = SessionKey::new(self.config.server, session.clone());
                 self.invalidate_inbox(&key);
                 if self.sessions.active_key.as_ref() == Some(&key) {

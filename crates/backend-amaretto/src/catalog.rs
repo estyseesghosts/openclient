@@ -305,10 +305,9 @@ pub(crate) fn goal_state(session_id: &SessionId, value: &SessionGoalRes) -> Opti
 
 /// Translates one queued entry from `session.queue.list`.
 /// Steers become steer deliveries and deferred entries become
-/// queued deliveries. The text is the core's preview (truncated
-/// to 120 characters there), not the admitted message, so it
-/// rides in the payload as reported rather than being presented
-/// as the full text. Attachments keep their order and count;
+/// queued deliveries. The payload carries the full text when the
+/// core sends it, and the core's 120-character preview only from
+/// a core that predates the full field. Attachments keep their order and count;
 /// only a reported `name` surfaces, because that is the one
 /// file fact the neutral payload carries. Queue entries carry
 /// no admission time, so `created` is the listing time, the
@@ -335,7 +334,11 @@ pub(crate) fn inbox_user(
         session_id: session_id.clone(),
         time: InboxTime { created: listed_ms },
         payload: InboxUserPayload {
-            text: value.text_preview.clone(),
+            text: if value.text.is_empty() {
+                value.text_preview.clone()
+            } else {
+                value.text.clone()
+            },
             files,
         },
         delivery: match value.kind {

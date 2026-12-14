@@ -564,6 +564,8 @@ fn queue_entry(
         kind,
         position: 0,
         text_preview: text.to_owned(),
+        text: text.to_owned(),
+        command: text.starts_with('/'),
         attachments,
         turn_seq: None,
     }
@@ -766,4 +768,109 @@ async fn usage_limits_stay_unadvertised_because_amaretto_tracks_no_windows() {
         .expect_err("usage limits");
     assert_eq!(error.kind, ErrorKind::Incompatible);
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_update_delivery_moves_a_queued_input_between_queues() {
+    let session = SessionScenario::new(session_meta(SID)).queue(vec![
+        queue_entry("q-0000000000000001", QueueKind::Steer, "hold on", vec![]),
+        queue_entry("q-0000000000000002", QueueKind::Deferred, "later", vec![]),
+    ]);
+    let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_key = key(server);
+    let op_target = target(&session_key);
+    let later = MessageId::try_new("q-0000000000000002").expect("queue id");
+    let hold = MessageId::try_new("q-0000000000000001").expect("queue id");
+
+    // A queued input promoted to a steer keeps its id, and the
+    // re-read inbox shows the new delivery.
+    connection
+        .inbox()
+        .update_delivery(&op_target, &later, Delivery::Steer)
+        .await
+        .expect("promote queued input");
+    let inbox = connection.inbox().list(&session_key).await.expect("inbox");
+    let promoted = inbox
+        .iter()
+        .find(|item| item.id.as_str() == "q-0000000000000002")
+        .expect("promoted entry keeps its id");
+    assert_eq!(promoted.delivery, Delivery::Steer);
+    assert_eq!(promoted.payload.text, "later");
+
+    // A steer demoted to a queued input leaves the steer queue.
+    connection
+        .inbox()
+        .update_delivery(&op_target, &hold, Delivery::Queue)
+        .await
+        .expect("demote steer");
+    let inbox = connection.inbox().list(&session_key).await.expect("inbox");
+    let demoted = inbox
+        .iter()
+        .find(|item| item.id.as_str() == "q-0000000000000001")
+        .expect("demoted entry keeps its id");
+    assert_eq!(demoted.delivery, Delivery::Queue);
+
+    // An unknown id, or one already in that queue, is a no-op.
+    let unknown = MessageId::try_new("q-0000000000000999").expect("queue id");
+    connection
+        .inbox()
+        .update_delivery(&op_target, &unknown, Delivery::Steer)
+        .await
+        .expect("update unknown is a no-op");
+    connection
+        .inbox()
+        .update_delivery(&op_target, &hold, Delivery::Queue)
+        .await
+        .expect("update to the same queue is a no-op");
+    let inbox = connection.inbox().list(&session_key).await.expect("inbox");
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(
+        inbox
+            .iter()
+            .filter(|item| item.delivery == Delivery::Steer)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_steer_and_cancel_act_on_queued_command_entries() {
+    let session = SessionScenario::new(session_meta(SID)).queue(vec![queue_entry(
+        "q-0000000000000004",
+        QueueKind::Deferred,
+        "/model fake/x",
+        vec![],
+    )]);
+    let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_key = key(server);
+    let op_target = target(&session_key);
+    let command = MessageId::try_new("q-0000000000000004").expect("queue id");
+
+    // `s` on a queued command steers it: the same id, now a steer,
+    // still the command line.
+    connection
+        .inbox()
+        .update_delivery(&op_target, &command, Delivery::Steer)
+        .await
+        .expect("steer a queued command");
+    let inbox = connection.inbox().list(&session_key).await.expect("inbox");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].id.as_str(), "q-0000000000000004");
+    assert_eq!(inbox[0].delivery, Delivery::Steer);
+    assert_eq!(inbox[0].payload.text, "/model fake/x");
+
+    // `x` cancels it.
+    connection
+        .inbox()
+        .cancel(&op_target, &command)
+        .await
+        .expect("cancel a steered command");
+    let inbox = connection.inbox().list(&session_key).await.expect("inbox");
+    assert!(inbox.is_empty());
 }

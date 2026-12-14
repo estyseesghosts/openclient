@@ -594,15 +594,13 @@ impl AmarettoConnection {
 /// Builds the slash-command line `session.command` carries. The core owns
 /// what each command means; this checks only what the wire can express.
 /// The daemon's `session.command` body is one `text` field starting with
-/// `/`, so attachments and steer delivery have no place to go. Queued
-/// delivery needs no field: the daemon admits commands to the session in
-/// order (the compaction path in `connection.rs` relies on the same rule).
+/// `/`, so attachments have no place to go. Delivery travels in its own
+/// field, and the core steers or queues the command.
 fn command_line(
     name: &str,
     text: &str,
     files: &[PromptFileAttachment],
     agents: &[PromptAgentAttachment],
-    delivery: Option<Delivery>,
 ) -> Result<String, BackendError> {
     if name.is_empty() || name.starts_with('/') || name.chars().any(char::is_whitespace) {
         return Err(BackendError::new(
@@ -613,11 +611,6 @@ fn command_line(
     if !files.is_empty() || !agents.is_empty() {
         return Err(BackendError::unsupported(
             "attachments on amaretto server commands",
-        ));
-    }
-    if delivery == Some(Delivery::Steer) {
-        return Err(BackendError::unsupported(
-            "steering a server command into a running turn",
         ));
     }
     let arguments = text.trim();
@@ -647,8 +640,17 @@ impl ManagementBackend for AmarettoConnection {
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            let line = command_line(name, text, files, agents, delivery)?;
-            let body = crate::connection::json_body(&SessionCommandReq { text: line })?;
+            let line = command_line(name, text, files, agents)?;
+            // Steer goes to the core, which steers the command into the
+            // running turn or queues it after the turn, like a prompt.
+            let delivery = delivery.map(|delivery| match delivery {
+                Delivery::Steer => amaretto_proto::client::QueueDelivery::Steer,
+                Delivery::Queue => amaretto_proto::client::QueueDelivery::Queue,
+            });
+            let body = crate::connection::json_body(&SessionCommandReq {
+                text: line,
+                delivery,
+            })?;
             // The reply is an empty success. The command's output
             // arrives as core events on the session, not in the reply.
             let _: EmptyBody = self

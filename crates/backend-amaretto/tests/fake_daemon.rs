@@ -1098,6 +1098,10 @@ async fn server_commands_become_one_slash_line_on_the_session() {
         .run_command(&target(&key), "mcp", "", &[], &[], Some(Delivery::Queue))
         .await
         .expect("a bare command, queued");
+    commands
+        .run_command(&target(&key), "mcp", "", &[], &[], Some(Delivery::Steer))
+        .await
+        .expect("a bare command, steered into the running turn");
 
     // Refusals never reach the wire.
     let refused = [
@@ -1109,9 +1113,6 @@ async fn server_commands_become_one_slash_line_on_the_session() {
             .await,
         commands
             .run_command(&target(&key), "", "", &[], &[], None)
-            .await,
-        commands
-            .run_command(&target(&key), "mcp", "", &[], &[], Some(Delivery::Steer))
             .await,
     ];
     for result in refused {
@@ -1140,7 +1141,17 @@ async fn server_commands_become_one_slash_line_on_the_session() {
         .filter(|frame| frame.t == amaretto_proto::client::SESSION_COMMAND)
         .map(|frame| frame.body["text"].as_str().expect("text").to_owned())
         .collect();
-    assert_eq!(texts, ["/permissions auto", "/mcp"]);
+    assert_eq!(texts, ["/permissions auto", "/mcp", "/mcp"]);
+    let deliveries: Vec<Option<String>> = daemon
+        .received()
+        .iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_COMMAND)
+        .map(|frame| frame.body["delivery"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        deliveries,
+        [None, Some("queue".to_owned()), Some("steer".to_owned())]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

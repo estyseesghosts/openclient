@@ -31,6 +31,7 @@ use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
+use amaretto_proto::client::QueueDelivery;
 use amaretto_proto::client::SessionAgentsListRes;
 use amaretto_proto::client::SessionAttachReq;
 use amaretto_proto::client::SessionAttachRes;
@@ -50,12 +51,15 @@ use amaretto_proto::client::SessionMcpListRes;
 use amaretto_proto::client::SessionQueueCancelReq;
 use amaretto_proto::client::SessionQueueCancelRes;
 use amaretto_proto::client::SessionQueueListRes;
+use amaretto_proto::client::SessionQueueUpdateReq;
+use amaretto_proto::client::SessionQueueUpdateRes;
 use amaretto_proto::client::SessionRespondReq;
 use amaretto_proto::client::SessionRespondRes;
 use amaretto_proto::client::SessionSteerReq;
 use amaretto_proto::client::SessionSteerRes;
 use amaretto_proto::client::SessionSwitchFrame;
 use amaretto_proto::client::StateNotif;
+use amaretto_proto::client::StatusNotif;
 use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
 use amaretto_proto::client::ViewFrame;
@@ -900,12 +904,27 @@ async fn upload_attachment(
     committed_attachment(&commit, &decoded.name, declared_size, commit.image)
 }
 
+/// Records one session's queue counts and reports whether they moved
+/// from the last values seen. A session seen for the first time counts
+/// from zero, so an empty queue is not a change.
+fn queue_counts_moved(
+    seen: &mut HashMap<String, (u64, u64)>,
+    sid: &str,
+    counts: (u64, u64),
+) -> bool {
+    seen.insert(sid.to_owned(), counts).unwrap_or((0, 0)) != counts
+}
+
 /// Live event source: one broadcast subscription plus the stateful
 /// translator for committed events.
 struct LiveEvents {
     server: ServerId,
     receiver: broadcast::Receiver<RawNotif>,
     translator: LiveTranslator,
+    /// Last reported (steer, deferred) queue counts per amaretto
+    /// session id. A change here is what tells the runtime its
+    /// cached inbox is stale.
+    queue_counts: HashMap<String, (u64, u64)>,
 }
 
 impl LiveEvents {
@@ -1129,9 +1148,32 @@ impl LiveEvents {
                     _ => plain(ServerChange::Other),
                 }
             }
-            amaretto_proto::client::LIVE
-            | amaretto_proto::client::STATUS
-            | amaretto_proto::client::COMMANDS => plain(ServerChange::Other),
+            amaretto_proto::client::STATUS => {
+                let Some(sid) = raw.sid.as_deref() else {
+                    return plain(ServerChange::Other);
+                };
+                let Ok(key) = self.session_key(sid) else {
+                    return plain(ServerChange::Other);
+                };
+                let Ok(notif) = serde_json::from_value::<StatusNotif>(raw.body) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                // The status carries the queue counts, not the entries.
+                // A moved count means the queue changed, so the runtime
+                // re-reads it. Steers and deferred messages are counted
+                // separately, so a cancel shows as a count change too.
+                let counts = (notif.status.steer_queued, notif.status.deferred_queued);
+                if queue_counts_moved(&mut self.queue_counts, sid, counts) {
+                    plain(ServerChange::InboxChanged {
+                        session: key.session().clone(),
+                    })
+                } else {
+                    plain(ServerChange::Other)
+                }
+            }
+            amaretto_proto::client::LIVE | amaretto_proto::client::COMMANDS => {
+                plain(ServerChange::Other)
+            }
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
@@ -1253,6 +1295,7 @@ impl SessionBackend for AmarettoConnection {
                 server,
                 receiver: transport.subscribe(),
                 translator: LiveTranslator::default(),
+                queue_counts: HashMap::new(),
             }) as Box<dyn EventSource>)
         })
     }
@@ -1885,6 +1928,35 @@ impl InboxBackend for AmarettoConnection {
         })
     }
 
+    fn update_delivery<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        input: &'a identity::MessageId,
+        delivery: Delivery,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            let delivery = match delivery {
+                Delivery::Steer => QueueDelivery::Steer,
+                Delivery::Queue => QueueDelivery::Queue,
+            };
+            // A false `updated` means the entry was unknown, delivered,
+            // or already in that queue. Like cancel, that is a no-op;
+            // the caller re-reads the inbox for the outcome.
+            let _: SessionQueueUpdateRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_QUEUE_UPDATE,
+                    json_body(&SessionQueueUpdateReq {
+                        id: input.as_str().to_owned(),
+                        delivery,
+                    })?,
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
     fn pending_compactions<'a>(
         &'a self,
         _session: &'a SessionKey,
@@ -1903,6 +1975,7 @@ impl InboxBackend for AmarettoConnection {
             let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionCommandReq {
                 text: "/compact".to_owned(),
+                delivery: None,
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
             let (request_id, _) = transport
@@ -2121,6 +2194,18 @@ impl InspectionBackend for AmarettoConnection {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn queue_count_moves_are_reported_once_per_change() {
+        let mut seen = std::collections::HashMap::new();
+        assert!(!queue_counts_moved(&mut seen, "s1", (0, 0)), "empty start");
+        assert!(queue_counts_moved(&mut seen, "s1", (1, 0)), "steer queued");
+        assert!(!queue_counts_moved(&mut seen, "s1", (1, 0)), "same counts");
+        assert!(queue_counts_moved(&mut seen, "s1", (0, 1)), "steer moved");
+        assert!(queue_counts_moved(&mut seen, "s1", (0, 0)), "cancelled");
+        assert!(queue_counts_moved(&mut seen, "s2", (0, 2)), "new session");
+        assert!(!queue_counts_moved(&mut seen, "s1", (0, 0)), "still empty");
+    }
+
     use super::*;
     use fake_amaretto::session_meta;
     use fake_amaretto::user_message_event;
