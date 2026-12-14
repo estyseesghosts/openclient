@@ -47,6 +47,8 @@ pub(super) fn summary_from_info(
         updated_ms: session.updated_ms as i64,
         agent: session.agent,
         model: session.model,
+        pending_agent: session.pending_agent,
+        pending_model: session.pending_model,
         cost: session.cost,
         tokens: session.tokens,
         outcome: session.outcome,
@@ -907,5 +909,53 @@ impl Actor {
             self.publish();
         }
         Some(children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary_from_info;
+    use harness_api::ModelRef;
+    use harness_api::Usage;
+    use identity::ProjectId;
+    use identity::ServerId;
+    use identity::SessionId;
+
+    #[test]
+    fn pending_switches_survive_into_the_summary() {
+        let record = harness_api::SessionRecord {
+            id: SessionId::try_new("ses_pending").expect("session id"),
+            parent: None,
+            project: ProjectId::try_new("prj_pending").expect("project id"),
+            agent: Some("build".to_owned()),
+            model: Some(ModelRef {
+                provider_id: "fake".to_owned(),
+                id: "test-model".to_owned(),
+                variant: None,
+            }),
+            pending_agent: Some("plan".to_owned()),
+            pending_model: Some(ModelRef {
+                provider_id: "fake".to_owned(),
+                id: "test-model".to_owned(),
+                variant: Some("cheap".to_owned()),
+            }),
+            cost: 0.0,
+            tokens: Usage::default(),
+            outcome: None,
+            title: None,
+            directory: "/srv/repo".to_owned(),
+            revert: None,
+            busy_ms: None,
+            idle_ms: Some(1.0),
+            updated_ms: 1.0,
+            viewed: false,
+            archived: false,
+        };
+        let summary = summary_from_info(ServerId::new(), record);
+        assert_eq!(summary.agent.as_deref(), Some("build"));
+        assert_eq!(summary.pending_agent.as_deref(), Some("plan"));
+        let pending = summary.pending_model.expect("pending model in summary");
+        assert_eq!(pending.provider_id, "fake");
+        assert_eq!(pending.variant.as_deref(), Some("cheap"));
     }
 }

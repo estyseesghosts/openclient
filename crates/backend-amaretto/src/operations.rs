@@ -556,9 +556,10 @@ impl AmarettoConnection {
         }
     }
 
-    /// Makes `agent` the session's active agent and returns the name the
-    /// daemon confirmed. Used by `switch_agent` and by session creation,
-    /// because `session.create` has no agent field.
+    /// Records `agent` as the session's pending switch and returns
+    /// the agent now in effect. Used by `switch_agent` and by the
+    /// first message of a created session, whose creation-time
+    /// agent is deferred to avoid booting a core inside create.
     pub(crate) async fn set_agent(&self, sid: &str, agent: &str) -> Result<String, BackendError> {
         if agent.trim().is_empty() {
             return Err(BackendError::new(
@@ -640,7 +641,15 @@ impl ManagementBackend for AmarettoConnection {
     fn switch_agent<'a>(&'a self, target: &'a OperationTarget, agent: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            self.set_agent(&sid, agent).await.map(|_| ())
+            // An explicit switch supersedes a creation-time agent
+            // still deferred for the first message.
+            let switched = self.set_agent(&sid, agent).await;
+            if switched.is_ok() {
+                if let Ok(mut deferred) = self.deferred_agents.lock() {
+                    deferred.remove(&sid);
+                }
+            }
+            switched.map(|_| ())
         })
     }
 
@@ -656,6 +665,10 @@ impl ManagementBackend for AmarettoConnection {
         Box::pin(async move {
             let sid = self.own_target(target)?;
             let line = command_line(name, text, files, agents)?;
+            // A command is a user message too: a creation-time
+            // agent deferred to the first message applies ahead
+            // of it, with a refusal failing this command.
+            self.apply_deferred_agent(&sid).await?;
             // Steer goes to the core, which steers the command into the
             // running turn or queues it after the turn, like a prompt.
             let delivery = delivery.map(|delivery| match delivery {

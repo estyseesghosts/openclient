@@ -366,6 +366,8 @@ fn session_summaries(count: usize) -> Vec<runtime::SessionSummary> {
             updated_ms: index as i64,
             agent: None,
             model: None,
+            pending_agent: None,
+            pending_model: None,
             cost: 0.0,
             tokens: harness_api::Usage::default(),
             outcome: None,

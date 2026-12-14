@@ -116,6 +116,8 @@ mod tests {
             updated_ms: 0,
             agent: None,
             model: None,
+            pending_agent: None,
+            pending_model: None,
             cost: 0.0,
             tokens: harness_api::Usage::default(),
             outcome: None,

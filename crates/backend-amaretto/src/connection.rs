@@ -188,6 +188,12 @@ pub struct AmarettoConnection {
     /// rewind is atomic (fork plus restore in one frame), so the
     /// stage/commit split lives here until commit sends it.
     pub(crate) staged_rewinds: Mutex<HashMap<String, crate::operations::StagedRewind>>,
+    /// Agents chosen at creation, keyed by session id, not yet
+    /// applied: `session.agent.set` boots a core, so creation
+    /// records the choice here and the first user message applies
+    /// it through the same deferred switch a mid-session switch
+    /// uses. An entry survives until that switch is recorded.
+    pub(crate) deferred_agents: Mutex<HashMap<String, String>>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -306,6 +312,7 @@ impl AmarettoConnection {
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
             staged_rewinds: Mutex::new(HashMap::new()),
+            deferred_agents: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -333,6 +340,7 @@ impl AmarettoConnection {
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
             staged_rewinds: Mutex::new(HashMap::new()),
+            deferred_agents: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -663,13 +671,83 @@ impl AmarettoConnection {
         transport.request_typed(frame, Some(sid), body).await
     }
 
+    /// Sends one directory-keyed catalog request (`catalog.*`)
+    /// and decodes its reply. The daemon answers these from a
+    /// session-less catalog core for the directory, so no
+    /// session need exist; the reply shapes are the same as the
+    /// session-scoped catalog frames.
+    pub(crate) async fn catalog_typed<T>(
+        &self,
+        frame: &str,
+        directory: &str,
+    ) -> Result<T, BackendError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let transport = self.live_transport().await?;
+        let body = json_body(&amaretto_proto::client::CatalogDirectoryReq {
+            directory: directory.to_owned(),
+        })?;
+        transport.request_typed(frame, None, body).await
+    }
+
+    /// The creation-time agent still deferred for one session.
+    pub(crate) fn deferred_agent(&self, sid: &str) -> Option<String> {
+        self.deferred_agents
+            .lock()
+            .ok()
+            .and_then(|agents| agents.get(sid).cloned())
+    }
+
+    /// Surfaces a still-deferred creation agent as the record's
+    /// pending agent when the daemon has reported none: the
+    /// daemon cannot report a switch it was never sent, and
+    /// sending it at creation would boot a core.
+    pub(crate) fn overlay_deferred_agent(&self, record: &mut SessionRecord) {
+        if record.pending_agent.is_none() {
+            record.pending_agent = self.deferred_agent(record.id.as_str());
+        }
+    }
+
+    /// Applies the creation-time agent deferred for one session,
+    /// through the same `set_agent` path a mid-session switch
+    /// takes, so the daemon records it as the pending switch the
+    /// next user message applies. Called at the head of the
+    /// first message send: a slow core boot or a refused agent
+    /// fails that message, never a creation that already
+    /// succeeded on the daemon. The entry is dropped only once
+    /// the switch is recorded, so a failed first message keeps
+    /// the choice for the next attempt.
+    pub(crate) async fn apply_deferred_agent(&self, sid: &str) -> Result<(), BackendError> {
+        let Some(agent) = self.deferred_agent(sid) else {
+            return Ok(());
+        };
+        self.set_agent(sid, &agent)
+            .await
+            .map_err(|error| BackendError {
+                kind: error.kind,
+                status: error.status,
+                message: format!(
+                    "amaretto session {sid} could not set agent {agent}: {}",
+                    error.message
+                ),
+                too_large: error.too_large,
+            })?;
+        if let Ok(mut agents) = self.deferred_agents.lock() {
+            agents.remove(sid);
+        }
+        Ok(())
+    }
+
     /// Finds a session to ask directory-keyed catalog questions
-    /// of. Amaretto answers agent, MCP and file-search frames
-    /// per session, never per directory, so a location catalog
-    /// read goes through a session in that location: a cached
-    /// one first (the first-seen), else the newest session the
-    /// daemon lists for the directory. With no session there,
-    /// there is no honest answer to give.
+    /// of. Agent and MCP catalogs have directory-keyed frames
+    /// (`catalog.*`) with the same reply shapes, used when no
+    /// session exists here; file search is session-scoped only.
+    /// A location read through a session uses a cached one first
+    /// (the first-seen), else the newest session the daemon
+    /// lists for the directory. With no session there and no
+    /// directory frame for the question, there is no honest
+    /// answer to give.
     async fn session_for_directory(&self, directory: &str) -> Result<String, BackendError> {
         let transport = self.live_transport().await?;
         if let Some(sid) = transport.session_in_directory(directory) {
@@ -1339,6 +1417,7 @@ impl SessionBackend for AmarettoConnection {
                 .collect::<Result<_, _>>()?;
             for record in &mut page {
                 record.revert = self.staged_revert(record.id.as_str());
+                self.overlay_deferred_agent(record);
             }
             let covered = offset + page.len() as u64;
             let next = if total > covered {
@@ -1364,6 +1443,7 @@ impl SessionBackend for AmarettoConnection {
                         Some(attach.state.turn),
                     )?;
                     record.revert = self.staged_revert(&sid);
+                    self.overlay_deferred_agent(&mut record);
                     Ok(record)
                 }
                 Err(error) if error.kind == ErrorKind::Busy => {
@@ -1388,6 +1468,7 @@ impl SessionBackend for AmarettoConnection {
                     };
                     let mut record = catalog::session_record(meta, None, None)?;
                     record.revert = self.staged_revert(&sid);
+                    self.overlay_deferred_agent(&mut record);
                     Ok(record)
                 }
                 Err(error) => Err(error),
@@ -1400,10 +1481,30 @@ impl SessionBackend for AmarettoConnection {
             if new.title.is_some() {
                 return Err(BackendError::unsupported("session titles at creation"));
             }
+            // A blank agent can never be recorded, so refuse it
+            // before anything is created rather than after.
+            if new
+                .agent
+                .as_deref()
+                .is_some_and(|agent| agent.trim().is_empty())
+            {
+                return Err(BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "the agent name must not be empty",
+                ));
+            }
             let transport = self.live_transport().await?;
-            // `session.create` has no agent field, so a chosen agent is
-            // applied right after creation, the same `session.agent.set`
-            // a later switch sends. The session exists by then.
+            // `session.create` has no agent field. Sending
+            // `session.agent.set` here would boot a Lisp core
+            // inside the create call, so a slow or failed boot
+            // used to report a creation failure for a session
+            // the daemon had already created. Instead the
+            // session is reported created and the chosen agent
+            // is held as this connection's deferred switch: the
+            // first user message applies it through the same
+            // `session.agent.set` a mid-session switch sends
+            // (see `apply_deferred_agent`), and a refusal there
+            // fails that message, not this creation.
             let body = serde_json::to_value(SessionCreateReq {
                 cwd: new.directory.as_str().to_owned(),
                 model: new.model.as_ref().map(catalog::wire_model_ref),
@@ -1416,24 +1517,10 @@ impl SessionBackend for AmarettoConnection {
                 .await?;
             let mut record = catalog::session_record(&reply.session, None, None)?;
             if let Some(agent) = new.agent.as_deref() {
-                let sid = reply.session.id.clone();
-                match self.set_agent(&sid, agent).await {
-                    Ok(active) => record.agent = Some(active),
-                    Err(error) => {
-                        // The session is already created; say so, so the
-                        // caller reconciles by listing instead of retrying
-                        // the whole creation.
-                        return Err(BackendError {
-                            kind: error.kind,
-                            status: error.status,
-                            message: format!(
-                                "amaretto created session {sid} but could not set agent {agent}: {}",
-                                error.message
-                            ),
-                            too_large: error.too_large,
-                        });
-                    }
+                if let Ok(mut deferred) = self.deferred_agents.lock() {
+                    deferred.insert(reply.session.id.clone(), agent.to_owned());
                 }
+                record.pending_agent = Some(agent.to_owned());
             }
             Ok(record)
         })
@@ -1553,6 +1640,11 @@ impl SessionBackend for AmarettoConnection {
             }
             let sid = self.own_target(target)?;
             let session_id = target.session().session().clone();
+            // A creation-time agent deferred to this first
+            // message: applying it now boots the core ahead of
+            // the input that follows, and a refusal fails this
+            // message with the choice kept for a retry.
+            self.apply_deferred_agent(&sid).await?;
             let transport = self.live_transport().await?;
             // Decode and validate every file before uploading any,
             // then upload each through the blob frames. The input
@@ -1765,14 +1857,26 @@ impl CatalogBackend for AmarettoConnection {
 
     fn agents<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<harness_api::AgentInfo>> {
         Box::pin(async move {
-            let sid = self.session_for_directory(directory).await?;
-            let reply: SessionAgentsListRes = self
-                .session_typed(
-                    &sid,
-                    amaretto_proto::client::SESSION_AGENTS_LIST,
-                    json_body(&EmptyBody {})?,
-                )
-                .await?;
+            // A session in the directory carries the live core's
+            // definitions, so it is asked first. With no session
+            // there, the directory-keyed catalog frame answers
+            // with the same reply shape from a session-less
+            // catalog core instead of failing NotFound.
+            let reply: SessionAgentsListRes = match self.session_for_directory(directory).await {
+                Ok(sid) => {
+                    self.session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_AGENTS_LIST,
+                        json_body(&EmptyBody {})?,
+                    )
+                    .await?
+                }
+                Err(error) if error.kind == ErrorKind::NotFound => {
+                    self.catalog_typed(amaretto_proto::client::CATALOG_AGENTS_LIST, directory)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
             Ok(reply.agents.iter().map(catalog::agent_info).collect())
         })
     }
@@ -1782,14 +1886,26 @@ impl CatalogBackend for AmarettoConnection {
         directory: &'a str,
     ) -> Pending<'a, Vec<harness_api::McpServerInfo>> {
         Box::pin(async move {
-            let sid = self.session_for_directory(directory).await?;
-            let reply: SessionMcpListRes = self
-                .session_typed(
-                    &sid,
-                    amaretto_proto::client::SESSION_MCP_LIST,
-                    json_body(&EmptyBody {})?,
-                )
-                .await?;
+            // As with agents: the session-scoped frame carries
+            // the live core's mounted state and is asked first
+            // when a session exists; the directory-keyed catalog
+            // frame (same reply shape) covers a directory with
+            // no session yet.
+            let reply: SessionMcpListRes = match self.session_for_directory(directory).await {
+                Ok(sid) => {
+                    self.session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_MCP_LIST,
+                        json_body(&EmptyBody {})?,
+                    )
+                    .await?
+                }
+                Err(error) if error.kind == ErrorKind::NotFound => {
+                    self.catalog_typed(amaretto_proto::client::CATALOG_MCP_LIST, directory)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            };
             Ok(reply.servers.iter().map(catalog::mcp_server_info).collect())
         })
     }

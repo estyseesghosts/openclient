@@ -1047,7 +1047,7 @@ fn fake_status(permission_mode: &str) -> amaretto_proto::client::Status {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chosen_agent_is_set_on_the_session_after_it_is_created() {
+async fn a_chosen_agent_is_deferred_from_creation_to_the_first_message() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
         amaretto_proto::client::SESSION_CREATE => {
             Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
@@ -1055,18 +1055,21 @@ async fn a_chosen_agent_is_set_on_the_session_after_it_is_created() {
         amaretto_proto::client::SESSION_AGENT_SET => {
             let req: amaretto_proto::client::SessionAgentSetReq =
                 serde_json::from_value(frame.body.clone()).expect("agent set body");
+            // The daemon records the switch as pending; the
+            // agent in effect stays the default until the next
+            // user message.
             Step::send(vec![reply(
                 frame,
                 amaretto_proto::client::SessionAgentSetRes {
-                    agent: req.name,
+                    agent: "build".to_owned(),
                     moo: "plan".to_owned(),
-                    pending_agent: None,
+                    pending_agent: Some(req.name),
                 },
             )])
         }
         _ => Step::send(vec![reply(frame, EmptyBody {})]),
     });
-    let (_server, connection) = daemon.connect();
+    let (server, connection) = daemon.connect();
     let record = connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
@@ -1075,29 +1078,52 @@ async fn a_chosen_agent_is_set_on_the_session_after_it_is_created() {
             title: None,
         })
         .await
-        .expect("create with an agent");
-    assert_eq!(record.agent.as_deref(), Some("plan"));
+        .expect("create with an agent succeeds without booting a core");
+    assert_eq!(record.pending_agent.as_deref(), Some("plan"));
+    assert_eq!(
+        record.agent.as_deref(),
+        None,
+        "no agent is in effect until the deferred switch applies"
+    );
+    assert!(
+        daemon
+            .received()
+            .iter()
+            .all(|frame| frame.t != amaretto_proto::client::SESSION_AGENT_SET),
+        "creation sends no agent.set frame"
+    );
 
+    // The first user message applies the deferred switch ahead
+    // of its own input frame.
+    let key = session_key(server);
+    let draft = PromptDraft {
+        text: "hello".to_owned(),
+        ..PromptDraft::default()
+    };
+    connection
+        .send_prompt(&target(&key), &draft)
+        .await
+        .expect("first message");
     let frames = daemon.received();
-    let create = frames
-        .iter()
-        .position(|frame| frame.t == amaretto_proto::client::SESSION_CREATE)
-        .expect("create frame");
     let agent_set = frames
         .iter()
         .position(|frame| frame.t == amaretto_proto::client::SESSION_AGENT_SET)
         .expect("agent set frame");
-    assert!(create < agent_set, "the agent is set after creation");
+    let input = frames
+        .iter()
+        .position(|frame| frame.t == amaretto_proto::client::SESSION_INPUT)
+        .expect("input frame");
+    assert!(agent_set < input, "the switch is recorded before the input");
     assert_eq!(frames[agent_set].sid.as_deref(), Some(SID));
     assert_eq!(frames[agent_set].body["name"], "plan");
     assert!(
-        frames[create].body.get("agent").is_none(),
-        "session.create has no agent field"
+        frames[input].t == amaretto_proto::client::SESSION_INPUT,
+        "the message itself was admitted"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_agent_after_creation_names_the_created_session() {
+async fn a_refused_deferred_agent_fails_the_first_message_not_creation() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
         amaretto_proto::client::SESSION_CREATE => {
             Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
@@ -1109,8 +1135,8 @@ async fn a_refused_agent_after_creation_names_the_created_session() {
         )]),
         _ => Step::send(vec![reply(frame, EmptyBody {})]),
     });
-    let (_server, connection) = daemon.connect();
-    let error = connection
+    let (server, connection) = daemon.connect();
+    let record = connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
             model: None,
@@ -1118,12 +1144,124 @@ async fn a_refused_agent_after_creation_names_the_created_session() {
             title: None,
         })
         .await
-        .expect_err("a refused agent fails the creation");
+        .expect("creation succeeds although the agent will be refused");
+    assert_eq!(record.pending_agent.as_deref(), Some("ghost"));
+
+    let key = session_key(server);
+    let draft = PromptDraft {
+        text: "hello".to_owned(),
+        ..PromptDraft::default()
+    };
+    let error = connection
+        .send_prompt(&target(&key), &draft)
+        .await
+        .expect_err("the first message surfaces the refused agent");
     assert!(
         error.message.contains(SID) && error.message.contains("ghost"),
-        "the error names the created session and the agent: {}",
+        "the error names the session and the agent: {}",
         error.message
     );
+    assert!(
+        daemon
+            .received()
+            .iter()
+            .all(|frame| frame.t != amaretto_proto::client::SESSION_INPUT),
+        "a refused switch admits no input"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalogs_answer_without_a_session_in_the_directory() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_LIST => Step::send(vec![reply(
+            frame,
+            SessionListRes {
+                sessions: Vec::new(),
+            },
+        )]),
+        amaretto_proto::client::CATALOG_AGENTS_LIST => Step::send(vec![reply(
+            frame,
+            amaretto_proto::client::SessionAgentsListRes {
+                agents: vec![amaretto_proto::client::AgentInfo {
+                    name: "plan".to_owned(),
+                    description: "the plan agent".to_owned(),
+                    kind: amaretto_proto::client::AgentKind::Primary,
+                    mode: "plan".to_owned(),
+                    permission: "ask".to_owned(),
+                    model: None,
+                    tool_restrictions: None,
+                }],
+            },
+        )]),
+        amaretto_proto::client::CATALOG_MCP_LIST => Step::send(vec![reply(
+            frame,
+            amaretto_proto::client::SessionMcpListRes {
+                servers: vec![amaretto_proto::client::McpServerInfo {
+                    name: "fs".to_owned(),
+                    state: "ready".to_owned(),
+                    tools: Vec::new(),
+                }],
+            },
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (_server, connection) = daemon.connect();
+
+    let agents = connection
+        .catalogs()
+        .agents("/srv/empty")
+        .await
+        .expect("agents without a session");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].id, "plan");
+    let servers = connection
+        .catalogs()
+        .mcp_servers("/srv/empty")
+        .await
+        .expect("mcp servers without a session");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "fs");
+    assert_eq!(servers[0].status, harness_api::McpStatus::Connected);
+
+    for frame_type in [
+        amaretto_proto::client::CATALOG_AGENTS_LIST,
+        amaretto_proto::client::CATALOG_MCP_LIST,
+    ] {
+        let frame = daemon
+            .received()
+            .into_iter()
+            .find(|frame| frame.t == frame_type)
+            .unwrap_or_else(|| panic!("catalog frame {frame_type} was sent"));
+        assert_eq!(frame.sid, None, "catalog frames are session-less");
+        assert_eq!(frame.body["directory"], "/srv/empty");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_switches_ride_the_session_record() {
+    let mut status = fake_status("ask");
+    status.pending_agent = Some("plan".to_owned());
+    status.pending_model = Some("fake/test-model#cheap".to_owned());
+    let daemon = FakeDaemon::start(move |frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            SessionAttachRes {
+                status: Some(status.clone()),
+                ..attach_res(Vec::new(), None, TurnState::Idle, Vec::new())
+            },
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let record = connection
+        .session(&session_key(server))
+        .await
+        .expect("session");
+    assert_eq!(record.pending_agent.as_deref(), Some("plan"));
+    let pending = record.pending_model.expect("pending model");
+    assert_eq!(pending.provider_id, "fake");
+    assert_eq!(pending.id, "test-model");
+    assert_eq!(pending.variant.as_deref(), Some("cheap"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

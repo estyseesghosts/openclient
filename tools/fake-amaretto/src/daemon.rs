@@ -45,6 +45,7 @@ use amaretto_proto::client::BlobBeginReq;
 use amaretto_proto::client::BlobBeginRes;
 use amaretto_proto::client::BlobCommitReq;
 use amaretto_proto::client::BlobCommitRes;
+use amaretto_proto::client::CatalogDirectoryReq;
 use amaretto_proto::client::CommandInfo;
 use amaretto_proto::client::CommandsNotif;
 use amaretto_proto::client::CorePresence;
@@ -850,6 +851,11 @@ async fn dispatch(
 ) -> bool {
     let req_id = frame.id.unwrap_or(0);
     match frame.t.as_str() {
+        amaretto_proto::client::CATALOG_AGENTS_LIST
+        | amaretto_proto::client::CATALOG_MCP_LIST => {
+            let _ = tx.send(handle_catalog(inner, req_id, &frame.t, &frame.body));
+            false
+        }
         amaretto_proto::client::SESSION_LIST => {
             let _ = tx.send(handle_list(inner, req_id, &frame.body));
             false
@@ -2124,6 +2130,40 @@ fn apply_pending_selections(record: &mut SessionRecord) {
     if let Some(model) = record.pending_model.take() {
         record.meta.model = model;
     }
+}
+
+/// Answers a directory-keyed catalog frame the way the real
+/// daemon's session-less catalog core does: from the first
+/// scripted session in the directory, if one is scripted. A
+/// directory with no scripted session is `not_found`, the fake's
+/// stand-in for a catalog core that cannot boot there.
+fn handle_catalog(inner: &Inner, req_id: u64, frame_type: &str, body: &Value) -> Envelope {
+    let req: CatalogDirectoryReq = match serde_json::from_value(body.clone()) {
+        Ok(req) => req,
+        Err(err) => return bad_request(req_id, format!("bad catalog body: {err}")),
+    };
+    let state = inner.state.lock().expect("fake daemon state lock poisoned");
+    let Some(record) = state
+        .sessions
+        .iter()
+        .find(|record| record.meta.cwd == req.directory)
+    else {
+        return err_reply(
+            req_id,
+            ErrorCode::NotFound,
+            &format!("no catalog for directory {}", req.directory),
+        );
+    };
+    let result = if frame_type == amaretto_proto::client::CATALOG_AGENTS_LIST {
+        let mut agents = record.agents.clone();
+        agents.sort_by(|a, b| a.name.cmp(&b.name));
+        body_value(SessionAgentsListRes { agents })
+    } else {
+        let mut servers = record.mcp_servers.clone();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+        body_value(SessionMcpListRes { servers })
+    };
+    Envelope::reply_ok(req_id, result)
 }
 
 fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
