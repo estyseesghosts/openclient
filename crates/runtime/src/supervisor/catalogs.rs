@@ -304,7 +304,6 @@ impl Actor {
             return;
         };
         let epoch = self.connection.epoch;
-        let session = target.session().clone();
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
             let _ = completion.send(Err(
@@ -323,8 +322,6 @@ impl Actor {
             let completion = settle.take_sender();
             Completion::SwitchModel {
                 epoch,
-                session,
-                model,
                 completion,
                 result,
             }
@@ -446,10 +443,9 @@ impl Actor {
             }
             Completion::SwitchModel {
                 epoch,
-                session,
-                model,
                 completion,
                 result,
+                ..
             } => {
                 if epoch != self.connection.epoch {
                     let _ =
@@ -458,17 +454,9 @@ impl Actor {
                 }
                 match result {
                     Ok(()) => {
-                        if let Some(summary) = self
-                            .sessions
-                            .all
-                            .iter_mut()
-                            .find(|summary| summary.key == session)
-                        {
-                            summary.model = Some(model);
-                        }
-                        self.sessions.shared = self.sessions.all.clone().into();
-                        self.publication.sessions_revision =
-                            self.publication.sessions_revision.wrapping_add(1);
+                        // The backend only recorded the selection: the model
+                        // in effect is what the next status frame reports, so
+                        // the summary is re-read instead of being set here.
                         self.connection.last_error = None;
                         let _ = completion.send(Ok(()));
                         self.refresh_sessions();

@@ -1611,13 +1611,16 @@ impl Connection for AmarettoConnection {
         // UsageLimits stays unadvertised for a plainer reason:
         // amaretto tracks no provider rate-limit windows anywhere,
         // so `session.usage` carries token totals, never a limit
-        // window to report. ModelSelection likewise has no
-        // structured switch frame in the client catalogue.
+        // window to report. ModelSelection is advertised with the
+        // same deferred semantics as agent switching: the daemon
+        // records the selection and the core applies it with the
+        // next user message.
         matches!(
             feature,
             Feature::Models
                 | Feature::Agents
                 | Feature::AgentSelection
+                | Feature::ModelSelection
                 | Feature::Mcp
                 | Feature::Commands
                 | Feature::Interactions

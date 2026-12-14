@@ -411,7 +411,7 @@ mod tests {
         assert!(connection.supports(Feature::Inbox));
         assert!(connection.supports(Feature::Goals));
         assert!(connection.supports(Feature::FileSearch));
-        assert!(!connection.supports(Feature::ModelSelection));
+        assert!(connection.supports(Feature::ModelSelection));
         assert!(!connection.supports(Feature::UsageLimits));
         assert!(connection.supports(Feature::Fork));
         assert!(connection.supports(Feature::Compaction));

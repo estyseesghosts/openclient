@@ -61,6 +61,8 @@ use amaretto_proto::client::SessionJobsListReq;
 use amaretto_proto::client::SessionJobsListRes;
 use amaretto_proto::client::SessionJobsOutputReq;
 use amaretto_proto::client::SessionJobsOutputRes;
+use amaretto_proto::client::SessionModelSetReq;
+use amaretto_proto::client::SessionModelSetRes;
 use amaretto_proto::client::SessionRenameReq;
 use amaretto_proto::client::SessionShellKillRes;
 use amaretto_proto::client::SessionShellRunReq;
@@ -76,6 +78,7 @@ use harness_api::HistoryRecord;
 use harness_api::JobBackend;
 use harness_api::JobInfo;
 use harness_api::ManagementBackend;
+use harness_api::ModelRef;
 use harness_api::Pending;
 use harness_api::PromptAgentAttachment;
 use harness_api::PromptFileAttachment;
@@ -564,12 +567,15 @@ impl AmarettoConnection {
             )
             .await?;
         // The daemon's refusal for an unknown or subagent-only name
-        // arrives as its own bad_request. A reply naming a different
-        // agent than the one asked for is not the switch requested.
-        if reply.agent != agent {
+        // arrives as its own bad_request above. The switch is
+        // recorded, so the reply names the agent in effect now and
+        // the recorded target: the requested agent is either the
+        // recorded one or already the active one. Anything else is
+        // not the switch that was requested.
+        if reply.pending_agent.as_deref() != Some(agent) && reply.agent != agent {
             return Err(BackendError::new(
                 ErrorKind::Conflict,
-                "amaretto switched to a different agent than the one requested",
+                "amaretto recorded a different agent than the one requested",
             ));
         }
         Ok(reply.agent)
@@ -656,6 +662,47 @@ impl ManagementBackend for AmarettoConnection {
             let _: EmptyBody = self
                 .session_typed(&sid, amaretto_proto::client::SESSION_COMMAND, body)
                 .await?;
+            Ok(())
+        })
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        model: &'a ModelRef,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            // The wire form is provider/model#variant, the reference
+            // the daemon validates against its own configuration.
+            let reference = crate::catalog::wire_model_ref(model);
+            if reference.trim().is_empty() {
+                return Err(BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "the model reference must not be empty",
+                ));
+            }
+            let reply: SessionModelSetRes = self
+                .session_typed(
+                    &sid,
+                    amaretto_proto::client::SESSION_MODEL_SET,
+                    crate::connection::json_body(&SessionModelSetReq {
+                        model: reference.clone(),
+                    })?,
+                )
+                .await?;
+            // The selection is recorded and applies with the next
+            // user message, so the reply names either the recorded
+            // reference or, when it equals the active one, the
+            // active reference. Anything else is a different switch.
+            if reply.pending_model.as_deref() != Some(reference.as_str())
+                && reply.model != reference
+            {
+                return Err(BackendError::new(
+                    ErrorKind::Conflict,
+                    "amaretto recorded a different model than the one requested",
+                ));
+            }
             Ok(())
         })
     }
