@@ -1279,7 +1279,10 @@ impl RewindBackend for AmarettoConnection {
         })
     }
 
-    fn commit<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
+    fn commit<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+    ) -> Pending<'a, Option<identity::SessionId>> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
             let staged = self
@@ -1301,7 +1304,7 @@ impl RewindBackend for AmarettoConnection {
             if let Ok(mut map) = self.staged_rewinds.lock() {
                 map.remove(&sid);
             }
-            Ok(())
+            Ok(outcome.new_session.map(|record| record.id))
         })
     }
 

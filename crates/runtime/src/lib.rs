@@ -34,6 +34,7 @@ pub use commands::ParentLookup;
 pub use commands::QueueRecallOutcome;
 pub use commands::QueueRequest;
 pub use commands::RevertAction;
+pub use commands::RevertOutcome;
 pub use commands::ServerCommand;
 pub use commands::SessionMutationOutcome;
 pub use commands::ShellOutputOutcome;

@@ -704,8 +704,11 @@ impl domain::RewindBackend for OpenCodeConnection {
             Ok(session_values::revert_state(&state))
         })
     }
-    fn commit<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
-        unit(Box::pin(self.client.revert_commit(target)))
+    fn commit<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+    ) -> Pending<'a, Option<identity::SessionId>> {
+        call(Box::pin(self.client.revert_commit(target)), |()| Ok(None))
     }
     fn clear<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
         unit(Box::pin(self.client.revert_clear(target)))

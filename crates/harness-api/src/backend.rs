@@ -616,8 +616,9 @@ pub trait RewindBackend: Send + Sync {
     ) -> Pending<'a, RevertState> {
         unsupported("rewind")
     }
-    /// Makes a staged rewind permanent.
-    fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+    /// Makes a staged rewind permanent. Resolves to the session the rewind
+    /// forked, when the harness forks one (`None` when it rewinds in place).
+    fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
         unsupported("rewind")
     }
     /// Discards a staged rewind.

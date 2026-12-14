@@ -824,7 +824,7 @@ impl ServerHandle {
         &self,
         target: OperationTarget,
         action: crate::commands::RevertAction,
-    ) -> Result<CommandOutcome, RuntimeError> {
+    ) -> Result<crate::commands::RevertOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::Revert {
             target,

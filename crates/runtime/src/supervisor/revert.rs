@@ -20,6 +20,7 @@ use super::Completion;
 use super::Input;
 use crate::commands::CommandOutcome;
 use crate::commands::RevertAction;
+use crate::commands::RevertOutcome;
 use crate::snapshot::RevertPhase;
 use crate::snapshot::SessionActivity;
 
@@ -100,31 +101,31 @@ impl Actor {
         &mut self,
         target: OperationTarget,
         action: RevertAction,
-        completion: oneshot::Sender<CommandOutcome>,
+        completion: oneshot::Sender<RevertOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Rewind) {
-            let _ = completion.send(CommandOutcome::Stale {
+            let _ = completion.send(RevertOutcome::new(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         let session = target.session().clone();
         if let Some(reason) = self.revert_refusal(&session, &action) {
-            let _ = completion.send(CommandOutcome::NotAdmitted {
+            let _ = completion.send(RevertOutcome::new(CommandOutcome::NotAdmitted {
                 reason: reason.into(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CommandOutcome::Rejected {
+            let _ = completion.send(RevertOutcome::new(CommandOutcome::Rejected {
                 reason: "offline; nothing was sent".into(),
-            });
+            }));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CommandOutcome::LocalOverload {
+            let _ = completion.send(RevertOutcome::new(CommandOutcome::LocalOverload {
                 reason: "the local control queue is full; nothing was sent".into(),
-            });
+            }));
             return;
         };
         let phase = match &action {
@@ -137,21 +138,27 @@ impl Actor {
         let id = self.next_request();
         let mut settle = CallerSettlement::new(
             completion,
-            CommandOutcome::NotAdmitted {
+            RevertOutcome::new(CommandOutcome::NotAdmitted {
                 reason: "the revert step was cancelled before dispatch".into(),
-            },
-            CommandOutcome::Unknown {
+            }),
+            RevertOutcome::new(CommandOutcome::Unknown {
                 reason: "connection changed before the revert step was known".into(),
-            },
+            }),
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
             let result = match &action {
-                RevertAction::Stage { boundary } => {
-                    client.rewind().stage(&target, boundary).await.map(Some)
-                }
-                RevertAction::Commit { .. } => client.rewind().commit(&target).await.map(|()| None),
-                RevertAction::Clear => client.rewind().clear(&target).await.map(|()| None),
+                RevertAction::Stage { boundary } => client
+                    .rewind()
+                    .stage(&target, boundary)
+                    .await
+                    .map(|state| (Some(state), None)),
+                RevertAction::Commit { .. } => client
+                    .rewind()
+                    .commit(&target)
+                    .await
+                    .map(|forked| (None, forked)),
+                RevertAction::Clear => client.rewind().clear(&target).await.map(|()| (None, None)),
             };
             Completion::Revert {
                 epoch,
@@ -212,18 +219,27 @@ impl Actor {
                     reason: reason.clone(),
                 },
             );
-            CommandOutcome::Unknown { reason }
+            RevertOutcome::new(CommandOutcome::Unknown { reason })
         } else {
             match result {
-                Ok(staged) => {
+                Ok((staged, forked)) => {
                     self.reverts.forget(&session);
                     self.set_staged(&session, staged);
                     if matches!(action, RevertAction::Commit { .. }) {
                         self.reload_active(inputs).await;
                     }
-                    CommandOutcome::Succeeded
+                    // The source session stays live; the fork is a new session
+                    // in this server's catalog, so the list must learn of it.
+                    let forked = forked.map(|id| SessionKey::new(self.config.server, id));
+                    if forked.is_some() {
+                        self.refresh_sessions();
+                    }
+                    RevertOutcome {
+                        command: CommandOutcome::Succeeded,
+                        forked,
+                    }
                 }
-                Err(error) => self.revert_failed(session, &error).await,
+                Err(error) => RevertOutcome::new(self.revert_failed(session, &error).await),
             }
         };
         self.publish();

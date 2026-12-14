@@ -13,6 +13,7 @@ use runtime::CommandOutcome;
 use runtime::InboxMutationOutcome;
 use runtime::JobCancelOutcome;
 use runtime::RevertAction;
+use runtime::RevertOutcome;
 use runtime::ServerHandle;
 
 use crate::action_origin::DraftActionOrigin;
@@ -166,7 +167,7 @@ impl PreparedRevert {
     }
 
     /// Dispatches once. An unknown result is reported, never retried.
-    pub async fn dispatch(self) -> OperationOutcome<CommandOutcome> {
+    pub async fn dispatch(self) -> OperationOutcome<RevertOutcome> {
         let result = self.handle.revert(self.target, self.action).await;
         OperationOutcome::new(
             self.operation,
@@ -242,7 +243,7 @@ pub enum PreparedRewind {
 #[non_exhaustive]
 pub enum PreparedRewindOutcome {
     /// The backend stage step settled.
-    Staged(OperationOutcome<CommandOutcome>),
+    Staged(OperationOutcome<RevertOutcome>),
     /// The history revert settled.
     HistoryRevert(OperationOutcome<runtime::SessionMutationOutcome>),
 }

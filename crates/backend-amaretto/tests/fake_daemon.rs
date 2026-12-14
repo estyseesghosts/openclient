@@ -16,12 +16,15 @@ use amaretto_proto::client::CorePresence;
 use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::HelloRes;
+use amaretto_proto::client::HistoryDirection;
 use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::Prompt;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::SessionAttachRes;
 use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionHistoryReq;
+use amaretto_proto::client::SessionHistoryRes;
 use amaretto_proto::client::SessionInputReq;
 use amaretto_proto::client::SessionListRes;
 use amaretto_proto::client::SessionMeta;
@@ -275,6 +278,58 @@ fn turn_note_event(seq: i64, source: &str, text: &str) -> Event {
     )
 }
 
+/// Serves a history page with the daemon's cursor rules: `Older` reads
+/// below the cursor newest-first, `Newer` above it, and the page comes back
+/// ascending with `has_more` when more lies beyond it.
+fn history_reply(frame: &Envelope, events: Vec<Event>) -> Envelope {
+    let req: SessionHistoryReq = serde_json::from_value(frame.body.clone()).expect("history body");
+    let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
+    let mut matching: Vec<Event> = match req.direction {
+        HistoryDirection::Older => events
+            .iter()
+            .rev()
+            .filter(|e| req.cursor.is_none_or(|c| e.seq < c))
+            .take(limit.saturating_add(1))
+            .cloned()
+            .collect(),
+        HistoryDirection::Newer => events
+            .iter()
+            .filter(|e| req.cursor.is_none_or(|c| e.seq > c))
+            .take(limit.saturating_add(1))
+            .cloned()
+            .collect(),
+    };
+    let has_more = matching.len() > limit;
+    matching.truncate(limit);
+    if req.direction == HistoryDirection::Older {
+        matching.reverse();
+    }
+    reply(
+        frame,
+        SessionHistoryRes {
+            events: matching,
+            has_more,
+        },
+    )
+}
+
+fn turn_note_events() -> Vec<Event> {
+    vec![
+        turn_note_event(
+            1,
+            "agent",
+            "<agent-instructions>be nice</agent-instructions>",
+        ),
+        turn_note_event(2, "permissions", "Permission mode changed to ask."),
+        turn_note_event(
+            3,
+            "context",
+            "<context-file path=\"/a\">rules</context-file>",
+        ),
+        user_event(4, "hi"),
+    ]
+}
+
 fn history_events() -> Vec<Event> {
     vec![
         user_event(1, "run it"),
@@ -488,6 +543,9 @@ async fn hello_catalog_sessions_and_commands() {
         amaretto_proto::client::SESSION_CREATE => {
             Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
         }
+        amaretto_proto::client::SESSION_HISTORY => {
+            Step::send(vec![history_reply(frame, vec![user_event(1, "hi")])])
+        }
         amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
             frame,
             attach_res(
@@ -589,6 +647,9 @@ async fn hello_catalog_sessions_and_commands() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_unwraps_scripts_and_prompts_flow() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_HISTORY => {
+            Step::send(vec![history_reply(frame, history_events())])
+        }
         amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
             frame,
             attach_res(history_events(), None, TurnState::Running, Vec::new()),
@@ -758,27 +819,12 @@ async fn history_unwraps_scripts_and_prompts_flow() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_notes_stay_out_of_the_transcript() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_HISTORY => {
+            Step::send(vec![history_reply(frame, turn_note_events())])
+        }
         amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
             frame,
-            attach_res(
-                vec![
-                    turn_note_event(
-                        1,
-                        "agent",
-                        "<agent-instructions>be nice</agent-instructions>",
-                    ),
-                    turn_note_event(2, "permissions", "Permission mode changed to ask."),
-                    turn_note_event(
-                        3,
-                        "context",
-                        "<context-file path=\"/a\">rules</context-file>",
-                    ),
-                    user_event(4, "hi"),
-                ],
-                None,
-                TurnState::Idle,
-                Vec::new(),
-            ),
+            attach_res(turn_note_events(), None, TurnState::Idle, Vec::new()),
         )]),
         _ => Step::send(vec![reply(frame, EmptyBody {})]),
     });
@@ -993,6 +1039,8 @@ fn fake_status(permission_mode: &str) -> amaretto_proto::client::Status {
         tool_style: String::new(),
         steer_queued: 0,
         variant: None,
+        pending_model: None,
+        pending_agent: None,
         deferred_queued: 0,
         goal: None,
     }
@@ -1012,6 +1060,7 @@ async fn a_chosen_agent_is_set_on_the_session_after_it_is_created() {
                 amaretto_proto::client::SessionAgentSetRes {
                     agent: req.name,
                     moo: "plan".to_owned(),
+                    pending_agent: None,
                 },
             )])
         }

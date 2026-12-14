@@ -430,3 +430,45 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
     assert_eq!(error.kind, ErrorKind::ServerFailure);
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_pages_through_the_whole_log_past_the_replay_window() {
+    // The replay window is 2000 events; the log here is longer. Paging must
+    // deliver every message, oldest first, not stop at the window.
+    const MESSAGES: i64 = 2105;
+    let mut session = SessionScenario::new(session_meta(PARENT));
+    for seq in 1..=MESSAGES {
+        session = session.event(user_message_event(seq, &format!("m{seq}")));
+    }
+    let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let parent = key(server, PARENT);
+
+    let mut records = 0_usize;
+    let mut query = HistoryQuery::default();
+    loop {
+        let page = connection
+            .history(&parent, &query)
+            .await
+            .expect("history page");
+        assert!(page.records.len() <= 200, "a page honours its size bound");
+        records += page.records.len();
+        match page.next {
+            Some(next) => {
+                assert!(
+                    !page.records.is_empty(),
+                    "a page that says more is not empty"
+                );
+                query.cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(
+        usize::try_from(MESSAGES).expect("count"),
+        records,
+        "every message in the log is paged through"
+    );
+}

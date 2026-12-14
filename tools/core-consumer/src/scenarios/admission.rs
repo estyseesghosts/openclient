@@ -811,7 +811,8 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
         .dispatch()
         .await
         .result
-        .expect("dispatch");
+        .expect("dispatch")
+        .command;
     assert!(
         matches!(outcome, CommandOutcome::Unknown { .. }),
         "{outcome:?}"
@@ -831,7 +832,8 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
         .dispatch()
         .await
         .result
-        .expect("dispatch");
+        .expect("dispatch")
+        .command;
     assert!(
         matches!(again, CommandOutcome::NotAdmitted { .. }),
         "{again:?}"
@@ -858,7 +860,8 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
         .dispatch()
         .await
         .result
-        .expect("dispatch");
+        .expect("dispatch")
+        .command;
     assert_eq!(cleared, CommandOutcome::Succeeded);
     harness
         .wait(0, |snapshot| {

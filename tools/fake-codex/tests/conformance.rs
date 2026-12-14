@@ -60,6 +60,7 @@ async fn start(kind: Kind) -> Server {
             forked: std::sync::Arc::default(),
             rewind_model: None,
             notices: Vec::new(),
+            fork_on_commit: None,
         }),
         Kind::OpenCode => {
             let config = fake_opencode::server::FakeConfig::default();

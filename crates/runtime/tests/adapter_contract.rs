@@ -88,6 +88,7 @@ async fn a_daemon_error_notice_is_the_last_error_and_a_lesser_one_a_diagnostic()
                 ),
                 (harness_api::NoticeSeverity::Error, "core exited".to_owned()),
             ],
+            fork_on_commit: None,
         }),
     ));
 
@@ -158,6 +159,7 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
             // the accessor value is the one the snapshot must publish.
             rewind_model: Some(harness_api::RewindModel::StagedFiles),
             notices: Vec::new(),
+            fork_on_commit: None,
         }),
     ));
 
@@ -255,4 +257,61 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
         .await
         .expect("submission");
     assert_eq!(*sent.lock().expect("sent"), ["hello"], "{outcome:?}");
+}
+
+/// A committed fork-checkpoint rewind names the session it forked, so the
+/// caller can land in the fork instead of staying in the source.
+#[tokio::test]
+async fn a_committed_fork_checkpoint_rewind_names_the_session_it_forked() {
+    let server = ServerId::new();
+    let forked = SessionId::try_new("ses_rewound").expect("session id");
+    let handle = runtime::spawn(config(
+        server,
+        Arc::new(Minimal {
+            sent: Sent::default(),
+            policy: harness_api::PromptPolicy::default()
+                .with_rewind_model(harness_api::RewindModel::ForkCheckpoint),
+            supports_fork: false,
+            forked: Arc::default(),
+            rewind_model: None,
+            notices: Vec::new(),
+            fork_on_commit: Some(forked.clone()),
+        }),
+    ));
+    let ready = ready_snapshot(&handle).await;
+    let target = ready
+        .active
+        .as_ref()
+        .expect("active session")
+        .target
+        .clone();
+    let boundary = identity::MessageId::try_new("msg_boundary").expect("message id");
+
+    let staged = handle
+        .revert(
+            target.clone(),
+            runtime::RevertAction::Stage {
+                boundary: boundary.clone(),
+            },
+        )
+        .await
+        .expect("stage");
+    assert_eq!(staged.command, CommandOutcome::Succeeded);
+    assert_eq!(staged.forked, None, "staging never forks");
+
+    let committed = handle
+        .revert(target, runtime::RevertAction::Commit { boundary })
+        .await
+        .expect("commit");
+    assert_eq!(committed.command, CommandOutcome::Succeeded);
+    assert_eq!(
+        committed.forked,
+        Some(SessionKey::new(server, forked)),
+        "the commit must report the fork so the caller can land in it"
+    );
+
+    handle
+        .send(runtime::ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
 }
