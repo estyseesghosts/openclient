@@ -530,6 +530,8 @@ mod tests {
             jobs: Default::default(),
             queue: None,
             turn_work: None,
+            live: None,
+            live_revision: 0,
             active: None,
             permissions: Arc::from(Vec::new()),
             forms: Arc::from(Vec::new()),

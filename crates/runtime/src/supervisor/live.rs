@@ -1,0 +1,367 @@
+//! Ephemeral live state per session: the fold of harness-neutral live
+//! and command-output events since the last stream start.
+//!
+//! Only live events feed this store; committed transcript content never
+//! does, and nothing here is persisted. A turn ending (the session going
+//! idle or reaching a terminal execution) forgets the session whole, and
+//! a new connection generation clears every entry, so a replaced stream
+//! cannot leave its blocks on screen. Folding rules mirror the daemon
+//! live-state fold (stream start/reset discard blocks, tool tails and
+//! task lines are capped, older turns never leak into a newer one).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use harness_api::ServerChange;
+use identity::SessionKey;
+
+use crate::snapshot::CommandOutputView;
+use crate::snapshot::LiveBlock;
+use crate::snapshot::LiveBlockKind;
+use crate::snapshot::LiveState;
+use crate::snapshot::LiveTaskActivity;
+use crate::snapshot::LiveToolTail;
+
+/// Sessions retained, least recently updated dropped first.
+const RETAINED: usize = 16;
+/// Maximum retained text per streamed block, keeping the tail.
+const MAX_BLOCK_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum retained output tail per running tool.
+const MAX_TOOL_TAIL_BYTES: usize = 4 * 1024;
+/// Maximum retained background task activity lines.
+const MAX_TASK_ACTIVITIES: usize = 8;
+/// Maximum retained transient command outputs per session.
+const MAX_COMMAND_OUTPUTS: usize = 16;
+
+#[derive(Default)]
+pub(super) struct LiveStates {
+    /// Least recently updated first.
+    entries: VecDeque<(SessionKey, Arc<LiveState>)>,
+}
+
+impl LiveStates {
+    pub(super) fn get(&self, session: &SessionKey) -> Option<Arc<LiveState>> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key == session)
+            .map(|(_, state)| Arc::clone(state))
+    }
+
+    pub(super) fn forget(&mut self, session: &SessionKey) {
+        self.entries.retain(|(key, _)| key != session);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Folds one server change into its session state. Returns whether the
+    /// change is a live or command-output variant this store owns.
+    pub(super) fn apply(&mut self, session: SessionKey, change: &ServerChange) -> bool {
+        let turn = match change {
+            ServerChange::LiveTextDelta { turn, .. }
+            | ServerChange::LiveToolInputDelta { turn, .. }
+            | ServerChange::LiveToolOutput { turn, .. }
+            | ServerChange::LiveActivity { turn, .. }
+            | ServerChange::LiveTaskActivity { turn, .. }
+            | ServerChange::LiveStreamStarted { turn, .. }
+            | ServerChange::LiveStreamReset { turn, .. }
+            | ServerChange::CommandOutput { turn, .. } => turn.as_deref(),
+            _ => return false,
+        };
+        let mut state = self.take(&session, turn);
+        match change {
+            ServerChange::LiveStreamStarted { .. } | ServerChange::LiveStreamReset { .. } => {
+                state.blocks.clear();
+            }
+            ServerChange::LiveTextDelta {
+                block_index,
+                kind,
+                delta,
+                ..
+            } => {
+                let block = text_block(&mut state, *block_index, LiveBlockKind::Text(*kind));
+                block.text.push_str(delta);
+                cap_block(&mut block.text);
+            }
+            ServerChange::LiveToolInputDelta {
+                block_index,
+                tool_name,
+                delta,
+                ..
+            } => {
+                let block = text_block(&mut state, *block_index, LiveBlockKind::ToolInput);
+                if block.tool_name.is_none() {
+                    block.tool_name.clone_from(tool_name);
+                }
+                block.text.push_str(delta);
+                cap_block(&mut block.text);
+            }
+            ServerChange::LiveToolOutput {
+                tool_call_id,
+                delta,
+                ..
+            } => {
+                let position = match state
+                    .tool_tails
+                    .iter()
+                    .position(|tool| tool.tool_call_id == *tool_call_id)
+                {
+                    Some(position) => position,
+                    None => {
+                        state.tool_tails.push(LiveToolTail {
+                            tool_call_id: tool_call_id.clone(),
+                            tail: String::new(),
+                        });
+                        state.tool_tails.len() - 1
+                    }
+                };
+                let tool = &mut state.tool_tails[position];
+                tool.tail.push_str(delta);
+                if tool.tail.len() > MAX_TOOL_TAIL_BYTES {
+                    tool.tail = cap_tail(&tool.tail, MAX_TOOL_TAIL_BYTES).to_owned();
+                }
+            }
+            ServerChange::LiveActivity { text, .. } => state.activity.clone_from(text),
+            ServerChange::LiveTaskActivity { task, text, .. } => {
+                state.task_activities.retain(|entry| entry.task != *task);
+                if let Some(text) = text {
+                    if state.task_activities.len() >= MAX_TASK_ACTIVITIES {
+                        state.task_activities.remove(0);
+                    }
+                    state.task_activities.push(LiveTaskActivity {
+                        task: task.clone(),
+                        text: text.clone(),
+                    });
+                }
+            }
+            ServerChange::CommandOutput {
+                kind,
+                title,
+                body,
+                meta,
+                ..
+            } => {
+                if state.command_outputs.len() >= MAX_COMMAND_OUTPUTS {
+                    state.command_outputs.remove(0);
+                }
+                state.command_outputs.push(CommandOutputView {
+                    turn: turn.map(ToOwned::to_owned),
+                    kind: kind.clone(),
+                    title: title.clone(),
+                    body: body.clone(),
+                    meta: meta.clone(),
+                });
+            }
+            _ => {}
+        }
+        self.store(session, Arc::new(state));
+        true
+    }
+
+    /// Takes the session entry out for mutation, starting fresh when the
+    /// incoming turn names a different turn than the retained one. A
+    /// change that names no turn joins whatever turn is retained, and a
+    /// retained entry with no turn yet adopts the incoming one.
+    fn take(&mut self, session: &SessionKey, turn: Option<&str>) -> LiveState {
+        let existing = self
+            .entries
+            .iter()
+            .position(|(key, _)| key == session)
+            .and_then(|index| self.entries.remove(index))
+            .map(|(_, state)| state);
+        let mut state = existing
+            .filter(|state| match (state.turn.as_deref(), turn) {
+                (Some(retained), Some(incoming)) => retained == incoming,
+                _ => true,
+            })
+            .map_or_else(LiveState::default, Arc::unwrap_or_clone);
+        if state.turn.is_none() {
+            state.turn = turn.map(ToOwned::to_owned);
+        }
+        state
+    }
+
+    fn store(&mut self, session: SessionKey, state: Arc<LiveState>) {
+        if self.entries.len() >= RETAINED {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((session, state));
+    }
+}
+
+fn text_block(state: &mut LiveState, block_index: u32, kind: LiveBlockKind) -> &mut LiveBlock {
+    let position = match state
+        .blocks
+        .iter()
+        .position(|block| block.block_index == block_index && block.kind == kind)
+    {
+        Some(position) => position,
+        None => {
+            state.blocks.push(LiveBlock {
+                block_index,
+                kind,
+                tool_name: None,
+                text: String::new(),
+            });
+            state.blocks.len() - 1
+        }
+    };
+    &mut state.blocks[position]
+}
+
+fn cap_block(text: &mut String) {
+    if text.len() > MAX_BLOCK_TEXT_BYTES {
+        let tail = cap_tail(text, MAX_BLOCK_TEXT_BYTES).to_owned();
+        *text = format!("\u{2026}{tail}");
+    }
+}
+
+/// Keeps the last `max_bytes` of `text`, snapped forward to a UTF-8
+/// character boundary.
+fn cap_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_api::TextKind;
+    use identity::ServerId;
+    use identity::SessionId;
+
+    fn key() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_live").expect("session id"),
+        )
+    }
+
+    fn text_delta(block_index: u32, delta: &str) -> ServerChange {
+        ServerChange::LiveTextDelta {
+            session: SessionId::try_new("ses_live").expect("session id"),
+            turn: Some("t-1".to_owned()),
+            block_index,
+            kind: TextKind::Answer,
+            delta: delta.to_owned(),
+        }
+    }
+
+    #[test]
+    fn interleaved_deltas_accumulate_in_arrival_order() {
+        let mut states = LiveStates::default();
+        let session = key();
+        assert!(states.apply(session.clone(), &text_delta(0, "hel")));
+        assert!(states.apply(
+            session.clone(),
+            &ServerChange::LiveTextDelta {
+                session: SessionId::try_new("ses_live").expect("session id"),
+                turn: Some("t-1".to_owned()),
+                block_index: 1,
+                kind: TextKind::Reasoning,
+                delta: "thi".to_owned(),
+            },
+        ));
+        assert!(states.apply(session.clone(), &text_delta(0, "lo")));
+        let state = states.get(&session).expect("live state");
+        assert_eq!(state.blocks.len(), 2);
+        assert_eq!(state.blocks[0].text, "hello");
+        assert_eq!(state.blocks[1].text, "thi");
+        assert_eq!(state.turn.as_deref(), Some("t-1"));
+    }
+
+    #[test]
+    fn stream_reset_and_start_discard_blocks_only() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &text_delta(0, "first"));
+        states.apply(
+            session.clone(),
+            &ServerChange::LiveStreamReset {
+                session: SessionId::try_new("ses_live").expect("session id"),
+                turn: Some("t-1".to_owned()),
+            },
+        );
+        let state = states.get(&session).expect("live state");
+        assert!(state.blocks.is_empty());
+    }
+
+    #[test]
+    fn a_new_turn_never_inherits_the_old_turn_state() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &text_delta(0, "old"));
+        states.apply(
+            session.clone(),
+            &ServerChange::LiveActivity {
+                session: SessionId::try_new("ses_live").expect("session id"),
+                turn: Some("t-2".to_owned()),
+                text: Some("working".to_owned()),
+            },
+        );
+        let state = states.get(&session).expect("live state");
+        assert_eq!(state.turn.as_deref(), Some("t-2"));
+        assert!(state.blocks.is_empty());
+        assert_eq!(state.activity.as_deref(), Some("working"));
+    }
+
+    #[test]
+    fn command_output_and_task_lines_are_retained_and_cleared() {
+        let mut states = LiveStates::default();
+        let session = key();
+        let sid = SessionId::try_new("ses_live").expect("session id");
+        states.apply(
+            session.clone(),
+            &ServerChange::CommandOutput {
+                session: sid.clone(),
+                turn: None,
+                kind: harness_api::CommandOutputKind::Text,
+                title: "out".to_owned(),
+                body: "body".to_owned(),
+                meta: harness_api::DataValue::Null,
+            },
+        );
+        states.apply(
+            session.clone(),
+            &ServerChange::LiveTaskActivity {
+                session: sid.clone(),
+                turn: None,
+                task: "task-1".to_owned(),
+                text: Some("running".to_owned()),
+            },
+        );
+        states.apply(
+            session.clone(),
+            &ServerChange::LiveTaskActivity {
+                session: sid,
+                turn: None,
+                task: "task-1".to_owned(),
+                text: None,
+            },
+        );
+        let state = states.get(&session).expect("live state");
+        assert_eq!(state.command_outputs.len(), 1);
+        assert_eq!(state.command_outputs[0].body, "body");
+        assert!(state.task_activities.is_empty());
+        states.forget(&session);
+        assert!(states.get(&session).is_none());
+    }
+
+    #[test]
+    fn unrelated_changes_are_not_live() {
+        let mut states = LiveStates::default();
+        assert!(!states.apply(
+            key(),
+            &ServerChange::SessionIdle {
+                session: SessionId::try_new("ses_live").expect("session id"),
+            },
+        ));
+    }
+}

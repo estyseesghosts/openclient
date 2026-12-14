@@ -1494,14 +1494,17 @@ dependencies = [
 name = "runtime"
 version = "0.2.2"
 dependencies = [
+ "backend-amaretto",
  "backend-opencode",
  "conversations",
+ "fake-amaretto",
  "fake-opencode",
  "fastrand",
  "harness-api",
  "identity",
  "interactions",
  "projection",
+ "proto",
  "protocol-v2",
  "serde",
  "serde_json",

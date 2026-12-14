@@ -93,6 +93,7 @@ impl Actor {
                 summary.activity = SessionActivity::Idle;
                 summary.busy = false;
                 summary.status_observed_ms = observed_ms;
+                self.live.forget(&key);
                 if changed {
                     self.publication.sessions_revision =
                         self.publication.sessions_revision.wrapping_add(1);
@@ -425,6 +426,7 @@ impl Actor {
                 self.reverts.forget(&deleted);
                 self.queues.forget(&deleted);
                 self.turn_work.forget(&deleted);
+                self.live.forget(&deleted);
                 if self.sessions.active_key.as_ref() == Some(&deleted) {
                     self.sessions.active_key = None;
                     self.conversation.release();
@@ -523,6 +525,7 @@ impl Actor {
             } => {
                 self.apply_session_activity(session_id, SessionActivity::Idle, created_ms);
                 let idle = SessionKey::new(self.config.server, session_id.clone());
+                self.live.forget(&idle);
                 self.dispatch_queued(&idle);
                 if self
                     .sessions
@@ -562,6 +565,19 @@ impl Actor {
                 self.turn_work
                     .update(key, turn, |work| work.diff = Some(diff.clone()));
                 self.publish();
+            }
+            ServerChange::LiveTextDelta { session, .. }
+            | ServerChange::LiveToolInputDelta { session, .. }
+            | ServerChange::LiveToolOutput { session, .. }
+            | ServerChange::LiveActivity { session, .. }
+            | ServerChange::LiveTaskActivity { session, .. }
+            | ServerChange::LiveStreamStarted { session, .. }
+            | ServerChange::LiveStreamReset { session, .. }
+            | ServerChange::CommandOutput { session, .. } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                if self.live.apply(key, &event.change) {
+                    self.publish();
+                }
             }
             ServerChange::AccountChanged => {
                 self.queues.disarm_all();

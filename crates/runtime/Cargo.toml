@@ -26,7 +26,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+backend-amaretto.workspace = true
 backend-opencode.workspace = true
+amaretto-proto = { package = "proto", path = "../../../../amaretto/crates/proto" }
+fake-amaretto = { path = "../../tools/fake-amaretto" }
 protocol-v2.workspace = true
 transport.workspace = true
 fake-opencode.workspace = true

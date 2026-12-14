@@ -60,6 +60,7 @@ mod persistence;
 mod prompts;
 
 mod client_queue;
+mod live;
 mod turn_work;
 
 mod inbox;
@@ -577,7 +578,7 @@ enum Completion {
 /// on every field the UI can observe must not allocate or wake subscribers, so
 /// this signature is compared before a snapshot is built. It deliberately
 /// includes reconciliation/history state that has no revision counter.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PublicationSignature {
     capabilities: crate::snapshot::Capabilities,
     prompt_policy: harness_api::PromptPolicy,
@@ -605,6 +606,8 @@ struct PublicationSignature {
     requires_reconciliation: bool,
     queue: Option<crate::snapshot::ClientQueue>,
     turn_work: Option<std::sync::Arc<crate::snapshot::TurnWork>>,
+    live: Option<std::sync::Arc<crate::snapshot::LiveState>>,
+    live_revision: u64,
     diagnostics: Vec<crate::snapshot::Diagnostic>,
     child_activity: std::collections::BTreeMap<SessionKey, crate::snapshot::ChildActivity>,
 }
@@ -929,6 +932,8 @@ struct PublicationState {
     catalog_revision: u64,
     connection_revision: u64,
     shell_output_revision: u64,
+    live_revision: u64,
+    last_live: Option<Arc<crate::snapshot::LiveState>>,
     last_interaction_revision: u64,
     publication_revision: u64,
     last_connection: Option<(ConnectionStatus, u64, Option<String>, Option<String>)>,
@@ -963,6 +968,7 @@ struct Actor {
     reverts: revert::Reverts,
     queues: client_queue::ClientQueues,
     turn_work: turn_work::TurnWorks,
+    live: live::LiveStates,
     publication: PublicationState,
     children: ChildWatch,
 }

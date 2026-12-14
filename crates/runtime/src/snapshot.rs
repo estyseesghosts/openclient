@@ -528,6 +528,10 @@ pub struct SessionViewSnapshot {
     pub requires_reconciliation: bool,
     /// Last known jobs for this session.
     pub jobs: JobsState,
+    /// Ephemeral live state of this session's in-flight turn, when one is
+    /// streaming. Never transcript rows: the committed entry replaces it
+    /// and a turn ending clears it.
+    pub live: Option<Arc<LiveState>>,
     /// Monotonic revision of this subscription's observable state.
     pub revision: u64,
     /// Monotonic revision of its transcript rows.
@@ -662,6 +666,13 @@ pub struct ServerSnapshot {
     pub queue: Option<ClientQueue>,
     /// Latest turn plan and changes of the open conversation.
     pub turn_work: Option<Arc<TurnWork>>,
+    /// Ephemeral live state of the open conversation's in-flight turn
+    /// (streamed text and tool input, running tool output, activity and
+    /// task lines, and transient command output), when one is streaming.
+    /// Never transcript rows or stored history.
+    pub live: Option<Arc<LiveState>>,
+    /// Bumped only when the open conversation's live state changes.
+    pub live_revision: u64,
     /// Open conversation, if any.
     pub active: Option<Arc<ActiveConversation>>,
     /// Revert request state of the open conversation.
@@ -715,6 +726,88 @@ pub struct ServerSnapshot {
     /// Two snapshots from one supervisor are ordered by this value; a registry
     /// observation with a lower value is older even if delivery was reordered.
     pub publication_revision: u64,
+}
+
+/// What one streamed live block carries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveBlockKind {
+    /// Answer or reasoning text; the inner kind says which.
+    Text(harness_api::TextKind),
+    /// Partial input of a tool call, still streaming.
+    ToolInput,
+}
+
+/// One accumulated streamed block of the in-flight response, in arrival
+/// order. A block is created by its first delta and extended by later ones
+/// with the same block index and kind.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveBlock {
+    /// Index of the block within the in-flight response.
+    pub block_index: u32,
+    /// Text or tool-input content.
+    pub kind: LiveBlockKind,
+    /// Tool name of a tool-input block, when the server sent one.
+    pub tool_name: Option<String>,
+    /// Accumulated text, capped by the supervisor.
+    pub text: String,
+}
+
+/// Output tail of one running tool, keyed by its native tool call id.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveToolTail {
+    /// Native tool call id the output belongs to.
+    pub tool_call_id: String,
+    /// Accumulated output tail, capped by the supervisor.
+    pub tail: String,
+}
+
+/// Activity line of one background task.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveTaskActivity {
+    /// Native background task id.
+    pub task: String,
+    /// Current activity text.
+    pub text: String,
+}
+
+/// Renderable output a core command produced outside the transcript,
+/// carried intact from the harness-neutral event. Transient: a consumer
+/// renders it and may discard it; it is never stored history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandOutputView {
+    /// Running turn the output belongs to, when known.
+    pub turn: Option<String>,
+    /// What kind of view this is.
+    pub kind: harness_api::CommandOutputKind,
+    /// View title as the server sent it.
+    pub title: String,
+    /// View body as the server sent it.
+    pub body: String,
+    /// Free-form view metadata, in neutral form.
+    pub meta: harness_api::DataValue,
+}
+
+/// Ephemeral state of one session's in-flight turn: the fold of its live
+/// events since the last stream start, in arrival order.
+///
+/// This is the snapshot form of the harness-neutral live and
+/// command-output events. It is never written to the transcript or to
+/// storage; the committed entries replace it, and the session going idle
+/// (or a terminal execution) clears it whole.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveState {
+    /// Running turn these contents belong to, when one is known.
+    pub turn: Option<String>,
+    /// Current session activity line, when the server reports one.
+    pub activity: Option<String>,
+    /// Streamed answer, reasoning and tool-input blocks, in arrival order.
+    pub blocks: Vec<LiveBlock>,
+    /// Running tools' output tails, in first-output order.
+    pub tool_tails: Vec<LiveToolTail>,
+    /// Background task activity lines, most recently updated last.
+    pub task_activities: Vec<LiveTaskActivity>,
+    /// Transient command outputs of this turn, in arrival order.
+    pub command_outputs: Vec<CommandOutputView>,
 }
 
 /// The latest plan and file changes a harness reported for one turn.

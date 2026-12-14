@@ -50,6 +50,7 @@ impl Actor {
             .checked_next()
             .unwrap_or(ConnectionEpoch::new(u64::MAX));
         self.connection.diagnosed_kinds.clear();
+        self.live.clear();
         self.interactions
             .inboxes
             .invalidate_epoch(self.connection.epoch);
