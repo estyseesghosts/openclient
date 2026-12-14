@@ -953,6 +953,8 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
         jobs: Default::default(),
         queue: None,
         turn_work: None,
+        live: None,
+        live_revision: 0,
         revert_phase: None,
         permissions: Arc::from(Vec::new()),
         location_forms: Arc::from(Vec::new()),

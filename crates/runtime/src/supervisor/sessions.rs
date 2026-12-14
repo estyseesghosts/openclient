@@ -382,6 +382,7 @@ impl Actor {
         self.abort_history(session);
         self.conversation.remove(session);
         self.turn_work.forget(session);
+        self.live.forget(session);
         self.ledger.mark_dirty(session);
         if self.sessions.active_key.as_ref() == Some(session) {
             let binding = self.binding_for(session);

@@ -134,6 +134,7 @@ impl Actor {
             key,
             self.connection.status == crate::ConnectionStatus::Ready,
         );
+        let live = resource.as_ref().and_then(|_| self.live.get(key));
         let transcript_changed = previous.is_none_or(|previous| !previous.items.same(&items));
         let changed = previous.is_none_or(|previous| {
             transcript_changed
@@ -144,6 +145,7 @@ impl Actor {
                 || !Arc::ptr_eq(&previous.usage, &usage)
                 || previous.requires_reconciliation != requires_reconciliation
                 || previous.jobs != jobs
+                || previous.live != live
         });
         crate::SessionViewSnapshot {
             key: key.clone(),
@@ -156,6 +158,7 @@ impl Actor {
             responses,
             requires_reconciliation,
             jobs,
+            live,
             revision: previous.map_or(0, |old| old.revision.wrapping_add(u64::from(changed))),
             transcript_revision: previous.map_or(0, |old| {
                 old.transcript_revision
@@ -550,6 +553,15 @@ impl Actor {
             .active_key
             .as_ref()
             .and_then(|key| self.turn_work.get(key));
+        let live = self
+            .sessions
+            .active_key
+            .as_ref()
+            .and_then(|key| self.live.get(key));
+        if self.publication.last_live != live {
+            self.publication.live_revision = self.publication.live_revision.wrapping_add(1);
+            self.publication.last_live = live.clone();
+        }
         let capabilities = self
             .catalogs
             .capabilities
@@ -569,6 +581,7 @@ impl Actor {
             inbox_revision: self.publication.inbox_revision,
             catalog_revision: self.publication.catalog_revision,
             shell_output_revision: self.publication.shell_output_revision,
+            live_revision: self.publication.live_revision,
             connection_revision: self.publication.connection_revision,
             active_key: self.sessions.active_key.clone(),
             binding: self.active_binding(),
@@ -578,6 +591,7 @@ impl Actor {
             requires_reconciliation,
             queue: queue.clone(),
             turn_work: turn_work.clone(),
+            live: live.clone(),
             diagnostics: self.connection.diagnostics.iter().cloned().collect(),
             child_activity: self.publication.child_activity.as_ref().clone(),
         };
@@ -637,6 +651,8 @@ impl Actor {
             revert_phase,
             inbox: self.interactions.inbox.clone(),
             queue,
+            live,
+            live_revision: self.publication.live_revision,
             turn_work,
             active,
             permissions: self.interactions.permissions.clone(),

@@ -423,6 +423,8 @@ fn family_snapshot(sessions: Vec<runtime::SessionSummary>) -> runtime::ServerSna
         inbox: Arc::from(Vec::new()),
         queue: None,
         turn_work: None,
+        live: None,
+        live_revision: 0,
         active: Some(Arc::new(active)),
         permissions: Arc::from(Vec::new()),
         forms: Arc::from(Vec::new()),

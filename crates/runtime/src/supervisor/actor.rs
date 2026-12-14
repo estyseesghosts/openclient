@@ -123,6 +123,7 @@ impl Actor {
             reverts: Default::default(),
             queues: Default::default(),
             turn_work: Default::default(),
+            live: Default::default(),
             shell: ShellState {
                 watch: HashMap::new(),
                 polls: HashMap::new(),
@@ -141,6 +142,8 @@ impl Actor {
                 catalog_revision: 0,
                 connection_revision: 0,
                 shell_output_revision: 0,
+                live_revision: 0,
+                last_live: None,
                 last_interaction_revision: 0,
                 publication_revision: 0,
                 last_connection: None,
