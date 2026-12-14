@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use amaretto_proto::client::ViewFrame;
 use amaretto_proto::events::AssistantMessagePayload;
 use amaretto_proto::events::CompactionPayload;
 use amaretto_proto::events::ConfigChangedPayload;
@@ -36,7 +37,9 @@ use amaretto_proto::events::TurnEndedPayload;
 use amaretto_proto::events::TurnNotePayload;
 use amaretto_proto::events::TurnStartedPayload;
 use amaretto_proto::events::UserMessagePayload;
+use amaretto_proto::live::LiveFrame;
 use harness_api::AssistantContent;
+use harness_api::CommandOutputKind;
 use harness_api::CompactionContent;
 use harness_api::CompactionReason;
 use harness_api::CompactionStatus;
@@ -59,6 +62,7 @@ use harness_api::ObservedModel;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionStatus;
+use harness_api::TextKind;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
 use harness_api::ToolState;
@@ -1174,6 +1178,135 @@ impl LiveTranslator {
         self.turns.get(sid).cloned()
     }
 
+    /// Translates one ephemeral live frame into its neutral live event.
+    ///
+    /// Live frames carry no message, part, or turn identity, so none of
+    /// these become transcript content (docs/backend-amaretto/02-live-state.md):
+    /// each maps to an ephemeral ServerChange a live region renders until
+    /// the committed entry replaces it. The running turn is attached when
+    /// a turn-started event named one; after attaching mid-turn it is None
+    /// rather than invented. Mapping by variant:
+    ///
+    /// - activity: LiveActivity (None clears the line).
+    /// - stream.start: LiveStreamStarted.
+    /// - stream.reset: LiveStreamReset (discard blocks since the start).
+    /// - stream.delta with block type text: LiveTextDelta (answer).
+    /// - stream.delta with block type thinking: LiveTextDelta (reasoning).
+    /// - stream.delta with block type tool_use: LiveToolInputDelta, whose
+    ///   text is partial tool input; there is no live tool-finished frame,
+    ///   so the committed tool events settle the call.
+    /// - stream.delta with any other block type: Other. No neutral kind
+    ///   renders it; the adapter fold still tracks it and the committed
+    ///   assistant entry carries it canonically, so the content is not lost.
+    /// - tool.output: LiveToolOutput under its native tool call id.
+    /// - task.activity: LiveTaskActivity (None clears the task line).
+    /// - compaction.started / compaction.failed: the existing compaction
+    ///   changes, settled by the committed compaction event.
+    ///
+    /// No live variant carries usage, so there is no live usage update:
+    /// usage arrives only on the committed assistant entry.
+    pub(crate) fn translate_live(&self, session: &SessionKey, frame: LiveFrame) -> ServerEvent {
+        let sid = session.session().clone();
+        let turn = self.current_turn(session.session().as_str());
+        let plain = |change: ServerChange| ServerEvent {
+            created: None,
+            change,
+            content: None,
+        };
+        match frame {
+            LiveFrame::Activity { text } => plain(ServerChange::LiveActivity {
+                session: sid,
+                turn,
+                text,
+            }),
+            LiveFrame::StreamStart => plain(ServerChange::LiveStreamStarted { session: sid, turn }),
+            LiveFrame::StreamReset => plain(ServerChange::LiveStreamReset { session: sid, turn }),
+            LiveFrame::StreamDelta {
+                block_index,
+                block_type,
+                text,
+                tool_name,
+            } => match block_type.as_str() {
+                "text" => plain(ServerChange::LiveTextDelta {
+                    session: sid,
+                    turn,
+                    block_index,
+                    kind: TextKind::Answer,
+                    delta: text,
+                }),
+                "thinking" => plain(ServerChange::LiveTextDelta {
+                    session: sid,
+                    turn,
+                    block_index,
+                    kind: TextKind::Reasoning,
+                    delta: text,
+                }),
+                "tool_use" => plain(ServerChange::LiveToolInputDelta {
+                    session: sid,
+                    turn,
+                    block_index,
+                    tool_name,
+                    delta: text,
+                }),
+                _ => plain(ServerChange::Other),
+            },
+            LiveFrame::ToolOutput { tool_call_id, data } => plain(ServerChange::LiveToolOutput {
+                session: sid,
+                turn,
+                tool_call_id,
+                delta: data,
+            }),
+            LiveFrame::TaskActivity { task, text } => plain(ServerChange::LiveTaskActivity {
+                session: sid,
+                turn,
+                task,
+                text,
+            }),
+            LiveFrame::CompactionStarted => plain(ServerChange::CompactionStarted {
+                session: sid,
+                input: None,
+            }),
+            LiveFrame::CompactionFailed { reason } => plain(ServerChange::CompactionFailed {
+                session: sid,
+                reason,
+                input: None,
+            }),
+        }
+    }
+
+    /// Translates one view frame (the renderable output of a core command).
+    ///
+    /// A diff view with a known running turn and a non-empty body becomes
+    /// the existing TurnDiff for that turn. Everything else becomes a
+    /// CommandOutput a consumer renders transiently: text views, diff views
+    /// naming no known turn (the turn is never invented), empty diff views
+    /// (nothing to attribute as a change, but the title still reaches the
+    /// client), and view kinds this build does not interpret (kept as
+    /// Other with the server's kind string).
+    pub(crate) fn translate_view(&self, session: &SessionKey, view: ViewFrame) -> ServerEvent {
+        let plain = |change: ServerChange| ServerEvent {
+            created: None,
+            change,
+            content: None,
+        };
+        let turn = self.current_turn(session.session().as_str());
+        if let Some(change) = self.turn_diff(session, &view.kind, &view.body) {
+            return plain(change);
+        }
+        let kind = match view.kind.as_str() {
+            "text" => CommandOutputKind::Text,
+            "diff" => CommandOutputKind::Diff,
+            other => CommandOutputKind::Other(other.to_owned()),
+        };
+        plain(ServerChange::CommandOutput {
+            session: session.session().clone(),
+            turn,
+            kind,
+            title: view.title,
+            body: view.body,
+            meta: data_value(&view.meta),
+        })
+    }
     /// The turn-diff change for a diff-bodied result, when the
     /// body kind is `diff`, the body is non-empty, and the current
     /// turn is known. Anything else is not a turn diff.

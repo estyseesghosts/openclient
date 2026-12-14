@@ -392,14 +392,25 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
         meta: serde_json::Value::Null,
     };
     // No turn is known to this translator yet, so the view is
-    // not attributed to an invented turn.
+    // not attributed to an invented turn; it reaches the client
+    // as renderable command output instead of being dropped.
     daemon.broadcast_view(PARENT, &view);
     let event = next_event(&mut source).await;
-    assert!(
-        matches!(event.change, ServerChange::Other),
-        "{:?}",
-        event.change
-    );
+    match event.change {
+        ServerChange::CommandOutput {
+            turn,
+            kind,
+            title,
+            body,
+            ..
+        } => {
+            assert_eq!(turn, None);
+            assert_eq!(kind, harness_api::CommandOutputKind::Diff);
+            assert_eq!(title, "changes");
+            assert_eq!(body, "@@ a.rs\n-old\n+new");
+        }
+        other => panic!("expected CommandOutput, got {other:?}"),
+    }
 
     // Once a turn started, the same kind of view names that turn.
     let _ = daemon.append_event(
@@ -417,6 +428,38 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
         }
         other => panic!("expected TurnDiff, got {other:?}"),
     }
+
+    // Live frames broadcast by the fake daemon reach the event consumer
+    // as ephemeral live changes under the running turn, in order.
+    daemon.broadcast_live(PARENT, &amaretto_proto::live::LiveFrame::StreamStart);
+    let event = next_event(&mut source).await;
+    assert_eq!(
+        event.change,
+        ServerChange::LiveStreamStarted {
+            session: SessionId::try_new(PARENT).expect("parent sid"),
+            turn: Some("t-live".to_owned()),
+        }
+    );
+    daemon.broadcast_live(
+        PARENT,
+        &amaretto_proto::live::LiveFrame::StreamDelta {
+            block_index: 0,
+            block_type: "text".to_owned(),
+            text: "Hello".to_owned(),
+            tool_name: None,
+        },
+    );
+    let event = next_event(&mut source).await;
+    assert_eq!(
+        event.change,
+        ServerChange::LiveTextDelta {
+            session: SessionId::try_new(PARENT).expect("parent sid"),
+            turn: Some("t-live".to_owned()),
+            block_index: 0,
+            kind: harness_api::TextKind::Answer,
+            delta: "Hello".to_owned(),
+        }
+    );
 
     // With no scripted diff the daemon answers unavailable, and
     // the inspection query surfaces that typed failure instead

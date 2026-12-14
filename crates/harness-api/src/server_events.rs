@@ -10,6 +10,8 @@ use identity::ProjectId;
 use identity::SessionId;
 
 use crate::conversation::ConversationEvent;
+use crate::conversation::DataValue;
+use crate::conversation::TextKind;
 use crate::interactions::FormInfo;
 use crate::interactions::PermissionRequest;
 use crate::session_values::Delivery;
@@ -279,6 +281,114 @@ pub enum ServerChange {
         /// Unified diff text, possibly truncated.
         diff: String,
     },
+    /// Ephemeral streamed text of the in-flight response. Live frames carry
+    /// no message or part identity, so this is not transcript content: it
+    /// updates a live region and is replaced by the committed entry when the
+    /// response lands. The kind says whether the block is answer text or
+    /// reasoning. The turn is the running turn when the adapter knows one,
+    /// else None (for example after attaching mid-turn). Arrival order is
+    /// preserved across live variants.
+    LiveTextDelta {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+        /// Block index within the in-flight response.
+        block_index: u32,
+        /// Answer text or reasoning.
+        kind: TextKind,
+        /// Appended text.
+        delta: String,
+    },
+    /// One streamed fragment of a tool call's partial input. The first
+    /// fragment for a block starts the call on a live region; later ones
+    /// extend it. There is no live finished frame: the committed tool
+    /// events settle the call.
+    LiveToolInputDelta {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+        /// Block index within the in-flight response.
+        block_index: u32,
+        /// Tool name for the block, when the server sent one.
+        tool_name: Option<String>,
+        /// Appended partial input (often partial JSON).
+        delta: String,
+    },
+    /// Output produced by a running tool, streamed while it runs. The
+    /// committed tool result supplies canonical output later, so this is a
+    /// tail for a live region, not stored content.
+    LiveToolOutput {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+        /// Native tool call id the output belongs to.
+        tool_call_id: String,
+        /// Output chunk.
+        delta: String,
+    },
+    /// The session's live activity line changed, or was cleared when the
+    /// text is None.
+    LiveActivity {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+        /// New activity text, or None to clear.
+        text: Option<String>,
+    },
+    /// A background task's live activity line changed, or was cleared when
+    /// the text is None.
+    LiveTaskActivity {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+        /// Native background task id.
+        task: String,
+        /// New activity text, or None to clear.
+        text: Option<String>,
+    },
+    /// A new model response began streaming. Live blocks shown for the
+    /// previous response are discarded.
+    LiveStreamStarted {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+    },
+    /// The in-flight stream was discarded (for example on retry). Live
+    /// blocks shown since the stream started are discarded; later deltas
+    /// rebuild them.
+    LiveStreamReset {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+    },
+    /// Renderable output a core command produced outside the transcript: a
+    /// text view, a diff view that names no known turn, or a view kind this
+    /// build does not interpret. A diff view with a known turn and a
+    /// non-empty body goes to TurnDiff instead. Nothing here is stored as
+    /// history; a consumer renders it (for example as a transient
+    /// command-output region) and may discard it.
+    CommandOutput {
+        /// Owning session.
+        session: SessionId,
+        /// Running turn, when known.
+        turn: Option<String>,
+        /// What kind of view this is.
+        kind: CommandOutputKind,
+        /// View title as the server sent it.
+        title: String,
+        /// View body as the server sent it (already truncated by the server
+        /// where it truncates).
+        body: String,
+        /// Free-form view metadata, in neutral form.
+        meta: DataValue,
+    },
     /// The account the server acts under changed.
     AccountChanged,
     /// Server state changed broadly enough to re-read it.
@@ -331,6 +441,17 @@ impl ServerEvent {
     }
 }
 
+/// What kind of command-output view a server sent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandOutputKind {
+    /// Plain text.
+    Text,
+    /// A git-style unified diff.
+    Diff,
+    /// A view kind this build does not interpret. The string is the
+    /// server's kind, retained so a consumer can still render the body.
+    Other(String),
+}
 /// Where one plan step stands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanStepStatus {

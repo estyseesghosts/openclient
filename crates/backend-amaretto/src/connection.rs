@@ -4,8 +4,9 @@
 //! Every daemon call goes through the transport's typed request
 //! helper. History is an attach snapshot: its committed events
 //! project to canonical records, its prompt, status and commands seed
-//! the interaction and catalog reads, and its live state stays folded
-//! inside the transport instead of becoming provisional rows.
+//! the interaction and catalog reads, its live frames become ephemeral
+//! live changes (never provisional rows), and its view frames become a
+//! TurnDiff or renderable command output.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -64,7 +65,6 @@ use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
 use amaretto_proto::client::ViewFrame;
 use amaretto_proto::events::NoticeLevel;
-use amaretto_proto::live::LiveFrame;
 use harness_api::AttachmentKind;
 use harness_api::BackendError;
 use harness_api::BackendInfo;
@@ -1130,29 +1130,20 @@ impl LiveEvents {
                 }
             }
             amaretto_proto::client::VIEW => {
-                // A diff view is a live, unstored notification: it
-                // names no turn, so it only becomes a TurnDiff when
-                // the translator knows the running turn for this
-                // session. Text views stay plain Other.
+                // A view is a live, unstored notification naming no turn.
+                // The translator turns a diff view into a TurnDiff only
+                // when it knows the running turn; every other view reaches
+                // the client as renderable CommandOutput.
                 let Some(sid) = raw.sid.as_deref() else {
-                    return plain(ServerChange::Other);
+                    return plain(ServerChange::Undecodable(raw.t));
                 };
-                let Ok(session_id) = SessionId::try_new(sid) else {
-                    return plain(ServerChange::Other);
+                let Ok(key) = self.session_key(sid) else {
+                    return plain(ServerChange::Undecodable(raw.t));
                 };
                 let Ok(view) = serde_json::from_value::<ViewFrame>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                match (view.kind.as_str(), self.translator.current_turn(sid)) {
-                    ("diff", Some(turn)) if !view.body.is_empty() => {
-                        plain(ServerChange::TurnDiff {
-                            session: session_id,
-                            turn,
-                            diff: view.body,
-                        })
-                    }
-                    _ => plain(ServerChange::Other),
-                }
+                self.translator.translate_view(&key, view)
             }
             amaretto_proto::client::SESSION_SWITCH => {
                 // A rewind (or other daemon fork-and-switch) created
@@ -1212,7 +1203,7 @@ impl LiveEvents {
                     }
                 })
             }
-            amaretto_proto::client::LIVE if is_compaction_frame(&raw.body) => {
+            amaretto_proto::client::LIVE => {
                 let Some(sid) = raw.sid.as_deref() else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
@@ -1222,21 +1213,7 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<LiveNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                let session = key.session().clone();
-                match notif.live {
-                    LiveFrame::CompactionStarted => plain(ServerChange::CompactionStarted {
-                        session,
-                        input: None,
-                    }),
-                    LiveFrame::CompactionFailed { reason } => {
-                        plain(ServerChange::CompactionFailed {
-                            session,
-                            reason,
-                            input: None,
-                        })
-                    }
-                    _ => plain(ServerChange::Other),
-                }
+                self.translator.translate_live(&key, notif.live)
             }
             amaretto_proto::client::STATUS => {
                 let Some(sid) = raw.sid.as_deref() else {
@@ -1261,23 +1238,10 @@ impl LiveEvents {
                     plain(ServerChange::Other)
                 }
             }
-            amaretto_proto::client::LIVE | amaretto_proto::client::COMMANDS => {
-                plain(ServerChange::Other)
-            }
+            amaretto_proto::client::COMMANDS => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
-}
-
-/// Whether a `live` notification body carries a compaction frame. Other live
-/// frames are streamed content the runtime does not track, so they stay
-/// `Other` without being decoded.
-fn is_compaction_frame(body: &serde_json::Value) -> bool {
-    matches!(
-        body.pointer("/live/kind")
-            .and_then(serde_json::Value::as_str),
-        Some("compaction.started" | "compaction.failed")
-    )
 }
 
 impl EventSource for LiveEvents {
@@ -2468,8 +2432,11 @@ mod tests {
             events
                 .translate(live(serde_json::json!({"live": {"kind": "stream.start"}})))
                 .change,
-            ServerChange::Other,
-            "streamed live content stays outside the runtime's compaction state"
+            ServerChange::LiveStreamStarted {
+                session: SessionId::try_new(SID).expect("valid sid"),
+                turn: None,
+            },
+            "stream.start is a live change, not compaction state"
         );
         assert_eq!(
             events
@@ -2479,6 +2446,381 @@ mod tests {
                 .change,
             ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
             "a failed compaction frame without a reason must not be read as success"
+        );
+    }
+
+    fn raw(t: &str, body: serde_json::Value) -> RawNotif {
+        RawNotif {
+            t: t.to_owned(),
+            sid: Some(SID.to_owned()),
+            body,
+        }
+    }
+
+    fn turn_started_event(seq: i64) -> RawNotif {
+        raw(
+            amaretto_proto::client::EVENT,
+            serde_json::json!({"event": {"seq": seq, "ts": "2026-01-01T00:00:00.000Z", "kind": "turn-started", "payload": {"turn_id": "t-1", "trigger": "input"}}}),
+        )
+    }
+
+    #[test]
+    fn live_frames_become_live_changes_in_order_between_committed_events() {
+        let mut events = live_events();
+        let session = SessionId::try_new(SID).expect("valid sid");
+        let live = |kind: serde_json::Value| {
+            raw(
+                amaretto_proto::client::LIVE,
+                serde_json::json!({"live": kind}),
+            )
+        };
+        // The committed turn-started names the turn every following live
+        // frame carries; the committed turn-ended clears it again.
+        let mut changes = vec![events.translate(turn_started_event(1)).change];
+        changes.push(
+            events
+                .translate(live(
+                    serde_json::json!({"kind": "activity", "text": "thinking"}),
+                ))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.start"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 0, "block_type": "thinking", "text": "why"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 1, "block_type": "text", "text": "Hel"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 2, "block_type": "tool_use", "tool_name": "read_file", "text": "{\"pa"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "tool.output", "tool_call_id": "call_1", "data": "line\n"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "task.activity", "task": "p1", "text": "running tests"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.reset"})))
+                .change,
+        );
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 1, "block_type": "text", "text": "Hello"})))
+                .change,
+        );
+        let ended = events.translate(raw(
+            amaretto_proto::client::EVENT,
+            serde_json::json!({"event": {"seq": 9, "ts": "2026-01-01T00:00:01.000Z", "kind": "turn-ended", "payload": {"turn_id": "t-1", "reason": "end_turn"}}}),
+        ));
+        // After the committed turn-ended, a stray delta carries no turn.
+        changes.push(ended.change);
+        changes.push(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 1, "block_type": "text", "text": "late"})))
+                .change,
+        );
+        let turn = Some("t-1".to_owned());
+        let expected = vec![
+            ServerChange::SessionStatus {
+                session: session.clone(),
+                status: SessionStatus::Busy,
+            },
+            ServerChange::LiveActivity {
+                session: session.clone(),
+                turn: turn.clone(),
+                text: Some("thinking".to_owned()),
+            },
+            ServerChange::LiveStreamStarted {
+                session: session.clone(),
+                turn: turn.clone(),
+            },
+            ServerChange::LiveTextDelta {
+                session: session.clone(),
+                turn: turn.clone(),
+                block_index: 0,
+                kind: harness_api::TextKind::Reasoning,
+                delta: "why".to_owned(),
+            },
+            ServerChange::LiveTextDelta {
+                session: session.clone(),
+                turn: turn.clone(),
+                block_index: 1,
+                kind: harness_api::TextKind::Answer,
+                delta: "Hel".to_owned(),
+            },
+            ServerChange::LiveToolInputDelta {
+                session: session.clone(),
+                turn: turn.clone(),
+                block_index: 2,
+                tool_name: Some("read_file".to_owned()),
+                delta: "{\"pa".to_owned(),
+            },
+            ServerChange::LiveToolOutput {
+                session: session.clone(),
+                turn: turn.clone(),
+                tool_call_id: "call_1".to_owned(),
+                delta: "line\n".to_owned(),
+            },
+            ServerChange::LiveTaskActivity {
+                session: session.clone(),
+                turn: turn.clone(),
+                task: "p1".to_owned(),
+                text: Some("running tests".to_owned()),
+            },
+            ServerChange::LiveStreamReset {
+                session: session.clone(),
+                turn: turn.clone(),
+            },
+            ServerChange::LiveTextDelta {
+                session: session.clone(),
+                turn: turn.clone(),
+                block_index: 1,
+                kind: harness_api::TextKind::Answer,
+                delta: "Hello".to_owned(),
+            },
+            ServerChange::SessionIdle {
+                session: session.clone(),
+            },
+            ServerChange::LiveTextDelta {
+                session,
+                turn: None,
+                block_index: 1,
+                kind: harness_api::TextKind::Answer,
+                delta: "late".to_owned(),
+            },
+        ];
+        assert_eq!(changes, expected);
+        assert!(
+            ended.content.is_some(),
+            "turn-ended still commits its entry"
+        );
+    }
+
+    #[test]
+    fn live_frames_without_a_turn_and_unknown_block_types_are_explicit() {
+        let mut events = live_events();
+        let session = SessionId::try_new(SID).expect("valid sid");
+        let live = |kind: serde_json::Value| {
+            raw(
+                amaretto_proto::client::LIVE,
+                serde_json::json!({"live": kind}),
+            )
+        };
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 0, "block_type": "text", "text": "hi"})))
+                .change,
+            ServerChange::LiveTextDelta {
+                session: session.clone(),
+                turn: None,
+                block_index: 0,
+                kind: harness_api::TextKind::Answer,
+                delta: "hi".to_owned(),
+            },
+            "a delta before any turn-started carries no invented turn"
+        );
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 1, "block_type": "image", "text": "x"})))
+                .change,
+            ServerChange::Other,
+            "an unrecognised block type has no neutral rendering (documented unmapped)"
+        );
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({"kind": "activity", "text": null})))
+                .change,
+            ServerChange::LiveActivity {
+                session: session.clone(),
+                turn: None,
+                text: None,
+            },
+            "a null activity text clears the line, it is not dropped"
+        );
+        assert_eq!(
+            events
+                .translate(live(
+                    serde_json::json!({"kind": "task.activity", "task": "p1", "text": null})
+                ))
+                .change,
+            ServerChange::LiveTaskActivity {
+                session,
+                turn: None,
+                task: "p1".to_owned(),
+                text: None,
+            },
+            "a null task text clears that task line"
+        );
+    }
+
+    #[test]
+    fn live_and_view_frames_without_a_session_or_with_an_unknown_kind_are_undecodable() {
+        let mut events = live_events();
+        let no_sid = |t: &str, body: serde_json::Value| RawNotif {
+            t: t.to_owned(),
+            sid: None,
+            body,
+        };
+        assert_eq!(
+            events
+                .translate(no_sid(
+                    amaretto_proto::client::LIVE,
+                    serde_json::json!({"live": {"kind": "stream.start"}}),
+                ))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
+            "a live frame naming no session cannot be attributed"
+        );
+        assert_eq!(
+            events
+                .translate(raw(
+                    amaretto_proto::client::LIVE,
+                    serde_json::json!({"live": {"kind": "future.frame"}}),
+                ))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
+            "a live kind this build does not know must not read as success"
+        );
+        assert_eq!(
+            events
+                .translate(no_sid(
+                    amaretto_proto::client::VIEW,
+                    serde_json::json!({"kind": "text", "title": "T", "body": "B"}),
+                ))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::VIEW.to_owned()),
+            "a view naming no session cannot be attributed"
+        );
+        assert_eq!(
+            events
+                .translate(raw(
+                    amaretto_proto::client::VIEW,
+                    serde_json::json!({"kind": "text", "title": "T"}),
+                ))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::VIEW.to_owned()),
+            "a view without a body does not decode"
+        );
+    }
+
+    #[test]
+    fn view_frames_become_turn_diff_only_with_a_turn_and_otherwise_command_output() {
+        let mut events = live_events();
+        let session = SessionId::try_new(SID).expect("valid sid");
+        let view = |body: serde_json::Value| raw(amaretto_proto::client::VIEW, body);
+        // No turn is running yet: a diff view is renderable command
+        // output, never an invented TurnDiff.
+        assert_eq!(
+            events
+                .translate(view(serde_json::json!({"kind": "diff", "title": "Turn 1", "body": "diff --git a/x b/x\n+hi\n", "meta": {"files": ["x"]}})))
+                .change,
+            ServerChange::CommandOutput {
+                session: session.clone(),
+                turn: None,
+                kind: harness_api::CommandOutputKind::Diff,
+                title: "Turn 1".to_owned(),
+                body: "diff --git a/x b/x\n+hi\n".to_owned(),
+                meta: harness_api::DataValue::Object(
+                    [(
+                        "files".to_owned(),
+                        harness_api::DataValue::Sequence(vec![harness_api::DataValue::Text(
+                            "x".to_owned(),
+                        )]),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+            },
+        );
+        events.translate(turn_started_event(1));
+        assert_eq!(
+            events
+                .translate(view(serde_json::json!({"kind": "diff", "title": "Turn 1", "body": "diff --git a/x b/x\n+hi\n", "meta": {"files": ["x"]}})))
+                .change,
+            ServerChange::TurnDiff {
+                session: session.clone(),
+                turn: "t-1".to_owned(),
+                diff: "diff --git a/x b/x\n+hi\n".to_owned(),
+            },
+            "a diff view under a running turn is that turn's diff"
+        );
+        assert_eq!(
+            events
+                .translate(view(serde_json::json!({"kind": "text", "title": "Notes", "body": "hello view", "meta": {}})))
+                .change,
+            ServerChange::CommandOutput {
+                session: session.clone(),
+                turn: Some("t-1".to_owned()),
+                kind: harness_api::CommandOutputKind::Text,
+                title: "Notes".to_owned(),
+                body: "hello view".to_owned(),
+                meta: harness_api::DataValue::Object(Default::default()),
+            },
+            "a text view reaches the client as command output"
+        );
+        assert_eq!(
+            events
+                .translate(view(
+                    serde_json::json!({"kind": "diff", "title": "Empty", "body": "", "meta": {}})
+                ))
+                .change,
+            ServerChange::CommandOutput {
+                session: session.clone(),
+                turn: Some("t-1".to_owned()),
+                kind: harness_api::CommandOutputKind::Diff,
+                title: "Empty".to_owned(),
+                body: String::new(),
+                meta: harness_api::DataValue::Object(Default::default()),
+            },
+            "an empty diff attributes no change but still reaches the client"
+        );
+        assert_eq!(
+            events
+                .translate(view(serde_json::json!({"kind": "html", "title": "Page", "body": "<p>hi</p>", "meta": {}})))
+                .change,
+            ServerChange::CommandOutput {
+                session: session.clone(),
+                turn: Some("t-1".to_owned()),
+                kind: harness_api::CommandOutputKind::Other("html".to_owned()),
+                title: "Page".to_owned(),
+                body: "<p>hi</p>".to_owned(),
+                meta: harness_api::DataValue::Object(Default::default()),
+            },
+            "an uninterpreted view kind keeps its kind string and body"
+        );
+        // Once the turn ends, a later diff view names no turn again.
+        events.translate(raw(
+            amaretto_proto::client::EVENT,
+            serde_json::json!({"event": {"seq": 9, "ts": "2026-01-01T00:00:01.000Z", "kind": "turn-ended", "payload": {"turn_id": "t-1", "reason": "end_turn"}}}),
+        ));
+        assert_eq!(
+            events
+                .translate(view(serde_json::json!({"kind": "diff", "title": "Late", "body": "diff", "meta": null})))
+                .change,
+            ServerChange::CommandOutput {
+                session: session.clone(),
+                turn: None,
+                kind: harness_api::CommandOutputKind::Diff,
+                title: "Late".to_owned(),
+                body: "diff".to_owned(),
+                meta: harness_api::DataValue::Null,
+            },
         );
     }
 

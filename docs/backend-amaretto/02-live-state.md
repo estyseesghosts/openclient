@@ -136,3 +136,43 @@ harnesses, and `question-asked` inside a script is a committed
 event too. Anything Amaretto commits to its log is canonical.
 Anything it frames as live is not, and the word "live" in its
 protocol is doing honest work. Believe it.
+## Addendum: the neutral live surface as implemented
+
+The recommendation above is now implemented up to the neutral
+event surface. The adapter folds live frames as before, and
+each frame also becomes one ephemeral `ServerChange` in arrival
+order, carrying the running turn when a turn-started event named
+one and None after attaching mid-turn or after the turn ends.
+Nothing here enters projection, the conversation store, or
+persistence; a consumer paints a live region from these and the
+committed entry replaces it. Wiring the runtime snapshot and
+the Margarita live region is a separate workstream.
+
+activity maps to LiveActivity, with None clearing the line.
+stream.start maps to LiveStreamStarted and stream.reset to
+LiveStreamReset. A stream.delta with block type text maps to
+LiveTextDelta as answer, thinking maps to LiveTextDelta as
+reasoning, and tool_use maps to LiveToolInputDelta carrying the
+partial input and tool name when sent. There is no live tool
+started or finished frame and no live usage figure in any
+variant: the committed tool events settle the call and the
+committed assistant entry carries usage. tool.output maps to
+LiveToolOutput under its native tool call id, and task.activity
+maps to LiveTaskActivity, with None clearing that task. The two
+compaction frames keep their existing compaction changes.
+
+Two cases stay deliberately unmapped, and both are tested. A
+stream.delta whose block type is none of text, thinking, or
+tool_use becomes Other: no neutral kind renders it, the adapter
+fold still tracks it, and the committed entry carries it
+canonically. A live or view frame that decodes to no session,
+or a live kind this build does not know, becomes Undecodable
+instead of reading as success.
+
+View frames follow the same shape. A diff view with a known
+running turn and a non-empty body is that turn's TurnDiff.
+Every other view, text views included, becomes CommandOutput
+with its kind, title, body, and metadata in neutral form, so a
+core command answering with a text view still reaches the
+client. A diff view naming no known turn is CommandOutput of
+kind Diff rather than an invented turn.
