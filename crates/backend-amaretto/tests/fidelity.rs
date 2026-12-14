@@ -515,3 +515,269 @@ async fn history_pages_through_the_whole_log_past_the_replay_window() {
         "every message in the log is paged through"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_daemon_events_map_to_neutral_changes() {
+    let daemon = FakeDaemon::start(Scenario::default().with_session(parent_scenario()))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let parent = key(server, PARENT);
+    let _ = connection
+        .history(&parent, &HistoryQuery::default())
+        .await
+        .expect("attach");
+    let mut source = connection.events().await.expect("events");
+    let parent_id = SessionId::try_new(PARENT).expect("parent id");
+
+    // An MCP server dying mid-session is visible as its own change.
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::MCP_SERVER_STATE,
+        serde_json::json!({"server": "srv", "state": "failed", "detail": "boom"}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::McpServerChanged {
+            session,
+            server,
+            status,
+            detail,
+            tool_count,
+        } => {
+            assert_eq!(session, parent_id);
+            assert_eq!(server, "srv");
+            assert_eq!(
+                status,
+                harness_api::McpStatus::Failed {
+                    error: "boom".to_owned()
+                }
+            );
+            assert_eq!(detail.as_deref(), Some("boom"));
+            assert_eq!(tool_count, None);
+        }
+        other => panic!("expected McpServerChanged, got {other:?}"),
+    }
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::MCP_SERVER_STATE,
+        serde_json::json!({"server": "srv", "state": "ready", "tool_count": 3}),
+    );
+    let event = next_event(&mut source).await;
+    assert!(
+        matches!(
+            event.change,
+            ServerChange::McpServerChanged {
+                status: harness_api::McpStatus::Connected,
+                tool_count: Some(3),
+                ..
+            }
+        ),
+        "{:?}",
+        event.change
+    );
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::RESOURCE_STARTED,
+        serde_json::json!({"kind": "proc", "id": "p7", "name": "shell"}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::ResourceChanged {
+            kind,
+            id,
+            name,
+            outcome,
+            ..
+        } => {
+            assert_eq!((kind.as_str(), id.as_str()), ("proc", "p7"));
+            assert_eq!(name.as_deref(), Some("shell"));
+            assert_eq!(outcome, None);
+        }
+        other => panic!("expected ResourceChanged, got {other:?}"),
+    }
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::RESOURCE_ENDED,
+        serde_json::json!({"kind": "proc", "id": "p7", "outcome": "failed"}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::ResourceChanged {
+            kind,
+            id,
+            name,
+            outcome,
+            ..
+        } => {
+            assert_eq!((kind.as_str(), id.as_str()), ("proc", "p7"));
+            assert_eq!(name, None);
+            assert_eq!(outcome.as_deref(), Some("failed"));
+        }
+        other => panic!("expected ResourceChanged end, got {other:?}"),
+    }
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::TURN_NOTE,
+        serde_json::json!({"source": "system", "ref": "note-1", "text": "hello note"}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::TurnNote {
+            session,
+            source: src,
+            reference,
+            text,
+        } => {
+            assert_eq!(session, parent_id);
+            assert_eq!(src, "system");
+            assert_eq!(reference.as_deref(), Some("note-1"));
+            assert_eq!(text, "hello note");
+        }
+        other => panic!("expected TurnNote, got {other:?}"),
+    }
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::PLAN_PROPOSED,
+        serde_json::json!({"plan_id": "pl-1", "text": "do the thing", "tool_call_id": "call-9"}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::PlanProposed {
+            plan_id,
+            text,
+            tool_call_id,
+            ..
+        } => {
+            assert_eq!(plan_id, "pl-1");
+            assert_eq!(text, "do the thing");
+            assert_eq!(tool_call_id, "call-9");
+        }
+        other => panic!("expected PlanProposed, got {other:?}"),
+    }
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::SYS_CORE_EXITED,
+        serde_json::json!({"exit_code": 3, "during_turn": true}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::CoreExited {
+            session,
+            exit_code,
+            signal,
+            during_turn,
+        } => {
+            assert_eq!(session, parent_id);
+            assert_eq!(exit_code, Some(3));
+            assert_eq!(signal, None);
+            assert!(during_turn);
+        }
+        other => panic!("expected CoreExited, got {other:?}"),
+    }
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::CHECKPOINT,
+        serde_json::json!({"checkpoint_id": "ck-1", "tree": "abc", "reason": "turn-start", "turn_id": "t-1", "step": 0, "changed": true, "skipped": 0}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::CheckpointTaken {
+            checkpoint_id,
+            reason,
+            turn_id,
+            ..
+        } => {
+            assert_eq!(checkpoint_id, "ck-1");
+            assert_eq!(reason, "turn-start");
+            assert_eq!(turn_id.as_deref(), Some("t-1"));
+        }
+        other => panic!("expected CheckpointTaken, got {other:?}"),
+    }
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::UNDO,
+        serde_json::json!({"from_checkpoint": "ck-0", "to_checkpoint": "ck-1", "restored": [], "conflicts": [], "forced": false, "redo": false}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::CheckpointRestored {
+            from_checkpoint,
+            to_checkpoint,
+            redo,
+            ..
+        } => {
+            assert_eq!(from_checkpoint, "ck-0");
+            assert_eq!(to_checkpoint, "ck-1");
+            assert!(!redo);
+        }
+        other => panic!("expected CheckpointRestored, got {other:?}"),
+    }
+
+    daemon.append_event(
+        PARENT,
+        amaretto_proto::events::REWIND,
+        serde_json::json!({"to_turn_id": "t-1", "fork_seq": 4, "new_sid": "ses_new", "restored_checkpoint": "ck-1"}),
+    );
+    let event = next_event(&mut source).await;
+    match event.change {
+        ServerChange::SessionRewound {
+            to_turn_id,
+            fork_seq,
+            new_sid,
+            restored_checkpoint,
+            ..
+        } => {
+            assert_eq!(to_turn_id, "t-1");
+            assert_eq!(fork_seq, 4);
+            assert_eq!(new_sid.as_deref(), Some("ses_new"));
+            assert_eq!(restored_checkpoint.as_deref(), Some("ck-1"));
+        }
+        other => panic!("expected SessionRewound, got {other:?}"),
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_family_projects_to_history_entries() {
+    let scenario = parent_scenario()
+        .event(fake_amaretto::event(8, amaretto_proto::events::UNDO, serde_json::json!({"from_checkpoint": "ck-0", "to_checkpoint": "ck-1"})))
+        .event(fake_amaretto::event(9, amaretto_proto::events::REWIND, serde_json::json!({"to_turn_id": "t-1", "fork_seq": 4, "new_sid": "ses_new"})))
+        .event(fake_amaretto::event(10, amaretto_proto::events::PLAN_PROPOSED, serde_json::json!({"plan_id": "pl-1", "text": "the plan", "tool_call_id": "call-9"})))
+        .event(fake_amaretto::event(11, amaretto_proto::events::SYS_CORE_EXITED, serde_json::json!({"exit_code": 3, "during_turn": false})))
+        .event(fake_amaretto::event(12, amaretto_proto::events::CHECKPOINT, serde_json::json!({"checkpoint_id": "ck-9", "tree": "abc", "reason": "turn-start", "changed": true, "skipped": 0})))
+        .event(fake_amaretto::event(13, amaretto_proto::events::MCP_SERVER_STATE, serde_json::json!({"server": "srv", "state": "failed", "detail": "boom"})))
+        .event(fake_amaretto::event(14, amaretto_proto::events::RESOURCE_STARTED, serde_json::json!({"kind": "proc", "id": "p7", "name": "shell"})))
+        .event(fake_amaretto::event(15, amaretto_proto::events::TURN_NOTE, serde_json::json!({"source": "system", "text": "a note"})));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let parent = key(server, PARENT);
+    let page = connection
+        .history(&parent, &HistoryQuery::default())
+        .await
+        .expect("history");
+    let systems: Vec<String> = page
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            harness_api::HistoryRecord::Entry(entry) => match &entry.content {
+                harness_api::EntryContent::System { description, .. } => description.clone(),
+                _ => None,
+            },
+            harness_api::HistoryRecord::Diagnostic(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        systems,
+        ["undo", "rewind", "plan-proposed", "sys.core-exited"]
+    );
+    daemon.shutdown().await;
+}

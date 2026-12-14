@@ -323,11 +323,85 @@ pub struct FsEntry {
     pub kind: String,
 }
 
+/// Live background-work counts of a session, as reported.
+/// Absent detail is represented by a missing SessionStatusDetail,
+/// never by invented counts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BackgroundCounts {
+    /// Running background shells.
+    pub shells: u64,
+    /// Running REPLs.
+    pub repls: u64,
+    /// Running child agents.
+    pub agents: u64,
+    /// MCP servers ready.
+    pub mcp_ready: u64,
+    /// MCP servers failed.
+    pub mcp_failed: u64,
+}
+
+/// A registered wait of a session, as reported.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionWait {
+    /// Wait identity.
+    pub id: String,
+    /// Human-readable wait summary.
+    pub summary: String,
+    /// Unix millisecond deadline, when the wait has one.
+    pub deadline_ms: Option<i64>,
+}
+
+/// Whether checkpointing is available for a session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CheckpointAvailability {
+    /// Checkpoints are taken.
+    Enabled,
+    /// Checkpointing is turned off.
+    Disabled,
+    /// Checkpointing was asked for but cannot run here.
+    Unavailable,
+    /// The server reported no word this build interprets, or none.
+    #[default]
+    Unknown,
+}
+
+/// The live status detail a server reports for one session,
+/// beyond the durable record: what it is waiting on, its
+/// standing-goal line, how much background work is live, the
+/// cache usage of its last assistant message, and whether
+/// checkpoints are available. Every field is a server-reported
+/// fact; an absent detail struct means the server reported no
+/// status at all, which is unknown rather than empty.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionStatusDetail {
+    /// Registered wait, when the session is waiting on one.
+    pub wait: Option<SessionWait>,
+    /// One-line standing-goal summary, exactly as reported.
+    pub goal_line: Option<String>,
+    /// Live background-work counts.
+    pub background: BackgroundCounts,
+    /// Cache-read tokens of the last assistant message.
+    pub cache_read_last: u64,
+    /// Cache-creation tokens of the last assistant message.
+    pub cache_write_last: u64,
+    /// Checkpoint availability.
+    pub checkpoints: CheckpointAvailability,
+    /// Estimated current context tokens, when reported.
+    pub context_tokens: Option<u64>,
+    /// Usable context limit, when reported.
+    pub context_limit: Option<u64>,
+}
+
 /// One background job of a session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobInfo {
-    /// Job identity.
+    /// Job identity. A harness whose bare job ids repeat across
+    /// sessions qualifies this with the owning session (see
+    /// session_id), so cancelling by this id is unambiguous.
     pub id: String,
+    /// Owning session, when the harness reports one. None for
+    /// a harness whose job ids are already globally unique.
+    pub session_id: Option<SessionId>,
     /// `shell`, `subagent` and others.
     pub kind: String,
     /// `running`, `completed`, `error` or `cancelled`.

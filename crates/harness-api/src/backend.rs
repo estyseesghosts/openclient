@@ -234,6 +234,11 @@ pub struct SessionRecord {
     pub viewed: bool,
     /// Whether the session is archived.
     pub archived: bool,
+    /// Live status detail (wait, goal line, background counts,
+    /// last-message cache usage, checkpoint availability), when
+    /// the server reported a status for this session. None means
+    /// unknown, never that every count is zero.
+    pub status_detail: Option<crate::session_values::SessionStatusDetail>,
 }
 
 /// A newest-first page request over sessions.

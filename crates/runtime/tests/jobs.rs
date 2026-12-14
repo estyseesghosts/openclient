@@ -637,6 +637,7 @@ async fn shells_of_a_displayed_and_a_leased_session_are_watched_independently() 
 fn a_timed_out_shell_is_unknown_until_the_job_list_confirms_it() {
     let shell_job = |status: &str| harness_api::JobInfo {
         id: "job_1".into(),
+        session_id: None,
         kind: "shell".into(),
         status: status.into(),
         title: None,

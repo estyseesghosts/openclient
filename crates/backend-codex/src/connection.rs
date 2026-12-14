@@ -271,6 +271,7 @@ impl CodexConnection {
             updated_ms,
             viewed: true,
             archived,
+            status_detail: None,
         })
     }
 

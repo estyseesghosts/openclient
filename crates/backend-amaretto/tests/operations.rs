@@ -399,13 +399,23 @@ async fn jobs_shells_background_and_detach_lifecycle() {
 
     let listed = jobs.list(&session).await.expect("list jobs");
     assert_eq!(listed.len(), 4);
-    let p1 = listed.iter().find(|j| j.id == "p1").expect("p1");
+    let p1 = listed
+        .iter()
+        .find(|j| j.id == format!("{SID}#p1"))
+        .expect("p1");
+    assert_eq!(p1.session_id.as_ref().map(|s| s.as_str()), Some(SID));
     assert_eq!(p1.kind, "shell");
     assert_eq!(p1.status, "running");
     assert_eq!(p1.shell_id.as_deref(), Some("p1"));
-    let p2 = listed.iter().find(|j| j.id == "p2").expect("p2");
+    let p2 = listed
+        .iter()
+        .find(|j| j.id == format!("{SID}#p2"))
+        .expect("p2");
     assert_eq!(p2.status, "completed");
-    let call = listed.iter().find(|j| j.id == "42").expect("call 42");
+    let call = listed
+        .iter()
+        .find(|j| j.id == format!("{SID}#42"))
+        .expect("call 42");
     assert_eq!(call.kind, "call");
     assert_eq!(call.title.as_deref(), Some("tests"));
 
@@ -433,7 +443,11 @@ async fn jobs_shells_background_and_detach_lifecycle() {
     jobs.cancel("p1").await.expect("cancel running shell");
     let listed = jobs.list(&session).await.expect("list after kill");
     assert_eq!(
-        listed.iter().find(|j| j.id == "p1").expect("p1").status,
+        listed
+            .iter()
+            .find(|j| j.id == format!("{SID}#p1"))
+            .expect("p1")
+            .status,
         "cancelled"
     );
     jobs.cancel("p2")
@@ -463,8 +477,12 @@ async fn jobs_shells_background_and_detach_lifecycle() {
         "already-detached jobs are not promoted twice"
     );
     let listed = jobs.list(&session).await.expect("list after detach");
-    assert!(listed.iter().any(|j| j.id == "p3" && j.kind == "call"));
-    assert!(listed.iter().any(|j| j.id == "p4" && j.kind == "call"));
+    assert!(listed
+        .iter()
+        .any(|j| j.id == format!("{SID}#p3") && j.kind == "call"));
+    assert!(listed
+        .iter()
+        .any(|j| j.id == format!("{SID}#p4") && j.kind == "call"));
 
     // User shells run as ordinary session jobs and can be killed.
     let error = jobs
@@ -701,7 +719,7 @@ async fn subagent_children_list_as_jobs_with_their_lifecycle_word() {
         .expect("attach parent");
 
     let listed = connection.jobs().list(&session).await.expect("list jobs");
-    assert_eq!(listed_job(&listed, "p1").kind, "shell");
+    assert_eq!(listed_job(&listed, &format!("{SID}#p1")).kind, "shell");
     for (id, label, status) in [
         (RUN, "index the docs", "running"),
         (CANCEL, "scan the cache", "running"),
@@ -802,7 +820,7 @@ async fn cancelling_a_child_job_interrupts_that_child() {
     let listed = jobs.list(&session).await.expect("relist");
     assert_eq!(listed_job(&listed, CANCEL).status, "cancelled");
     // The parent's shell is untouched by a child cancel.
-    assert_eq!(listed_job(&listed, "p1").status, "running");
+    assert_eq!(listed_job(&listed, &format!("{SID}#p1")).status, "running");
 }
 
 /// The re-read hints (`ToolCalled`, `ToolFinished`) of one source, up to
@@ -898,17 +916,34 @@ async fn cancel_with_duplicate_job_ids_refuses_instead_of_guessing() {
         0,
         "ambiguous cancel killed nothing"
     );
-    for session in [&session_a, &session_b] {
+    for (session, owner) in [(&session_a, SID), (&session_b, OTHER)] {
         let listed = jobs.list(session).await.expect("relist");
-        assert_eq!(
-            listed.iter().find(|j| j.id == "p1").expect("p1").status,
-            "running"
-        );
+        let job = listed
+            .iter()
+            .find(|j| j.id == format!("{owner}#p1"))
+            .expect("p1");
+        assert_eq!(job.status, "running");
+        assert_eq!(job.session_id.as_ref().map(|s| s.as_str()), Some(owner));
+        assert_eq!(job.shell_id.as_deref(), Some("p1"));
     }
-    jobs.cancel("p9").await.expect("unique cancel");
+    // The qualified id cancels unambiguously in its own session,
+    // even though the other session holds the same bare id.
+    jobs.cancel(&format!("{OTHER}#p1"))
+        .await
+        .expect("qualified cancel");
     let kills = daemon.received_of_type(amaretto_proto::client::SESSION_JOBS_KILL);
     assert_eq!(kills.len(), 1);
-    assert_eq!(kills[0].sid.as_deref(), Some(SID));
+    assert_eq!(kills[0].sid.as_deref(), Some(OTHER));
+    assert_eq!(kills[0].body["id"], serde_json::json!("p1"));
+    let listed_a = jobs.list(&session_a).await.expect("relist a");
+    assert_eq!(
+        listed_job(&listed_a, &format!("{SID}#p1")).status,
+        "running"
+    );
+    jobs.cancel("p9").await.expect("unique cancel");
+    let kills = daemon.received_of_type(amaretto_proto::client::SESSION_JOBS_KILL);
+    assert_eq!(kills.len(), 2);
+    assert_eq!(kills[1].sid.as_deref(), Some(SID));
     daemon.shutdown().await;
 }
 

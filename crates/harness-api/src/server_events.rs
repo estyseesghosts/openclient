@@ -14,6 +14,7 @@ use crate::conversation::DataValue;
 use crate::conversation::TextKind;
 use crate::interactions::FormInfo;
 use crate::interactions::PermissionRequest;
+use crate::models::McpStatus;
 use crate::session_values::Delivery;
 use crate::session_values::GoalState;
 use crate::session_values::RevertState;
@@ -389,6 +390,112 @@ pub enum ServerChange {
         /// Free-form view metadata, in neutral form.
         meta: DataValue,
     },
+    /// An MCP server of a session changed state, so a server dying
+    /// mid-session is visible without re-listing the catalog.
+    McpServerChanged {
+        /// Owning session.
+        session: SessionId,
+        /// Native MCP server name.
+        server: String,
+        /// Reported state, in neutral words.
+        status: McpStatus,
+        /// Failure or other detail, when reported.
+        detail: Option<String>,
+        /// Tool count after a successful start, when reported.
+        tool_count: Option<u64>,
+    },
+    /// A long-lived resource of a session started or ended
+    /// (a process, a worktree, and kinds this build does not name).
+    /// Child-session resources keep the ToolCalled/ToolFinished hint.
+    ResourceChanged {
+        /// Owning session.
+        session: SessionId,
+        /// Resource kind as reported (proc, worktree, ...).
+        kind: String,
+        /// Resource identity as reported.
+        id: String,
+        /// Human name, on start when reported.
+        name: Option<String>,
+        /// Outcome word (exited, killed, failed, ...), on end.
+        outcome: Option<String>,
+    },
+    /// A note a harness injected into a conversation at a step
+    /// boundary. It is a system-to-agent note, not transcript
+    /// content: history projection does not turn it into an entry,
+    /// but the live event carries it so a consumer may show it.
+    TurnNote {
+        /// Owning session.
+        session: SessionId,
+        /// Note source as reported (bg-shell, subagent, mcp, ...).
+        source: String,
+        /// Reference the note names, when any.
+        reference: Option<String>,
+        /// Note text.
+        text: String,
+    },
+    /// A plan was proposed in a session. The plan is free text,
+    /// not steps, so it does not become a TurnPlan.
+    PlanProposed {
+        /// Owning session.
+        session: SessionId,
+        /// Plan identity.
+        plan_id: String,
+        /// Plan text as proposed.
+        text: String,
+        /// Tool call that proposed the plan.
+        tool_call_id: String,
+    },
+    /// A session's core process exited.
+    CoreExited {
+        /// Owning session.
+        session: SessionId,
+        /// Exit code, when the core exited normally.
+        exit_code: Option<i64>,
+        /// Signal number, when the core was killed.
+        signal: Option<i64>,
+        /// Whether a turn was running at the time.
+        during_turn: bool,
+    },
+    /// A working-tree checkpoint was taken in a session.
+    CheckpointTaken {
+        /// Owning session.
+        session: SessionId,
+        /// Checkpoint identity.
+        checkpoint_id: String,
+        /// Why the checkpoint was taken.
+        reason: String,
+        /// Turn the checkpoint belongs to, when reported.
+        turn_id: Option<String>,
+    },
+    /// Files were restored to a checkpoint (an undo, or a redo
+    /// when redo is true).
+    CheckpointRestored {
+        /// Owning session.
+        session: SessionId,
+        /// Checkpoint restored from.
+        from_checkpoint: String,
+        /// Checkpoint whose tree was restored.
+        to_checkpoint: String,
+        /// True for a redo.
+        redo: bool,
+        /// Whether conflicts were overridden.
+        forced: bool,
+        /// Conflicting paths named by the server.
+        conflicts: Vec<String>,
+    },
+    /// A session was rewound by forking.
+    SessionRewound {
+        /// Owning session (the source).
+        session: SessionId,
+        /// Turn rewound to.
+        to_turn_id: String,
+        /// Fork point seq in the source session.
+        fork_seq: i64,
+        /// New forked session id, in native spelling, when forked.
+        new_sid: Option<String>,
+        /// Checkpoint restored in the new session, when any.
+        restored_checkpoint: Option<String>,
+    },
     /// The account the server acts under changed.
     AccountChanged,
     /// Server state changed broadly enough to re-read it.
@@ -435,7 +542,10 @@ impl ServerEvent {
             | ServerChange::CompactionStarted { session, .. }
             | ServerChange::CompactionEnded { session }
             | ServerChange::CompactionFailed { session, .. }
-            | ServerChange::RevertCommitted { session } => Some(session),
+            | ServerChange::RevertCommitted { session }
+            | ServerChange::CheckpointRestored { session, .. }
+            | ServerChange::SessionRewound { session, .. }
+            | ServerChange::CoreExited { session, .. } => Some(session),
             _ => None,
         }
     }

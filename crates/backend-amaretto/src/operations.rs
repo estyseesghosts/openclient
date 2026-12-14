@@ -14,9 +14,13 @@
 //!   and line numbers. Nothing is scraped.
 //! * `JobBackend::cancel` names only a job id, while Amaretto
 //!   jobs are addressed per session and job ids repeat across
-//!   sessions. The adapter remembers the set of sessions holding
-//!   each running job; more than one holder is a conflict, never
-//!   a guessed kill. Finished jobs are pruned when observed.
+//!   sessions (p1 in each). Listed jobs therefore carry a
+//!   session-qualified id (session#job) and session_id, and
+//!   cancel accepts that qualified form unambiguously. A bare
+//!   id is still accepted for callers that hold one: the adapter
+//!   remembers the set of sessions holding each running job;
+//!   more than one holder is a conflict, never a guessed kill.
+//!   Finished jobs are pruned when observed.
 //! * Rewind is atomic on the daemon (fork plus restore in one
 //!   frame, reported as `ForkCheckpoint`), so the staged
 //!   stage/commit/clear split is held in the shared session
@@ -32,8 +36,11 @@
 //!   invalidation: the source session stays live under its old
 //!   key, by fork semantics.
 //! * `remove_shell` maps to `session.shell.kill`. Amaretto has
-//!   no forget-a-shell frame, so a killed shell stays listed as
-//!   a finished job; there is no second list to erase it from.
+//!   no forget-a-shell frame: the proto frame catalogue offers
+//!   jobs list/output/kill/detach and shell run/kill only, with
+//!   no forget, remove or purge frame to send, so a killed or
+//!   finished shell stays listed as a finished job; there is
+//!   no second list to erase it from and none is invented here.
 
 use amaretto_proto::client::CorePresence;
 use amaretto_proto::client::EmptyBody;
@@ -102,6 +109,7 @@ use harness_api::SessionRecord;
 use harness_api::ShellOutput;
 use identity::MessageId;
 use identity::OperationTarget;
+use identity::SessionId;
 use identity::SessionKey;
 use serde_json::json;
 
@@ -223,14 +231,40 @@ fn job_status(state: JobState, exit: Option<&JobExit>) -> &'static str {
     }
 }
 
-/// Translates one daemon job row.
-fn job_info(value: &ProtoJobInfo) -> JobInfo {
+/// Separator of a session-qualified job id: session#job. Session
+/// ids and daemon job ids (p<n>, or a numeric call id) never
+/// contain #, so the split is unambiguous.
+const JOB_ID_SEPARATOR: char = '#';
+
+/// The session-qualified job id a listed job carries.
+#[must_use]
+pub(crate) fn qualified_job_id(session: &str, job: &str) -> String {
+    format!("{session}{JOB_ID_SEPARATOR}{job}")
+}
+
+/// Splits a session-qualified job id into (session, bare job),
+/// when both halves are non-empty.
+fn split_qualified_job(id: &str) -> Option<(&str, &str)> {
+    let (session, job) = id.split_once(JOB_ID_SEPARATOR)?;
+    if session.is_empty() || job.is_empty() {
+        None
+    } else {
+        Some((session, job))
+    }
+}
+
+/// Translates one daemon job row for one session. The neutral id
+/// is session-qualified because bare daemon ids repeat across
+/// sessions; shell_id keeps the bare daemon id the shell frames
+/// are addressed by, next to the owning session.
+fn job_info(value: &ProtoJobInfo, session: &SessionId) -> JobInfo {
     let kind = match value.kind {
         JobKind::Shell => "shell",
         JobKind::Call => "call",
     };
     JobInfo {
-        id: value.id.clone(),
+        id: qualified_job_id(session.as_str(), &value.id),
+        session_id: Some(session.clone()),
         kind: kind.to_owned(),
         status: job_status(value.state, value.exit.as_ref()).to_owned(),
         title: value.name.clone(),
@@ -936,9 +970,10 @@ fn subagent_outcome_status(reason: Option<&str>) -> &'static str {
 
 /// One child session as a subagent job. The child's session id is the
 /// job id and its qualified child target, and its label is the title.
-fn subagent_job(meta: &SessionMeta, status: &str) -> JobInfo {
+fn subagent_job(meta: &SessionMeta, status: &str, parent: &SessionId) -> JobInfo {
     JobInfo {
         id: meta.id.clone(),
+        session_id: Some(parent.clone()),
         kind: SUBAGENT_KIND.to_owned(),
         status: status.to_owned(),
         title: meta.label.clone().or_else(|| meta.title.clone()),
@@ -953,12 +988,12 @@ impl AmarettoConnection {
     /// The subagent jobs of one parent session. The daemon's job list
     /// holds only shells and calls, so children come from the session
     /// list, which the daemon answers for a parent filter.
-    async fn subagent_jobs(&self, parent: &str) -> Result<Vec<JobInfo>, BackendError> {
+    async fn subagent_jobs(&self, parent: &SessionId) -> Result<Vec<JobInfo>, BackendError> {
         let transport = self.live_transport().await?;
         let body = json_body(&SessionListReq {
             cwd: None,
             limit: MAX_SUBAGENT_JOBS,
-            parent: Some(parent.to_owned()),
+            parent: Some(parent.as_str().to_owned()),
             include_children: true,
             include_archived: false,
         })?;
@@ -980,7 +1015,7 @@ impl AmarettoConnection {
             if let Ok(mut set) = self.subagents.lock() {
                 set.insert(meta.id.clone());
             }
-            jobs.push(subagent_job(meta, status));
+            jobs.push(subagent_job(meta, status, parent));
         }
         Ok(jobs)
     }
@@ -1048,8 +1083,11 @@ impl JobBackend for AmarettoConnection {
         Box::pin(async move {
             let sid = self.own_session(session)?;
             let jobs = self.fetch_jobs(&sid, false).await?;
-            let mut listed: Vec<JobInfo> = jobs.iter().map(job_info).collect();
-            listed.extend(self.subagent_jobs(&sid).await?);
+            let mut listed: Vec<JobInfo> = jobs
+                .iter()
+                .map(|job| job_info(job, session.session()))
+                .collect();
+            listed.extend(self.subagent_jobs(session.session()).await?);
             Ok(listed)
         })
     }
@@ -1061,6 +1099,15 @@ impl JobBackend for AmarettoConnection {
                     ErrorKind::InvalidRequest,
                     "job id is empty",
                 ));
+            }
+            // A session-qualified id names its session, so the
+            // kill is addressed there directly, however many other
+            // sessions hold a job with the same bare id.
+            if let Some((owner, bare)) = split_qualified_job(job) {
+                if self.subagents.lock().is_ok_and(|set| set.contains(bare)) {
+                    return self.interrupt_subagent(bare).await;
+                }
+                return self.kill_job(owner, bare).await;
             }
             // A subagent job is its child session: interrupting that
             // session ends the child's turn. Shell and call ids never
@@ -1189,6 +1236,9 @@ impl JobBackend for AmarettoConnection {
     ) -> Pending<'a, ShellOutput> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
+            // Callers may hand back the listed (session-qualified)
+            // id or the bare shell_id; the daemon frame takes bare.
+            let shell = split_qualified_job(shell).map_or(shell, |(_, bare)| bare);
             let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionJobsOutputReq {
                 id: shell.to_owned(),
@@ -1229,6 +1279,7 @@ impl JobBackend for AmarettoConnection {
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
+            let shell = split_qualified_job(shell).map_or(shell, |(_, bare)| bare);
             let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionJobsKillReq {
                 id: shell.to_owned(),

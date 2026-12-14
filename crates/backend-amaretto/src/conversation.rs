@@ -21,21 +21,27 @@ use std::collections::HashSet;
 
 use amaretto_proto::client::ViewFrame;
 use amaretto_proto::events::AssistantMessagePayload;
+use amaretto_proto::events::CheckpointPayload;
 use amaretto_proto::events::CompactionPayload;
 use amaretto_proto::events::ConfigChangedPayload;
 use amaretto_proto::events::Event;
 use amaretto_proto::events::IrBlock;
+use amaretto_proto::events::McpServerStatePayload;
 use amaretto_proto::events::NoticePayload;
+use amaretto_proto::events::PlanProposedPayload;
 use amaretto_proto::events::ResourceEndedPayload;
 use amaretto_proto::events::ResourceStartedPayload;
+use amaretto_proto::events::RewindPayload;
 use amaretto_proto::events::ScriptCallResultPayload;
 use amaretto_proto::events::ScriptCallStartedPayload;
 use amaretto_proto::events::SkillInvokedPayload;
+use amaretto_proto::events::SysCoreExitedPayload;
 use amaretto_proto::events::ToolResultPayload;
 use amaretto_proto::events::ToolStartedPayload;
 use amaretto_proto::events::TurnEndedPayload;
 use amaretto_proto::events::TurnNotePayload;
 use amaretto_proto::events::TurnStartedPayload;
+use amaretto_proto::events::UndoPayload;
 use amaretto_proto::events::UserMessagePayload;
 use amaretto_proto::live::LiveFrame;
 use harness_api::AssistantContent;
@@ -56,6 +62,7 @@ use harness_api::EntryContent;
 use harness_api::FinishReason;
 use harness_api::HistoryRecord;
 use harness_api::ItemId;
+use harness_api::McpStatus;
 use harness_api::MessageId;
 use harness_api::NativeEventId;
 use harness_api::ObservedModel;
@@ -1071,6 +1078,98 @@ impl<'a> Projector<'a> {
                     .to_owned();
                 self.diagnostic(event, "question-asked", &excerpt);
             }
+            amaretto_proto::events::UNDO => {
+                let Some(payload) = payload_of::<UndoPayload>(event) else {
+                    self.diagnostic(event, "undo", "");
+                    return;
+                };
+                let text = if payload.redo {
+                    format!("Redid files to checkpoint {}", payload.to_checkpoint)
+                } else {
+                    format!("Restored files to checkpoint {}", payload.to_checkpoint)
+                };
+                let entry = entry(
+                    self.session,
+                    format!("undo-{}", event.seq),
+                    event,
+                    EntryContent::System {
+                        text,
+                        description: Some(if payload.redo { "redo" } else { "undo" }.to_owned()),
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::REWIND => {
+                let Some(payload) = payload_of::<RewindPayload>(event) else {
+                    self.diagnostic(event, "rewind", "");
+                    return;
+                };
+                let text = match &payload.new_sid {
+                    Some(new_sid) => format!(
+                        "Rewound to turn {} (forked session {new_sid})",
+                        payload.to_turn_id
+                    ),
+                    None => format!("Rewound to turn {}", payload.to_turn_id),
+                };
+                let entry = entry(
+                    self.session,
+                    format!("rewind-{}", event.seq),
+                    event,
+                    EntryContent::System {
+                        text,
+                        description: Some("rewind".to_owned()),
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::PLAN_PROPOSED => {
+                let Some(payload) = payload_of::<PlanProposedPayload>(event) else {
+                    self.diagnostic(event, "plan-proposed", "");
+                    return;
+                };
+                let entry = entry(
+                    self.session,
+                    format!("plan-proposed-{}", event.seq),
+                    event,
+                    EntryContent::System {
+                        text: payload.text,
+                        description: Some("plan-proposed".to_owned()),
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::SYS_CORE_EXITED => {
+                let Some(payload) = payload_of::<SysCoreExitedPayload>(event) else {
+                    self.diagnostic(event, "sys.core-exited", "");
+                    return;
+                };
+                let text = match (payload.exit_code, payload.signal) {
+                    (Some(code), _) => format!("Core process exited (code {code})"),
+                    (None, Some(signal)) => format!("Core process exited (signal {signal})"),
+                    (None, None) => "Core process exited".to_owned(),
+                };
+                let entry = entry(
+                    self.session,
+                    format!("core-exited-{}", event.seq),
+                    event,
+                    EntryContent::System {
+                        text,
+                        description: Some("sys.core-exited".to_owned()),
+                    },
+                );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::CHECKPOINT => {
+                // A checkpoint is snapshot bookkeeping, not a
+                // transcript moment: availability rides the
+                // session status detail and the checkpoint list,
+                // and the live translator reports each taken
+                // checkpoint as CheckpointTaken. Only a malformed
+                // payload is worth a diagnostic here.
+                if payload_of::<CheckpointPayload>(event).is_none() {
+                    self.diagnostic(event, "checkpoint", "");
+                }
+            }
             amaretto_proto::events::TURN_STARTED
             | amaretto_proto::events::APPROVAL_RESOLVED
             | amaretto_proto::events::QUESTION_ANSWERED
@@ -1078,16 +1177,16 @@ impl<'a> Projector<'a> {
             | amaretto_proto::events::RESOURCE_STARTED
             | amaretto_proto::events::RESOURCE_ENDED
             | amaretto_proto::events::MCP_SERVER_STATE
-            | amaretto_proto::events::CHECKPOINT
-            | amaretto_proto::events::UNDO
-            | amaretto_proto::events::REWIND
-            | amaretto_proto::events::PLAN_PROPOSED
             | amaretto_proto::events::PLAN_RESOLVED
             | amaretto_proto::events::SYS_CORE_STARTED
-            | amaretto_proto::events::SYS_CORE_EXITED
             | amaretto_proto::events::SYS_FORKED => {
-                // Lifecycle facts with no entry shape in this contract.
-                // Approvals and questions also arrive live as prompts.
+                // Lifecycle facts with no entry shape in this
+                // contract, carried live where they mean anything:
+                // resource and MCP state changes, a plan resolution
+                // (no neutral slot: the proposal already reached the
+                // client, and its resolution is the prompt outcome,
+                // not a new transcript fact). Approvals and
+                // questions also arrive live as prompts.
             }
             other => {
                 self.diagnostic(event, other, "");
@@ -1145,6 +1244,27 @@ struct ToolLoc {
 /// `kind` of a `resource-started`/`resource-ended` payload that names a
 /// child (subagent) session.
 const SUBAGENT_RESOURCE_KIND: &str = "child";
+
+/// The neutral state word for one MCP state payload, by the
+/// same state-word mapping the MCP catalog uses: ready is
+/// connected, starting is pending, failed is failed with the
+/// detail the daemon sent (or a neutral sentence where it sent
+/// none), and stopped or any unrecognised word is Unknown,
+/// never connected.
+fn mcp_status(payload: &McpServerStatePayload) -> McpStatus {
+    match payload.state.as_str() {
+        "ready" => McpStatus::Connected,
+        "starting" => McpStatus::Pending,
+        "failed" => McpStatus::Failed {
+            error: payload
+                .detail
+                .clone()
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or_else(|| "amaretto reports this server as failed".to_owned()),
+        },
+        _ => McpStatus::Unknown,
+    }
+}
 
 /// Stateful translator for live committed events on one connection.
 #[derive(Default)]
@@ -1423,7 +1543,6 @@ impl LiveTranslator {
         };
         match event.kind.as_str() {
             amaretto_proto::events::USER_MESSAGE
-            | amaretto_proto::events::TURN_NOTE
             | amaretto_proto::events::NOTICE
             | amaretto_proto::events::SKILL_INVOKED => {
                 let mut projector = Projector {
@@ -1687,7 +1806,13 @@ impl LiveTranslator {
                     Some(payload) if payload.kind == SUBAGENT_RESOURCE_KIND => {
                         plain(ServerChange::ToolCalled { session: sid })
                     }
-                    Some(_) => plain(ServerChange::Other),
+                    Some(payload) => plain(ServerChange::ResourceChanged {
+                        session: sid,
+                        kind: payload.kind,
+                        id: payload.id,
+                        name: Some(payload.name),
+                        outcome: None,
+                    }),
                     None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
             }
@@ -1696,10 +1821,95 @@ impl LiveTranslator {
                     Some(payload) if payload.kind == SUBAGENT_RESOURCE_KIND => {
                         plain(ServerChange::ToolFinished { session: sid })
                     }
-                    Some(_) => plain(ServerChange::Other),
+                    Some(payload) => plain(ServerChange::ResourceChanged {
+                        session: sid,
+                        kind: payload.kind,
+                        id: payload.id,
+                        name: None,
+                        outcome: Some(payload.outcome),
+                    }),
                     None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
             }
+            amaretto_proto::events::MCP_SERVER_STATE => {
+                match payload_of::<McpServerStatePayload>(event) {
+                    Some(payload) => {
+                        let status = mcp_status(&payload);
+                        plain(ServerChange::McpServerChanged {
+                            session: sid,
+                            server: payload.server,
+                            status,
+                            detail: payload.detail,
+                            tool_count: payload.tool_count,
+                        })
+                    }
+                    None => plain(ServerChange::Undecodable(event.kind.clone())),
+                }
+            }
+            amaretto_proto::events::TURN_NOTE => match payload_of::<TurnNotePayload>(event) {
+                Some(payload) => plain(ServerChange::TurnNote {
+                    session: sid,
+                    source: payload.source,
+                    reference: payload.reference,
+                    text: payload.text,
+                }),
+                None => plain(ServerChange::Undecodable(event.kind.clone())),
+            },
+            amaretto_proto::events::PLAN_PROPOSED => {
+                match payload_of::<PlanProposedPayload>(event) {
+                    Some(payload) => plain(ServerChange::PlanProposed {
+                        session: sid,
+                        plan_id: payload.plan_id,
+                        text: payload.text,
+                        tool_call_id: payload.tool_call_id,
+                    }),
+                    None => plain(ServerChange::Undecodable(event.kind.clone())),
+                }
+            }
+            amaretto_proto::events::CHECKPOINT => match payload_of::<CheckpointPayload>(event) {
+                Some(payload) => plain(ServerChange::CheckpointTaken {
+                    session: sid,
+                    checkpoint_id: payload.checkpoint_id,
+                    reason: payload.reason,
+                    turn_id: payload.turn_id,
+                }),
+                None => plain(ServerChange::Undecodable(event.kind.clone())),
+            },
+            amaretto_proto::events::UNDO => match payload_of::<UndoPayload>(event) {
+                Some(payload) => plain(ServerChange::CheckpointRestored {
+                    session: sid,
+                    from_checkpoint: payload.from_checkpoint,
+                    to_checkpoint: payload.to_checkpoint,
+                    redo: payload.redo,
+                    forced: payload.forced,
+                    conflicts: payload.conflicts,
+                }),
+                None => plain(ServerChange::Undecodable(event.kind.clone())),
+            },
+            amaretto_proto::events::REWIND => match payload_of::<RewindPayload>(event) {
+                Some(payload) => plain(ServerChange::SessionRewound {
+                    session: sid,
+                    to_turn_id: payload.to_turn_id,
+                    fork_seq: payload.fork_seq,
+                    new_sid: payload.new_sid,
+                    restored_checkpoint: payload.restored_checkpoint,
+                }),
+                None => plain(ServerChange::Undecodable(event.kind.clone())),
+            },
+            amaretto_proto::events::SYS_CORE_EXITED => {
+                match payload_of::<SysCoreExitedPayload>(event) {
+                    Some(payload) => plain(ServerChange::CoreExited {
+                        session: sid,
+                        exit_code: payload.exit_code,
+                        signal: payload.signal,
+                        during_turn: payload.during_turn,
+                    }),
+                    None => plain(ServerChange::Undecodable(event.kind.clone())),
+                }
+            }
+            // A restarted core changes what a re-read would find;
+            // the exit itself already carried the visible fact.
+            amaretto_proto::events::SYS_CORE_STARTED => plain(ServerChange::Reload),
             amaretto_proto::events::CONFIG_CHANGED => plain(ServerChange::Reload),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }

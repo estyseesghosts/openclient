@@ -950,6 +950,7 @@ mod tests {
             updated_ms: 1.0,
             viewed: false,
             archived: false,
+            status_detail: None,
         };
         let summary = summary_from_info(ServerId::new(), record);
         assert_eq!(summary.agent.as_deref(), Some("build"));

@@ -114,6 +114,12 @@ async fn model_variants_ride_the_catalog_and_the_session_record() {
         models[1].variants.is_empty(),
         "a model without variants stays plain"
     );
+    // The daemon status frame carries no display name, kind or
+    // context limit for a model, so none is invented from the
+    // id segment or the autocompact trigger.
+    assert_eq!(models[0].name, None);
+    assert_eq!(models[0].kind, None);
+    assert_eq!(models[0].limit, None);
     assert!(
         !models[2].enabled,
         "an unauthenticated provider disables its model"
@@ -144,6 +150,70 @@ async fn status_variant_fills_a_session_record_without_a_suffix() {
         Some("deep"),
         "the status frame names the active variant"
     );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_status_detail_rides_the_record() {
+    let mut status = fake_status();
+    status.wait = Some(amaretto_proto::client::StatusWait {
+        wait_id: "w-0123456789abcdef".to_owned(),
+        deadline_ms: Some(1_900_000_000_000),
+        summary: "2 agents".to_owned(),
+    });
+    status.goal = Some("goal (active, strikes 1/3): ship it".to_owned());
+    status.background = amaretto_proto::client::BackgroundCounts {
+        shells: 1,
+        repls: 2,
+        agents: 3,
+        mcp_ready: 4,
+        mcp_failed: 5,
+    };
+    status.cache = amaretto_proto::client::CacheStats {
+        read_tokens_last: 70,
+        write_tokens_last: 7,
+    };
+    status.checkpoints = "unavailable".to_owned();
+    status.context_tokens = 1234;
+    status.context_limit = 200_000;
+    let scenario =
+        Scenario::default().with_session(SessionScenario::new(session_meta(SID)).status(status));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+
+    let record = connection.session(&key(server)).await.expect("session");
+    let detail = record.status_detail.expect("status detail");
+    let wait = detail.wait.expect("wait");
+    assert_eq!(wait.id, "w-0123456789abcdef");
+    assert_eq!(wait.summary, "2 agents");
+    assert_eq!(wait.deadline_ms, Some(1_900_000_000_000));
+    assert_eq!(
+        detail.goal_line.as_deref(),
+        Some("goal (active, strikes 1/3): ship it")
+    );
+    assert_eq!(detail.background.shells, 1);
+    assert_eq!(detail.background.repls, 2);
+    assert_eq!(detail.background.agents, 3);
+    assert_eq!(detail.background.mcp_ready, 4);
+    assert_eq!(detail.background.mcp_failed, 5);
+    assert_eq!(detail.cache_read_last, 70);
+    assert_eq!(detail.cache_write_last, 7);
+    assert_eq!(
+        detail.checkpoints,
+        harness_api::CheckpointAvailability::Unavailable
+    );
+    assert_eq!(detail.context_tokens, Some(1234));
+    assert_eq!(detail.context_limit, Some(200_000));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_without_a_status_has_no_detail_not_zero_counts() {
+    let scenario = Scenario::default().with_session(SessionScenario::new(session_meta(SID)));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let record = connection.session(&key(server)).await.expect("session");
+    assert_eq!(record.status_detail, None);
     daemon.shutdown().await;
 }
 

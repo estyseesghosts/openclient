@@ -176,6 +176,7 @@ fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
         updated_ms: info.time.updated,
         viewed: info.time.viewed.is_some(),
         archived: info.time.archived.is_some(),
+        status_detail: None,
     }
 }
 
@@ -657,6 +658,7 @@ impl domain::JobBackend for OpenCodeConnection {
                 .into_iter()
                 .map(|job| domain::JobInfo {
                     id: job.id,
+                    session_id: None,
                     kind: job.kind,
                     status: job.status,
                     title: job.title,

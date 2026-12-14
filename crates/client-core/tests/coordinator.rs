@@ -667,6 +667,7 @@ mod plain_fork {
             updated_ms: 1.0,
             viewed: false,
             archived: false,
+            status_detail: None,
         }
     }
 

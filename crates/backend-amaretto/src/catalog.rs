@@ -31,6 +31,8 @@ use harness_api::AgentInfo;
 use harness_api::AgentMode;
 use harness_api::ApprovalPolicy;
 use harness_api::BackendError;
+use harness_api::BackgroundCounts;
+use harness_api::CheckpointAvailability;
 use harness_api::CommandInfo;
 use harness_api::Delivery;
 use harness_api::FsEntry;
@@ -48,6 +50,8 @@ use harness_api::ModelVariant;
 use harness_api::PermissionPolicy;
 use harness_api::SandboxPolicy;
 use harness_api::SessionRecord;
+use harness_api::SessionStatusDetail;
+use harness_api::SessionWait;
 use harness_api::Usage;
 use identity::MessageId;
 use identity::ProjectId;
@@ -102,6 +106,18 @@ pub(crate) fn wire_model_ref(value: &ModelRef) -> String {
 /// model's defined variant names in sorted order; a model that
 /// defines none stays a plain entry with an empty variant list,
 /// exactly as a harness offers it.
+///
+/// Name, kind and limit stay None, deliberately. The wire type
+/// (ModelStatus in amaretto-proto) carries only the ref, variant
+/// names, the autocompact trigger, prompt_caching, vision and
+/// pdf. The daemon resolves a context window internally but
+/// does not serialize it into daemon.status (its handle_status
+/// builds ModelStatus without the window it resolved), and no
+/// display name or model kind exists anywhere in the frame.
+/// Filling the name from the id segment, or the limit from the
+/// autocompact trigger, would invent facts the daemon never
+/// claimed. The per-session usable context limit does arrive on
+/// the session Status frame and rides SessionStatusDetail.
 #[must_use]
 pub(crate) fn model_info(value: &ModelStatus, enabled: bool) -> ModelInfo {
     let (provider_id, id) = split_model_ref(&value.model_ref);
@@ -207,6 +223,7 @@ pub(crate) fn session_record(
                 variant,
             }
         });
+    let status_detail = status.map(status_detail_of);
     Ok(SessionRecord {
         id,
         parent,
@@ -226,10 +243,46 @@ pub(crate) fn session_record(
         updated_ms,
         viewed: true,
         archived: meta.archived_at.is_some(),
+        status_detail,
     })
 }
 
-/// Translates one agent definition from `session.agents.list`.
+/// Translates the live detail of one session Status frame.
+/// Wait, goal line, background counts, last-message cache usage
+/// and checkpoint availability ride here; counts are the
+/// server's own, and a negative or zero context figure (the
+/// daemon's unknown spelling on the wire) becomes None rather
+/// than a reported zero. An unrecognised checkpoint word stays
+/// Unknown, never enabled.
+fn status_detail_of(status: &Status) -> SessionStatusDetail {
+    SessionStatusDetail {
+        wait: status.wait.as_ref().map(|wait| SessionWait {
+            id: wait.wait_id.clone(),
+            summary: wait.summary.clone(),
+            deadline_ms: wait.deadline_ms,
+        }),
+        goal_line: status.goal.clone().filter(|line| !line.is_empty()),
+        background: BackgroundCounts {
+            shells: status.background.shells,
+            repls: status.background.repls,
+            agents: status.background.agents,
+            mcp_ready: status.background.mcp_ready,
+            mcp_failed: status.background.mcp_failed,
+        },
+        cache_read_last: u64::try_from(status.cache.read_tokens_last).unwrap_or(0),
+        cache_write_last: u64::try_from(status.cache.write_tokens_last).unwrap_or(0),
+        checkpoints: match status.checkpoints.as_str() {
+            "on" => CheckpointAvailability::Enabled,
+            "off" => CheckpointAvailability::Disabled,
+            "unavailable" => CheckpointAvailability::Unavailable,
+            _ => CheckpointAvailability::Unknown,
+        },
+        context_tokens: u64::try_from(status.context_tokens).ok().filter(|v| *v > 0),
+        context_limit: u64::try_from(status.context_limit).ok().filter(|v| *v > 0),
+    }
+}
+
+/// Translates one agent definition from session.agents.list.
 /// The definition's mode of operation (`build`/`plan`/
 /// `orchestrate`), its effective permission mode and its tool
 /// restrictions have no slot in the neutral entry and are
