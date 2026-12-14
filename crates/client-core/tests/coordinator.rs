@@ -907,9 +907,38 @@ async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
         forks.lock().expect("forks").is_empty(),
         "staging must not plain-fork the session"
     );
+    // Explicit options ride the preparation: a forced retry and a
+    // conversation-only commit are carried, not rebuilt at dispatch.
+    let forced = client
+        .prepare_revert_commit_reported_with_options(
+            &a,
+            boundary.clone(),
+            harness_api::RewindOptions::restoring(true),
+        )
+        .expect("reported fork-checkpoint model prepares a forced commit");
+    assert_eq!(
+        forced.options(),
+        Some(harness_api::RewindOptions::restoring(true))
+    );
+    let conversation_only = client
+        .prepare_revert_commit_reported_with_options(
+            &a,
+            boundary.clone(),
+            harness_api::RewindOptions::conversation_only(),
+        )
+        .expect("reported fork-checkpoint model prepares a conversation-only commit");
+    assert_eq!(
+        conversation_only.options(),
+        Some(harness_api::RewindOptions::conversation_only())
+    );
     let commit = client
         .prepare_revert_commit_reported(&a, boundary.clone())
         .expect("reported fork-checkpoint model prepares its commit");
+    assert_eq!(
+        commit.options(),
+        None,
+        "a plain commit carries no override: the staged mode applies"
+    );
     assert_eq!(
         commit
             .dispatch()

@@ -16,6 +16,7 @@ use harness_api::Feature;
 use harness_api::ModelRef;
 use harness_api::PromptDraft;
 use harness_api::RewindModel;
+use harness_api::RewindOptions;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::ServerId;
@@ -146,6 +147,19 @@ impl<D> ClientCoordinator<D> {
         review: &RewindReview,
         boundary: MessageId,
     ) -> Option<Result<PreparedRewind, ActionBlocked>> {
+        self.prepare_rewind_with_options(review, boundary, RewindOptions::default())
+    }
+
+    /// Prepares that rewind under explicit RewindOptions: a
+    /// conversation-only stage forks without restoring files, so the
+    /// choice is recorded at stage time instead of being rebuilt at
+    /// commit (or worked around with a plain fork).
+    pub fn prepare_rewind_with_options(
+        &mut self,
+        review: &RewindReview,
+        boundary: MessageId,
+        options: RewindOptions,
+    ) -> Option<Result<PreparedRewind, ActionBlocked>> {
         let session = review.session().clone();
         let model = self.rewind_model(&session)?;
         let selected = review
@@ -157,7 +171,7 @@ impl<D> ClientCoordinator<D> {
         match RewindRoute::from_model(model) {
             RewindRoute::None => None,
             RewindRoute::Staged | RewindRoute::ForkCheckpoint => self
-                .prepare_revert_stage(review, boundary, model)
+                .prepare_revert_stage_with_options(review, boundary, model, options)
                 .map(|checked| checked.map(PreparedRewind::Staged)),
             RewindRoute::HistoryRevert => {
                 Some(self.prepare_history_revert(review.session(), boundary, model))
@@ -213,13 +227,30 @@ impl<D> ClientCoordinator<D> {
         boundary: MessageId,
         model: RewindModel,
     ) -> Option<Result<PreparedRevert, ActionBlocked>> {
+        self.prepare_revert_stage_with_options(review, boundary, model, RewindOptions::default())
+    }
+
+    /// Prepares a stage under explicit RewindOptions, recorded
+    /// with the stage so a later plain commit keeps the files mode.
+    pub fn prepare_revert_stage_with_options(
+        &mut self,
+        review: &RewindReview,
+        boundary: MessageId,
+        model: RewindModel,
+        options: RewindOptions,
+    ) -> Option<Result<PreparedRevert, ActionBlocked>> {
         let still_holds = RewindRoute::from_model(model).uses_backend_stage()
             && review.preview_shown()
             && review
                 .selected()
                 .is_some_and(|selected| selected.message == boundary);
-        still_holds
-            .then(|| self.prepare_revert(review.session(), RevertAction::Stage { boundary }, model))
+        still_holds.then(|| {
+            self.prepare_revert(
+                review.session(),
+                RevertAction::Stage { boundary, options },
+                model,
+            )
+        })
     }
 
     /// Prepares a commit of the staged boundary the reader was shown, or a
@@ -233,7 +264,36 @@ impl<D> ClientCoordinator<D> {
         boundary: MessageId,
         model: RewindModel,
     ) -> Result<PreparedRevert, ActionBlocked> {
-        self.prepare_revert(session, RevertAction::Commit { boundary }, model)
+        self.prepare_revert(
+            session,
+            RevertAction::Commit {
+                boundary,
+                options: None,
+            },
+            model,
+        )
+    }
+
+    /// Prepares a commit under explicit RewindOptions: force
+    /// retries a commit that stopped on conflicting files, and a
+    /// conversation-only choice forks without restoring. The outcome
+    /// of a conflicting commit names the blocking files typed, so
+    /// this retry never parses them out of a reason string.
+    pub fn prepare_revert_commit_with_options(
+        &mut self,
+        session: &SessionKey,
+        boundary: MessageId,
+        model: RewindModel,
+        options: RewindOptions,
+    ) -> Result<PreparedRevert, ActionBlocked> {
+        self.prepare_revert(
+            session,
+            RevertAction::Commit {
+                boundary,
+                options: Some(options),
+            },
+            model,
+        )
     }
 
     /// Prepares cancellation of the staged revert.
@@ -258,6 +318,20 @@ impl<D> ClientCoordinator<D> {
             .rewind_model(session)
             .ok_or_else(|| ActionBlocked::ServerNotAttached(session.server()))?;
         self.prepare_revert_commit(session, boundary, model)
+    }
+
+    /// Prepares that commit under explicit RewindOptions and the
+    /// model the session's harness reported.
+    pub fn prepare_revert_commit_reported_with_options(
+        &mut self,
+        session: &SessionKey,
+        boundary: MessageId,
+        options: RewindOptions,
+    ) -> Result<PreparedRevert, ActionBlocked> {
+        let model = self
+            .rewind_model(session)
+            .ok_or_else(|| ActionBlocked::ServerNotAttached(session.server()))?;
+        self.prepare_revert_commit_with_options(session, boundary, model, options)
     }
 
     /// Prepares cancellation of the backend-staged revert under the

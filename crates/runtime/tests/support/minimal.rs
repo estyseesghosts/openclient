@@ -47,6 +47,14 @@ pub struct Minimal {
     /// When set, rewind is offered and a committed rewind forks into this
     /// session, as a fork-checkpoint harness does.
     pub fork_on_commit: Option<SessionId>,
+    /// Stage-with-options calls this fake received, in order.
+    pub rewind_stage_options: Arc<Mutex<Vec<harness_api::RewindOptions>>>,
+    /// Commit calls this fake received, in order: the explicit options,
+    /// or none for a plain commit.
+    pub rewind_commit_options: Arc<Mutex<Vec<Option<harness_api::RewindOptions>>>>,
+    /// Files a restoring, unforced commit stops on, as replaced by
+    /// BackendError::rewind_conflict. Empty means commits never conflict.
+    pub commit_conflicts: Vec<String>,
 }
 
 impl Connector for Minimal {
@@ -63,6 +71,9 @@ impl Connector for Minimal {
             rewind_model: self.rewind_model,
             notices: self.notices.clone(),
             fork_on_commit: self.fork_on_commit.clone(),
+            rewind_stage_options: Arc::clone(&self.rewind_stage_options),
+            rewind_commit_options: Arc::clone(&self.rewind_commit_options),
+            commit_conflicts: self.commit_conflicts.clone(),
         }))
     }
 }
@@ -75,6 +86,9 @@ struct MinimalConnection {
     rewind_model: Option<harness_api::RewindModel>,
     notices: Vec<(harness_api::NoticeSeverity, String)>,
     fork_on_commit: Option<SessionId>,
+    rewind_stage_options: Arc<Mutex<Vec<harness_api::RewindOptions>>>,
+    rewind_commit_options: Arc<Mutex<Vec<Option<harness_api::RewindOptions>>>>,
+    commit_conflicts: Vec<String>,
 }
 
 /// Replays a fixed list of live events once, then stays open and silent.
@@ -214,6 +228,24 @@ impl Connection for MinimalConnection {
     }
 }
 
+impl MinimalConnection {
+    /// A restoring commit with armed conflicts stops on them typed,
+    /// unless forced; a conversation-only commit never restores, so
+    /// it never conflicts. No fork was made when it stops.
+    fn commit_result(
+        &self,
+        options: Option<harness_api::RewindOptions>,
+    ) -> Result<Option<SessionId>, BackendError> {
+        let forced = options.is_some_and(|options| options.force);
+        let conversation_only = options
+            .is_some_and(|options| options.files == harness_api::RewindFiles::ConversationOnly);
+        if !forced && !conversation_only && !self.commit_conflicts.is_empty() {
+            return Err(BackendError::rewind_conflict(self.commit_conflicts.clone()));
+        }
+        Ok(self.fork_on_commit.clone())
+    }
+}
+
 impl harness_api::ManagementBackend for MinimalConnection {
     fn fork_session<'a>(
         &'a self,
@@ -241,8 +273,43 @@ impl harness_api::RewindBackend for MinimalConnection {
         }))
     }
 
+    fn stage_with_options<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        boundary: &'a MessageId,
+        options: harness_api::RewindOptions,
+    ) -> Pending<'a, harness_api::RevertState> {
+        let _ = target;
+        self.rewind_stage_options
+            .lock()
+            .expect("stage options")
+            .push(options);
+        ready(Ok(harness_api::RevertState {
+            message_id: boundary.clone(),
+            snapshot: Some("cp-1".into()),
+            files: Vec::new(),
+            files_mode: options.files,
+        }))
+    }
+
     fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
-        ready(Ok(self.fork_on_commit.clone()))
+        self.rewind_commit_options
+            .lock()
+            .expect("commit options")
+            .push(None);
+        ready(self.commit_result(None))
+    }
+
+    fn commit_with_options<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        options: harness_api::RewindOptions,
+    ) -> Pending<'a, Option<SessionId>> {
+        self.rewind_commit_options
+            .lock()
+            .expect("commit options")
+            .push(Some(options));
+        ready(self.commit_result(Some(options)))
     }
 
     fn clear<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {

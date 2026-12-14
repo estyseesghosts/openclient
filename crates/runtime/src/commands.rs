@@ -542,11 +542,20 @@ pub enum RevertAction {
     Stage {
         /// The user message.
         boundary: identity::MessageId,
+        /// How the staged rewind will commit: whether it restores
+        /// files or only forks the conversation. Recorded with the
+        /// stage, so a plain commit after a reconnect keeps it.
+        options: harness_api::RewindOptions,
     },
     /// Make the staged boundary permanent.
     Commit {
         /// The boundary the reader was shown.
         boundary: identity::MessageId,
+        /// Explicit commit options, when the caller chooses them now:
+        /// `force` overrides a conflict, and the files mode wins over
+        /// the one recorded at stage time. `None` is a plain commit:
+        /// the staged mode applies and conflicts are not forced.
+        options: Option<harness_api::RewindOptions>,
     },
     /// Cancel the staged revert.
     Clear,
@@ -565,15 +574,22 @@ pub struct RevertOutcome {
     pub command: CommandOutcome,
     /// The session the committed rewind forked, if any.
     pub forked: Option<SessionKey>,
+    /// Files that blocked a rewind commit, in detection order.
+    /// Empty unless the commit stopped on a conflict: the stage is
+    /// kept, nothing was forked or restored, and the caller may
+    /// retry the same commit with `force` instead of parsing the
+    /// file names out of the outcome's reason.
+    pub conflicts: Vec<String>,
 }
 
 impl RevertOutcome {
-    /// A step that forked nothing.
+    /// A step that forked nothing and was blocked by no files.
     #[must_use]
     pub fn new(command: CommandOutcome) -> Self {
         Self {
             command,
             forked: None,
+            conflicts: Vec::new(),
         }
     }
 }

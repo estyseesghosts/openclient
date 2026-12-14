@@ -82,7 +82,7 @@ impl Actor {
             RevertAction::Stage { .. } if summary.activity != SessionActivity::Idle => {
                 Some("Wait until the session is idle before staging a revert.")
             }
-            RevertAction::Commit { boundary } => match &summary.revert {
+            RevertAction::Commit { boundary, .. } => match &summary.revert {
                 None => Some("No revert is staged."),
                 Some(staged) if &staged.message_id != boundary => {
                     Some("The staged boundary changed. Review it again.")
@@ -148,16 +148,23 @@ impl Actor {
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
             let result = match &action {
-                RevertAction::Stage { boundary } => client
+                RevertAction::Stage { boundary, options } => client
                     .rewind()
-                    .stage(&target, boundary)
+                    .stage_with_options(&target, boundary, *options)
                     .await
                     .map(|state| (Some(state), None)),
-                RevertAction::Commit { .. } => client
-                    .rewind()
-                    .commit(&target)
-                    .await
-                    .map(|forked| (None, forked)),
+                RevertAction::Commit { options, .. } => match options {
+                    Some(options) => client
+                        .rewind()
+                        .commit_with_options(&target, *options)
+                        .await
+                        .map(|forked| (None, forked)),
+                    None => client
+                        .rewind()
+                        .commit(&target)
+                        .await
+                        .map(|forked| (None, forked)),
+                },
                 RevertAction::Clear => client.rewind().clear(&target).await.map(|()| (None, None)),
             };
             Completion::Revert {
@@ -237,9 +244,20 @@ impl Actor {
                     RevertOutcome {
                         command: CommandOutcome::Succeeded,
                         forked,
+                        conflicts: Vec::new(),
                     }
                 }
-                Err(error) => RevertOutcome::new(self.revert_failed(session, &error).await),
+                Err(error) => {
+                    // A conflict keeps its blocking files typed on the
+                    // outcome, ahead of the display reason, so the
+                    // caller can retry this commit with force. The
+                    // backend keeps the stage, so the retry still
+                    // finds it staged.
+                    let conflicts = error.conflicts.clone();
+                    let mut outcome = RevertOutcome::new(self.revert_failed(session, &error).await);
+                    outcome.conflicts = conflicts;
+                    outcome
+                }
             }
         };
         self.publish();

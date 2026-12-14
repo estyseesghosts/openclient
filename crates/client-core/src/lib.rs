@@ -142,6 +142,7 @@ pub use harness_api::GoalModel;
 pub use harness_api::MentionDialect;
 pub use harness_api::PromptPolicy;
 pub use harness_api::RewindModel;
+pub use harness_api::RewindOptions;
 pub use history_choice::fork_choice;
 pub use history_choice::redo_clears;
 pub use history_choice::select_boundary;

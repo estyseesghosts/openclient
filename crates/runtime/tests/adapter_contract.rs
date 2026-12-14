@@ -89,6 +89,9 @@ async fn a_daemon_error_notice_is_the_last_error_and_a_lesser_one_a_diagnostic()
                 (harness_api::NoticeSeverity::Error, "core exited".to_owned()),
             ],
             fork_on_commit: None,
+            rewind_stage_options: Arc::default(),
+            rewind_commit_options: Arc::default(),
+            commit_conflicts: Vec::new(),
         }),
     ));
 
@@ -160,6 +163,9 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
             rewind_model: Some(harness_api::RewindModel::StagedFiles),
             notices: Vec::new(),
             fork_on_commit: None,
+            rewind_stage_options: Arc::default(),
+            rewind_commit_options: Arc::default(),
+            commit_conflicts: Vec::new(),
         }),
     ));
 
@@ -276,6 +282,9 @@ async fn a_committed_fork_checkpoint_rewind_names_the_session_it_forked() {
             rewind_model: None,
             notices: Vec::new(),
             fork_on_commit: Some(forked.clone()),
+            rewind_stage_options: Arc::default(),
+            rewind_commit_options: Arc::default(),
+            commit_conflicts: Vec::new(),
         }),
     ));
     let ready = ready_snapshot(&handle).await;
@@ -292,15 +301,26 @@ async fn a_committed_fork_checkpoint_rewind_names_the_session_it_forked() {
             target.clone(),
             runtime::RevertAction::Stage {
                 boundary: boundary.clone(),
+                options: harness_api::RewindOptions::default(),
             },
         )
         .await
         .expect("stage");
     assert_eq!(staged.command, CommandOutcome::Succeeded);
     assert_eq!(staged.forked, None, "staging never forks");
+    assert!(
+        staged.conflicts.is_empty(),
+        "staging is blocked by no files"
+    );
 
     let committed = handle
-        .revert(target, runtime::RevertAction::Commit { boundary })
+        .revert(
+            target,
+            runtime::RevertAction::Commit {
+                boundary,
+                options: None,
+            },
+        )
         .await
         .expect("commit");
     assert_eq!(committed.command, CommandOutcome::Succeeded);
@@ -309,6 +329,177 @@ async fn a_committed_fork_checkpoint_rewind_names_the_session_it_forked() {
         Some(SessionKey::new(server, forked)),
         "the commit must report the fork so the caller can land in it"
     );
+
+    handle
+        .send(runtime::ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}
+
+/// A conversation-only rewind reaches the backend as one: the stage
+/// records the files mode, and the commit carries it, so the harness
+/// forks without restoring files even when conflicts are armed.
+#[tokio::test]
+async fn a_conversation_only_rewind_reaches_the_backend_as_one() {
+    let server = ServerId::new();
+    let forked = SessionId::try_new("ses_rewound").expect("session id");
+    let stage_options = Arc::default();
+    let commit_options = Arc::default();
+    let handle = runtime::spawn(config(
+        server,
+        Arc::new(Minimal {
+            sent: Sent::default(),
+            policy: harness_api::PromptPolicy::default()
+                .with_rewind_model(harness_api::RewindModel::ForkCheckpoint),
+            supports_fork: false,
+            forked: Arc::default(),
+            rewind_model: None,
+            notices: Vec::new(),
+            fork_on_commit: Some(forked.clone()),
+            rewind_stage_options: Arc::clone(&stage_options),
+            rewind_commit_options: Arc::clone(&commit_options),
+            commit_conflicts: vec!["src/main.rs".to_owned()],
+        }),
+    ));
+    let ready = ready_snapshot(&handle).await;
+    let target = ready
+        .active
+        .as_ref()
+        .expect("active session")
+        .target
+        .clone();
+    let boundary = identity::MessageId::try_new("msg_boundary").expect("message id");
+
+    let staged = handle
+        .revert(
+            target.clone(),
+            runtime::RevertAction::Stage {
+                boundary: boundary.clone(),
+                options: harness_api::RewindOptions::conversation_only(),
+            },
+        )
+        .await
+        .expect("stage");
+    assert_eq!(staged.command, CommandOutcome::Succeeded);
+
+    let committed = handle
+        .revert(
+            target,
+            runtime::RevertAction::Commit {
+                boundary,
+                options: Some(harness_api::RewindOptions::conversation_only()),
+            },
+        )
+        .await
+        .expect("commit");
+    assert_eq!(committed.command, CommandOutcome::Succeeded);
+    assert_eq!(committed.forked, Some(SessionKey::new(server, forked)));
+    assert!(committed.conflicts.is_empty());
+
+    assert_eq!(
+        *stage_options.lock().expect("stage options"),
+        [harness_api::RewindOptions::conversation_only()],
+        "the conversation-only stage reached the backend"
+    );
+    assert_eq!(
+        *commit_options.lock().expect("commit options"),
+        [Some(harness_api::RewindOptions::conversation_only())],
+        "the conversation-only commit reached the backend"
+    );
+
+    handle
+        .send(runtime::ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}
+
+/// A commit that stops on changed files reports the blocking files
+/// typed on the outcome (the reason stays for display), forks
+/// nothing, keeps the stage, and a forced retry then forks.
+#[tokio::test]
+async fn a_conflicting_commit_reports_typed_files_and_force_retry_forks() {
+    let server = ServerId::new();
+    let forked = SessionId::try_new("ses_rewound").expect("session id");
+    let blocking = vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()];
+    let handle = runtime::spawn(config(
+        server,
+        Arc::new(Minimal {
+            sent: Sent::default(),
+            policy: harness_api::PromptPolicy::default()
+                .with_rewind_model(harness_api::RewindModel::ForkCheckpoint),
+            supports_fork: false,
+            forked: Arc::default(),
+            rewind_model: None,
+            notices: Vec::new(),
+            fork_on_commit: Some(forked.clone()),
+            rewind_stage_options: Arc::default(),
+            rewind_commit_options: Arc::default(),
+            commit_conflicts: blocking.clone(),
+        }),
+    ));
+    let ready = ready_snapshot(&handle).await;
+    let target = ready
+        .active
+        .as_ref()
+        .expect("active session")
+        .target
+        .clone();
+    let boundary = identity::MessageId::try_new("msg_boundary").expect("message id");
+
+    let staged = handle
+        .revert(
+            target.clone(),
+            runtime::RevertAction::Stage {
+                boundary: boundary.clone(),
+                options: harness_api::RewindOptions::restoring(false),
+            },
+        )
+        .await
+        .expect("stage");
+    assert_eq!(staged.command, CommandOutcome::Succeeded);
+
+    let refused = handle
+        .revert(
+            target.clone(),
+            runtime::RevertAction::Commit {
+                boundary: boundary.clone(),
+                options: Some(harness_api::RewindOptions::restoring(false)),
+            },
+        )
+        .await
+        .expect("commit");
+    assert_eq!(refused.forked, None, "a conflicting commit forks nothing");
+    assert_eq!(
+        refused.conflicts, blocking,
+        "the blocking files travel typed, not only in the reason"
+    );
+    match &refused.command {
+        CommandOutcome::Rejected { reason } => {
+            assert!(
+                reason.contains("src/main.rs"),
+                "the display reason is kept: {reason}"
+            );
+        }
+        other => panic!("expected a rejected conflicting commit, got {other:?}"),
+    }
+
+    let forced = handle
+        .revert(
+            target,
+            runtime::RevertAction::Commit {
+                boundary,
+                options: Some(harness_api::RewindOptions::restoring(true)),
+            },
+        )
+        .await
+        .expect("forced commit");
+    assert_eq!(forced.command, CommandOutcome::Succeeded);
+    assert_eq!(
+        forced.forked,
+        Some(SessionKey::new(server, forked)),
+        "the forced retry forks, from the kept stage"
+    );
+    assert!(forced.conflicts.is_empty());
 
     handle
         .send(runtime::ServerCommand::Shutdown)

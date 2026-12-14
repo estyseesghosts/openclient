@@ -166,6 +166,18 @@ impl PreparedRevert {
             .then(|| Self::new(operation, session, target, action, handle))
     }
 
+    /// The rewind options this step carries: the files mode staged
+    /// or committed under, and (for a commit) whether conflicts are
+    /// forced. A plain commit carries none: the staged mode applies.
+    #[must_use]
+    pub fn options(&self) -> Option<harness_api::RewindOptions> {
+        match &self.action {
+            RevertAction::Stage { options, .. } => Some(*options),
+            RevertAction::Commit { options, .. } => *options,
+            RevertAction::Clear => None,
+        }
+    }
+
     /// Dispatches once. An unknown result is reported, never retried.
     pub async fn dispatch(self) -> OperationOutcome<RevertOutcome> {
         let result = self.handle.revert(self.target, self.action).await;

@@ -61,6 +61,9 @@ async fn start(kind: Kind) -> Server {
             rewind_model: None,
             notices: Vec::new(),
             fork_on_commit: None,
+            rewind_stage_options: Arc::default(),
+            rewind_commit_options: Arc::default(),
+            commit_conflicts: Vec::new(),
         }),
         Kind::OpenCode => {
             let config = fake_opencode::server::FakeConfig::default();
