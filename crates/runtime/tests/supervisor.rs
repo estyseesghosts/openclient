@@ -8040,3 +8040,133 @@ async fn runtime_publishes_current_turn_usage() {
         .expect("shutdown");
     fake.shutdown();
 }
+
+/// A connector that always refuses to build a client, counting dials.
+#[derive(Debug)]
+struct FailingConnector {
+    error: harness_api::BackendError,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl harness_api::Connector for FailingConnector {
+    fn connect(
+        &self,
+        _server: ServerId,
+        _epoch: ConnectionEpoch,
+    ) -> Result<Arc<dyn harness_api::Connection>, harness_api::BackendError> {
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(self.error.clone())
+    }
+}
+
+fn failing_config(
+    server: ServerId,
+    error: harness_api::BackendError,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+) -> SupervisorConfig {
+    SupervisorConfig {
+        server,
+        connection: runtime::ConnectionSpec {
+            connector: Arc::new(FailingConnector { error, attempts }),
+        },
+        initial_session: None,
+        storage: None,
+        residency: runtime::ResidencyBudget::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_dial_names_the_socket_and_retries_with_backoff() {
+    let socket = format!("/tmp/openclient-refused-{}.sock", identity::ServerId::new());
+    let message =
+        format!("could not dial amaretto socket {socket}: Connection refused (os error 111)");
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = runtime::spawn(failing_config(
+        ServerId::new(),
+        harness_api::BackendError::new(harness_api::ErrorKind::Transport, message),
+        Arc::clone(&attempts),
+    ));
+    let mut updates = handle.subscribe();
+
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Offline
+            && snapshot
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(socket.as_str()))
+    })
+    .await;
+    assert!(
+        snapshot
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Connection refused")),
+        "the real dial error must reach the snapshot: {:?}",
+        snapshot.last_error
+    );
+
+    // A refused dial is transient-shaped: reconnect-with-backoff
+    // must dial again instead of parking forever.
+    for _ in 0..100 {
+        if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "a refused dial must be retried"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_protocol_mismatch_is_terminal_and_never_redials() {
+    let socket = format!(
+        "/tmp/openclient-mismatch-{}.sock",
+        identity::ServerId::new()
+    );
+    // Decode stands in for a hello/protocol answer this build cannot
+    // speak: redialling the same handshake cannot change it.
+    let message = format!("amaretto protocol 999 is not supported (socket: {socket})");
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = runtime::spawn(failing_config(
+        ServerId::new(),
+        harness_api::BackendError::new(harness_api::ErrorKind::Decode, message),
+        Arc::clone(&attempts),
+    ));
+    let mut updates = handle.subscribe();
+
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Incompatible
+    })
+    .await;
+    assert!(
+        snapshot
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("999") && error.contains(socket.as_str())),
+        "the daemon message and socket must reach the snapshot: {:?}",
+        snapshot.last_error
+    );
+
+    // Outlast one reconnect-backoff window (roughly 1-1.5s): a
+    // retrying supervisor would have dialled again by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a protocol mismatch must never be redialled"
+    );
+    assert_eq!(handle.snapshot().status, ConnectionStatus::Incompatible);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}

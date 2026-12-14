@@ -55,12 +55,18 @@ impl Actor {
             .invalidate_epoch(self.connection.epoch);
         self.publish_inbox();
 
-        let Some(client) = self.build_client() else {
-            self.connection.status = ConnectionStatus::Offline;
-            self.connection.last_error = Some("could not construct HTTP client".into());
-            self.schedule_reconnect();
-            self.publish();
-            return;
+        let client = match self.build_client() {
+            Ok(client) => client,
+            Err(error) => {
+                // Surface the connector's real failure (for an
+                // Amaretto profile, the dial error naming its socket)
+                // and let its kind decide terminal vs. retry:
+                // handle_connect_failure maps unauthorized and
+                // incompatible failures to terminal statuses and
+                // schedules reconnect-with-backoff for the rest.
+                self.handle_connect_failure(&error);
+                return;
+            }
         };
 
         let info = match client.info().await {
@@ -146,18 +152,23 @@ impl Actor {
         self.publish();
     }
 
-    fn build_client(&self) -> Option<Arc<dyn Connection>> {
+    fn build_client(&self) -> Result<Arc<dyn Connection>, BackendError> {
         self.connection
             .spec
             .connector
             .connect(self.config.server, self.connection.epoch)
-            .ok()
     }
 
     fn handle_connect_failure(&mut self, error: &BackendError) {
         self.connection.status = match error.kind {
             ErrorKind::Unauthorized => ConnectionStatus::Unauthorized,
-            ErrorKind::Incompatible => ConnectionStatus::Incompatible,
+            // A decode failure during the connect sequence means the
+            // peer answered outside the contract this build speaks
+            // (for example a hello/protocol mismatch). Redialling the
+            // same handshake forever cannot change that answer, so it
+            // is terminal like an explicit incompatibility, with the
+            // peer's own message kept in last_error.
+            ErrorKind::Incompatible | ErrorKind::Decode => ConnectionStatus::Incompatible,
             _ => ConnectionStatus::Offline,
         };
         self.connection.last_error = Some(error.message.clone());

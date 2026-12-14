@@ -570,7 +570,7 @@ async fn connect_does_not_starve_a_current_thread_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_hello_settles_first_call_and_second_call_retries() {
     // A refused hello surfaces on the first async call with its
-    // stored decode error, and forgets the failure: the next
+    // stored incompatible error, and forgets the failure: the next
     // live call redials instead of re-reading the stored error
     // forever, and info() agrees once the redial lands.
     let n = ERROR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -595,7 +595,15 @@ async fn failed_hello_settles_first_call_and_second_call_retries() {
         .connect(server, ConnectionEpoch::new(1))
         .expect("connect dials; the hello runs async");
     let first = connection.info().await.expect_err("refused hello fails");
-    assert_eq!(first.kind, ErrorKind::Decode, "first error: {first:?}");
+    assert_eq!(
+        first.kind,
+        ErrorKind::Incompatible,
+        "first error: {first:?}"
+    );
+    assert!(
+        first.message.contains(&socket.display().to_string()),
+        "first error must name the dialled socket: {first:?}"
+    );
 
     let daemon = FakeDaemon::bind(
         &socket,

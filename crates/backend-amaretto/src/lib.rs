@@ -104,6 +104,11 @@ pub(crate) enum HandshakeError {
     /// The daemon answered outside the hello contract.
     #[error("amaretto handshake failed: {0}")]
     Decode(String),
+    /// The daemon answered the hello but does not speak the protocol
+    /// this build speaks. Redialling the same handshake cannot change
+    /// that answer, so callers classify it as terminal.
+    #[error("amaretto handshake failed: {0}")]
+    Incompatible(String),
 }
 
 impl HandshakeError {
@@ -111,8 +116,31 @@ impl HandshakeError {
         match self {
             Self::Transport(message) => BackendError::new(ErrorKind::Transport, message),
             Self::Decode(message) => BackendError::decode(message),
+            Self::Incompatible(message) => BackendError::new(ErrorKind::Incompatible, message),
         }
     }
+}
+
+/// Names the dialled socket in a handshake failure that does not
+/// already carry it, so a stale saved profile is diagnosable from
+/// the status text alone.
+#[cfg(unix)]
+fn error_at_socket(error: BackendError, socket: &Path) -> BackendError {
+    let path = socket.display().to_string();
+    if error.message.contains(&path) {
+        return error;
+    }
+    BackendError {
+        message: format!("{} (socket: {path})", error.message),
+        ..error
+    }
+}
+
+/// A hello answer outside the pinned protocol: terminal, because
+/// redialling the same daemon socket yields the same answer.
+#[cfg(unix)]
+fn incompatible(message: String) -> BackendError {
+    BackendError::new(ErrorKind::Incompatible, message)
 }
 
 /// Builds Amaretto connections for one daemon socket.
@@ -167,7 +195,10 @@ impl Connector for AmarettoConnector {
                     std::os::unix::net::UnixStream::connect(&self.socket).map_err(|error| {
                         BackendError::new(
                             ErrorKind::Transport,
-                            format!("could not dial amaretto socket: {error}"),
+                            format!(
+                                "could not dial amaretto socket {}: {error}",
+                                self.socket.display()
+                            ),
                         )
                     })?;
                 std_stream
@@ -177,8 +208,9 @@ impl Connector for AmarettoConnector {
                     .map_err(|error| BackendError::new(ErrorKind::Transport, error.to_string()))?;
                 let pending = Arc::new(connection::PendingHello::new());
                 let task_pending = Arc::clone(&pending);
+                let task_socket = self.socket.clone();
                 tokio::spawn(async move {
-                    let result = handshake_on_stream(stream).await;
+                    let result = handshake_on_stream(stream, &task_socket).await;
                     task_pending.complete(result);
                 });
                 return Ok(Arc::new(AmarettoConnection::new_lazy(
@@ -189,7 +221,7 @@ impl Connector for AmarettoConnector {
                 )) as Arc<dyn harness_api::Connection>);
             }
             handshake(&self.socket)
-                .map_err(HandshakeError::into_backend)
+                .map_err(|error| error_at_socket(error.into_backend(), &self.socket))
                 .map(|hello| {
                     Arc::new(AmarettoConnection::new(
                         server,
@@ -216,6 +248,7 @@ pub(crate) struct Hello {
 #[cfg(unix)]
 pub(crate) async fn handshake_on_stream(
     mut stream: tokio::net::UnixStream,
+    socket: &Path,
 ) -> Result<(String, tokio::net::UnixStream), BackendError> {
     use amaretto_proto::client::HelloReq;
     use amaretto_proto::client::HelloRes;
@@ -241,23 +274,24 @@ pub(crate) async fn handshake_on_stream(
                 )
             })?;
         if reply.t != "reply" || reply.id != Some(1) {
-            return Err(BackendError::decode(
-                "amaretto answered hello with an unexpected frame",
+            return Err(incompatible(
+                "amaretto answered hello with an unexpected frame".to_owned(),
             ));
         }
         if reply.body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-            return Err(BackendError::decode("amaretto refused the hello handshake"));
+            return Err(incompatible(
+                "amaretto refused the hello handshake".to_owned(),
+            ));
         }
         let result = reply
             .body
             .get("result")
             .cloned()
-            .ok_or_else(|| BackendError::decode("amaretto hello reply carried no result"))?;
-        let hello: HelloRes = serde_json::from_value(result).map_err(|error| {
-            BackendError::decode(format!("invalid amaretto hello reply: {error}"))
-        })?;
+            .ok_or_else(|| incompatible("amaretto hello reply carried no result".to_owned()))?;
+        let hello: HelloRes = serde_json::from_value(result)
+            .map_err(|error| incompatible(format!("invalid amaretto hello reply: {error}")))?;
         if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
-            return Err(BackendError::decode(format!(
+            return Err(incompatible(format!(
                 "amaretto protocol {} is not supported",
                 hello.protocol
             )));
@@ -265,10 +299,12 @@ pub(crate) async fn handshake_on_stream(
         Ok::<String, BackendError>(hello.daemon)
     };
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
-        Ok(result) => result.map(|daemon| (daemon, stream)),
-        Err(_) => Err(BackendError::new(
-            ErrorKind::Transport,
-            "amaretto handshake timed out",
+        Ok(result) => result
+            .map(|daemon| (daemon, stream))
+            .map_err(|error| error_at_socket(error, socket)),
+        Err(_) => Err(error_at_socket(
+            BackendError::new(ErrorKind::Transport, "amaretto handshake timed out"),
+            socket,
         )),
     }
 }
@@ -281,14 +317,22 @@ pub(crate) async fn handshake_async(
 ) -> Result<(String, tokio::net::UnixStream), BackendError> {
     let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio::net::UnixStream::connect(socket))
         .await
-        .map_err(|_| BackendError::new(ErrorKind::Transport, "amaretto handshake timed out"))?
+        .map_err(|_| {
+            error_at_socket(
+                BackendError::new(ErrorKind::Transport, "amaretto handshake timed out"),
+                socket,
+            )
+        })?
         .map_err(|error| {
             BackendError::new(
                 ErrorKind::Transport,
-                format!("could not dial amaretto socket: {error}"),
+                format!(
+                    "could not dial amaretto socket {}: {error}",
+                    socket.display()
+                ),
             )
         })?;
-    handshake_on_stream(stream).await
+    handshake_on_stream(stream, socket).await
 }
 /// Dials socket, sends the hello request and reads its reply with
 /// blocking std I/O. Only used when no runtime is present to run
@@ -300,7 +344,10 @@ fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
     use amaretto_proto::codec::Envelope;
 
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|error| {
-        HandshakeError::Transport(format!("could not dial amaretto socket: {error}"))
+        HandshakeError::Transport(format!(
+            "could not dial amaretto socket {}: {error}",
+            socket.display()
+        ))
     })?;
     stream
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
@@ -322,23 +369,23 @@ fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
             HandshakeError::Transport("amaretto closed the connection during hello".to_owned())
         })?;
     if reply.t != "reply" || reply.id != Some(1) {
-        return Err(HandshakeError::Decode(
+        return Err(HandshakeError::Incompatible(
             "amaretto answered hello with an unexpected frame".to_owned(),
         ));
     }
     if reply.body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err(HandshakeError::Decode(
+        return Err(HandshakeError::Incompatible(
             "amaretto refused the hello handshake".to_owned(),
         ));
     }
     let result = reply.body.get("result").cloned().ok_or_else(|| {
-        HandshakeError::Decode("amaretto hello reply carried no result".to_owned())
+        HandshakeError::Incompatible("amaretto hello reply carried no result".to_owned())
     })?;
     let hello: HelloRes = serde_json::from_value(result).map_err(|error| {
-        HandshakeError::Decode(format!("invalid amaretto hello reply: {error}"))
+        HandshakeError::Incompatible(format!("invalid amaretto hello reply: {error}"))
     })?;
     if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
-        return Err(HandshakeError::Decode(format!(
+        return Err(HandshakeError::Incompatible(format!(
             "amaretto protocol {} is not supported",
             hello.protocol
         )));
@@ -514,12 +561,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_socket_is_a_transport_error() {
-        let connector = AmarettoConnector::new(temp_socket("missing"));
+    async fn a_missing_socket_is_a_transport_error_naming_the_socket() {
+        let socket = temp_socket("missing");
+        let _ = std::fs::remove_file(&socket);
+        let connector = AmarettoConnector::new(socket.clone());
         let error = connector
             .connect(ServerId::new(), ConnectionEpoch::default())
             .err()
             .expect("connect must fail");
-        assert_eq!(error.kind, ErrorKind::Transport);
+        assert_eq!(error.kind, ErrorKind::Transport, "error: {error:?}");
+        assert!(
+            error.message.contains("could not dial amaretto socket")
+                && error.message.contains(&socket.display().to_string()),
+            "the dial error must name the socket it tried: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_protocol_mismatch_is_incompatible_and_names_the_socket() {
+        use amaretto_proto::codec::Envelope;
+
+        let socket = temp_socket("protocol-mismatch");
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let server_socket = socket.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _hello = amaretto_proto::codec::read_frame_blocking(&mut stream)
+                .expect("read hello")
+                .expect("one frame");
+            let reply = Envelope::reply_ok(
+                1,
+                serde_json::json!({
+                    "protocol": 999,
+                    "daemon": "amaretto-daemon/future",
+                }),
+            );
+            amaretto_proto::codec::write_frame_blocking(&mut stream, &reply).expect("reply");
+            let mut byte = [0u8; 1];
+            use std::io::Read as _;
+            let _ = stream.read(&mut byte);
+            let _ = std::fs::remove_file(&server_socket);
+        });
+        let connector = AmarettoConnector::new(socket.clone());
+        let connection = connector
+            .connect(ServerId::new(), ConnectionEpoch::default())
+            .expect("connect dials; the hello runs async");
+        let error = connection
+            .info()
+            .await
+            .expect_err("a protocol mismatch must fail the hello");
+        assert_eq!(error.kind, ErrorKind::Incompatible, "error: {error:?}");
+        assert!(
+            error.message.contains("999") && error.message.contains(&socket.display().to_string()),
+            "the mismatch must carry the daemon protocol and the socket: {error:?}"
+        );
+        drop(connection);
+        server.join().expect("server thread");
     }
 }
