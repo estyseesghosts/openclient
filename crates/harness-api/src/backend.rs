@@ -184,6 +184,12 @@ pub struct SessionRecord {
     pub agent: Option<String>,
     /// Selected model.
     pub model: Option<ModelRef>,
+    /// Agent switch recorded but not yet in effect: the target the
+    /// next user message applies. `None` when no switch is pending.
+    pub pending_agent: Option<String>,
+    /// Model switch recorded but not yet in effect: the reference
+    /// the next user message applies. `None` when none is pending.
+    pub pending_model: Option<ModelRef>,
     /// Accumulated cost in US dollars.
     pub cost: f64,
     /// Accumulated token usage.

@@ -165,6 +165,8 @@ fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
         parent: info.parent_id,
         project: info.project_id,
         agent: info.agent,
+        pending_agent: None,
+        pending_model: None,
         cost: info.cost,
         title: info.title,
         directory: info.location.directory.as_str().to_owned(),

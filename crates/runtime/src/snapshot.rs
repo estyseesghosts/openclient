@@ -267,6 +267,12 @@ pub struct SessionSummary {
     pub agent: Option<String>,
     /// Server-reported selected model.
     pub model: Option<ModelRef>,
+    /// Agent switch recorded but not yet in effect, when the
+    /// server reports one; applied by the next user message.
+    pub pending_agent: Option<String>,
+    /// Model switch recorded but not yet in effect, when the
+    /// server reports one; applied by the next user message.
+    pub pending_model: Option<ModelRef>,
     /// Accumulated cost in US dollars.
     pub cost: f64,
     /// Accumulated token usage.

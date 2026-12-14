@@ -189,12 +189,32 @@ pub(crate) fn session_record(
         cache_read: status.cache.read_tokens_last as f64,
         cache_write: status.cache.write_tokens_last as f64,
     });
+    // Pending switches ride the status frame: the recorded
+    // target the next user message applies, kept distinct from
+    // the agent/model in effect now. An empty pending model
+    // string names nothing, so it stays pending-free.
+    let pending_agent = status
+        .and_then(|status| status.pending_agent.clone())
+        .filter(|agent| !agent.is_empty());
+    let pending_model = status
+        .and_then(|status| status.pending_model.clone())
+        .filter(|model| !model.is_empty())
+        .map(|model| {
+            let (provider_id, id, variant) = split_model_variant_ref(&model);
+            ModelRef {
+                id,
+                provider_id,
+                variant,
+            }
+        });
     Ok(SessionRecord {
         id,
         parent,
         project,
         agent: meta.agent.clone(),
         model,
+        pending_agent,
+        pending_model,
         cost: status.and_then(|status| status.cost_usd).unwrap_or(0.0),
         tokens,
         outcome: None,

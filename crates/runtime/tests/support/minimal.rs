@@ -102,6 +102,8 @@ fn record() -> SessionRecord {
         project: identity::ProjectId::try_new("prj_minimal").expect("project id"),
         agent: None,
         model: None,
+        pending_agent: None,
+        pending_model: None,
         cost: 0.0,
         tokens: harness_api::Usage::default(),
         outcome: None,
