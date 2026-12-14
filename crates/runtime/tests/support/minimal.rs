@@ -42,6 +42,8 @@ pub struct Minimal {
     /// A `rewind_model()` accessor value diverging from `policy`'s own
     /// field, when set: the accessor is what the snapshot must publish.
     pub rewind_model: Option<harness_api::RewindModel>,
+    /// Live notices replayed once, in order, when the event stream opens.
+    pub notices: Vec<(harness_api::NoticeSeverity, String)>,
 }
 
 impl Connector for Minimal {
@@ -56,6 +58,7 @@ impl Connector for Minimal {
             supports_fork: self.supports_fork,
             forked: Arc::clone(&self.forked),
             rewind_model: self.rewind_model,
+            notices: self.notices.clone(),
         }))
     }
 }
@@ -66,14 +69,20 @@ struct MinimalConnection {
     supports_fork: bool,
     forked: Arc<Mutex<Vec<Option<MessageId>>>>,
     rewind_model: Option<harness_api::RewindModel>,
+    notices: Vec<(harness_api::NoticeSeverity, String)>,
 }
 
-/// A stream that stays open and never reports anything.
-struct Silent;
+/// Replays a fixed list of live events once, then stays open and silent.
+struct Scripted {
+    pending: std::collections::VecDeque<harness_api::ServerEvent>,
+}
 
-impl EventSource for Silent {
+impl EventSource for Scripted {
     fn next(&mut self) -> NextEvent<'_> {
-        Box::pin(std::future::pending())
+        match self.pending.pop_front() {
+            Some(event) => Box::pin(std::future::ready(Some(Ok(event)))),
+            None => Box::pin(std::future::pending()),
+        }
     }
 }
 
@@ -109,7 +118,19 @@ impl SessionBackend for MinimalConnection {
         }))
     }
     fn events(&self) -> Pending<'_, Box<dyn EventSource>> {
-        ready(Ok(Box::new(Silent) as Box<dyn EventSource>))
+        let pending = self
+            .notices
+            .iter()
+            .map(|(severity, text)| harness_api::ServerEvent {
+                created: None,
+                change: harness_api::ServerChange::Notice {
+                    severity: *severity,
+                    text: text.clone(),
+                },
+                content: None,
+            })
+            .collect();
+        ready(Ok(Box::new(Scripted { pending }) as Box<dyn EventSource>))
     }
     fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage> {
         ready(Ok(SessionPage {

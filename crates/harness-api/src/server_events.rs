@@ -63,6 +63,18 @@ pub struct ContentUpdate {
     pub event: Result<Option<ConversationEvent>, String>,
 }
 
+/// How serious a server notice is, as the server reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NoticeSeverity {
+    /// Informational; never presented as a failure.
+    Info,
+    /// Something went wrong but the server kept going.
+    Warning,
+    /// A failure the person may need to act on.
+    Error,
+}
+
 /// What an event means for client state other than transcript content.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerChange {
@@ -263,6 +275,15 @@ pub enum ServerChange {
     AccountChanged,
     /// Server state changed broadly enough to re-read it.
     Reload,
+    /// A notice the server sent this connection outside any transcript
+    /// entry. An error is the connection's own last error; a lesser
+    /// severity stays a bounded diagnostic.
+    Notice {
+        /// How serious the server says the notice is.
+        severity: NoticeSeverity,
+        /// The notice text as the server sent it.
+        text: String,
+    },
     /// A known event kind whose payload did not decode.
     Undecodable(String),
     /// An event kind the adapter does not recognize. The string is the

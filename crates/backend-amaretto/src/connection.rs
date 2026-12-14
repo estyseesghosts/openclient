@@ -26,6 +26,8 @@ use amaretto_proto::client::BlobCommitRes;
 use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::EventNotif;
+use amaretto_proto::client::LiveNotif;
+use amaretto_proto::client::NoticeNotif;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::PromptResolvedNotif;
@@ -57,6 +59,8 @@ use amaretto_proto::client::StateNotif;
 use amaretto_proto::client::SteerDeliveredAs;
 use amaretto_proto::client::TurnState;
 use amaretto_proto::client::ViewFrame;
+use amaretto_proto::events::NoticeLevel;
+use amaretto_proto::live::LiveFrame;
 use harness_api::AttachmentKind;
 use harness_api::BackendError;
 use harness_api::BackendInfo;
@@ -82,6 +86,7 @@ use harness_api::ManagementBackend;
 use harness_api::NativeGoal;
 use harness_api::NativeGoalAction;
 use harness_api::NewSession;
+use harness_api::NoticeSeverity;
 use harness_api::PageOrder;
 use harness_api::Pending;
 use harness_api::PermissionReply;
@@ -1057,13 +1062,90 @@ impl LiveEvents {
                     _ => plain(ServerChange::Undecodable(raw.t)),
                 }
             }
+            amaretto_proto::client::NOTICE => {
+                // The text is the daemon's own wording. The runtime decides
+                // what a severity means to the person, so nothing is dropped
+                // here.
+                let Ok(notif) = serde_json::from_value::<NoticeNotif>(raw.body) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let severity = match notif.level {
+                    NoticeLevel::Info => NoticeSeverity::Info,
+                    NoticeLevel::Warn => NoticeSeverity::Warning,
+                    NoticeLevel::Error => NoticeSeverity::Error,
+                };
+                plain(ServerChange::Notice {
+                    severity,
+                    text: notif.text,
+                })
+            }
+            amaretto_proto::client::SESSION_CHANGED => {
+                // The daemon's rename, archive and delete notice, sent to
+                // every connection, so other clients see the same change
+                // the editing client did.
+                let Ok(notif) =
+                    serde_json::from_value::<amaretto_proto::client::SessionChangedNotif>(raw.body)
+                else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let Ok(session) = SessionId::try_new(&notif.session) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                plain(match notif.change {
+                    amaretto_proto::client::SessionChange::Renamed { title } => {
+                        ServerChange::SessionRenamed { session, title }
+                    }
+                    amaretto_proto::client::SessionChange::Archived { archived } => {
+                        ServerChange::SessionArchived { session, archived }
+                    }
+                    amaretto_proto::client::SessionChange::Deleted => {
+                        ServerChange::SessionDeleted { session }
+                    }
+                })
+            }
+            amaretto_proto::client::LIVE if is_compaction_frame(&raw.body) => {
+                let Some(sid) = raw.sid.as_deref() else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let Ok(key) = self.session_key(sid) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let Ok(notif) = serde_json::from_value::<LiveNotif>(raw.body) else {
+                    return plain(ServerChange::Undecodable(raw.t));
+                };
+                let session = key.session().clone();
+                match notif.live {
+                    LiveFrame::CompactionStarted => plain(ServerChange::CompactionStarted {
+                        session,
+                        input: None,
+                    }),
+                    LiveFrame::CompactionFailed { reason } => {
+                        plain(ServerChange::CompactionFailed {
+                            session,
+                            reason,
+                            input: None,
+                        })
+                    }
+                    _ => plain(ServerChange::Other),
+                }
+            }
             amaretto_proto::client::LIVE
             | amaretto_proto::client::STATUS
-            | amaretto_proto::client::COMMANDS
-            | amaretto_proto::client::NOTICE => plain(ServerChange::Other),
+            | amaretto_proto::client::COMMANDS => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
+}
+
+/// Whether a `live` notification body carries a compaction frame. Other live
+/// frames are streamed content the runtime does not track, so they stay
+/// `Other` without being decoded.
+fn is_compaction_frame(body: &serde_json::Value) -> bool {
+    matches!(
+        body.pointer("/live/kind")
+            .and_then(serde_json::Value::as_str),
+        Some("compaction.started" | "compaction.failed")
+    )
 }
 
 impl EventSource for LiveEvents {
@@ -2048,6 +2130,164 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     const SID: &str = "ses_test";
+
+    fn live_events() -> LiveEvents {
+        let (_sender, receiver) = tokio::sync::broadcast::channel::<RawNotif>(1);
+        LiveEvents {
+            server: identity::ServerId::new(),
+            receiver,
+            translator: LiveTranslator::default(),
+        }
+    }
+
+    #[test]
+    fn a_daemon_notice_keeps_its_severity_and_text() {
+        let mut events = live_events();
+        let cases = [
+            ("error", NoticeSeverity::Error),
+            ("warn", NoticeSeverity::Warning),
+            ("info", NoticeSeverity::Info),
+        ];
+        for (level, severity) in cases {
+            let raw = RawNotif {
+                t: amaretto_proto::client::NOTICE.to_owned(),
+                sid: None,
+                body: serde_json::json!({"level": level, "text": "core exited"}),
+            };
+            let event = events.translate(raw);
+            assert_eq!(
+                event.change,
+                ServerChange::Notice {
+                    severity,
+                    text: "core exited".to_owned(),
+                },
+                "a {level} notice must keep its severity and its text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_notice_without_a_level_is_undecodable_not_dropped() {
+        let mut events = live_events();
+        let raw = RawNotif {
+            t: amaretto_proto::client::NOTICE.to_owned(),
+            sid: None,
+            body: serde_json::json!({"text": "no severity"}),
+        };
+        assert_eq!(
+            events.translate(raw).change,
+            ServerChange::Undecodable(amaretto_proto::client::NOTICE.to_owned()),
+            "a notice the adapter cannot read must surface as a decode failure"
+        );
+    }
+
+    #[test]
+    fn compaction_live_frames_become_compaction_changes() {
+        let mut events = live_events();
+        let live = |body: serde_json::Value| RawNotif {
+            t: amaretto_proto::client::LIVE.to_owned(),
+            sid: Some(SID.to_owned()),
+            body,
+        };
+        let session = SessionId::try_new(SID).expect("valid sid");
+        assert_eq!(
+            events
+                .translate(live(
+                    serde_json::json!({"live": {"kind": "compaction.started"}})
+                ))
+                .change,
+            ServerChange::CompactionStarted {
+                session: session.clone(),
+                input: None,
+            },
+            "a started compaction frame must start the compaction"
+        );
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({
+                    "live": {"kind": "compaction.failed", "reason": "boom"}
+                })))
+                .change,
+            ServerChange::CompactionFailed {
+                session,
+                reason: "boom".to_owned(),
+                input: None,
+            },
+            "a failed compaction frame must keep its bare reason"
+        );
+        assert_eq!(
+            events
+                .translate(live(serde_json::json!({"live": {"kind": "stream.start"}})))
+                .change,
+            ServerChange::Other,
+            "streamed live content stays outside the runtime's compaction state"
+        );
+        assert_eq!(
+            events
+                .translate(live(
+                    serde_json::json!({"live": {"kind": "compaction.failed"}})
+                ))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
+            "a failed compaction frame without a reason must not be read as success"
+        );
+    }
+
+    #[test]
+    fn session_change_notices_become_session_changes_for_every_client() {
+        let mut events = live_events();
+        let change = |body: serde_json::Value| RawNotif {
+            t: amaretto_proto::client::SESSION_CHANGED.to_owned(),
+            sid: None,
+            body,
+        };
+        let session = SessionId::try_new(SID).expect("valid sid");
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "renamed", "title": "Shared"}
+                })))
+                .change,
+            ServerChange::SessionRenamed {
+                session: session.clone(),
+                title: "Shared".to_owned(),
+            },
+        );
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "archived", "archived": true}
+                })))
+                .change,
+            ServerChange::SessionArchived {
+                session: session.clone(),
+                archived: true,
+            },
+        );
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "deleted"}
+                })))
+                .change,
+            ServerChange::SessionDeleted {
+                session: session.clone(),
+            },
+        );
+        assert_eq!(
+            events
+                .translate(change(serde_json::json!({
+                    "session": SID,
+                    "change": {"kind": "moved"}
+                })))
+                .change,
+            ServerChange::Undecodable(amaretto_proto::client::SESSION_CHANGED.to_owned()),
+            "a change kind this adapter does not know must not be dropped silently"
+        );
+    }
 
     fn block_texts(live: &amaretto_proto::live::LiveState) -> Vec<String> {
         live.blocks.iter().map(|block| block.text.clone()).collect()

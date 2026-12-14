@@ -55,6 +55,58 @@ async fn ready_snapshot(handle: &ServerHandle) -> Arc<ServerSnapshot> {
     .expect("ready snapshot")
 }
 
+async fn wait_for_last_error(handle: &ServerHandle) -> Arc<ServerSnapshot> {
+    let mut updates = handle.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = updates.borrow_and_update().clone();
+            if snapshot.last_error.is_some() {
+                return snapshot;
+            }
+            updates.changed().await.expect("supervisor stopped");
+        }
+    })
+    .await
+    .expect("a last error")
+}
+
+#[tokio::test]
+async fn a_daemon_error_notice_is_the_last_error_and_a_lesser_one_a_diagnostic() {
+    let server = ServerId::new();
+    let handle = runtime::spawn(config(
+        server,
+        Arc::new(Minimal {
+            sent: Sent::default(),
+            policy: harness_api::PromptPolicy::default(),
+            supports_fork: false,
+            forked: Arc::default(),
+            rewind_model: None,
+            notices: vec![
+                (
+                    harness_api::NoticeSeverity::Info,
+                    "older history not shown".to_owned(),
+                ),
+                (harness_api::NoticeSeverity::Error, "core exited".to_owned()),
+            ],
+        }),
+    ));
+
+    let snapshot = wait_for_last_error(&handle).await;
+    assert_eq!(
+        snapshot.last_error.as_deref(),
+        Some("core exited"),
+        "an error notice must become the connection's last error"
+    );
+    assert!(
+        snapshot.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == runtime::DiagnosticKind::DaemonNotice
+                && diagnostic.text == "older history not shown"
+        }),
+        "an info notice must stay a benign diagnostic, not an error: {:?}",
+        snapshot.diagnostics
+    );
+}
+
 async fn opencode(title: &str) -> (fake_opencode::FakeServer, ServerHandle, ServerId) {
     let fake = fake_opencode::FakeServer::start(fake_opencode::server::FakeConfig {
         password: Some("test-password".into()),
@@ -105,6 +157,7 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
             // Deliberately diverges from the policy's ForkCheckpoint:
             // the accessor value is the one the snapshot must publish.
             rewind_model: Some(harness_api::RewindModel::StagedFiles),
+            notices: Vec::new(),
         }),
     ));
 
