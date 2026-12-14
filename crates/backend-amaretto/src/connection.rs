@@ -1894,10 +1894,16 @@ impl CatalogBackend for AmarettoConnection {
         })
     }
 
-    fn commands<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<harness_api::CommandInfo>> {
+    fn commands<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<harness_api::CommandInfo>> {
         Box::pin(async move {
+            // Commands are pushed per session core, so the read
+            // bridges through a session in this directory and
+            // answers from that session cache. The last-pushed
+            // list would name whichever session spoke most
+            // recently, whatever directory was asked about.
+            let sid = self.session_for_directory(directory).await?;
             let transport = self.live_transport().await?;
-            match transport.last_commands() {
+            match transport.commands_for_session(&sid) {
                 Some(commands) => Ok(commands.iter().map(catalog::command_info).collect()),
                 None => Err(BackendError::unsupported(
                     "command catalogs until the daemon pushes commands",
@@ -1915,12 +1921,27 @@ impl CatalogBackend for AmarettoConnection {
             // catalog core instead of failing NotFound.
             let reply: SessionAgentsListRes = match self.session_for_directory(directory).await {
                 Ok(sid) => {
-                    self.session_typed(
-                        &sid,
-                        amaretto_proto::client::SESSION_AGENTS_LIST,
-                        json_body(&EmptyBody {})?,
-                    )
-                    .await?
+                    match self
+                        .session_typed(
+                            &sid,
+                            amaretto_proto::client::SESSION_AGENTS_LIST,
+                            json_body(&EmptyBody {})?,
+                        )
+                        .await
+                    {
+                        Ok(reply) => reply,
+                        // The session exists but its core will not
+                        // answer this frame; the directory catalog
+                        // frame covers the same question.
+                        Err(error) if error.kind == ErrorKind::NotFound => {
+                            self.catalog_typed(
+                                amaretto_proto::client::CATALOG_AGENTS_LIST,
+                                directory,
+                            )
+                            .await?
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Err(error) if error.kind == ErrorKind::NotFound => {
                     self.catalog_typed(amaretto_proto::client::CATALOG_AGENTS_LIST, directory)
@@ -1944,12 +1965,21 @@ impl CatalogBackend for AmarettoConnection {
             // no session yet.
             let reply: SessionMcpListRes = match self.session_for_directory(directory).await {
                 Ok(sid) => {
-                    self.session_typed(
-                        &sid,
-                        amaretto_proto::client::SESSION_MCP_LIST,
-                        json_body(&EmptyBody {})?,
-                    )
-                    .await?
+                    match self
+                        .session_typed(
+                            &sid,
+                            amaretto_proto::client::SESSION_MCP_LIST,
+                            json_body(&EmptyBody {})?,
+                        )
+                        .await
+                    {
+                        Ok(reply) => reply,
+                        Err(error) if error.kind == ErrorKind::NotFound => {
+                            self.catalog_typed(amaretto_proto::client::CATALOG_MCP_LIST, directory)
+                                .await?
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Err(error) if error.kind == ErrorKind::NotFound => {
                     self.catalog_typed(amaretto_proto::client::CATALOG_MCP_LIST, directory)

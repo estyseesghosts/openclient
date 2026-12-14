@@ -369,6 +369,140 @@ async fn rewind_conflicts_keep_the_stage_until_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_forked_plus_conflicts_names_the_fork_and_consumes_the_stage() {
+    let scenario = two_turn_events()
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .rewind_forked_conflicts(vec!["src/main.rs".to_owned()]);
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage");
+    let error = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect_err("forked-plus-conflicts commit");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(error.conflicts, vec!["src/main.rs".to_owned()]);
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(page.sessions.len(), 2, "source plus the forked session");
+    let forked = page
+        .sessions
+        .iter()
+        .find(|record| record.id.as_str() != SID)
+        .expect("forked session")
+        .id
+        .clone();
+    assert!(
+        error.message.contains(forked.as_str()),
+        "error names the forked session: {}",
+        error.message
+    );
+    let record = connection.session(&session).await.expect("session");
+    assert!(record.revert.is_none(), "stage consumed by the fork");
+    connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect_err("second commit after fork");
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+            .len(),
+        1,
+        "exactly one rewind frame was sent"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage_refuses_a_later_turns_checkpoint_as_fallback() {
+    let scenario = two_turn_events().checkpoint(checkpoint_info("cp-t3", Some("t-3"), Some(9)));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    let error = connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect_err("stage with only a later checkpoint");
+    assert_eq!(error.kind, ErrorKind::NotFound, "{}", error.message);
+    let record = connection.session(&session).await.expect("session");
+    assert!(record.revert.is_none(), "nothing was staged");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_refuses_a_files_mode_flip_and_keeps_the_stage() {
+    let scenario = two_turn_events().checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage restoring");
+    let error = connection
+        .rewind()
+        .commit_with_options(
+            &target(&session),
+            harness_api::RewindOptions::conversation_only(),
+        )
+        .await
+        .expect_err("flipping commit");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error.message.contains("restage"),
+        "message names the remedy: {}",
+        error.message
+    );
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+            .len(),
+        0,
+        "no rewind frame was sent for the flipped commit"
+    );
+    assert_eq!(
+        daemon.received_of_type(fake_amaretto::SESSION_FORK).len(),
+        0,
+        "no conversation fork was sent either"
+    );
+    let record = connection.session(&session).await.expect("session");
+    assert_eq!(
+        record.revert.expect("stage kept").files_mode,
+        harness_api::RewindFiles::Restore
+    );
+    let forked = connection
+        .rewind()
+        .commit_with_options(
+            &target(&session),
+            harness_api::RewindOptions::restoring(true),
+        )
+        .await
+        .expect("same-mode forced commit");
+    assert!(forked.is_some_and(|id| id.as_str() != SID));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_shells_background_and_detach_lifecycle() {
     let mut call42 = job("42", amaretto_proto::client::JobKind::Call, "cargo test");
     call42.name = Some("tests".to_owned());
@@ -1135,7 +1269,7 @@ async fn restoring_commit_of_checkpointless_conversation_stage_refuses_before_wi
         .expect_err("restoring commit of a checkpointless stage");
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert!(
-        error.message.contains("no checkpoint to restore"),
+        error.message.contains("restage"),
         "message names the problem: {}",
         error.message
     );

@@ -210,6 +210,9 @@ struct SessionRecord {
     jobs: Vec<JobInfo>,
     job_outputs: std::collections::HashMap<String, String>,
     rewind_conflicts: Vec<String>,
+    rewind_forked_conflicts: Vec<String>,
+    session_agents_not_found: bool,
+    session_mcp_not_found: bool,
 }
 
 struct Upload {
@@ -1219,6 +1222,9 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         jobs: Vec::new(),
         job_outputs: std::collections::HashMap::new(),
         rewind_conflicts: Vec::new(),
+        rewind_forked_conflicts: Vec::new(),
+        session_agents_not_found: false,
+        session_mcp_not_found: false,
     });
     Envelope::reply_ok(req_id, body_value(SessionCreateRes { session: meta }))
 }
@@ -1328,6 +1334,9 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         jobs: Vec::new(),
         job_outputs: std::collections::HashMap::new(),
         rewind_conflicts: Vec::new(),
+        rewind_forked_conflicts: Vec::new(),
+        session_agents_not_found: false,
+        session_mcp_not_found: false,
     });
     Envelope::reply_ok(req_id, body_value(SessionForkRes { session: meta }))
 }
@@ -2043,6 +2052,10 @@ fn handle_agents_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64
         let _ = tx.send(not_found(req_id, sid));
         return;
     };
+    if record.session_agents_not_found {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    }
     let mut agents = record.agents.clone();
     agents.sort_by(|a, b| a.name.cmp(&b.name));
     let _ = tx.send(Envelope::reply_ok(
@@ -2172,6 +2185,10 @@ fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, s
         let _ = tx.send(not_found(req_id, sid));
         return;
     };
+    if record.session_mcp_not_found {
+        let _ = tx.send(not_found(req_id, sid));
+        return;
+    }
     if !record.mcp_mounted {
         let _ = tx.send(err_reply(
             req_id,
@@ -2559,6 +2576,7 @@ fn handle_checkpoint_rewind(
             ));
             return;
         }
+        let forked_conflicts = src.rewind_forked_conflicts.clone();
         if !req.force && !src.rewind_conflicts.is_empty() {
             SessionCheckpointRewindRes {
                 operation: "conflicts_no_fork".to_owned(),
@@ -2650,6 +2668,9 @@ fn handle_checkpoint_rewind(
                 jobs: Vec::new(),
                 job_outputs: std::collections::HashMap::new(),
                 rewind_conflicts: Vec::new(),
+                rewind_forked_conflicts: Vec::new(),
+                session_agents_not_found: false,
+                session_mcp_not_found: false,
             });
             let _ = tx.send(Envelope::reply_ok(
                 req_id,
@@ -2660,7 +2681,7 @@ fn handle_checkpoint_rewind(
                     fork_seq,
                     restored_checkpoint: req.checkpoint_id.clone(),
                     restored: true,
-                    conflicts: Vec::new(),
+                    conflicts: forked_conflicts,
                     new_checkpoint: Some("cp-restored".to_owned()),
                 }),
             ));
@@ -3101,5 +3122,8 @@ fn session_record(session: &SessionScenario) -> SessionRecord {
         jobs: session.jobs.clone(),
         job_outputs: session.job_outputs.clone(),
         rewind_conflicts: session.rewind_conflicts.clone(),
+        rewind_forked_conflicts: session.rewind_forked_conflicts.clone(),
+        session_agents_not_found: session.session_agents_not_found,
+        session_mcp_not_found: session.session_mcp_not_found,
     }
 }

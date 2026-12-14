@@ -165,7 +165,8 @@ impl From<&ProtoCheckpointInfo> for CheckpointInfo {
 pub struct RewindOutcome {
     /// The forked session, when one was created.
     pub new_session: Option<SessionRecord>,
-    /// Conflicting paths when nothing was forked or restored.
+    /// Conflicting paths. Empty on a clean fork; when a fork
+    /// happened anyway, the paths ride beside `new_session`.
     pub conflicts: Vec<String>,
     /// Turn-boundary seq the fork used.
     pub fork_seq: i64,
@@ -1328,20 +1329,16 @@ impl AmarettoConnection {
             }
         }
         let checkpoints = self.fetch_checkpoints(&sid).await?;
-        let chosen = turn_id
-            .as_deref()
-            .and_then(|turn| {
-                checkpoints
-                    .iter()
-                    .filter(|cp| cp.turn_id.as_deref() == Some(turn))
-                    .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
-            })
-            .or_else(|| {
-                checkpoints
-                    .iter()
-                    .filter(|cp| cp.seq.is_some_and(|seq| seq >= boundary_seq))
-                    .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
-            });
+        // Only a checkpoint taken in the boundary turn may back
+        // this stage. A later turn's checkpoint is not a fallback:
+        // silently restoring it would rewind past the boundary the
+        // reader picked, to files that turn produced.
+        let chosen = turn_id.as_deref().and_then(|turn| {
+            checkpoints
+                .iter()
+                .filter(|cp| cp.turn_id.as_deref() == Some(turn))
+                .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
+        });
         let checkpoint_id = match chosen {
             Some(chosen) => chosen.checkpoint_id.clone(),
             None if options.files == RewindFiles::ConversationOnly => String::new(),
@@ -1388,7 +1385,21 @@ impl AmarettoConnection {
         let staged = transport.staged_rewind(&sid).ok_or_else(|| {
             BackendError::new(ErrorKind::Conflict, "no staged rewind for this session")
         })?;
-        let files_mode = options_override.map_or(staged.files_mode, |options| options.files);
+        // The files mode is chosen at stage time, when the reader
+        // saw the boundary. A commit override may force, but a
+        // files-mode flip is refused: restaging is how the mode
+        // changes, so a caller habitually passing restoring(true)
+        // cannot restore files over a conversation-only stage the
+        // user picked, or drop files from a restoring stage.
+        if let Some(options) = options_override {
+            if options.files != staged.files_mode {
+                return Err(BackendError::new(
+                    ErrorKind::Conflict,
+                    "the staged rewind's files mode differs from the commit options: restage the rewind to change whether files are restored",
+                ));
+            }
+        }
+        let files_mode = staged.files_mode;
         let force = options_override.is_some_and(|options| options.force);
         if files_mode == RewindFiles::ConversationOnly {
             let new_sid = self.fork_conversation_only(&sid, staged.fork_seq).await?;
@@ -1411,7 +1422,7 @@ impl AmarettoConnection {
         let outcome = self
             .rewind_inner(&sid, &staged.checkpoint_id, force)
             .await?;
-        if !outcome.conflicts.is_empty() {
+        if outcome.new_session.is_none() && !outcome.conflicts.is_empty() {
             // Nothing was forked or restored and the stage is
             // kept: the caller can retry this commit with force.
             // The typed payload carries the paths exactly; only
@@ -1419,6 +1430,27 @@ impl AmarettoConnection {
             // rewind_conflict), so a force retry never acts on
             // truncated names.
             return Err(BackendError::rewind_conflict(outcome.conflicts.clone()));
+        }
+        if outcome.new_session.is_some() && !outcome.conflicts.is_empty() {
+            // The daemon forks only after its dry run passes, so
+            // a forked-plus-conflicts outcome means the fork
+            // already happened. Reporting it as a blocked rewind
+            // would keep the stage and invite a force retry that
+            // forks a second session. The stage is consumed; the
+            // error names the forked session and carries the
+            // conflicting paths typed.
+            let forked = outcome
+                .new_session
+                .as_ref()
+                .map(|record| record.id.as_str().to_owned())
+                .unwrap_or_default();
+            transport.clear_staged_rewind(&sid);
+            let mut error = BackendError::rewind_conflict(outcome.conflicts.clone());
+            error.message = format!(
+                "rewind forked session {forked} but restoring files conflicted: {}",
+                error.conflicts.join(", ")
+            );
+            return Err(error);
         }
         transport.clear_staged_rewind(&sid);
         Ok(outcome.new_session.map(|record| record.id))

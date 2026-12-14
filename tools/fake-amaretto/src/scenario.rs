@@ -135,6 +135,16 @@ pub struct SessionScenario {
     /// Files a scripted `session.checkpoint.rewind` reports as
     /// conflicts while `force` is false; empty forks cleanly.
     pub rewind_conflicts: Vec<String>,
+    /// Conflicts a forked rewind still reports alongside its new
+    /// session, the shape the real daemon sends when the restore
+    /// races a changed file after the fork.
+    pub rewind_forked_conflicts: Vec<String>,
+    /// When true, the session-scoped agents frame answers
+    /// `not_found` even though a session exists, so only the
+    /// directory-keyed catalog frame can answer.
+    pub session_agents_not_found: bool,
+    /// Likewise for the session-scoped MCP frame.
+    pub session_mcp_not_found: bool,
 }
 
 impl SessionScenario {
@@ -171,6 +181,9 @@ impl SessionScenario {
             jobs: Vec::new(),
             job_outputs: std::collections::HashMap::new(),
             rewind_conflicts: Vec::new(),
+            rewind_forked_conflicts: Vec::new(),
+            session_agents_not_found: false,
+            session_mcp_not_found: false,
         }
     }
 
@@ -249,6 +262,30 @@ impl SessionScenario {
     #[must_use]
     pub fn rewind_conflicts(mut self, conflicts: Vec<String>) -> Self {
         self.rewind_conflicts = conflicts;
+        self
+    }
+
+    /// Scripts a rewind that forks and still reports these
+    /// conflicts beside the new session id.
+    #[must_use]
+    pub fn rewind_forked_conflicts(mut self, conflicts: Vec<String>) -> Self {
+        self.rewind_forked_conflicts = conflicts;
+        self
+    }
+
+    /// Scripts the session-scoped agents frame answering
+    /// `not_found` for this session.
+    #[must_use]
+    pub fn session_agents_not_found(mut self) -> Self {
+        self.session_agents_not_found = true;
+        self
+    }
+
+    /// Scripts the session-scoped MCP frame answering
+    /// `not_found` for this session.
+    #[must_use]
+    pub fn session_mcp_not_found(mut self) -> Self {
+        self.session_mcp_not_found = true;
         self
     }
 

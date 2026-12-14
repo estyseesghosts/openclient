@@ -44,8 +44,7 @@ fn invalid_id(what: &str) -> BackendError {
 /// and guessed scopes from names: a choice the daemon offered
 /// under a different id is dropped, never reinterpreted.
 fn reply_kind(choice_id: &str) -> Option<PermissionReply> {
-    let id = choice_id.trim().to_ascii_lowercase();
-    match id.as_str() {
+    match choice_id {
         "approve_once" | "allow_once" | "once" | "y" => Some(PermissionReply::Once),
         "approve_session" | "allow_session" => Some(PermissionReply::Always),
         "approve_auto" => Some(PermissionReply::ApproveAuto),
@@ -60,8 +59,7 @@ fn reply_kind(choice_id: &str) -> Option<PermissionReply> {
 /// the daemon computes the grant key server-side, so the client
 /// carries the scope and invents no saved pattern.
 fn scope_for(choice_id: &str) -> Option<PermissionScope> {
-    let id = choice_id.trim().to_ascii_lowercase();
-    match id.as_str() {
+    match choice_id {
         "approve_session" | "allow_session" => Some(PermissionScope::Session),
         _ => None,
     }
@@ -69,14 +67,28 @@ fn scope_for(choice_id: &str) -> Option<PermissionScope> {
 
 /// Translates an approval prompt. Unknown choice ids are dropped;
 /// a prompt offering nothing expressible is a decode failure.
+///
+/// Two offered choices can map to one reply kind (for example
+/// `approve_once` and `allow_once` both mean `Once`). Decisions
+/// carry kinds only, so the duplicate kind is offered once and
+/// [`choice_for_reply`] resolves a reply to the first choice in
+/// prompt order that carries it: first offered wins, explicitly.
 pub(crate) fn permission_request(
     session: &SessionKey,
     prompt: &Prompt,
 ) -> Result<PermissionRequest, BackendError> {
     let id = PermissionId::try_new(&prompt.prompt_id).map_err(|_| invalid_id("permission"))?;
     let mut decisions: Vec<PermissionReply> = Vec::new();
+    let mut seen: Vec<(PermissionReply, String)> = Vec::new();
     for choice in &prompt.choices {
         if let Some(kind) = reply_kind(&choice.id) {
+            // Dedupe on (kind, choice id): the same daemon choice
+            // repeated collapses, while a distinct choice carrying
+            // the same kind still leaves the kind offered once
+            // (see the first-wins rule above).
+            if !seen.contains(&(kind, choice.id.clone())) {
+                seen.push((kind, choice.id.clone()));
+            }
             if !decisions.contains(&kind) {
                 decisions.push(kind);
             }
@@ -159,7 +171,9 @@ pub(crate) fn form_info(session: &SessionKey, prompt: &Prompt) -> Result<FormInf
 }
 
 /// The daemon choice id for a canonical permission reply, when the
-/// prompt offers one.
+/// prompt offers one. When several offered choices carry the same
+/// kind, the first in prompt order wins, matching the dedupe rule
+/// in [`permission_request`].
 pub(crate) fn choice_for_reply(prompt: &Prompt, reply: PermissionReply) -> Option<String> {
     prompt
         .choices
@@ -330,6 +344,45 @@ mod tests {
         let error =
             permission_request(&session(), &prompt).expect_err("no exact daemon choice translates");
         assert_eq!(error.kind, harness_api::ErrorKind::Decode);
+    }
+
+    #[test]
+    fn choice_ids_match_exactly_not_trimmed_or_lowercased() {
+        let prompt = approval(&[
+            (" Approve_Once ", "Allow once-ish"),
+            ("APPROVE_ONCE", "Allow once-ish"),
+        ]);
+        let error = permission_request(&session(), &prompt)
+            .expect_err("lookalike ids are not the exact daemon ids");
+        assert_eq!(error.kind, harness_api::ErrorKind::Decode);
+        assert_eq!(
+            choice_for_reply(&prompt, harness_api::PermissionReply::Once),
+            None,
+            "exact matching resolves nothing for the lookalikes"
+        );
+    }
+
+    #[test]
+    fn distinct_choices_with_one_kind_offer_it_once_and_first_wins() {
+        let prompt = approval(&[
+            ("allow_once", "Allow this once (quick)"),
+            ("approve_once", "Allow once"),
+            ("deny", "Deny"),
+        ]);
+        let request = permission_request(&session(), &prompt).expect("approval translates");
+        assert_eq!(
+            request.decisions,
+            vec![
+                harness_api::PermissionReply::Once,
+                harness_api::PermissionReply::Reject
+            ],
+            "the shared kind is offered once"
+        );
+        assert_eq!(
+            choice_for_reply(&prompt, harness_api::PermissionReply::Once).as_deref(),
+            Some("allow_once"),
+            "first offered choice for the kind wins, explicitly"
+        );
     }
 
     #[test]

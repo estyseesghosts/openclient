@@ -123,8 +123,11 @@ pub(crate) struct SessionCache {
     pub state: Option<SessionState>,
     /// Last reported status.
     pub status: Option<Status>,
-    /// Commands the core last pushed for this session.
-    pub commands: Vec<CommandInfo>,
+    /// Commands the core last pushed for this session. `None`
+    /// until a frame carried a list, so an empty catalog the
+    /// daemon actually pushed stays distinguishable from never
+    /// having been told.
+    pub commands: Option<Vec<CommandInfo>>,
     /// Highest committed-event seq seen live or on attach.
     pub last_seq: Option<i64>,
     /// Unknown event kinds retained (bounded, arrival order) so a
@@ -165,7 +168,6 @@ pub(crate) struct SharedState {
     sessions: HashMap<String, SessionCache>,
     /// Session ids in first-seen order, for bounded eviction.
     order: VecDeque<String>,
-    last_commands: Option<Vec<CommandInfo>>,
     /// Why the reader stopped, when it stopped on a bad frame.
     terminal_error: Option<BackendError>,
 }
@@ -406,10 +408,25 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
         }
         amaretto_proto::client::PROMPT_RESOLVED => {
             if let Ok(notif) = serde_json::from_value::<PromptResolvedNotif>(frame.body.clone()) {
-                for cache in state.sessions.values_mut() {
-                    cache
-                        .prompts
-                        .retain(|prompt| prompt.prompt_id != notif.prompt_id);
+                // Prompt ids are only unique inside one session;
+                // a resolution naming a session evicts there only.
+                // A frame naming no session cannot say which cache
+                // owns the prompt, so it keeps the wide eviction.
+                match &frame.sid {
+                    Some(sid) => {
+                        if let Some(cache) = state.sessions.get_mut(sid) {
+                            cache
+                                .prompts
+                                .retain(|prompt| prompt.prompt_id != notif.prompt_id);
+                        }
+                    }
+                    None => {
+                        for cache in state.sessions.values_mut() {
+                            cache
+                                .prompts
+                                .retain(|prompt| prompt.prompt_id != notif.prompt_id);
+                        }
+                    }
                 }
             }
         }
@@ -431,9 +448,8 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
         }
         amaretto_proto::client::COMMANDS => {
             if let Ok(notif) = serde_json::from_value::<CommandsNotif>(frame.body.clone()) {
-                state.last_commands = Some(notif.commands.clone());
                 if let Some(sid) = &frame.sid {
-                    state.cache_for(sid).commands = notif.commands;
+                    state.cache_for(sid).commands = Some(notif.commands);
                 }
             }
         }
@@ -594,21 +610,30 @@ impl Transport {
             pending.insert(id, tx);
         }
         let envelope = Envelope::request(t, id, sid.map(str::to_owned), body);
-        if self.writer.send(envelope).await.is_err() {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&id);
+        // The budget covers the writer send as well as the wait for
+        // the reply: a saturated writer queue is the daemon not
+        // reading, and the caller stops waiting on the same clock
+        // either way.
+        let send_and_wait = async {
+            if self.writer.send(envelope).await.is_err() {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&id);
+                }
+                return Err(BackendError::new(
+                    ErrorKind::Transport,
+                    "amaretto connection is closed",
+                ));
             }
-            return Err(BackendError::new(
-                ErrorKind::Transport,
-                "amaretto connection is closed",
-            ));
-        }
-        match tokio::time::timeout(budget, rx).await {
-            Ok(Ok(reply)) => reply.map(|value| (id, value)),
-            Ok(Err(_)) => Err(BackendError::new(
-                ErrorKind::Transport,
-                "amaretto connection is closed",
-            )),
+            match rx.await {
+                Ok(reply) => reply.map(|value| (id, value)),
+                Err(_) => Err(BackendError::new(
+                    ErrorKind::Transport,
+                    "amaretto connection is closed",
+                )),
+            }
+        };
+        match tokio::time::timeout(budget, send_and_wait).await {
+            Ok(result) => result,
             Err(_) => {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&id);
@@ -641,7 +666,6 @@ impl Transport {
         let Ok(mut state) = self.shared.lock() else {
             return;
         };
-        state.last_commands = Some(attach.commands.clone());
         let cache = state.cache_for(sid);
         cache.meta = Some(attach.session.clone());
         let mut live = attach.live.clone();
@@ -664,7 +688,7 @@ impl Transport {
         }
         cache.state = Some(attach.state);
         cache.status = attach.status.clone();
-        cache.commands = attach.commands.clone();
+        cache.commands = Some(attach.commands.clone());
     }
 
     /// The cached snapshot for one session, when any frame named it.
@@ -725,10 +749,16 @@ impl Transport {
             .cloned()
     }
 
-    /// The most recently pushed command list, when a frame carried one.
-    pub(crate) fn last_commands(&self) -> Option<Vec<CommandInfo>> {
+    /// The command list pushed for one session, when a frame
+    /// carried one for it. Directory-keyed reads bridge through
+    /// a session in the directory, so they must not fall back to
+    /// whichever session pushed last.
+    pub(crate) fn commands_for_session(&self, sid: &str) -> Option<Vec<CommandInfo>> {
         let state = self.shared.lock().ok()?;
-        state.last_commands.clone()
+        state
+            .sessions
+            .get(sid)
+            .and_then(|cache| cache.commands.clone())
     }
 }
 
@@ -961,6 +991,16 @@ mod tests {
                 "the relay parent owns no prompt slot"
             );
         }
+        // The same prompt id under session B: a resolution naming
+        // session A must not evict B copy.
+        update_shared(
+            &shared,
+            &Envelope::notify(
+                amaretto_proto::client::PROMPT,
+                Some("s-b".to_owned()),
+                serde_json::json!({"prompt": prompt("p-a", None)}),
+            ),
+        );
         // Resolving one leaves the others pending.
         update_shared(
             &shared,
@@ -990,6 +1030,61 @@ mod tests {
                 .prompts
                 .len(),
             1
+        );
+        assert_eq!(
+            state
+                .sessions
+                .get("s-b")
+                .expect("cache b")
+                .prompts
+                .iter()
+                .map(|pending| pending.prompt_id.as_str())
+                .collect::<Vec<_>>(),
+            ["p-a"],
+            "a resolution for s-a leaves the same id in s-b pending"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_budget_covers_a_blocked_writer_send() {
+        // A writer queue filled with nobody draining it:
+        // the send can never complete, so only a budget covering
+        // the send returns at all.
+        let (writer_tx, _writer_rx) = mpsc::channel::<Envelope>(1);
+        writer_tx
+            .try_send(Envelope::request(
+                "daemon.status",
+                999,
+                None,
+                serde_json::json!({}),
+            ))
+            .expect("fill the writer queue");
+        let (notif_tx, _) = broadcast::channel::<RawNotif>(1);
+        let transport = Transport {
+            writer: writer_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
+            notifications: notif_tx,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.request_with_timeout(
+                "daemon.status",
+                None,
+                serde_json::json!({}),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the budget must cover the send wait")
+        .expect_err("blocked send times out");
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert!(error.kind.admission_unknown());
+        assert!(
+            transport.pending.lock().expect("lock").is_empty(),
+            "the waiter is dropped on timeout"
         );
     }
 

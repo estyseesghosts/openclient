@@ -22,6 +22,18 @@ pub(super) enum ReconcileScope {
     TranscriptAndInbox,
 }
 
+/// Whether an observation stamped `observed_ms` is older than the
+/// status this actor already stamped `stamped_ms`.
+///
+/// Only a stamped observation can be older: an unstamped carried
+/// state (stamp 0, from a list) protects nothing, and an unstamped
+/// incoming observation (0, from an event with no server time)
+/// cannot prove an order, so it applies as before rather than
+/// inventing one.
+fn observation_is_stale(stamped_ms: i64, observed_ms: i64) -> bool {
+    stamped_ms > 0 && observed_ms > 0 && observed_ms < stamped_ms
+}
+
 impl Actor {
     /// Applies one server-reported activity to the exact owned session.
     ///
@@ -44,6 +56,9 @@ impl Actor {
             self.refresh_sessions();
             return;
         };
+        if observation_is_stale(self.sessions.all[index].status_observed_ms, observed_ms) {
+            return;
+        }
         self.mark_session(&key, CatalogField::Activity);
         let summary = &mut self.sessions.all[index];
         let busy = activity.is_working();
@@ -83,6 +98,11 @@ impl Actor {
             self.refresh_sessions();
             return;
         };
+        // A stale terminal phase must not idle the session or pause
+        // its queue over a newer status already applied.
+        if observation_is_stale(self.sessions.all[index].status_observed_ms, observed_ms) {
+            return;
+        }
         self.mark_session(&key, CatalogField::Activity);
         let summary = &mut self.sessions.all[index];
         match ExecutionResult::from_phase(phase) {
@@ -724,5 +744,35 @@ impl Actor {
             }
             self.deferred_inputs.push_back(input);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::observation_is_stale;
+
+    #[test]
+    fn observations_older_than_the_stamp_are_stale() {
+        assert!(observation_is_stale(200, 100));
+        assert!(observation_is_stale(200, 199));
+    }
+
+    #[test]
+    fn same_instant_and_newer_observations_apply() {
+        assert!(!observation_is_stale(200, 200));
+        assert!(!observation_is_stale(200, 201));
+    }
+
+    #[test]
+    fn unstamped_states_carry_no_order_to_protect() {
+        assert!(
+            !observation_is_stale(0, 100),
+            "list-derived state stamped 0 never blocks an event"
+        );
+        assert!(
+            !observation_is_stale(200, 0),
+            "an event with no server time cannot prove it is older"
+        );
+        assert!(!observation_is_stale(0, 0));
     }
 }

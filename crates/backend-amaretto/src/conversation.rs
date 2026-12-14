@@ -1236,6 +1236,7 @@ pub(crate) fn decode_events(session: &SessionKey, events: &[Event]) -> Vec<Decod
 /// Where a live tool id lives, learned from assistant messages.
 #[derive(Clone)]
 struct ToolLoc {
+    session: SessionId,
     item: ItemId,
     message: MessageId,
     input: DataValue,
@@ -1269,13 +1270,18 @@ fn mcp_status(payload: &McpServerStatePayload) -> McpStatus {
 /// Stateful translator for live committed events on one connection.
 #[derive(Default)]
 pub(crate) struct LiveTranslator {
-    tools: HashMap<String, ToolLoc>,
+    /// Tool locations keyed by (session native id, native tool id):
+    /// ids are only unique inside one session, so a bare id would
+    /// let one session's call overwrite another's.
+    tools: HashMap<(String, String), ToolLoc>,
     /// Session native id to the turn currently running there,
     /// learned from turn-started events. A diff body is only
     /// attributed to a turn when this knows one; otherwise the
     /// change stays a plain tool finish rather than inventing a turn.
     turns: HashMap<String, String>,
-    script_settled: HashSet<String>,
+    /// Settled synthetic script ids, keyed like `tools` so one
+    /// session's turn end cannot clear another session's set.
+    script_settled: HashSet<(String, String)>,
     prompts: HashMap<String, (String, amaretto_proto::client::PromptKind)>,
 }
 
@@ -1502,7 +1508,7 @@ impl LiveTranslator {
             .map_err(|error| error.to_string())
     }
 
-    fn register_assistant(&mut self, entry: &ConversationEntry) {
+    fn register_assistant(&mut self, session: &SessionKey, entry: &ConversationEntry) {
         let (Some(item), Some(message)) = (Some(entry.item().clone()), entry.message().cloned())
         else {
             return;
@@ -1511,8 +1517,9 @@ impl LiveTranslator {
             for part in &assistant.parts {
                 if let ContentPart::Tool(tool) = part {
                     self.tools.insert(
-                        tool.id.clone(),
+                        (session.session().as_str().to_owned(), tool.id.clone()),
                         ToolLoc {
+                            session: session.session().clone(),
                             item: item.clone(),
                             message: message.clone(),
                             input: tool_input_of(tool),
@@ -1525,8 +1532,9 @@ impl LiveTranslator {
 
     fn register_script(&mut self, synthetic: &str, parent: &ToolLoc, input: DataValue) {
         self.tools.insert(
-            synthetic.to_owned(),
+            (parent.session.as_str().to_owned(), synthetic.to_owned()),
             ToolLoc {
+                session: parent.session.clone(),
                 item: parent.item.clone(),
                 message: parent.message.clone(),
                 input,
@@ -1573,7 +1581,7 @@ impl LiveTranslator {
                     return plain(ServerChange::Undecodable(event.kind.clone()));
                 };
                 let entry = assistant_entry(session, event, &payload);
-                self.register_assistant(&entry);
+                self.register_assistant(session, &entry);
                 let update = self.entry_update(session, event, entry);
                 ServerEvent {
                     created,
@@ -1585,7 +1593,8 @@ impl LiveTranslator {
                 let Some(payload) = payload_of::<ToolStartedPayload>(event) else {
                     return plain(ServerChange::Undecodable(event.kind.clone()));
                 };
-                let Some(loc) = self.tools.get(&payload.tool_call_id).cloned() else {
+                let loc_key = (sid.as_str().to_owned(), payload.tool_call_id.clone());
+                let Some(loc) = self.tools.get(&loc_key).cloned() else {
                     return ServerEvent {
                         created,
                         change: ServerChange::Other,
@@ -1637,7 +1646,8 @@ impl LiveTranslator {
                     "{}/{}/{}",
                     payload.parent_call_id, payload.script_id, payload.call_id
                 );
-                let Some(parent) = self.tools.get(&payload.parent_call_id).cloned() else {
+                let parent_key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
+                let Some(parent) = self.tools.get(&parent_key).cloned() else {
                     return plain(ServerChange::Other);
                 };
                 let input =
@@ -1668,13 +1678,15 @@ impl LiveTranslator {
                     "{}/{}/{}",
                     payload.parent_call_id, payload.script_id, payload.call_id
                 );
-                if self.script_settled.contains(&synthetic) {
+                let settled_key = (sid.as_str().to_owned(), synthetic.clone());
+                if self.script_settled.contains(&settled_key) {
                     return plain(ServerChange::Other);
                 }
-                let loc = match self.tools.get(&synthetic).cloned() {
+                let loc = match self.tools.get(&settled_key).cloned() {
                     Some(loc) => loc,
                     None => {
-                        let Some(parent) = self.tools.get(&payload.parent_call_id).cloned() else {
+                        let parent_key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
+                        let Some(parent) = self.tools.get(&parent_key).cloned() else {
                             return plain(ServerChange::Other);
                         };
                         let input = synthesized_input(
@@ -1683,10 +1695,11 @@ impl LiveTranslator {
                             &payload.ui.body,
                         );
                         self.register_script(&synthetic, &parent, input);
-                        self.tools.get(&synthetic).cloned().unwrap_or(parent)
+                        self.tools.get(&settled_key).cloned().unwrap_or(parent)
                     }
                 };
-                self.script_settled.insert(synthetic.clone());
+                self.script_settled.insert(settled_key.clone());
+                self.tools.remove(&settled_key);
                 let text = payload.content.clone();
                 let content = if text.is_empty() {
                     Vec::new()
@@ -1748,7 +1761,8 @@ impl LiveTranslator {
                 let Some(payload) = payload_of::<TurnEndedPayload>(event) else {
                     return plain(ServerChange::Undecodable(event.kind.clone()));
                 };
-                self.script_settled.clear();
+                let ended_sid = sid.as_str().to_owned();
+                self.script_settled.retain(|(owner, _)| owner != &ended_sid);
                 self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
@@ -1925,7 +1939,8 @@ impl LiveTranslator {
         payload: &ToolResultPayload,
     ) -> ServerEvent {
         let sid = session.session().clone();
-        let Some(loc) = self.tools.get(&payload.tool_call_id).cloned() else {
+        let tool_key = (sid.as_str().to_owned(), payload.tool_call_id.clone());
+        let Some(loc) = self.tools.get(&tool_key).cloned() else {
             return ServerEvent {
                 created,
                 change: ServerChange::Other,
@@ -1940,6 +1955,10 @@ impl LiveTranslator {
                 }),
             };
         };
+        // A result settles the call: drop its location so a
+        // duplicate or late result cannot settle it twice and the
+        // map does not grow for the life of the connection.
+        self.tools.remove(&tool_key);
         let text = payload.content.text();
         let content = if text.is_empty() {
             Vec::new()
@@ -2377,6 +2396,9 @@ mod tests {
                 },
             ),
         );
+        // The first result settled (and evicted) the call, so the
+        // assistant entry registers it again for the diff result.
+        translator.translate(&key, &assistant_with_execute());
         let diff_event = translator.translate(&key, &{
             let mut result = tool_result(6, false, "edited");
             result.payload = serde_json::json!({
@@ -2397,6 +2419,157 @@ mod tests {
             }
             other => panic!("expected TurnDiff, got {other:?}"),
         }
+    }
+
+    fn other_session() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_other").expect("valid session id"),
+        )
+    }
+
+    fn assistant_call(seq: i64, message_id: &str, code: &str) -> Event {
+        event(
+            seq,
+            amaretto_proto::events::ASSISTANT_MESSAGE,
+            AssistantMessagePayload {
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                message_id: Some(message_id.to_owned()),
+                content: vec![IrBlock::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "execute".to_owned(),
+                    input: serde_json::json!({"code": code}),
+                    input_raw: None,
+                }],
+                stop_reason: "tool_use".to_owned(),
+                usage: ProtoUsage::default(),
+                interrupted: false,
+                usage_raw: None,
+                request_sha256: None,
+                tail_sha256: None,
+                request_blob: None,
+            },
+        )
+    }
+
+    #[test]
+    fn tool_locations_are_keyed_by_session_and_evicted_on_result() {
+        let key_a = session();
+        let key_b = other_session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(
+            &key_a,
+            &assistant_call(3, "msg_a", "tools.read_file({path: 'a.rs'})"),
+        );
+        translator.translate(
+            &key_b,
+            &assistant_call(3, "msg_b", "tools.read_file({path: 'b.rs'})"),
+        );
+        assert_eq!(translator.tools.len(), 2, "same native id in two sessions");
+        let loc_a = translator
+            .tools
+            .get(&("ses_test".to_owned(), "call_1".to_owned()))
+            .expect("session A loc");
+        assert_eq!(loc_a.session.as_str(), "ses_test");
+        assert!(format!("{:?}", loc_a.input).contains("a.rs"));
+        let loc_b = translator
+            .tools
+            .get(&("ses_other".to_owned(), "call_1".to_owned()))
+            .expect("session B loc");
+        assert!(format!("{:?}", loc_b.input).contains("b.rs"));
+
+        let settled = translator.translate(&key_a, &tool_result(4, false, "done"));
+        assert!(
+            settled
+                .content
+                .as_ref()
+                .is_some_and(|update| update.event.is_ok()),
+            "session A result settles against A: {:?}",
+            settled.content
+        );
+        assert!(
+            !translator
+                .tools
+                .contains_key(&("ses_test".to_owned(), "call_1".to_owned())),
+            "settled loc evicted"
+        );
+        assert!(
+            translator
+                .tools
+                .contains_key(&("ses_other".to_owned(), "call_1".to_owned())),
+            "session B loc untouched"
+        );
+        let duplicate = translator.translate(&key_a, &tool_result(5, false, "again"));
+        assert!(
+            duplicate
+                .content
+                .as_ref()
+                .is_some_and(|update| update.event.is_err()),
+            "a duplicate result finds no loc and cannot settle twice"
+        );
+        let settled_b = translator.translate(&key_b, &tool_result(6, false, "done b"));
+        assert!(
+            settled_b
+                .content
+                .as_ref()
+                .is_some_and(|update| update.event.is_ok()),
+            "session B result still settles"
+        );
+        assert!(translator.tools.is_empty(), "both locs evicted");
+    }
+
+    #[test]
+    fn settled_scripts_clear_per_session_on_turn_end() {
+        let key_a = session();
+        let key_b = other_session();
+        let mut translator = LiveTranslator::default();
+        for key in [&key_a, &key_b] {
+            translator.translate(key, &assistant_with_execute());
+            translator.translate(key, &script_started(4, "sc-1", "read_file", "src/main.rs"));
+            translator.translate(
+                key,
+                &script_result(5, "sc-1", "read_file", false, "body", "1 lines", ""),
+            );
+        }
+        let dup_b = translator.translate(
+            &key_b,
+            &script_result(6, "sc-1", "read_file", false, "second", "1 lines", ""),
+        );
+        assert!(
+            matches!(dup_b.change, ServerChange::Other),
+            "B duplicate settled"
+        );
+        translator.translate(
+            &key_a,
+            &event(
+                7,
+                amaretto_proto::events::TURN_ENDED,
+                TurnEndedPayload {
+                    turn_id: "t-a".to_owned(),
+                    reason: "end_turn".to_owned(),
+                    detail: None,
+                    wait: None,
+                },
+            ),
+        );
+        let dup_b_after = translator.translate(
+            &key_b,
+            &script_result(8, "sc-1", "read_file", false, "second", "1 lines", ""),
+        );
+        assert!(
+            matches!(dup_b_after.change, ServerChange::Other),
+            "A turn end must not clear B settled scripts"
+        );
+        translator.translate(&key_a, &assistant_with_execute());
+        let again_a = translator.translate(
+            &key_a,
+            &script_result(9, "sc-1", "read_file", false, "new body", "1 lines", ""),
+        );
+        assert!(
+            again_a.content.is_some(),
+            "A settled set cleared for its own next turn"
+        );
     }
 
     #[test]

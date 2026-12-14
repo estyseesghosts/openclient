@@ -7,6 +7,7 @@
 
 use amaretto_proto::client::AgentInfo as ProtoAgentInfo;
 use amaretto_proto::client::AgentKind;
+use amaretto_proto::client::CommandInfo as ProtoCommand;
 use amaretto_proto::client::GoalState as ProtoGoalState;
 use amaretto_proto::client::McpServerInfo as ProtoMcpServerInfo;
 use amaretto_proto::client::ModelStatus;
@@ -432,6 +433,92 @@ async fn mcp_plugin_unmounted_is_an_error_not_an_empty_catalog() {
         .await
         .expect_err("unmounted plugin");
     assert_eq!(error.kind, ErrorKind::Incompatible);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_are_answered_for_the_directory_session_not_the_last_push() {
+    let mut meta_a = session_meta("ses_cmd_a");
+    meta_a.cwd = "/tmp/cmd-a".to_owned();
+    let mut meta_b = session_meta("ses_cmd_b");
+    meta_b.cwd = "/tmp/cmd-b".to_owned();
+    let command = |name: &str| ProtoCommand {
+        name: name.to_owned(),
+        args: String::new(),
+        description: format!("run {name}"),
+        hidden: false,
+    };
+    let scenario = Scenario::default()
+        .with_session(SessionScenario::new(meta_a).commands(vec![command("alpha")]));
+    let scenario =
+        scenario.with_session(SessionScenario::new(meta_b).commands(vec![command("beta")]));
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    for sid in ["ses_cmd_a", "ses_cmd_b"] {
+        let key = SessionKey::new(server, SessionId::try_new(sid).expect("valid sid"));
+        connection.session(&key).await.expect("attach");
+    }
+    let a = connection
+        .catalogs()
+        .commands("/tmp/cmd-a")
+        .await
+        .expect("commands for a");
+    assert_eq!(
+        a.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["alpha"],
+        "directory a gets its own session commands, not the last push"
+    );
+    let b = connection
+        .catalogs()
+        .commands("/tmp/cmd-b")
+        .await
+        .expect("commands for b");
+    assert_eq!(
+        b.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["beta"]
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_and_mcp_fall_back_to_the_directory_catalog_on_session_not_found() {
+    let session = SessionScenario::new(session_meta(SID))
+        .agents(vec![proto_agent("build", AgentKind::Primary, None)])
+        .mcp_servers(vec![proto_mcp("ready-one", "ready")])
+        .session_agents_not_found()
+        .session_mcp_not_found();
+    let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+        .await
+        .expect("bind fake");
+    let (_server, connection) = connect(&daemon).await;
+    let agents = connection
+        .catalogs()
+        .agents(DIR)
+        .await
+        .expect("agents via catalog");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].id, "build");
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::CATALOG_AGENTS_LIST)
+            .len(),
+        1,
+        "the directory catalog frame carried the agents read"
+    );
+    let servers = connection
+        .catalogs()
+        .mcp_servers(DIR)
+        .await
+        .expect("mcp via catalog");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "ready-one");
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::CATALOG_MCP_LIST)
+            .len(),
+        1,
+        "the directory catalog frame carried the mcp read"
+    );
     daemon.shutdown().await;
 }
 
