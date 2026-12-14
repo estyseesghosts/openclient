@@ -8131,13 +8131,15 @@ async fn a_protocol_mismatch_is_terminal_and_never_redials() {
         "/tmp/openclient-mismatch-{}.sock",
         identity::ServerId::new()
     );
-    // Decode stands in for a hello/protocol answer this build cannot
-    // speak: redialling the same handshake cannot change it.
+    // Amaretto reclassifies a hello/protocol mismatch to
+    // Incompatible before the supervisor ever sees it: redialling
+    // the same handshake cannot change that answer, so it is the
+    // one terminal connect failure.
     let message = format!("amaretto protocol 999 is not supported (socket: {socket})");
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handle = runtime::spawn(failing_config(
         ServerId::new(),
-        harness_api::BackendError::new(harness_api::ErrorKind::Decode, message),
+        harness_api::BackendError::new(harness_api::ErrorKind::Incompatible, message),
         Arc::clone(&attempts),
     ));
     let mut updates = handle.subscribe();
@@ -8165,6 +8167,45 @@ async fn a_protocol_mismatch_is_terminal_and_never_redials() {
     );
     assert_eq!(handle.snapshot().status, ConnectionStatus::Incompatible);
 
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_decode_failure_redials_instead_of_parking() {
+    // A server still booting can answer with a page this build
+    // cannot decode (an HTML error page, for instance). That
+    // answer changes once the server is up, so decode must stay
+    // on the reconnect path, never park as terminal Incompatible.
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = runtime::spawn(failing_config(
+        ServerId::new(),
+        harness_api::BackendError::decode("server answered outside the contract"),
+        Arc::clone(&attempts),
+    ));
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Offline
+    })
+    .await;
+    assert_eq!(snapshot.status, ConnectionStatus::Offline);
+    for _ in 0..100 {
+        if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "a decode failure must be retried"
+    );
+    assert_eq!(
+        handle.snapshot().status,
+        ConnectionStatus::Offline,
+        "decode must never park as terminal Incompatible"
+    );
     handle
         .send(ServerCommand::Shutdown)
         .await
