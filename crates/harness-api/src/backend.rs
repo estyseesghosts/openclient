@@ -126,6 +126,11 @@ pub struct BackendError {
     pub message: String,
     /// Whether the response crossed the size budget, so a smaller page may work.
     pub too_large: bool,
+    /// Files that blocked a rewind, when this is a rewind conflict.
+    /// Empty for every other failure. A caller may retry a rewind
+    /// that carries conflicts with force instead of parsing them
+    /// out of `message`.
+    pub conflicts: Vec<String>,
 }
 
 impl BackendError {
@@ -137,6 +142,7 @@ impl BackendError {
             status: None,
             message: message.into(),
             too_large: false,
+            conflicts: Vec::new(),
         }
     }
 
@@ -144,6 +150,22 @@ impl BackendError {
     #[must_use]
     pub fn decode(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Decode, message)
+    }
+
+    /// A rewind that stopped on files changed since the checkpoint.
+    ///
+    /// `files` names the blocking paths in detection order. Nothing
+    /// was forked or restored; the caller may retry the same staged
+    /// rewind with force (`RewindOptions::force`) to override.
+    #[must_use]
+    pub fn rewind_conflict(files: Vec<String>) -> Self {
+        Self {
+            kind: ErrorKind::Conflict,
+            status: None,
+            message: format!("rewind conflicts with changed files: {}", files.join(", ")),
+            too_large: false,
+            conflicts: files,
+        }
     }
 
     /// An operation this adapter does not offer. Nothing was sent.
@@ -612,6 +634,38 @@ pub trait JobBackend: Send + Sync {
     }
 }
 
+/// How a staged rewind commit runs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RewindOptions {
+    /// Restore even when files changed since the checkpoint
+    /// conflict. Ignored for a conversation-only rewind, which
+    /// restores nothing.
+    pub force: bool,
+    /// Whether the commit restores files or only forks the
+    /// conversation at the staged boundary.
+    pub files: crate::session_values::RewindFiles,
+}
+
+impl RewindOptions {
+    /// Restores files, overriding conflicts when `force` is set.
+    #[must_use]
+    pub const fn restoring(force: bool) -> Self {
+        Self {
+            force,
+            files: crate::session_values::RewindFiles::Restore,
+        }
+    }
+
+    /// Forks the conversation only; files stay as they are.
+    #[must_use]
+    pub const fn conversation_only() -> Self {
+        Self {
+            force: false,
+            files: crate::session_values::RewindFiles::ConversationOnly,
+        }
+    }
+}
+
 /// Staged rewinds.
 pub trait RewindBackend: Send + Sync {
     /// Stages a rewind to a message.
@@ -622,10 +676,37 @@ pub trait RewindBackend: Send + Sync {
     ) -> Pending<'a, RevertState> {
         unsupported("rewind")
     }
+    /// Stages a rewind with explicit options. The staged mode is
+    /// recorded with the stage, so a plain `commit` after a
+    /// reconnect keeps it. Adapters whose rewind has no such
+    /// options delegate to `stage` and ignore them.
+    fn stage_with_options<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        boundary: &'a MessageId,
+        _options: RewindOptions,
+    ) -> Pending<'a, RevertState> {
+        self.stage(target, boundary)
+    }
     /// Makes a staged rewind permanent. Resolves to the session the rewind
     /// forked, when the harness forks one (`None` when it rewinds in place).
     fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
         unsupported("rewind")
+    }
+    /// Makes a staged rewind permanent with explicit options.
+    ///
+    /// A commit that stops on changed files fails with
+    /// [`BackendError::rewind_conflict`]: the error names the
+    /// blocking files in its `conflicts` field, nothing was forked
+    /// or restored, and the stage is kept so the caller can retry
+    /// with `force` set. Adapters without such options delegate
+    /// to `commit` and ignore them.
+    fn commit_with_options<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        _options: RewindOptions,
+    ) -> Pending<'a, Option<SessionId>> {
+        self.commit(target)
     }
     /// Discards a staged rewind.
     fn clear<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {

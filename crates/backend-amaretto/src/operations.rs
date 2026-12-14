@@ -19,8 +19,12 @@
 //!   a guessed kill. Finished jobs are pruned when observed.
 //! * Rewind is atomic on the daemon (fork plus restore in one
 //!   frame, reported as `ForkCheckpoint`), so the staged
-//!   stage/commit/clear split is held in adapter memory: stage
-//!   resolves and remembers a checkpoint, commit sends it. A
+//!   stage/commit/clear split is held in the shared session
+//!   cache (inherited across reconnect generations): stage
+//!   resolves and remembers a checkpoint and a files mode,
+//!   commit sends it, with force when the caller retries a
+//!   conflict. A conversation-only commit plain-forks instead
+//!   of sending the checkpoint frame, which always restores. A
 //!   successful commit forks a new session; this connection
 //!   attaches the fork (even if it never attached the source)
 //!   and the daemon's `session.switch` notification surfaces as
@@ -92,6 +96,8 @@ use harness_api::PromptAgentAttachment;
 use harness_api::PromptFileAttachment;
 use harness_api::RevertState;
 use harness_api::RewindBackend;
+use harness_api::RewindFiles;
+use harness_api::RewindOptions;
 use harness_api::SessionRecord;
 use harness_api::ShellOutput;
 use identity::MessageId;
@@ -107,6 +113,7 @@ use crate::connection::json_body;
 use crate::connection::AmarettoConnection;
 use crate::connection::HISTORY_REPLAY_LIMIT;
 use crate::conversation;
+use crate::transport::StagedRewind;
 
 /// One checkpoint as `list_checkpoints` reports it: the daemon's
 /// own fields, with its creation time parsed to milliseconds when
@@ -158,14 +165,6 @@ pub struct RewindOutcome {
     pub restored_checkpoint: String,
     /// Checkpoint taken of the restored tree, when restore ran.
     pub new_checkpoint: Option<String>,
-}
-
-/// An adapter-side staged rewind: the boundary a reader picked
-/// and the checkpoint commit will send.
-#[derive(Clone, Debug)]
-pub(crate) struct StagedRewind {
-    pub(crate) boundary: MessageId,
-    pub(crate) checkpoint_id: String,
 }
 
 /// Bounds daemon-supplied paths before they reach an error text.
@@ -330,17 +329,24 @@ impl AmarettoConnection {
                 ));
             }
             let sid = self.own_target(target)?;
-            self.rewind_inner(&sid, checkpoint_id).await
+            self.rewind_inner(&sid, checkpoint_id, false).await
         })
     }
 
     /// The staged rewind `session()` and session lists report.
+    /// It lives in the shared session cache, so a read after a
+    /// reconnect still reports the stage and its mode.
     pub(crate) fn staged_revert(&self, sid: &str) -> Option<RevertState> {
-        let guard = self.staged_rewinds.lock().ok()?;
-        guard.get(sid).map(|staged| RevertState {
+        let transport = self.transport().ok()?;
+        transport.staged_rewind(sid).map(|staged| RevertState {
             message_id: staged.boundary.clone(),
-            snapshot: Some(staged.checkpoint_id.clone()),
+            snapshot: if staged.checkpoint_id.is_empty() {
+                None
+            } else {
+                Some(staged.checkpoint_id.clone())
+            },
             files: Vec::new(),
+            files_mode: staged.files_mode,
         })
     }
 
@@ -458,12 +464,13 @@ impl AmarettoConnection {
         &self,
         sid: &str,
         checkpoint_id: &str,
+        force: bool,
     ) -> Result<RewindOutcome, BackendError> {
         let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionCheckpointRewindReq {
             checkpoint_id: checkpoint_id.to_owned(),
             fork_seq: None,
-            force: false,
+            force,
         })
         .map_err(|error| BackendError::decode(error.to_string()))?;
         let reply: SessionCheckpointRewindRes = transport
@@ -511,6 +518,7 @@ impl AmarettoConnection {
                             error.message
                         ),
                         too_large: error.too_large,
+                        conflicts: Vec::new(),
                     })?;
                 let new_session = Some(
                     catalog::session_record(
@@ -526,6 +534,7 @@ impl AmarettoConnection {
                             error.message
                         ),
                         too_large: error.too_large,
+                        conflicts: Vec::new(),
                     })?,
                 );
                 Ok(RewindOutcome {
@@ -822,8 +831,8 @@ impl ManagementBackend for AmarettoConnection {
                     !owners.is_empty()
                 });
             }
-            if let Ok(mut map) = self.staged_rewinds.lock() {
-                map.remove(&sid);
+            if let Ok(transport) = self.transport() {
+                transport.clear_staged_rewind(&sid);
             }
             Ok(())
         })
@@ -1227,6 +1236,166 @@ impl JobBackend for AmarettoConnection {
     }
 }
 
+impl AmarettoConnection {
+    /// Stages a rewind and records it, with its mode, in the
+    /// shared session cache. The cache is inherited across
+    /// reconnect generations, so the stage (boundary, checkpoint
+    /// and files mode) survives a reconnect; session reads report
+    /// it from there.
+    async fn stage_inner(
+        &self,
+        target: &OperationTarget,
+        boundary: &MessageId,
+        options: RewindOptions,
+    ) -> Result<RevertState, BackendError> {
+        let sid = self.own_target(target)?;
+        let session = target.session().clone();
+        let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
+        let boundary_seq = message_seq_in(&session, &attach, boundary)?;
+        let mut turn_id: Option<String> = None;
+        let mut fork_seq: i64 = 0;
+        for event in &attach.events {
+            if event.seq > boundary_seq {
+                break;
+            }
+            if event.kind == amaretto_proto::events::TURN_ENDED && event.seq < boundary_seq {
+                fork_seq = event.seq;
+            }
+            if event.kind == amaretto_proto::events::TURN_STARTED {
+                if let Some(id) = event
+                    .payload
+                    .get("turn_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    turn_id = Some(id.to_owned());
+                }
+            }
+        }
+        let checkpoints = self.fetch_checkpoints(&sid).await?;
+        let chosen = turn_id
+            .as_deref()
+            .and_then(|turn| {
+                checkpoints
+                    .iter()
+                    .filter(|cp| cp.turn_id.as_deref() == Some(turn))
+                    .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
+            })
+            .or_else(|| {
+                checkpoints
+                    .iter()
+                    .filter(|cp| cp.seq.is_some_and(|seq| seq >= boundary_seq))
+                    .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
+            });
+        let checkpoint_id = match chosen {
+            Some(chosen) => chosen.checkpoint_id.clone(),
+            None if options.files == RewindFiles::ConversationOnly => String::new(),
+            None => {
+                return Err(BackendError::new(
+                    ErrorKind::NotFound,
+                    "amaretto has no checkpoint for the rewind boundary",
+                ));
+            }
+        };
+        let snapshot = if checkpoint_id.is_empty() {
+            None
+        } else {
+            Some(checkpoint_id.clone())
+        };
+        let transport = self.live_transport().await?;
+        transport.set_staged_rewind(
+            &sid,
+            StagedRewind {
+                boundary: boundary.clone(),
+                checkpoint_id,
+                fork_seq,
+                files_mode: options.files,
+            },
+        );
+        Ok(RevertState {
+            message_id: boundary.clone(),
+            snapshot,
+            files: Vec::new(),
+            files_mode: options.files,
+        })
+    }
+
+    /// Commits the staged rewind. `override` comes from
+    /// `commit_with_options`; a plain `commit` passes `None` and
+    /// the staged mode (recorded at stage time) applies.
+    async fn commit_inner(
+        &self,
+        target: &OperationTarget,
+        options_override: Option<RewindOptions>,
+    ) -> Result<Option<identity::SessionId>, BackendError> {
+        let sid = self.own_target(target)?;
+        let transport = self.live_transport().await?;
+        let staged = transport.staged_rewind(&sid).ok_or_else(|| {
+            BackendError::new(ErrorKind::Conflict, "no staged rewind for this session")
+        })?;
+        let files_mode = options_override.map_or(staged.files_mode, |options| options.files);
+        let force = options_override.is_some_and(|options| options.force);
+        if files_mode == RewindFiles::ConversationOnly {
+            let new_sid = self.fork_conversation_only(&sid, staged.fork_seq).await?;
+            transport.clear_staged_rewind(&sid);
+            let new_session = identity::SessionId::try_new(new_sid)
+                .map_err(|_| BackendError::decode("amaretto forked an invalid session id"))?;
+            return Ok(Some(new_session));
+        }
+        let outcome = self
+            .rewind_inner(&sid, &staged.checkpoint_id, force)
+            .await?;
+        if !outcome.conflicts.is_empty() {
+            // Nothing was forked or restored and the stage is
+            // kept: the caller can retry this commit with force.
+            let names: Vec<String> = outcome.conflicts.iter().map(|p| bounded(p)).collect();
+            return Err(BackendError::rewind_conflict(names));
+        }
+        transport.clear_staged_rewind(&sid);
+        Ok(outcome.new_session.map(|record| record.id))
+    }
+
+    /// Forks the conversation at a turn boundary without touching
+    /// files: the daemon's plain fork, which is exactly the
+    /// conversation-only rewind (the checkpoint frame always
+    /// restores). Follows the fork like a checkpoint rewind does.
+    async fn fork_conversation_only(
+        &self,
+        sid: &str,
+        fork_seq: i64,
+    ) -> Result<String, BackendError> {
+        let transport = self.live_transport().await?;
+        let body = serde_json::to_value(SessionForkReq {
+            sid: sid.to_owned(),
+            at_seq: Some(fork_seq),
+        })
+        .map_err(|error| BackendError::decode(error.to_string()))?;
+        let reply: SessionForkRes = transport.request_typed(SESSION_FORK, None, body).await?;
+        let new_sid = reply.session.id.clone();
+        if new_sid == sid {
+            return Err(BackendError::decode(
+                "amaretto forked a conversation-only rewind into its source session",
+            ));
+        }
+        if let Ok(mut set) = self.attached.lock() {
+            set.remove(sid);
+            set.insert(new_sid.clone());
+        }
+        self.attach(&new_sid, 0)
+            .await
+            .map_err(|error| BackendError {
+                kind: error.kind,
+                status: error.status,
+                message: format!(
+                    "rewind forked {new_sid} but attaching it failed: {}",
+                    error.message
+                ),
+                too_large: error.too_large,
+                conflicts: Vec::new(),
+            })?;
+        Ok(new_sid)
+    }
+}
+
 impl RewindBackend for AmarettoConnection {
     fn stage<'a>(
         &'a self,
@@ -1234,102 +1403,41 @@ impl RewindBackend for AmarettoConnection {
         boundary: &'a MessageId,
     ) -> Pending<'a, RevertState> {
         Box::pin(async move {
-            let sid = self.own_target(target)?;
-            let session = target.session().clone();
-            let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-            let boundary_seq = message_seq_in(&session, &attach, boundary)?;
-            let mut turn_id: Option<String> = None;
-            for event in &attach.events {
-                if event.seq > boundary_seq {
-                    break;
-                }
-                if event.kind == amaretto_proto::events::TURN_STARTED {
-                    if let Some(id) = event
-                        .payload
-                        .get("turn_id")
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        turn_id = Some(id.to_owned());
-                    }
-                }
-            }
-            let checkpoints = self.fetch_checkpoints(&sid).await?;
-            let chosen = turn_id
-                .as_deref()
-                .and_then(|turn| {
-                    checkpoints
-                        .iter()
-                        .filter(|cp| cp.turn_id.as_deref() == Some(turn))
-                        .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
-                })
-                .or_else(|| {
-                    checkpoints
-                        .iter()
-                        .filter(|cp| cp.seq.is_some_and(|seq| seq >= boundary_seq))
-                        .min_by_key(|cp| cp.seq.unwrap_or(i64::MAX))
-                })
-                .ok_or_else(|| {
-                    BackendError::new(
-                        ErrorKind::NotFound,
-                        "amaretto has no checkpoint for the rewind boundary",
-                    )
-                })?;
-            let checkpoint_id = chosen.checkpoint_id.clone();
-            if let Ok(mut map) = self.staged_rewinds.lock() {
-                map.insert(
-                    sid,
-                    StagedRewind {
-                        boundary: boundary.clone(),
-                        checkpoint_id: checkpoint_id.clone(),
-                    },
-                );
-            }
-            Ok(RevertState {
-                message_id: boundary.clone(),
-                snapshot: Some(checkpoint_id),
-                files: Vec::new(),
-            })
+            self.stage_inner(target, boundary, RewindOptions::default())
+                .await
         })
+    }
+
+    fn stage_with_options<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        boundary: &'a MessageId,
+        options: RewindOptions,
+    ) -> Pending<'a, RevertState> {
+        Box::pin(async move { self.stage_inner(target, boundary, options).await })
     }
 
     fn commit<'a>(
         &'a self,
         target: &'a OperationTarget,
     ) -> Pending<'a, Option<identity::SessionId>> {
-        Box::pin(async move {
-            let sid = self.own_target(target)?;
-            let staged = self
-                .staged_rewinds
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&sid).cloned())
-                .ok_or_else(|| {
-                    BackendError::new(ErrorKind::Conflict, "no staged rewind for this session")
-                })?;
-            let outcome = self.rewind_inner(&sid, &staged.checkpoint_id).await?;
-            if !outcome.conflicts.is_empty() {
-                let names: Vec<String> = outcome.conflicts.iter().map(|p| bounded(p)).collect();
-                return Err(BackendError::new(
-                    ErrorKind::Conflict,
-                    format!("rewind conflicts with changed files: {}", names.join(", ")),
-                ));
-            }
-            if let Ok(mut map) = self.staged_rewinds.lock() {
-                map.remove(&sid);
-            }
-            Ok(outcome.new_session.map(|record| record.id))
-        })
+        Box::pin(async move { self.commit_inner(target, None).await })
+    }
+
+    fn commit_with_options<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        options: RewindOptions,
+    ) -> Pending<'a, Option<identity::SessionId>> {
+        Box::pin(async move { self.commit_inner(target, Some(options)).await })
     }
 
     fn clear<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            let removed = self
-                .staged_rewinds
-                .lock()
-                .map(|mut map| map.remove(&sid).is_some())
-                .unwrap_or(false);
-            if removed {
+            let transport = self.live_transport().await?;
+            if transport.staged_rewind(&sid).is_some() {
+                transport.clear_staged_rewind(&sid);
                 Ok(())
             } else {
                 Err(BackendError::new(
@@ -1340,7 +1448,6 @@ impl RewindBackend for AmarettoConnection {
         })
     }
 }
-
 #[cfg(test)]
 mod unit {
     use super::*;

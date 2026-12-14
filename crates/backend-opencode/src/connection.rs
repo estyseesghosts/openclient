@@ -129,6 +129,7 @@ pub fn backend_error(error: TransportError) -> BackendError {
         status: error.status,
         message: error.message,
         too_large,
+        conflicts: Vec::new(),
     }
 }
 
@@ -551,11 +552,17 @@ impl domain::InteractionBackend for OpenCodeConnection {
         request: &'a PermissionId,
         reply: domain::PermissionReply,
     ) -> Pending<'a, ()> {
-        unit(Box::pin(self.client.reply_permission(
-            target,
-            request,
-            interactions::wire_permission_reply(reply),
-        )))
+        let Some(wire_reply) = interactions::wire_permission_reply(reply) else {
+            return Box::pin(async move {
+                Err(BackendError::new(
+                    domain::ErrorKind::InvalidRequest,
+                    "this harness does not offer plan approvals",
+                ))
+            });
+        };
+        unit(Box::pin(
+            self.client.reply_permission(target, request, wire_reply),
+        ))
     }
     fn forms<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<domain::FormInfo>> {
         call(self.client.list_forms(session), |values| {

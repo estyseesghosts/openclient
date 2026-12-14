@@ -17,6 +17,7 @@ use harness_api::FormInfo;
 use harness_api::FormOption;
 use harness_api::PermissionReply;
 use harness_api::PermissionRequest;
+use harness_api::PermissionScope;
 use identity::FormId;
 use identity::PermissionId;
 
@@ -37,20 +38,33 @@ fn invalid_id(what: &str) -> BackendError {
 }
 
 /// Maps one daemon choice id to a canonical permission reply.
+///
+/// Matching is exact, on the daemon's own ids. Substring matching
+/// is what collapsed `approve_auto` and `approve_ask` into `Once`
+/// and guessed scopes from names: a choice the daemon offered
+/// under a different id is dropped, never reinterpreted.
 fn reply_kind(choice_id: &str) -> Option<PermissionReply> {
     let id = choice_id.trim().to_ascii_lowercase();
-    if id.contains("deny") || id.contains("reject") || id == "n" {
-        return Some(PermissionReply::Reject);
+    match id.as_str() {
+        "approve_once" | "allow_once" | "once" | "y" => Some(PermissionReply::Once),
+        "approve_session" | "allow_session" => Some(PermissionReply::Always),
+        "approve_auto" => Some(PermissionReply::ApproveAuto),
+        "approve_ask" => Some(PermissionReply::ApproveAsk),
+        "deny" | "reject" | "n" => Some(PermissionReply::Reject),
+        _ => None,
     }
-    if (id.contains("session") || id.contains("always"))
-        && (id.contains("approve") || id.contains("allow") || id.contains("always"))
-    {
-        return Some(PermissionReply::Always);
+}
+
+/// The scope a daemon choice remembers at, when it remembers.
+/// `approve_session` grants for the rest of the session only;
+/// the daemon computes the grant key server-side, so the client
+/// carries the scope and invents no saved pattern.
+fn scope_for(choice_id: &str) -> Option<PermissionScope> {
+    let id = choice_id.trim().to_ascii_lowercase();
+    match id.as_str() {
+        "approve_session" | "allow_session" => Some(PermissionScope::Session),
+        _ => None,
     }
-    if id.contains("approve") || id.contains("allow") || id == "once" || id == "y" {
-        return Some(PermissionReply::Once);
-    }
-    None
 }
 
 /// Translates an approval prompt. Unknown choice ids are dropped;
@@ -73,15 +87,15 @@ pub(crate) fn permission_request(
             "amaretto approval prompt offered no recognisable choice",
         ));
     }
-    let save = if decisions.contains(&PermissionReply::Always) {
-        if prompt.tool_call_id.is_empty() {
-            Vec::new()
-        } else {
-            vec![prompt.tool_call_id.clone()]
-        }
-    } else {
-        Vec::new()
-    };
+    // The daemon computes its session grant server-side; there is
+    // no client-side pattern to save, and inventing one (the tool
+    // call id) would claim a scope the daemon never granted. The
+    // scope itself travels on the request, from the choice id.
+    let remember_scope = prompt
+        .choices
+        .iter()
+        .find_map(|choice| scope_for(&choice.id));
+    let save = Vec::new();
     let resources = if prompt.detail.is_empty() {
         Vec::new()
     } else {
@@ -99,6 +113,7 @@ pub(crate) fn permission_request(
             Some(prompt.detail.clone())
         },
         decisions,
+        remember_scope,
     })
 }
 
@@ -203,7 +218,9 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
+    use super::choice_for_reply;
     use super::form_info;
+    use super::permission_request;
 
     fn session() -> SessionKey {
         SessionKey::new(
@@ -236,6 +253,83 @@ mod tests {
 
     fn form(prompt: &Prompt) -> FormInfo {
         form_info(&session(), prompt).expect("question translates to a form")
+    }
+
+    fn approval(choices: &[(&str, &str)]) -> Prompt {
+        let mut prompt = question(choices, false);
+        prompt.kind = PromptKind::Approval;
+        prompt
+    }
+
+    #[test]
+    fn plan_choices_stay_distinct_instead_of_collapsing_to_once() {
+        let prompt = approval(&[
+            ("approve_auto", "Approve and build (auto mode)"),
+            ("approve_ask", "Approve and build (ask before changes)"),
+            ("reject", "Reject"),
+        ]);
+        let request = permission_request(&session(), &prompt).expect("approval translates");
+        assert_eq!(
+            request.decisions,
+            vec![
+                harness_api::PermissionReply::ApproveAuto,
+                harness_api::PermissionReply::ApproveAsk,
+                harness_api::PermissionReply::Reject,
+            ]
+        );
+        assert_eq!(
+            choice_for_reply(&prompt, harness_api::PermissionReply::ApproveAuto).as_deref(),
+            Some("approve_auto")
+        );
+        assert_eq!(
+            choice_for_reply(&prompt, harness_api::PermissionReply::ApproveAsk).as_deref(),
+            Some("approve_ask")
+        );
+        assert_eq!(request.remember_scope, None);
+    }
+
+    #[test]
+    fn a_session_grant_carries_the_daemons_scope_and_saves_nothing() {
+        let prompt = approval(&[
+            ("approve_once", "Allow once"),
+            ("approve_session", "Allow for this session"),
+            ("deny", "Deny"),
+        ]);
+        let request = permission_request(&session(), &prompt).expect("approval translates");
+        assert_eq!(
+            request.decisions,
+            vec![
+                harness_api::PermissionReply::Once,
+                harness_api::PermissionReply::Always,
+                harness_api::PermissionReply::Reject,
+            ]
+        );
+        assert_eq!(
+            request.remember_scope,
+            Some(harness_api::PermissionScope::Session),
+            "the daemon's session scope travels on the request"
+        );
+        assert!(
+            request.save.is_empty(),
+            "no pattern is invented client-side: {:?}",
+            request.save
+        );
+        assert_eq!(
+            choice_for_reply(&prompt, harness_api::PermissionReply::Always).as_deref(),
+            Some("approve_session")
+        );
+    }
+
+    #[test]
+    fn lookalike_choice_ids_are_not_reinterpreted_by_substring() {
+        let prompt = approval(&[
+            ("xapprove_once", "Allow once-ish"),
+            ("approve_once_evil", "Allow once-ish"),
+            ("never_deny", "Never"),
+        ]);
+        let error =
+            permission_request(&session(), &prompt).expect_err("no exact daemon choice translates");
+        assert_eq!(error.kind, harness_api::ErrorKind::Decode);
     }
 
     #[test]

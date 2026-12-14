@@ -184,10 +184,6 @@ pub struct AmarettoConnection {
     /// session id, with the event seq it was read at. A read is reused
     /// only while the child's seq is unchanged.
     pub(crate) subagent_outcomes: Mutex<HashMap<String, (i64, Option<String>)>>,
-    /// Adapter-side staged rewinds by session id. Amaretto's
-    /// rewind is atomic (fork plus restore in one frame), so the
-    /// stage/commit split lives here until commit sends it.
-    pub(crate) staged_rewinds: Mutex<HashMap<String, crate::operations::StagedRewind>>,
     /// Agents chosen at creation, keyed by session id, not yet
     /// applied: `session.agent.set` boots a core, so creation
     /// records the choice here and the first user message applies
@@ -311,7 +307,6 @@ impl AmarettoConnection {
             job_sessions: Mutex::new(HashMap::new()),
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
-            staged_rewinds: Mutex::new(HashMap::new()),
             deferred_agents: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
@@ -339,7 +334,6 @@ impl AmarettoConnection {
             job_sessions: Mutex::new(HashMap::new()),
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
-            staged_rewinds: Mutex::new(HashMap::new()),
             deferred_agents: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
@@ -413,7 +407,7 @@ impl AmarettoConnection {
     }
     /// Resolves the transport, spawning its tasks on first use. Must
     /// be called from inside a Tokio runtime.
-    fn transport(&self) -> Result<Transport, BackendError> {
+    pub(crate) fn transport(&self) -> Result<Transport, BackendError> {
         let mut slot = self.transport.lock().map_err(|_| {
             BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
         })?;
@@ -611,19 +605,46 @@ impl AmarettoConnection {
         Ok(attach)
     }
 
-    /// The pending prompt of one session, refreshed by an attach when
-    /// the cache does not already know one.
-    async fn pending_prompt(
+    /// The pending prompts of one session, refreshed by an attach
+    /// when the cache knows none. Prompts are kept per owning
+    /// session, so a relayed child prompt answers against the
+    /// child, never against whichever prompt arrived last.
+    async fn pending_prompts(
         &self,
         sid: &str,
+    ) -> Result<Vec<amaretto_proto::client::Prompt>, BackendError> {
+        let transport = self.live_transport().await?;
+        if let Some(cache) = transport.session_cache(sid) {
+            if !cache.prompts.is_empty() {
+                return Ok(cache.prompts);
+            }
+        }
+        Ok(self.attach(sid, 0).await?.prompt.into_iter().collect())
+    }
+
+    /// The pending prompt with `prompt_id` of one session. A cache
+    /// that knows other prompts but not this one is authoritative:
+    /// the named prompt is no longer pending, and no attach is
+    /// spent re-reading the session to rediscover that.
+    async fn pending_prompt_for(
+        &self,
+        sid: &str,
+        prompt_id: &str,
     ) -> Result<Option<amaretto_proto::client::Prompt>, BackendError> {
         let transport = self.live_transport().await?;
         if let Some(cache) = transport.session_cache(sid) {
-            if let Some(prompt) = &cache.prompt {
+            if let Some(prompt) = cache.prompt_by_id(prompt_id) {
                 return Ok(Some(prompt.clone()));
             }
+            if !cache.prompts.is_empty() {
+                return Ok(None);
+            }
         }
-        Ok(self.attach(sid, 0).await?.prompt)
+        Ok(self
+            .attach(sid, 0)
+            .await?
+            .prompt
+            .filter(|prompt| prompt.prompt_id == prompt_id))
     }
 
     /// Sends one `session.respond`. A response that is not the first
@@ -732,6 +753,7 @@ impl AmarettoConnection {
                     error.message
                 ),
                 too_large: error.too_large,
+                conflicts: Vec::new(),
             })?;
         if let Ok(mut agents) = self.deferred_agents.lock() {
             agents.remove(sid);
@@ -864,6 +886,7 @@ fn decode_attachment(file: &PromptFileAttachment) -> Result<DecodedAttachment, B
                 bytes.len()
             ),
             too_large: true,
+            conflicts: Vec::new(),
         });
     }
     let name = file
@@ -1918,13 +1941,13 @@ impl InteractionBackend for AmarettoConnection {
     ) -> Pending<'a, Vec<harness_api::PermissionRequest>> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
-            let Some(prompt) = self.pending_prompt(&sid).await? else {
-                return Ok(Vec::new());
-            };
-            if !interactions::is_approval(&prompt) {
-                return Ok(Vec::new());
+            let mut requests = Vec::new();
+            for prompt in self.pending_prompts(&sid).await? {
+                if interactions::is_approval(&prompt) {
+                    requests.push(interactions::permission_request(session, &prompt)?);
+                }
             }
-            Ok(vec![interactions::permission_request(session, &prompt)?])
+            Ok(requests)
         })
     }
 
@@ -1936,7 +1959,7 @@ impl InteractionBackend for AmarettoConnection {
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            let Some(prompt) = self.pending_prompt(&sid).await? else {
+            let Some(prompt) = self.pending_prompt_for(&sid, request.as_str()).await? else {
                 return Err(BackendError::new(
                     ErrorKind::Conflict,
                     "the prompt is no longer pending",
@@ -1967,13 +1990,13 @@ impl InteractionBackend for AmarettoConnection {
     fn forms<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<harness_api::FormInfo>> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
-            let Some(prompt) = self.pending_prompt(&sid).await? else {
-                return Ok(Vec::new());
-            };
-            if interactions::is_approval(&prompt) {
-                return Ok(Vec::new());
+            let mut forms = Vec::new();
+            for prompt in self.pending_prompts(&sid).await? {
+                if !interactions::is_approval(&prompt) {
+                    forms.push(interactions::form_info(session, &prompt)?);
+                }
             }
-            Ok(vec![interactions::form_info(session, &prompt)?])
+            Ok(forms)
         })
     }
 
@@ -1985,7 +2008,7 @@ impl InteractionBackend for AmarettoConnection {
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            let Some(prompt) = self.pending_prompt(&sid).await? else {
+            let Some(prompt) = self.pending_prompt_for(&sid, form.as_str()).await? else {
                 return Err(BackendError::new(
                     ErrorKind::Conflict,
                     "the form is no longer pending",
@@ -2017,7 +2040,7 @@ impl InteractionBackend for AmarettoConnection {
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
-            let Some(prompt) = self.pending_prompt(&sid).await? else {
+            let Some(prompt) = self.pending_prompt_for(&sid, form.as_str()).await? else {
                 return Err(BackendError::new(
                     ErrorKind::Conflict,
                     "the form is no longer pending",

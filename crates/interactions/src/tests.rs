@@ -34,6 +34,7 @@ fn request() -> PermissionRequest {
             PermissionReply::Always,
             PermissionReply::Reject,
         ],
+        remember_scope: Some(harness_api::PermissionScope::Persistent),
     }
 }
 

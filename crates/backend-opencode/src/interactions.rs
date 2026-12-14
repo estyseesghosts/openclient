@@ -19,16 +19,23 @@ pub fn permission_request(value: &wire::PermissionRequest) -> domain::Permission
             domain::PermissionReply::Always,
             domain::PermissionReply::Reject,
         ],
+        // OpenCode `always` persists a rule (the wire `save` scopes).
+        remember_scope: Some(domain::PermissionScope::Persistent),
     }
 }
 
-/// The wire form of a permission reply.
+/// The wire form of a permission reply. Plan approvals have no
+/// wire form here: OpenCode never offers them, and collapsing one
+/// into `Once` would change the mode the build runs under.
 #[must_use]
-pub const fn wire_permission_reply(value: domain::PermissionReply) -> wire::PermissionReply {
+pub const fn wire_permission_reply(
+    value: domain::PermissionReply,
+) -> Option<wire::PermissionReply> {
     match value {
-        domain::PermissionReply::Once => wire::PermissionReply::Once,
-        domain::PermissionReply::Always => wire::PermissionReply::Always,
-        domain::PermissionReply::Reject => wire::PermissionReply::Reject,
+        domain::PermissionReply::Once => Some(wire::PermissionReply::Once),
+        domain::PermissionReply::Always => Some(wire::PermissionReply::Always),
+        domain::PermissionReply::Reject => Some(wire::PermissionReply::Reject),
+        domain::PermissionReply::ApproveAuto | domain::PermissionReply::ApproveAsk => None,
     }
 }
 

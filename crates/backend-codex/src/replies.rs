@@ -69,6 +69,8 @@ fn decision(reply: domain::PermissionReply, ask: &Ask) -> Option<Value> {
                 Reply::Once => "accept",
                 Reply::Always => "acceptForSession",
                 Reply::Reject => reject,
+                // Plan approvals are not Codex decisions.
+                Reply::ApproveAuto | Reply::ApproveAsk => return None,
             };
             // A decision Codex did not offer is never sent.
             request
@@ -80,6 +82,8 @@ fn decision(reply: domain::PermissionReply, ask: &Ask) -> Option<Value> {
             Reply::Once => json!({ "permissions": requested, "scope": "turn" }),
             Reply::Always => json!({ "permissions": requested, "scope": "session" }),
             Reply::Reject => json!({ "permissions": {}, "scope": "turn" }),
+            // Plan approvals are not Codex decisions.
+            Reply::ApproveAuto | Reply::ApproveAsk => return None,
         }),
         Ask::Questions(_) | Ask::Elicitation(_) => None,
     }

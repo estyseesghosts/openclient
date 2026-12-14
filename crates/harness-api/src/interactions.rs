@@ -23,6 +23,23 @@ pub struct PermissionRequest {
     pub message: Option<String>,
     /// The replies this request accepts. No other reply may be sent.
     pub decisions: Vec<PermissionReply>,
+    /// Scope at which a remembering reply (`Always`) is kept, as
+    /// the harness itself defines it. `None` when the request
+    /// offers no remembering reply. Adapters must carry the
+    /// daemon's scope here rather than the client guessing one
+    /// from the reply name.
+    pub remember_scope: Option<PermissionScope>,
+}
+
+/// How long a remembered permission lasts, in the harness's terms.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PermissionScope {
+    /// The current turn only.
+    Turn,
+    /// The rest of the owning session.
+    Session,
+    /// Persisted beyond the session, in the harness's rule store.
+    Persistent,
 }
 
 /// One answer to a permission request.
@@ -34,6 +51,14 @@ pub enum PermissionReply {
     Always,
     /// Refuse.
     Reject,
+    /// Approve a proposed plan and hand off to building with
+    /// automatic permissions. Distinct from `ApproveAsk`: the
+    /// mode the next build turns run under is part of the choice,
+    /// so collapsing both into `Once` would silently change it.
+    ApproveAuto,
+    /// Approve a proposed plan and hand off to building while
+    /// asking before changes. See `ApproveAuto`.
+    ApproveAsk,
 }
 
 /// A pending form.

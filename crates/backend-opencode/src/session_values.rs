@@ -64,6 +64,7 @@ pub fn revert_state(value: &wire::RevertState) -> domain::RevertState {
         message_id: value.message_id.clone(),
         snapshot: value.snapshot.clone(),
         files: value.files.iter().map(file_diff).collect(),
+        files_mode: domain::RewindFiles::Restore,
     }
 }
 

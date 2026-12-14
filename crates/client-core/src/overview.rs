@@ -743,6 +743,7 @@ mod tests {
                 save: Vec::new(),
                 message: None,
                 decisions: vec![harness_api::PermissionReply::Once],
+                remember_scope: None,
             },
             target: identity::OperationTarget::new(
                 SessionKey::new(server, session),

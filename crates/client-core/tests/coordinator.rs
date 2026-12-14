@@ -776,6 +776,7 @@ mod plain_fork {
                 message_id: boundary.clone(),
                 snapshot: Some("cp-1".into()),
                 files: Vec::new(),
+                files_mode: harness_api::RewindFiles::Restore,
             }))
         }
 

@@ -79,6 +79,32 @@ pub(crate) struct RawNotif {
     pub body: Value,
 }
 
+/// A staged rewind held in the shared session cache.
+///
+/// Amaretto's rewind is atomic (fork plus restore in one frame),
+/// so the stage/commit split lives here until commit sends it.
+/// The cache is inherited across reconnect generations of one
+/// connection, so a stage survives a reconnect instead of dying
+/// in adapter memory on the connection object.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StagedRewind {
+    /// Boundary message the reader picked.
+    pub boundary: identity::MessageId,
+    /// Checkpoint commit will send; empty for a conversation-only
+    /// stage that resolved none.
+    pub checkpoint_id: String,
+    /// Turn-boundary seq a conversation-only commit forks at.
+    pub fork_seq: i64,
+    /// Whether commit restores files or only forks.
+    pub files_mode: harness_api::RewindFiles,
+}
+
+/// Maximum pending prompts retained per session. A daemon holds
+/// one prompt per running turn, but prompts from relayed children
+/// can pile up while nobody answers; the bound keeps the map
+/// finite and the newest are kept.
+const MAX_PENDING_PROMPTS: usize = 16;
+
 /// What the transport last learned about one session.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionCache {
@@ -86,8 +112,13 @@ pub(crate) struct SessionCache {
     pub meta: Option<SessionMeta>,
     /// Folded live state. This is ephemeral by design, never history.
     pub live: LiveState,
-    /// Pending daemon prompt, when one is known to be open.
-    pub prompt: Option<Prompt>,
+    /// Pending daemon prompts for this session, in arrival order.
+    /// Keyed by ownership: a relayed child prompt lives under the
+    /// child session that owns it, so two sessions never share a
+    /// slot and answering one cannot clobber the other.
+    pub prompts: Vec<Prompt>,
+    /// Staged rewind for this session, when one is staged.
+    pub staged_rewind: Option<StagedRewind>,
     /// Last reported core and turn state.
     pub state: Option<SessionState>,
     /// Last reported status.
@@ -100,6 +131,33 @@ pub(crate) struct SessionCache {
     /// future daemon event survives as a diagnostic instead of
     /// silently vanishing.
     pub unknown_events: Vec<String>,
+}
+
+impl SessionCache {
+    /// The pending prompt with this id, when open.
+    pub(crate) fn prompt_by_id(&self, prompt_id: &str) -> Option<&Prompt> {
+        self.prompts
+            .iter()
+            .find(|prompt| prompt.prompt_id == prompt_id)
+    }
+
+    /// Records a pending prompt, replacing any earlier frame for
+    /// the same id and bounding the retained set to the newest.
+    pub(crate) fn note_prompt(&mut self, prompt: Prompt) {
+        if let Some(existing) = self
+            .prompts
+            .iter_mut()
+            .find(|pending| pending.prompt_id == prompt.prompt_id)
+        {
+            *existing = prompt;
+            return;
+        }
+        self.prompts.push(prompt);
+        let excess = self.prompts.len().saturating_sub(MAX_PENDING_PROMPTS);
+        if excess > 0 {
+            self.prompts.drain(..excess);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -221,6 +279,7 @@ fn frame_failure(error: &amaretto_proto::codec::FrameError) -> BackendError {
             status: None,
             message: format!("amaretto sent a {len}-byte frame over the size limit"),
             too_large: true,
+            conflicts: Vec::new(),
         },
         FrameError::BadFrame(detail) => BackendError::decode(format!(
             "amaretto sent a malformed frame: {}",
@@ -276,6 +335,7 @@ fn daemon_error(code: &str, message: &str) -> BackendError {
             status: None,
             message: text,
             too_large: true,
+            conflicts: Vec::new(),
         },
         "internal" | "core_unavailable" | "unavailable" | "http" | "io" => {
             BackendError::new(ErrorKind::ServerFailure, text)
@@ -341,19 +401,15 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
                     .or_else(|| notif.sid.clone())
                     .or_else(|| notif.prompt.via_child.clone())
                     .unwrap_or_default();
-                state.cache_for(&key).prompt = Some(notif.prompt);
+                state.cache_for(&key).note_prompt(notif.prompt);
             }
         }
         amaretto_proto::client::PROMPT_RESOLVED => {
             if let Ok(notif) = serde_json::from_value::<PromptResolvedNotif>(frame.body.clone()) {
                 for cache in state.sessions.values_mut() {
-                    if cache
-                        .prompt
-                        .as_ref()
-                        .is_some_and(|prompt| prompt.prompt_id == notif.prompt_id)
-                    {
-                        cache.prompt = None;
-                    }
+                    cache
+                        .prompts
+                        .retain(|prompt| prompt.prompt_id != notif.prompt_id);
                 }
             }
         }
@@ -602,7 +658,10 @@ impl Transport {
         for event in &attach.events {
             note_unknown(cache, &event.kind);
         }
-        cache.prompt = attach.prompt.clone();
+        cache.prompts.clear();
+        if let Some(prompt) = &attach.prompt {
+            cache.prompts.push(prompt.clone());
+        }
         cache.state = Some(attach.state);
         cache.status = attach.status.clone();
         cache.commands = attach.commands.clone();
@@ -612,6 +671,32 @@ impl Transport {
     pub(crate) fn session_cache(&self, sid: &str) -> Option<SessionCache> {
         let state = self.shared.lock().ok()?;
         state.sessions.get(sid).cloned()
+    }
+
+    /// Records the staged rewind of one session in the shared
+    /// cache, which a reconnect generation inherits.
+    pub(crate) fn set_staged_rewind(&self, sid: &str, staged: StagedRewind) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.cache_for(sid).staged_rewind = Some(staged);
+        }
+    }
+
+    /// The staged rewind of one session, when one is staged.
+    pub(crate) fn staged_rewind(&self, sid: &str) -> Option<StagedRewind> {
+        let state = self.shared.lock().ok()?;
+        state
+            .sessions
+            .get(sid)
+            .and_then(|cache| cache.staged_rewind.clone())
+    }
+
+    /// Drops the staged rewind of one session, when one is staged.
+    pub(crate) fn clear_staged_rewind(&self, sid: &str) {
+        if let Ok(mut state) = self.shared.lock() {
+            if let Some(cache) = state.sessions.get_mut(sid) {
+                cache.staged_rewind = None;
+            }
+        }
     }
 
     /// Highest committed seq seen for one session, when any frame named it.
@@ -802,6 +887,110 @@ mod tests {
         let cache = state.sessions.get("s-1").expect("cache");
         assert_eq!(cache.last_seq, Some(7));
         assert_eq!(cache.unknown_events, vec!["future.thing".to_owned()]);
+    }
+
+    #[test]
+    fn prompts_from_two_sessions_coexist_and_resolve_independently() {
+        use amaretto_proto::client::PromptKind;
+        use amaretto_proto::events::PromptChoice;
+        let prompt = |prompt_id: &str, via_child: Option<&str>| Prompt {
+            prompt_id: prompt_id.to_owned(),
+            tool_call_id: "call".to_owned(),
+            title: "Run?".to_owned(),
+            detail: "ls".to_owned(),
+            choices: vec![PromptChoice {
+                id: "approve_once".to_owned(),
+                key: "y".to_owned(),
+                label: "Allow once".to_owned(),
+            }],
+            kind: PromptKind::Approval,
+            allow_text: false,
+            text_placeholder: None,
+            timeout_s: None,
+            via_child: via_child.map(str::to_owned),
+        };
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        // Session A's own prompt, named on the envelope.
+        update_shared(
+            &shared,
+            &Envelope::notify(
+                amaretto_proto::client::PROMPT,
+                Some("s-a".to_owned()),
+                serde_json::json!({"prompt": prompt("p-a", None)}),
+            ),
+        );
+        // A relayed child prompt: no envelope sid, the body names
+        // the child as owner and the parent only as via_parent.
+        update_shared(
+            &shared,
+            &Envelope::notify(
+                amaretto_proto::client::PROMPT,
+                None,
+                serde_json::json!({
+                    "prompt": prompt("p-child", Some("s-child")),
+                    "sid": "s-child",
+                    "via_parent": "s-parent",
+                }),
+            ),
+        );
+        // A second prompt for session A does not clobber its first.
+        update_shared(
+            &shared,
+            &Envelope::notify(
+                amaretto_proto::client::PROMPT,
+                Some("s-a".to_owned()),
+                serde_json::json!({"prompt": prompt("p-a2", None)}),
+            ),
+        );
+        {
+            let state = shared.lock().expect("lock");
+            let a = state.sessions.get("s-a").expect("cache a");
+            assert_eq!(
+                a.prompts
+                    .iter()
+                    .map(|pending| pending.prompt_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["p-a", "p-a2"]
+            );
+            assert!(a.prompt_by_id("p-a").is_some());
+            let child = state.sessions.get("s-child").expect("cache child");
+            assert_eq!(child.prompts.len(), 1);
+            assert_eq!(child.prompts[0].prompt_id, "p-child");
+            assert!(
+                !state.sessions.contains_key("s-parent"),
+                "the relay parent owns no prompt slot"
+            );
+        }
+        // Resolving one leaves the others pending.
+        update_shared(
+            &shared,
+            &Envelope::notify(
+                amaretto_proto::client::PROMPT_RESOLVED,
+                Some("s-a".to_owned()),
+                serde_json::json!({"prompt_id": "p-a", "choice": "approve_once"}),
+            ),
+        );
+        let state = shared.lock().expect("lock");
+        assert_eq!(
+            state
+                .sessions
+                .get("s-a")
+                .expect("cache a")
+                .prompts
+                .iter()
+                .map(|pending| pending.prompt_id.as_str())
+                .collect::<Vec<_>>(),
+            ["p-a2"]
+        );
+        assert_eq!(
+            state
+                .sessions
+                .get("s-child")
+                .expect("cache child")
+                .prompts
+                .len(),
+            1
+        );
     }
 
     async fn server_reads_one(stream: &mut UnixStream) -> Envelope {

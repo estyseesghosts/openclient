@@ -143,6 +143,18 @@ pub enum NativeReviewTarget {
     Commit(String),
 }
 
+/// Whether a rewind restores the working tree or only forks the
+/// conversation at the boundary.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindFiles {
+    /// Restore the checkpoint's files into the shared tree.
+    #[default]
+    Restore,
+    /// Fork the conversation only; files stay as they are.
+    ConversationOnly,
+}
+
 /// The server's staged revert boundary (`Session.Revert`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RevertState {
@@ -156,6 +168,11 @@ pub struct RevertState {
     /// Files the stage changed, relative to the pre-stage snapshot.
     #[serde(default)]
     pub files: Vec<FileDiff>,
+    /// Whether committing this stage restores files or only forks
+    /// the conversation. Recorded at stage time so a session read
+    /// after a reconnect reports the staged mode, not a guess.
+    #[serde(default)]
+    pub files_mode: RewindFiles,
 }
 
 /// One prompt file attachment.

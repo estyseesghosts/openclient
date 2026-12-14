@@ -578,6 +578,8 @@ impl Shared {
                     PermissionReply::Always,
                     PermissionReply::Reject,
                 ],
+                // Codex `acceptForSession` remembers for the session.
+                remember_scope: Some(harness_api::PermissionScope::Session),
             })
         };
         let ask = match method {
@@ -658,12 +660,15 @@ fn approval(mut request: PermissionRequest, params: &Value) -> Option<Ask> {
         PermissionReply::Once => offers("accept"),
         PermissionReply::Always => offers("acceptForSession"),
         PermissionReply::Reject => reject.is_some(),
+        // Plan approvals are not Codex decisions; never offered here.
+        PermissionReply::ApproveAuto | PermissionReply::ApproveAsk => false,
     });
     if request.decisions.is_empty() {
         return None;
     }
     if !request.decisions.contains(&PermissionReply::Always) {
         request.save.clear();
+        request.remember_scope = None;
     }
     Some(Ask::Approval(request, reject.unwrap_or("decline")))
 }

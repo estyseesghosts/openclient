@@ -1441,3 +1441,118 @@ async fn permission_policy_without_a_reported_mode_is_not_a_guess() {
         .expect_err("no status means no policy");
     assert_eq!(error.kind, ErrorKind::NotFound);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_sessions_prompts_are_answered_against_their_own_session() {
+    fn prompt_for(sid: &str) -> Prompt {
+        let mut prompt = approval_prompt();
+        prompt.prompt_id = if sid == "ses_a" {
+            "p-aaaaaaaaaaaaaaaa".to_owned()
+        } else {
+            "p-bbbbbbbbbbbbbbbb".to_owned()
+        };
+        prompt.choices = vec![
+            PromptChoice {
+                id: "approve_once".to_owned(),
+                key: "y".to_owned(),
+                label: "Allow once".to_owned(),
+            },
+            PromptChoice {
+                id: "approve_session".to_owned(),
+                key: "a".to_owned(),
+                label: "Allow for this session".to_owned(),
+            },
+            PromptChoice {
+                id: "deny".to_owned(),
+                key: "n".to_owned(),
+                label: "Deny".to_owned(),
+            },
+        ];
+        prompt
+    }
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => {
+            let sid = frame.sid.clone().expect("attach names a session");
+            let prompt = prompt_for(&sid);
+            Step::send(vec![
+                reply(
+                    frame,
+                    attach_res(
+                        Vec::new(),
+                        Some(prompt.clone()),
+                        TurnState::AwaitingApproval,
+                        Vec::new(),
+                    ),
+                ),
+                notify(
+                    amaretto_proto::client::PROMPT,
+                    Some(&sid),
+                    PromptNotif {
+                        prompt,
+                        sid: None,
+                        via_parent: None,
+                    },
+                ),
+            ])
+        }
+        amaretto_proto::client::SESSION_RESPOND => {
+            Step::send(vec![reply(frame, SessionRespondRes { accepted: true })])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key_a = SessionKey::new(server, SessionId::try_new("ses_a").expect("valid sid"));
+    let key_b = SessionKey::new(server, SessionId::try_new("ses_b").expect("valid sid"));
+
+    // Both prompts are pending at once, each under its own session.
+    let pending_a = connection
+        .interactions()
+        .permissions(&key_a)
+        .await
+        .expect("permissions a");
+    let pending_b = connection
+        .interactions()
+        .permissions(&key_b)
+        .await
+        .expect("permissions b");
+    assert_eq!(pending_a.len(), 1);
+    assert_eq!(pending_b.len(), 1);
+    assert_eq!(pending_a[0].id.as_str(), "p-aaaaaaaaaaaaaaaa");
+    assert_eq!(pending_b[0].id.as_str(), "p-bbbbbbbbbbbbbbbb");
+    assert_eq!(
+        pending_b[0].remember_scope,
+        Some(harness_api::PermissionScope::Session)
+    );
+
+    let request_a = PermissionId::try_new("p-aaaaaaaaaaaaaaaa").expect("permission id");
+    let request_b = PermissionId::try_new("p-bbbbbbbbbbbbbbbb").expect("permission id");
+    connection
+        .interactions()
+        .reply_permission(&target(&key_a), &request_a, PermissionReply::Once)
+        .await
+        .expect("answer a once");
+    connection
+        .interactions()
+        .reply_permission(&target(&key_b), &request_b, PermissionReply::Always)
+        .await
+        .expect("answer b for its session");
+
+    let responds: Vec<(Option<String>, SessionRespondReq)> = daemon
+        .received()
+        .into_iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_RESPOND)
+        .map(|frame| {
+            (
+                frame.sid.clone(),
+                serde_json::from_value(frame.body).expect("respond body"),
+            )
+        })
+        .collect();
+    assert_eq!(responds.len(), 2);
+    assert_eq!(responds[0].0.as_deref(), Some("ses_a"));
+    assert_eq!(responds[0].1.prompt_id, "p-aaaaaaaaaaaaaaaa");
+    assert_eq!(responds[0].1.choice, "approve_once");
+    assert_eq!(responds[1].0.as_deref(), Some("ses_b"));
+    assert_eq!(responds[1].1.prompt_id, "p-bbbbbbbbbbbbbbbb");
+    assert_eq!(responds[1].1.choice, "approve_session");
+}

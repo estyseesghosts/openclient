@@ -62,6 +62,7 @@ fn transport_failures_are_unavailable_but_server_rejections_are_rejected() {
         status: None,
         message: "timed out".into(),
         too_large: false,
+        conflicts: Vec::new(),
     };
     assert!(matches!(
         classify_reply_transport_error(&timeout),
@@ -72,6 +73,7 @@ fn transport_failures_are_unavailable_but_server_rejections_are_rejected() {
         status: Some(422),
         message: "bad field".into(),
         too_large: false,
+        conflicts: Vec::new(),
     };
     assert!(matches!(
         classify_reply_transport_error(&rejected),

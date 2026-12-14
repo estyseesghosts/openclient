@@ -1005,3 +1005,177 @@ async fn advertised_features_match_the_tested_surfaces() {
     assert!(!page.records.is_empty());
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_conflict_is_typed_and_retry_with_force_forks() {
+    let scenario = two_turn_events()
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .rewind_conflicts(vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()]);
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage");
+
+    let error = connection
+        .rewind()
+        .commit_with_options(
+            &target(&session),
+            harness_api::RewindOptions::restoring(false),
+        )
+        .await
+        .expect_err("conflicting commit");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(
+        error.conflicts,
+        vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
+        "the blocking files travel on the typed error"
+    );
+    assert!(error.message.contains("src/main.rs"));
+
+    // Nothing forked, and the stage is kept for the retry.
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(page.sessions.len(), 1);
+    let record = connection.session(&session).await.expect("session");
+    assert!(record.revert.is_some(), "stage kept after conflict");
+
+    let forked = connection
+        .rewind()
+        .commit_with_options(
+            &target(&session),
+            harness_api::RewindOptions::restoring(true),
+        )
+        .await
+        .expect("forced commit forks");
+    assert!(forked.is_some_and(|id| id.as_str() != SID));
+
+    let frames = daemon.received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].body["force"], serde_json::json!(false));
+    assert_eq!(frames[1].body["force"], serde_json::json!(true));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_only_rewind_forks_without_restoring_files() {
+    // Conflicts are armed: a restoring commit would refuse, a
+    // conversation-only one never asks the daemon to restore.
+    let scenario = two_turn_events()
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .rewind_conflicts(vec!["src/main.rs".to_owned()]);
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    let staged = connection
+        .rewind()
+        .stage_with_options(
+            &target(&session),
+            &boundary,
+            harness_api::RewindOptions::conversation_only(),
+        )
+        .await
+        .expect("stage conversation-only");
+    assert_eq!(
+        staged.files_mode,
+        harness_api::RewindFiles::ConversationOnly
+    );
+    let record = connection.session(&session).await.expect("session");
+    assert_eq!(
+        record.revert.expect("staged").files_mode,
+        harness_api::RewindFiles::ConversationOnly
+    );
+
+    let forked = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect("conversation-only commit forks");
+    assert!(forked.is_some_and(|id| id.as_str() != SID));
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+            .len(),
+        0,
+        "no restoring checkpoint frame was sent"
+    );
+    assert_eq!(
+        daemon.received_of_type(fake_amaretto::SESSION_FORK).len(),
+        1,
+        "the plain fork carried the conversation"
+    );
+    let page = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(page.sessions.len(), 2, "source plus forked session");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_rewind_survives_a_reconnect() {
+    let scenario = two_turn_events().checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage");
+
+    daemon.drop_client_connections();
+    for _ in 0..200 {
+        if connection.info().await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The reconnect re-reads the session: the stage is still
+    // reported from the shared session cache, not lost with the
+    // old transport generation.
+    connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("reconnect history");
+    let record = connection.session(&session).await.expect("session");
+    let revert = record.revert.expect("stage survives the reconnect");
+    assert_eq!(revert.message_id, boundary);
+    assert_eq!(revert.snapshot.as_deref(), Some("cp-t2-a"));
+
+    // The reconnect advanced the connection epoch once, so the
+    // commit is prepared against the new epoch (as the runtime
+    // re-prepares its targets after a reconnect).
+    let reprepared = OperationTarget::new(
+        session.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(EPOCH + 1),
+    );
+    let forked = connection
+        .rewind()
+        .commit(&reprepared)
+        .await
+        .expect("commit after reconnect forks");
+    assert!(forked.is_some_and(|id| id.as_str() != SID));
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+            .len(),
+        1
+    );
+    daemon.shutdown().await;
+}
