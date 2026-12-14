@@ -6,8 +6,9 @@
 //! idle or reaching a terminal execution) forgets the session whole, and
 //! a new connection generation clears every entry, so a replaced stream
 //! cannot leave its blocks on screen. Folding rules mirror the daemon
-//! live-state fold (stream start/reset discard blocks, tool tails and
-//! task lines are capped, older turns never leak into a newer one).
+//! live-state fold (stream start/reset discard blocks, block and
+//! tool-tail counts and task lines are capped oldest-first, older
+//! turns never leak into a newer one).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,8 +27,12 @@ use crate::snapshot::LiveToolTail;
 const RETAINED: usize = 16;
 /// Maximum retained text per streamed block, keeping the tail.
 const MAX_BLOCK_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum retained streamed blocks per turn, oldest evicted first.
+const MAX_BLOCKS: usize = 64;
 /// Maximum retained output tail per running tool.
 const MAX_TOOL_TAIL_BYTES: usize = 4 * 1024;
+/// Maximum retained running-tool tails, oldest evicted first.
+const MAX_TOOL_TAILS: usize = 16;
 /// Maximum retained background task activity lines.
 const MAX_TASK_ACTIVITIES: usize = 8;
 /// Maximum retained transient command outputs per session.
@@ -109,6 +114,9 @@ impl LiveStates {
                 {
                     Some(position) => position,
                     None => {
+                        if state.tool_tails.len() >= MAX_TOOL_TAILS {
+                            state.tool_tails.remove(0);
+                        }
                         state.tool_tails.push(LiveToolTail {
                             tool_call_id: tool_call_id.clone(),
                             tail: String::new(),
@@ -198,6 +206,9 @@ fn text_block(state: &mut LiveState, block_index: u32, kind: LiveBlockKind) -> &
     {
         Some(position) => position,
         None => {
+            if state.blocks.len() >= MAX_BLOCKS {
+                state.blocks.remove(0);
+            }
             state.blocks.push(LiveBlock {
                 block_index,
                 kind,
@@ -275,6 +286,51 @@ mod tests {
         assert_eq!(state.blocks[0].text, "hello");
         assert_eq!(state.blocks[1].text, "thi");
         assert_eq!(state.turn.as_deref(), Some("t-1"));
+    }
+
+    #[test]
+    fn many_distinct_blocks_stay_bounded_until_idle() {
+        let mut states = LiveStates::default();
+        let session = key();
+        let total = (MAX_BLOCKS * 3) as u32;
+        for index in 0..total {
+            assert!(states.apply(session.clone(), &text_delta(index, "x")));
+        }
+        let state = states.get(&session).expect("live state");
+        assert_eq!(state.blocks.len(), MAX_BLOCKS);
+        assert_eq!(state.blocks[0].block_index, total - MAX_BLOCKS as u32);
+        assert_eq!(state.blocks[MAX_BLOCKS - 1].block_index, total - 1);
+        states.forget(&session);
+        assert!(states.get(&session).is_none());
+    }
+
+    #[test]
+    fn many_tool_tails_stay_bounded_oldest_first() {
+        let mut states = LiveStates::default();
+        let session = key();
+        let sid = SessionId::try_new("ses_live").expect("session id");
+        let total = MAX_TOOL_TAILS * 2;
+        for index in 0..total {
+            states.apply(
+                session.clone(),
+                &ServerChange::LiveToolOutput {
+                    session: sid.clone(),
+                    turn: Some("t-1".to_owned()),
+                    tool_call_id: format!("toolu_{index}"),
+                    delta: "out".to_owned(),
+                },
+            );
+        }
+        let state = states.get(&session).expect("live state");
+        assert_eq!(state.tool_tails.len(), MAX_TOOL_TAILS);
+        assert_eq!(
+            state.tool_tails[0].tool_call_id,
+            format!("toolu_{}", total - MAX_TOOL_TAILS)
+        );
+        assert_eq!(
+            state.tool_tails[MAX_TOOL_TAILS - 1].tool_call_id,
+            format!("toolu_{}", total - 1)
+        );
     }
 
     #[test]

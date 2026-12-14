@@ -1168,7 +1168,7 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<PromptResolvedNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                let known = self.translator.prompt_kind(&notif.prompt_id);
+                let known = self.translator.take_prompt(&notif.prompt_id);
                 let sid_text = raw
                     .sid
                     .clone()

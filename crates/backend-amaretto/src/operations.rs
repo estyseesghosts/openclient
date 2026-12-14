@@ -175,15 +175,6 @@ pub struct RewindOutcome {
     pub new_checkpoint: Option<String>,
 }
 
-/// Bounds daemon-supplied paths before they reach an error text.
-fn bounded(text: &str) -> String {
-    let mut end = text.len().min(512);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
 /// The seq of the history entry naming `message`, resolved from
 /// a replay attach. A message outside the replay is not found
 /// rather than guessed at.
@@ -500,6 +491,12 @@ impl AmarettoConnection {
         checkpoint_id: &str,
         force: bool,
     ) -> Result<RewindOutcome, BackendError> {
+        if checkpoint_id.trim().is_empty() {
+            return Err(BackendError::new(
+                ErrorKind::InvalidRequest,
+                "checkpoint id is empty",
+            ));
+        }
         let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionCheckpointRewindReq {
             checkpoint_id: checkpoint_id.to_owned(),
@@ -875,6 +872,7 @@ impl ManagementBackend for AmarettoConnection {
             if let Ok(transport) = self.transport() {
                 transport.clear_staged_rewind(&sid);
             }
+            self.deferred_agents.remove(&sid);
             Ok(())
         })
     }
@@ -1399,14 +1397,28 @@ impl AmarettoConnection {
                 .map_err(|_| BackendError::decode("amaretto forked an invalid session id"))?;
             return Ok(Some(new_session));
         }
+        if staged.checkpoint_id.trim().is_empty() {
+            // Staged conversation-only with no checkpoint available:
+            // a restoring commit has nothing to restore. Refuse
+            // before the wire instead of sending an empty id; the
+            // stage is kept so the caller can still commit it
+            // conversation-only or clear and restage it.
+            return Err(BackendError::new(
+                ErrorKind::Conflict,
+                "the staged rewind has no checkpoint to restore: it was staged conversation-only with none available; commit it conversation-only or restage it",
+            ));
+        }
         let outcome = self
             .rewind_inner(&sid, &staged.checkpoint_id, force)
             .await?;
         if !outcome.conflicts.is_empty() {
             // Nothing was forked or restored and the stage is
             // kept: the caller can retry this commit with force.
-            let names: Vec<String> = outcome.conflicts.iter().map(|p| bounded(p)).collect();
-            return Err(BackendError::rewind_conflict(names));
+            // The typed payload carries the paths exactly; only
+            // the error's display message is bounded (inside
+            // rewind_conflict), so a force retry never acts on
+            // truncated names.
+            return Err(BackendError::rewind_conflict(outcome.conflicts.clone()));
         }
         transport.clear_staged_rewind(&sid);
         Ok(outcome.new_session.map(|record| record.id))

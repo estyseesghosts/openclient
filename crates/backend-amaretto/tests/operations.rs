@@ -1101,6 +1101,110 @@ async fn rewind_conflict_is_typed_and_retry_with_force_forks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_commit_of_checkpointless_conversation_stage_refuses_before_wire() {
+    // No checkpoints scripted: staging conversation-only records
+    // an empty checkpoint id. Committing that stage back as a
+    // restore used to send the empty id to the daemon.
+    let daemon = FakeDaemon::start(Scenario::default().with_session(two_turn_events()))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    let staged = connection
+        .rewind()
+        .stage_with_options(
+            &target(&session),
+            &boundary,
+            harness_api::RewindOptions::conversation_only(),
+        )
+        .await
+        .expect("stage conversation-only without checkpoint");
+    assert_eq!(
+        staged.snapshot, None,
+        "no checkpoint was available to stage"
+    );
+
+    let error = connection
+        .rewind()
+        .commit_with_options(
+            &target(&session),
+            harness_api::RewindOptions::restoring(false),
+        )
+        .await
+        .expect_err("restoring commit of a checkpointless stage");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error.message.contains("no checkpoint to restore"),
+        "message names the problem: {}",
+        error.message
+    );
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_CHECKPOINT_REWIND)
+            .len(),
+        0,
+        "no checkpoint rewind frame was sent"
+    );
+    // The stage is kept: committing it conversation-only still forks.
+    let forked = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect("conversation-only commit still works");
+    assert!(forked.is_some_and(|id| id.as_str() != SID));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_conflict_paths_are_exact_in_the_typed_payload() {
+    let conflicts: Vec<String> = (0..20)
+        .map(|index| format!("src/{}/{index}.rs", "a".repeat(600)))
+        .collect();
+    let scenario = two_turn_events()
+        .checkpoint(checkpoint_info("cp-t2-a", Some("t-2"), Some(6)))
+        .rewind_conflicts(conflicts.clone());
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage(&target(&session), &boundary)
+        .await
+        .expect("stage");
+    let error = connection
+        .rewind()
+        .commit_with_options(
+            &target(&session),
+            harness_api::RewindOptions::restoring(false),
+        )
+        .await
+        .expect_err("conflicting commit");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(
+        error.conflicts, conflicts,
+        "the typed payload keeps every path exact for a force retry"
+    );
+    assert!(
+        error.message.len() < conflicts.iter().map(String::len).sum::<usize>(),
+        "the display message stays bounded"
+    );
+    assert!(
+        !error.message.contains(&conflicts[0]),
+        "no full long path in the display message"
+    );
+    assert!(
+        error.message.contains(&"a".repeat(508)),
+        "display keeps a bounded prefix"
+    );
+    assert!(error.message.contains("\u{2026}"), "truncation is marked");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conversation_only_rewind_forks_without_restoring_files() {
     // Conflicts are armed: a restoring commit would refuse, a
     // conversation-only one never asks the daemon to restore.

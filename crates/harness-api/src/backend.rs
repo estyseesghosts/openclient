@@ -133,6 +133,20 @@ pub struct BackendError {
     pub conflicts: Vec<String>,
 }
 
+/// One conflict path as shown in an error message: at most 512
+/// bytes, snapped to a character boundary, with an ellipsis when
+/// truncated. The typed payload keeps the exact path.
+fn display_name(path: &str) -> String {
+    if path.len() <= 512 {
+        return path.to_owned();
+    }
+    let mut end = 512;
+    while end > 0 && !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\u{2026}", &path[..end])
+}
+
 impl BackendError {
     /// Builds a failure that carries no server status.
     #[must_use]
@@ -159,10 +173,17 @@ impl BackendError {
     /// rewind with force (`RewindOptions::force`) to override.
     #[must_use]
     pub fn rewind_conflict(files: Vec<String>) -> Self {
+        // The typed conflicts payload is exact, so a force retry
+        // can act on the real paths. Only the human-readable
+        // message truncates each name, marked with an ellipsis.
+        let display: Vec<String> = files.iter().map(|file| display_name(file)).collect();
         Self {
             kind: ErrorKind::Conflict,
             status: None,
-            message: format!("rewind conflicts with changed files: {}", files.join(", ")),
+            message: format!(
+                "rewind conflicts with changed files: {}",
+                display.join(", ")
+            ),
             too_large: false,
             conflicts: files,
         }

@@ -23,6 +23,7 @@ use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
 use amaretto_proto::client::SessionAttachRes;
 use amaretto_proto::client::SessionCreateRes;
+use amaretto_proto::client::SessionDeleteRes;
 use amaretto_proto::client::SessionHistoryReq;
 use amaretto_proto::client::SessionHistoryRes;
 use amaretto_proto::client::SessionInputReq;
@@ -1131,6 +1132,82 @@ async fn a_chosen_agent_is_deferred_from_creation_to_the_first_message() {
     assert!(
         frames[input].t == amaretto_proto::client::SESSION_INPUT,
         "the message itself was admitted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_session_forgets_its_deferred_agent() {
+    // The scripted daemon hands the same session id to both
+    // creations, so a leaked deferred entry would visibly apply
+    // "plan" to the second session's first message.
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_DELETE => Step::send(vec![reply(
+            frame,
+            SessionDeleteRes {
+                sid: SID.to_owned(),
+                deleted: true,
+                warnings: Vec::new(),
+            },
+        )]),
+        amaretto_proto::client::SESSION_AGENT_SET => {
+            let req: amaretto_proto::client::SessionAgentSetReq =
+                serde_json::from_value(frame.body.clone()).expect("agent set body");
+            Step::send(vec![reply(
+                frame,
+                amaretto_proto::client::SessionAgentSetRes {
+                    agent: "build".to_owned(),
+                    moo: "plan".to_owned(),
+                    pending_agent: Some(req.name),
+                },
+            )])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    connection
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: Some("plan".to_owned()),
+            title: None,
+        })
+        .await
+        .expect("create with deferred agent");
+    connection
+        .management()
+        .delete_session(&target(&key))
+        .await
+        .expect("delete");
+    // A new session reusing the id, created without an agent.
+    connection
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: None,
+            title: None,
+        })
+        .await
+        .expect("recreate without agent");
+    connection
+        .send_prompt(
+            &target(&key),
+            &PromptDraft {
+                text: "hello".to_owned(),
+                ..PromptDraft::default()
+            },
+        )
+        .await
+        .expect("first message of recreated session");
+    assert!(
+        daemon
+            .received()
+            .iter()
+            .all(|frame| frame.t != amaretto_proto::client::SESSION_AGENT_SET),
+        "the deleted session's deferred agent must not apply to a later session"
     );
 }
 

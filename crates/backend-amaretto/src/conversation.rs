@@ -1442,12 +1442,14 @@ impl LiveTranslator {
         })
     }
 
-    /// The session and kind recorded for a prompt id, when known.
-    pub(crate) fn prompt_kind(
-        &self,
+    /// Takes the session and kind recorded for a prompt id, forgetting
+    /// the entry: a resolution consumes the prompt, so resolved ids
+    /// never accumulate for the life of the connection.
+    pub(crate) fn take_prompt(
+        &mut self,
         prompt_id: &str,
     ) -> Option<(String, amaretto_proto::client::PromptKind)> {
-        self.prompts.get(prompt_id).cloned()
+        self.prompts.remove(prompt_id)
     }
 
     fn content_update(
@@ -2312,6 +2314,29 @@ mod tests {
             }
         }
         assert!(saw_idle);
+    }
+
+    #[test]
+    fn a_resolved_prompt_is_forgotten() {
+        let mut translator = LiveTranslator::default();
+        translator.note_prompt(
+            "prompt-1",
+            "ses_test",
+            amaretto_proto::client::PromptKind::Approval,
+        );
+        let taken = translator.take_prompt("prompt-1");
+        assert_eq!(
+            taken,
+            Some((
+                "ses_test".to_owned(),
+                amaretto_proto::client::PromptKind::Approval
+            ))
+        );
+        assert!(
+            translator.take_prompt("prompt-1").is_none(),
+            "resolution must evict"
+        );
+        assert!(translator.prompts.is_empty());
     }
 
     #[test]
