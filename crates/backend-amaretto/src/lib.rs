@@ -101,9 +101,6 @@ pub(crate) enum HandshakeError {
     /// The socket could not be dialled or the reply could not be read.
     #[error("amaretto handshake failed: {0}")]
     Transport(String),
-    /// The daemon answered outside the hello contract.
-    #[error("amaretto handshake failed: {0}")]
-    Decode(String),
     /// The daemon answered the hello but does not speak the protocol
     /// this build speaks. Redialling the same handshake cannot change
     /// that answer, so callers classify it as terminal.
@@ -115,7 +112,6 @@ impl HandshakeError {
     pub(crate) fn into_backend(self) -> BackendError {
         match self {
             Self::Transport(message) => BackendError::new(ErrorKind::Transport, message),
-            Self::Decode(message) => BackendError::decode(message),
             Self::Incompatible(message) => BackendError::new(ErrorKind::Incompatible, message),
         }
     }
@@ -144,9 +140,18 @@ fn incompatible(message: String) -> BackendError {
 }
 
 /// Builds Amaretto connections for one daemon socket.
+///
+/// The connector owns the deferred creation-agent choices (see
+/// `connection::DeferredAgents`) and shares them with every
+/// connection it builds, so a choice made at creation survives
+/// the supervisor reconnecting with a fresh connection from
+/// this same connector. Cloning the connector shares the same
+/// choices; building a new connector (a process restart)
+/// starts empty.
 #[derive(Clone, Debug)]
 pub struct AmarettoConnector {
     socket: PathBuf,
+    deferred_agents: std::sync::Arc<connection::DeferredAgents>,
 }
 
 impl AmarettoConnector {
@@ -158,6 +163,7 @@ impl AmarettoConnector {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            deferred_agents: std::sync::Arc::new(connection::DeferredAgents::new()),
         }
     }
 
@@ -218,6 +224,7 @@ impl Connector for AmarettoConnector {
                     epoch,
                     pending,
                     Some(self.socket.clone()),
+                    std::sync::Arc::clone(&self.deferred_agents),
                 )) as Arc<dyn harness_api::Connection>);
             }
             handshake(&self.socket)
@@ -229,6 +236,7 @@ impl Connector for AmarettoConnector {
                         hello.daemon,
                         hello.stream,
                         Some(self.socket.clone()),
+                        std::sync::Arc::clone(&self.deferred_agents),
                     )) as Arc<dyn harness_api::Connection>
                 })
         }
@@ -355,11 +363,14 @@ fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
     stream
         .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
         .map_err(|error| HandshakeError::Transport(error.to_string()))?;
+    // Serialising our own hello request cannot refuse the wire
+    // shape in practice; if it somehow did, the dial retries like
+    // any other transport failure rather than parking.
     let body = serde_json::to_value(HelloReq {
         protocol: amaretto_proto::PROTOCOL_VERSION,
         client: "openclient".to_owned(),
     })
-    .map_err(|error| HandshakeError::Decode(error.to_string()))?;
+    .map_err(|error| HandshakeError::Transport(error.to_string()))?;
     let hello = Envelope::request(amaretto_proto::client::HELLO, 1, None, body);
     amaretto_proto::codec::write_frame_blocking(&mut stream, &hello)
         .map_err(|error| HandshakeError::Transport(error.to_string()))?;

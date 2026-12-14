@@ -140,45 +140,57 @@ impl FakeDaemon {
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let requests: Arc<Mutex<Vec<Envelope>>> = Arc::new(Mutex::new(Vec::new()));
+        // One handler behind a mutex, one task per accepted
+        // connection: a test can reconnect through the same
+        // connector and drive a second connection against the
+        // same script, which is how a supervisor reconnect looks
+        // from the daemon's side.
+        let handler = Arc::new(Mutex::new(handler));
         let logged = Arc::clone(&requests);
         tokio::spawn(async move {
-            let mut handler = handler;
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let Ok(Some(hello)) = amaretto_proto::codec::read_frame(&mut stream).await else {
-                return;
-            };
-            assert_eq!(hello.t, amaretto_proto::client::HELLO);
-            let _ = amaretto_proto::codec::write_frame(
-                &mut stream,
-                &reply(
-                    &hello,
-                    HelloRes {
-                        protocol: amaretto_proto::PROTOCOL_VERSION,
-                        daemon: "amaretto-daemon/test".to_owned(),
-                    },
-                ),
-            )
-            .await;
             loop {
-                let frame = match amaretto_proto::codec::read_frame(&mut stream).await {
-                    Ok(Some(frame)) => frame,
-                    _ => break,
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
                 };
-                logged.lock().expect("log lock").push(frame.clone());
-                let step = handler(&frame);
-                for outgoing in step.frames {
-                    if amaretto_proto::codec::write_frame(&mut stream, &outgoing)
-                        .await
-                        .is_err()
-                    {
+                let handler = Arc::clone(&handler);
+                let logged = Arc::clone(&logged);
+                tokio::spawn(async move {
+                    let Ok(Some(hello)) = amaretto_proto::codec::read_frame(&mut stream).await
+                    else {
                         return;
+                    };
+                    assert_eq!(hello.t, amaretto_proto::client::HELLO);
+                    let _ = amaretto_proto::codec::write_frame(
+                        &mut stream,
+                        &reply(
+                            &hello,
+                            HelloRes {
+                                protocol: amaretto_proto::PROTOCOL_VERSION,
+                                daemon: "amaretto-daemon/test".to_owned(),
+                            },
+                        ),
+                    )
+                    .await;
+                    loop {
+                        let frame = match amaretto_proto::codec::read_frame(&mut stream).await {
+                            Ok(Some(frame)) => frame,
+                            _ => break,
+                        };
+                        logged.lock().expect("log lock").push(frame.clone());
+                        let step = handler.lock().expect("handler lock")(&frame);
+                        for outgoing in step.frames {
+                            if amaretto_proto::codec::write_frame(&mut stream, &outgoing)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if step.close {
+                            break;
+                        }
                     }
-                }
-                if step.close {
-                    break;
-                }
+                });
             }
         });
         Self { socket, requests }
@@ -1167,6 +1179,216 @@ async fn a_refused_deferred_agent_fails_the_first_message_not_creation() {
             .iter()
             .all(|frame| frame.t != amaretto_proto::client::SESSION_INPUT),
         "a refused switch admits no input"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deferred_creation_agent_survives_a_reconnect_through_the_same_connector() {
+    // The supervisor builds a fresh connection on reconnect, but
+    // from the same connector. The deferred choice is owned by
+    // that connector, so it is still there on the new connection:
+    // the record still reports it pending, and the first message
+    // on the new connection is the one that applies it. (A fresh
+    // connector, as after a process restart, starts empty; the
+    // daemon holds no copy because recording it there would boot
+    // a core at creation.)
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_AGENT_SET => {
+            let req: amaretto_proto::client::SessionAgentSetReq =
+                serde_json::from_value(frame.body.clone()).expect("agent set body");
+            Step::send(vec![reply(
+                frame,
+                amaretto_proto::client::SessionAgentSetRes {
+                    agent: "build".to_owned(),
+                    moo: "plan".to_owned(),
+                    pending_agent: Some(req.name),
+                },
+            )])
+        }
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(Vec::new(), None, TurnState::Idle, Vec::new()),
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let server = ServerId::new();
+    let connector = AmarettoConnector::new(daemon.socket.clone());
+    let first = connector
+        .connect(server, ConnectionEpoch::new(EPOCH))
+        .expect("first connect");
+    let created = first
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: Some("plan".to_owned()),
+            title: None,
+        })
+        .await
+        .expect("create with an agent");
+    assert_eq!(created.pending_agent.as_deref(), Some("plan"));
+    drop(first);
+
+    // Reconnect: a new connection, same connector, new epoch is
+    // not needed to prove ownership; the deferred choice rides
+    // the connector, not the dropped connection.
+    let second = connector
+        .connect(server, ConnectionEpoch::new(EPOCH))
+        .expect("reconnect");
+    let key = session_key(server);
+    let record = second.session(&key).await.expect("session after reconnect");
+    assert_eq!(
+        record.pending_agent.as_deref(),
+        Some("plan"),
+        "the deferred choice survives the reconnect"
+    );
+    let draft = PromptDraft {
+        text: "hello after reconnect".to_owned(),
+        ..PromptDraft::default()
+    };
+    second
+        .send_prompt(&target(&key), &draft)
+        .await
+        .expect("first message after reconnect");
+    let frames = daemon.received();
+    let agent_set = frames
+        .iter()
+        .find(|frame| frame.t == amaretto_proto::client::SESSION_AGENT_SET)
+        .expect("the deferred switch is applied after reconnect");
+    assert_eq!(agent_set.body["name"], "plan");
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.t == amaretto_proto::client::SESSION_INPUT),
+        "the message itself was admitted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_switch_supersedes_a_deferred_creation_agent() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_AGENT_SET => {
+            let req: amaretto_proto::client::SessionAgentSetReq =
+                serde_json::from_value(frame.body.clone()).expect("agent set body");
+            Step::send(vec![reply(
+                frame,
+                amaretto_proto::client::SessionAgentSetRes {
+                    agent: req.name,
+                    moo: "build".to_owned(),
+                    pending_agent: None,
+                },
+            )])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let created = connection
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: Some("plan".to_owned()),
+            title: None,
+        })
+        .await
+        .expect("create with an agent");
+    assert_eq!(created.pending_agent.as_deref(), Some("plan"));
+
+    let key = session_key(server);
+    connection
+        .management()
+        .switch_agent(&target(&key), "explore")
+        .await
+        .expect("explicit switch");
+    let draft = PromptDraft {
+        text: "hello".to_owned(),
+        ..PromptDraft::default()
+    };
+    connection
+        .send_prompt(&target(&key), &draft)
+        .await
+        .expect("first message");
+
+    let received = daemon.received();
+    let sets: Vec<&Envelope> = received
+        .iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_AGENT_SET)
+        .collect();
+    assert_eq!(sets.len(), 1, "only the explicit switch is recorded");
+    assert_eq!(sets[0].body["name"], "explore");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_racing_explicit_switch_wins_over_the_deferred_creation_agent() {
+    // The deferred application and an explicit switch race for
+    // the same session. Recorded switches are serialised, so
+    // whichever order they are admitted in, the explicit choice
+    // is the last one recorded: the deferred application either
+    // records first and is overwritten, or finds its entry
+    // already superseded and sends nothing.
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_AGENT_SET => {
+            let req: amaretto_proto::client::SessionAgentSetReq =
+                serde_json::from_value(frame.body.clone()).expect("agent set body");
+            Step::send(vec![reply(
+                frame,
+                amaretto_proto::client::SessionAgentSetRes {
+                    agent: "build".to_owned(),
+                    moo: "build".to_owned(),
+                    pending_agent: Some(req.name),
+                },
+            )])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    connection
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: Some("plan".to_owned()),
+            title: None,
+        })
+        .await
+        .expect("create with an agent");
+
+    let key = session_key(server);
+    let draft = PromptDraft {
+        text: "hello".to_owned(),
+        ..PromptDraft::default()
+    };
+    let prompt_target = target(&key);
+    let switch_target = target(&key);
+    let (prompt_result, switch_result) = tokio::join!(
+        connection.send_prompt(&prompt_target, &draft),
+        connection
+            .management()
+            .switch_agent(&switch_target, "explore"),
+    );
+    prompt_result.expect("first message");
+    switch_result.expect("explicit switch");
+
+    let received = daemon.received();
+    let sets: Vec<&Envelope> = received
+        .iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_AGENT_SET)
+        .collect();
+    assert!(
+        sets.iter()
+            .all(|frame| frame.body["name"] == "plan" || frame.body["name"] == "explore"),
+        "only the deferred and explicit choices are recorded: {sets:?}"
+    );
+    assert_eq!(
+        sets.last().expect("a recorded switch").body["name"],
+        "explore",
+        "the explicit choice is recorded last"
     );
 }
 

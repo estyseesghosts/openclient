@@ -159,6 +159,68 @@ const ADMITTED_KINDS: &[AttachmentKind] = &[
     AttachmentKind::Pdf,
 ];
 
+/// Creation-time agent choices not yet applied, keyed by session
+/// id. `session.agent.set` boots a core, so creation records the
+/// choice here and the first user message applies it through the
+/// same deferred switch a mid-session switch uses; an entry
+/// survives until that switch is recorded.
+///
+/// Owned by the connector and shared (`Arc`) by every connection
+/// it builds, so a choice survives a reconnect, when the
+/// supervisor builds a fresh connection from the same connector.
+/// It does not survive a process restart: a fresh connector starts
+/// empty and the session takes the daemon's default agent, the
+/// same fall-back as a session created without a chosen agent.
+/// The daemon holds no copy, because recording the choice there
+/// is exactly the core boot creation must avoid.
+///
+/// `switch_lock` serialises every recorded agent switch (the
+/// deferred application and explicit switches alike): both read
+/// and mutate this map around a wire round trip, and without the
+/// lock a deferred application could send its older choice after
+/// a newer explicit switch had already been recorded.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredAgents {
+    by_session: Mutex<HashMap<String, String>>,
+    pub(crate) switch_lock: tokio::sync::Mutex<()>,
+}
+
+impl DeferredAgents {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, sid: &str) -> Option<String> {
+        self.by_session
+            .lock()
+            .ok()
+            .and_then(|agents| agents.get(sid).cloned())
+    }
+
+    fn insert(&self, sid: &str, agent: &str) {
+        if let Ok(mut agents) = self.by_session.lock() {
+            agents.insert(sid.to_owned(), agent.to_owned());
+        }
+    }
+
+    pub(crate) fn remove(&self, sid: &str) {
+        if let Ok(mut agents) = self.by_session.lock() {
+            agents.remove(sid);
+        }
+    }
+
+    /// Drops the entry only if it still names `agent`: a newer
+    /// choice recorded while a switch was in flight must not be
+    /// dropped by the older switch completing behind it.
+    fn remove_if_match(&self, sid: &str, agent: &str) {
+        if let Ok(mut agents) = self.by_session.lock() {
+            if agents.get(sid).is_some_and(|current| current == agent) {
+                agents.remove(sid);
+            }
+        }
+    }
+}
+
 /// One Amaretto connection. The stream is taken on first use, when a
 /// Tokio runtime exists to spawn the reader and writer tasks.
 pub struct AmarettoConnection {
@@ -188,12 +250,11 @@ pub struct AmarettoConnection {
     /// rewind is atomic (fork plus restore in one frame), so the
     /// stage/commit split lives here until commit sends it.
     pub(crate) staged_rewinds: Mutex<HashMap<String, crate::operations::StagedRewind>>,
-    /// Agents chosen at creation, keyed by session id, not yet
-    /// applied: `session.agent.set` boots a core, so creation
-    /// records the choice here and the first user message applies
-    /// it through the same deferred switch a mid-session switch
-    /// uses. An entry survives until that switch is recorded.
-    pub(crate) deferred_agents: Mutex<HashMap<String, String>>,
+    /// Creation-time agent choices deferred to the first user
+    /// message, shared with sibling connections from the same
+    /// connector so they survive reconnects. See
+    /// [`DeferredAgents`] for ownership and the restart boundary.
+    pub(crate) deferred_agents: Arc<DeferredAgents>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -301,6 +362,7 @@ impl AmarettoConnection {
         version: String,
         stream: UnixStream,
         socket: Option<PathBuf>,
+        deferred_agents: Arc<DeferredAgents>,
     ) -> Self {
         Self {
             server,
@@ -312,7 +374,7 @@ impl AmarettoConnection {
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
             staged_rewinds: Mutex::new(HashMap::new()),
-            deferred_agents: Mutex::new(HashMap::new()),
+            deferred_agents,
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -329,6 +391,7 @@ impl AmarettoConnection {
         epoch: ConnectionEpoch,
         pending: Arc<PendingHello>,
         socket: Option<PathBuf>,
+        deferred_agents: Arc<DeferredAgents>,
     ) -> Self {
         Self {
             server,
@@ -340,7 +403,7 @@ impl AmarettoConnection {
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
             staged_rewinds: Mutex::new(HashMap::new()),
-            deferred_agents: Mutex::new(HashMap::new()),
+            deferred_agents,
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -693,10 +756,7 @@ impl AmarettoConnection {
 
     /// The creation-time agent still deferred for one session.
     pub(crate) fn deferred_agent(&self, sid: &str) -> Option<String> {
-        self.deferred_agents
-            .lock()
-            .ok()
-            .and_then(|agents| agents.get(sid).cloned())
+        self.deferred_agents.get(sid)
     }
 
     /// Surfaces a still-deferred creation agent as the record's
@@ -719,7 +779,15 @@ impl AmarettoConnection {
     /// the switch is recorded, so a failed first message keeps
     /// the choice for the next attempt.
     pub(crate) async fn apply_deferred_agent(&self, sid: &str) -> Result<(), BackendError> {
-        let Some(agent) = self.deferred_agent(sid) else {
+        // The switch lock is held across the round trip and the
+        // map is read only after acquiring it, so an explicit
+        // switch that completed first has already cleared (or
+        // replaced) the entry, and one that starts later waits
+        // until this older choice is recorded before recording
+        // its own. Wire order then always ends at the newest
+        // choice, never at a stale deferred one.
+        let _switch = self.deferred_agents.switch_lock.lock().await;
+        let Some(agent) = self.deferred_agents.get(sid) else {
             return Ok(());
         };
         self.set_agent(sid, &agent)
@@ -733,9 +801,7 @@ impl AmarettoConnection {
                 ),
                 too_large: error.too_large,
             })?;
-        if let Ok(mut agents) = self.deferred_agents.lock() {
-            agents.remove(sid);
-        }
+        self.deferred_agents.remove_if_match(sid, &agent);
         Ok(())
     }
 
@@ -1517,9 +1583,7 @@ impl SessionBackend for AmarettoConnection {
                 .await?;
             let mut record = catalog::session_record(&reply.session, None, None)?;
             if let Some(agent) = new.agent.as_deref() {
-                if let Ok(mut deferred) = self.deferred_agents.lock() {
-                    deferred.insert(reply.session.id.clone(), agent.to_owned());
-                }
+                self.deferred_agents.insert(&reply.session.id, agent);
                 record.pending_agent = Some(agent.to_owned());
             }
             Ok(record)
@@ -2559,6 +2623,7 @@ mod tests {
             daemon_name,
             stream,
             Some(daemon.socket_path().to_path_buf()),
+            Arc::new(DeferredAgents::new()),
         );
         let key = SessionKey::new(server, SessionId::try_new(SID).expect("valid sid"));
         connection

@@ -560,6 +560,9 @@ impl AmarettoConnection {
     /// the agent now in effect. Used by `switch_agent` and by the
     /// first message of a created session, whose creation-time
     /// agent is deferred to avoid booting a core inside create.
+    /// Callers must hold `deferred_agents.switch_lock`: it
+    /// serialises recorded switches so an older deferred choice
+    /// can never be sent after a newer explicit one.
     pub(crate) async fn set_agent(&self, sid: &str, agent: &str) -> Result<String, BackendError> {
         if agent.trim().is_empty() {
             return Err(BackendError::new(
@@ -642,12 +645,16 @@ impl ManagementBackend for AmarettoConnection {
         Box::pin(async move {
             let sid = self.own_target(target)?;
             // An explicit switch supersedes a creation-time agent
-            // still deferred for the first message.
+            // still deferred for the first message. Holding the
+            // switch lock across the round trip means a deferred
+            // application racing this switch either already
+            // recorded the older choice (and this switch records
+            // over it) or waits, then finds the entry cleared
+            // here and sends nothing stale.
+            let _switch = self.deferred_agents.switch_lock.lock().await;
             let switched = self.set_agent(&sid, agent).await;
             if switched.is_ok() {
-                if let Ok(mut deferred) = self.deferred_agents.lock() {
-                    deferred.remove(&sid);
-                }
+                self.deferred_agents.remove(&sid);
             }
             switched.map(|_| ())
         })
@@ -1424,6 +1431,7 @@ mod unit {
             name,
             stream,
             Some(daemon.socket_path().to_path_buf()),
+            std::sync::Arc::new(crate::connection::DeferredAgents::new()),
         );
         let session = SessionKey::new(
             server,
@@ -1510,6 +1518,7 @@ mod direct_rewind_tests {
             name,
             stream,
             Some(daemon.socket_path().to_path_buf()),
+            std::sync::Arc::new(crate::connection::DeferredAgents::new()),
         );
         let source = SessionKey::new(
             server,

@@ -162,13 +162,14 @@ impl Actor {
     fn handle_connect_failure(&mut self, error: &BackendError) {
         self.connection.status = match error.kind {
             ErrorKind::Unauthorized => ConnectionStatus::Unauthorized,
-            // A decode failure during the connect sequence means the
-            // peer answered outside the contract this build speaks
-            // (for example a hello/protocol mismatch). Redialling the
-            // same handshake forever cannot change that answer, so it
-            // is terminal like an explicit incompatibility, with the
-            // peer's own message kept in last_error.
-            ErrorKind::Incompatible | ErrorKind::Decode => ConnectionStatus::Incompatible,
+            // Only an explicit incompatibility is terminal: the
+            // peer answered the handshake and refused the protocol
+            // this build speaks, so redialling cannot change that
+            // answer. A decode failure is not that signal: a server
+            // still booting can answer with an error page this build
+            // cannot parse, and that answer changes once it is up,
+            // so decode failures stay on the reconnect path below.
+            ErrorKind::Incompatible => ConnectionStatus::Incompatible,
             _ => ConnectionStatus::Offline,
         };
         self.connection.last_error = Some(error.message.clone());
