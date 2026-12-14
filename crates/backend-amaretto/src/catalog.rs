@@ -29,6 +29,7 @@ use amaretto_proto::client::Status;
 use amaretto_proto::client::TurnState;
 use harness_api::AgentInfo;
 use harness_api::AgentMode;
+use harness_api::ApprovalPolicy;
 use harness_api::BackendError;
 use harness_api::CommandInfo;
 use harness_api::Delivery;
@@ -44,6 +45,8 @@ use harness_api::McpStatus;
 use harness_api::ModelInfo;
 use harness_api::ModelRef;
 use harness_api::ModelVariant;
+use harness_api::PermissionPolicy;
+use harness_api::SandboxPolicy;
 use harness_api::SessionRecord;
 use harness_api::Usage;
 use identity::MessageId;
@@ -351,5 +354,28 @@ pub(crate) fn fs_entry(path: String) -> FsEntry {
     FsEntry {
         path,
         kind: "file".to_owned(),
+    }
+}
+
+/// Translates a session's permission mode (`Status.permission_mode`) into
+/// the neutral policy. The daemon's modes are approval rules, not an OS
+/// sandbox: `ask` and `auto` ask when they judge a request needs it,
+/// `always` (and `full-access`, which the daemon reads as `always`) never
+/// asks, and `readonly` never asks but refuses anything that is not
+/// read-only. Amaretto runs commands on the host under those rules, so the
+/// sandbox side is `DangerFullAccess` in the first three and `ReadOnly` for
+/// `readonly`, which refuses writes without a prompt. An unrecognised mode
+/// is `Unknown` on both axes rather than a guessed default.
+#[must_use]
+pub(crate) fn permission_policy(mode: &str) -> PermissionPolicy {
+    match mode {
+        "ask" | "auto" => {
+            PermissionPolicy::new(ApprovalPolicy::OnRequest, SandboxPolicy::DangerFullAccess)
+        }
+        "always" | "full-access" => {
+            PermissionPolicy::new(ApprovalPolicy::Never, SandboxPolicy::DangerFullAccess)
+        }
+        "readonly" => PermissionPolicy::new(ApprovalPolicy::Never, SandboxPolicy::ReadOnly),
+        _ => PermissionPolicy::new(ApprovalPolicy::Unknown, SandboxPolicy::Unknown),
     }
 }

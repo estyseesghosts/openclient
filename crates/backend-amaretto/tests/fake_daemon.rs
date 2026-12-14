@@ -943,6 +943,7 @@ async fn question_form_live_and_text_reply() {
     assert_eq!(forms.len(), 1);
     assert_eq!(forms[0].id.as_str(), prompt.prompt_id);
     assert_eq!(forms[0].fields.len(), 1);
+    assert_eq!(forms[0].fields[0].kind, "string");
     assert_eq!(forms[0].fields[0].options.len(), 1);
     assert_eq!(forms[0].fields[0].options[0].value, "c1");
     assert!(forms[0].fields[0].custom);
@@ -969,4 +970,276 @@ async fn question_form_live_and_text_reply() {
     let body: SessionRespondReq = serde_json::from_value(respond.body).expect("respond body");
     assert_eq!(body.choice, "__text");
     assert_eq!(body.text.as_deref(), Some("free words"));
+}
+
+fn fake_status(permission_mode: &str) -> amaretto_proto::client::Status {
+    amaretto_proto::client::Status {
+        provider: "fake".to_owned(),
+        model: "test-model".to_owned(),
+        permission_mode: permission_mode.to_owned(),
+        context_tokens: 0,
+        context_limit: 1000,
+        cost_usd: None,
+        input_tokens_total: 0,
+        output_tokens_total: 0,
+        background: Default::default(),
+        cache: Default::default(),
+        autocompact_at: 0,
+        settings_provenance: Default::default(),
+        agent: String::new(),
+        moo: String::new(),
+        wait: None,
+        checkpoints: String::new(),
+        tool_style: String::new(),
+        steer_queued: 0,
+        variant: None,
+        deferred_queued: 0,
+        goal: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_agent_is_set_on_the_session_after_it_is_created() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_AGENT_SET => {
+            let req: amaretto_proto::client::SessionAgentSetReq =
+                serde_json::from_value(frame.body.clone()).expect("agent set body");
+            Step::send(vec![reply(
+                frame,
+                amaretto_proto::client::SessionAgentSetRes {
+                    agent: req.name,
+                    moo: "plan".to_owned(),
+                },
+            )])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (_server, connection) = daemon.connect();
+    let record = connection
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: Some("plan".to_owned()),
+            title: None,
+        })
+        .await
+        .expect("create with an agent");
+    assert_eq!(record.agent.as_deref(), Some("plan"));
+
+    let frames = daemon.received();
+    let create = frames
+        .iter()
+        .position(|frame| frame.t == amaretto_proto::client::SESSION_CREATE)
+        .expect("create frame");
+    let agent_set = frames
+        .iter()
+        .position(|frame| frame.t == amaretto_proto::client::SESSION_AGENT_SET)
+        .expect("agent set frame");
+    assert!(create < agent_set, "the agent is set after creation");
+    assert_eq!(frames[agent_set].sid.as_deref(), Some(SID));
+    assert_eq!(frames[agent_set].body["name"], "plan");
+    assert!(
+        frames[create].body.get("agent").is_none(),
+        "session.create has no agent field"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_agent_after_creation_names_the_created_session() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_CREATE => {
+            Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
+        }
+        amaretto_proto::client::SESSION_AGENT_SET => Step::send(vec![Envelope::reply_err(
+            frame.id.unwrap_or(0),
+            "bad_request",
+            "unknown agent \"ghost\"",
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (_server, connection) = daemon.connect();
+    let error = connection
+        .create_session(&harness_api::NewSession {
+            directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            model: None,
+            agent: Some("ghost".to_owned()),
+            title: None,
+        })
+        .await
+        .expect_err("a refused agent fails the creation");
+    assert!(
+        error.message.contains(SID) && error.message.contains("ghost"),
+        "the error names the created session and the agent: {}",
+        error.message
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_commands_become_one_slash_line_on_the_session() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(vec![user_event(1, "hi")], None, TurnState::Idle, Vec::new()),
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let commands = connection.management();
+
+    commands
+        .run_command(&target(&key), "permissions", "auto", &[], &[], None)
+        .await
+        .expect("a command with arguments");
+    commands
+        .run_command(&target(&key), "mcp", "", &[], &[], Some(Delivery::Queue))
+        .await
+        .expect("a bare command, queued");
+
+    // Refusals never reach the wire.
+    let refused = [
+        commands
+            .run_command(&target(&key), "/mcp", "", &[], &[], None)
+            .await,
+        commands
+            .run_command(&target(&key), "two words", "", &[], &[], None)
+            .await,
+        commands
+            .run_command(&target(&key), "", "", &[], &[], None)
+            .await,
+        commands
+            .run_command(&target(&key), "mcp", "", &[], &[], Some(Delivery::Steer))
+            .await,
+    ];
+    for result in refused {
+        let error = result.expect_err("the command is refused");
+        assert!(
+            matches!(
+                error.kind,
+                ErrorKind::InvalidRequest | ErrorKind::Incompatible
+            ),
+            "{error:?}"
+        );
+    }
+    let attachment = [harness_api::PromptAgentAttachment {
+        name: "explore".to_owned(),
+        mention: None,
+    }];
+    let error = commands
+        .run_command(&target(&key), "review", "", &[], &attachment, None)
+        .await
+        .expect_err("attachments on a command are refused");
+    assert_eq!(error.kind, ErrorKind::Incompatible);
+
+    let texts: Vec<String> = daemon
+        .received()
+        .iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_COMMAND)
+        .map(|frame| frame.body["text"].as_str().expect("text").to_owned())
+        .collect();
+    assert_eq!(texts, ["/permissions auto", "/mcp"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_policy_reads_the_session_mode_in_its_directory() {
+    use harness_api::ApprovalPolicy;
+    use harness_api::PermissionPolicy;
+    use harness_api::SandboxPolicy;
+
+    let cases: [(Option<&str>, Result<PermissionPolicy, ErrorKind>); 6] = [
+        (
+            Some("ask"),
+            Ok(PermissionPolicy::new(
+                ApprovalPolicy::OnRequest,
+                SandboxPolicy::DangerFullAccess,
+            )),
+        ),
+        (
+            Some("auto"),
+            Ok(PermissionPolicy::new(
+                ApprovalPolicy::OnRequest,
+                SandboxPolicy::DangerFullAccess,
+            )),
+        ),
+        (
+            Some("always"),
+            Ok(PermissionPolicy::new(
+                ApprovalPolicy::Never,
+                SandboxPolicy::DangerFullAccess,
+            )),
+        ),
+        (
+            Some("full-access"),
+            Ok(PermissionPolicy::new(
+                ApprovalPolicy::Never,
+                SandboxPolicy::DangerFullAccess,
+            )),
+        ),
+        (
+            Some("readonly"),
+            Ok(PermissionPolicy::new(
+                ApprovalPolicy::Never,
+                SandboxPolicy::ReadOnly,
+            )),
+        ),
+        (
+            Some("future-mode"),
+            Ok(PermissionPolicy::new(
+                ApprovalPolicy::Unknown,
+                SandboxPolicy::Unknown,
+            )),
+        ),
+    ];
+    for (mode, expected) in cases {
+        let mode = mode.expect("every case names a mode");
+        let status = fake_status(mode);
+        let daemon = FakeDaemon::start(move |frame| match frame.t.as_str() {
+            amaretto_proto::client::SESSION_LIST => Step::send(vec![reply(
+                frame,
+                SessionListRes {
+                    sessions: vec![meta(SID)],
+                },
+            )]),
+            amaretto_proto::client::SESSION_ATTACH => {
+                let mut attach = attach_res(Vec::new(), None, TurnState::Idle, Vec::new());
+                attach.status = Some(status.clone());
+                Step::send(vec![reply(frame, attach)])
+            }
+            _ => Step::send(vec![reply(frame, EmptyBody {})]),
+        });
+        let (_server, connection) = daemon.connect();
+        let policy = connection
+            .inspection()
+            .permission_policy("/srv/repo")
+            .await
+            .expect("permission policy");
+        assert_eq!(Ok(policy), expected, "mode {mode}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_policy_without_a_reported_mode_is_not_a_guess() {
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_LIST => Step::send(vec![reply(
+            frame,
+            SessionListRes {
+                sessions: vec![meta(SID)],
+            },
+        )]),
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(Vec::new(), None, TurnState::Idle, Vec::new()),
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (_server, connection) = daemon.connect();
+    let error = connection
+        .inspection()
+        .permission_policy("/srv/repo")
+        .await
+        .expect_err("no status means no policy");
+    assert_eq!(error.kind, ErrorKind::NotFound);
 }

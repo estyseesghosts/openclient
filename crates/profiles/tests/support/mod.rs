@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+#[cfg(windows)]
 use std::path::Path;
 
 use tempfile::TempDir;

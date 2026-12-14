@@ -328,6 +328,12 @@ mod tests {
         tempfile::TempDir::new().expect("temp dir")
     }
 
+    // PATHEXT is a Windows variable. Unix resolves the bare name, the same
+    // name the stubs above are written under, so the fixture must match.
+    fn platform_pathext() -> Option<OsString> {
+        cfg!(windows).then(|| OsString::from(".EXE"))
+    }
+
     #[test]
     fn a_cli_only_in_the_installer_directory_is_found() {
         let home = root();
@@ -343,7 +349,7 @@ mod tests {
             CliSearch {
                 path: Some(OsString::new()),
                 home: Some(home.path().to_path_buf()),
-                pathext: Some(OsString::from(".EXE")),
+                pathext: platform_pathext(),
             },
             Duration::from_millis(50),
         );
@@ -379,7 +385,7 @@ mod tests {
         let search = CliSearch {
             path: Some(path_dir.path().as_os_str().to_owned()),
             home: Some(home.path().to_path_buf()),
-            pathext: Some(OsString::from(".EXE")),
+            pathext: platform_pathext(),
         };
 
         assert_eq!(
@@ -396,7 +402,7 @@ mod tests {
             CliSearch {
                 path: Some(OsString::new()),
                 home: Some(home.path().to_path_buf()),
-                pathext: Some(OsString::from(".EXE")),
+                pathext: platform_pathext(),
             },
             Duration::from_millis(50),
         );
@@ -422,7 +428,7 @@ mod tests {
             CliSearch {
                 path: Some(OsString::new()),
                 home: Some(home.path().to_path_buf()),
-                pathext: Some(OsString::from(".EXE")),
+                pathext: platform_pathext(),
             },
             Duration::from_millis(50),
         );
@@ -454,7 +460,7 @@ mod tests {
             CliSearch {
                 path: Some(OsString::new()),
                 home: Some(home.path().to_path_buf()),
-                pathext: Some(OsString::from(".EXE")),
+                pathext: platform_pathext(),
             },
             Duration::from_millis(50),
         );
@@ -471,7 +477,7 @@ mod tests {
         let search = CliSearch {
             path: Some(OsString::new()),
             home: Some(home.to_path_buf()),
-            pathext: Some(OsString::from(".EXE")),
+            pathext: platform_pathext(),
         };
         assert_eq!(
             resolve(&search),

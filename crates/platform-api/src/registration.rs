@@ -22,6 +22,10 @@ use url::Url;
 use crate::capability::{LocalRegistrationSource, VerifiedLocalService};
 use crate::secret::SecretString;
 
+// The policy half is consumed only by the Windows record check, but its
+// unit tests run on every platform (see the module docs), so it compiles for
+// Windows and for tests only.
+#[cfg(any(windows, test))]
 mod acl;
 
 /// Registering services write a small JSON object; anything larger is not one.

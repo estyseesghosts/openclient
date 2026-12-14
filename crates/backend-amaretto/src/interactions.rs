@@ -114,14 +114,13 @@ pub(crate) fn form_info(session: &SessionKey, prompt: &Prompt) -> Result<FormInf
             description: None,
         })
         .collect::<Vec<_>>();
-    let kind = if options.is_empty() {
-        "string".to_owned()
-    } else {
-        "select".to_owned()
-    };
+    // A choice question is a `string` field with options, the shape
+    // clients render for enumerated text (Codex's string enums do the
+    // same). Amaretto's own `select` kind is not a declared field type
+    // here, and a client that cannot render it freezes the turn.
     let field = FormField {
         key: ANSWER_KEY.to_owned(),
-        kind,
+        kind: "string".to_owned(),
         title: if prompt.detail.is_empty() {
             None
         } else {
@@ -192,4 +191,82 @@ pub(crate) fn resolve_answer(
 /// Whether a prompt is an approval rather than a question.
 pub(crate) const fn is_approval(prompt: &Prompt) -> bool {
     matches!(prompt.kind, PromptKind::Approval)
+}
+
+#[cfg(test)]
+mod tests {
+    use amaretto_proto::client::Prompt;
+    use amaretto_proto::client::PromptKind;
+    use amaretto_proto::events::PromptChoice;
+    use harness_api::FormInfo;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::form_info;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("s-choice-test").expect("valid session id"),
+        )
+    }
+
+    fn question(choices: &[(&str, &str)], allow_text: bool) -> Prompt {
+        Prompt {
+            prompt_id: "p-choice".to_owned(),
+            tool_call_id: "call_choice".to_owned(),
+            title: "Pick one".to_owned(),
+            detail: "the detail".to_owned(),
+            choices: choices
+                .iter()
+                .map(|(id, label)| PromptChoice {
+                    id: (*id).to_owned(),
+                    key: String::new(),
+                    label: (*label).to_owned(),
+                })
+                .collect(),
+            kind: PromptKind::Question,
+            allow_text,
+            text_placeholder: None,
+            timeout_s: None,
+            via_child: None,
+        }
+    }
+
+    fn form(prompt: &Prompt) -> FormInfo {
+        form_info(&session(), prompt).expect("question translates to a form")
+    }
+
+    #[test]
+    fn a_choice_question_is_a_string_field_with_its_options() {
+        let prompt = question(&[("plan_a", "Plan A"), ("plan_b", "Plan B")], false);
+        let info = form(&prompt);
+        assert_eq!(info.fields.len(), 1);
+        let field = &info.fields[0];
+        // Margarita renders string, multiselect, boolean, number and
+        // integer; any other kind freezes the turn.
+        assert_eq!(field.kind, "string", "a select kind cannot be rendered");
+        let values: Vec<&str> = field.options.iter().map(|o| o.value.as_str()).collect();
+        let labels: Vec<&str> = field.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(values, ["plan_a", "plan_b"]);
+        assert_eq!(labels, ["Plan A", "Plan B"]);
+        assert!(!field.custom, "text is not allowed, so no custom answer");
+    }
+
+    #[test]
+    fn a_choice_question_that_allows_text_keeps_custom_answers() {
+        let prompt = question(&[("c1", "Yes")], true);
+        let field = &form(&prompt).fields[0];
+        assert_eq!(field.kind, "string");
+        assert!(field.custom);
+    }
+
+    #[test]
+    fn a_free_text_question_is_a_string_without_options() {
+        let prompt = question(&[], true);
+        let field = &form(&prompt).fields[0];
+        assert_eq!(field.kind, "string");
+        assert!(field.options.is_empty());
+    }
 }
