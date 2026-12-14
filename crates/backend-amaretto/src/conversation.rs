@@ -25,6 +25,8 @@ use amaretto_proto::events::ConfigChangedPayload;
 use amaretto_proto::events::Event;
 use amaretto_proto::events::IrBlock;
 use amaretto_proto::events::NoticePayload;
+use amaretto_proto::events::ResourceEndedPayload;
+use amaretto_proto::events::ResourceStartedPayload;
 use amaretto_proto::events::ScriptCallResultPayload;
 use amaretto_proto::events::ScriptCallStartedPayload;
 use amaretto_proto::events::SkillInvokedPayload;
@@ -1136,6 +1138,10 @@ struct ToolLoc {
     input: DataValue,
 }
 
+/// `kind` of a `resource-started`/`resource-ended` payload that names a
+/// child (subagent) session.
+const SUBAGENT_RESOURCE_KIND: &str = "child";
+
 /// Stateful translator for live committed events on one connection.
 #[derive(Default)]
 pub(crate) struct LiveTranslator {
@@ -1536,6 +1542,29 @@ impl LiveTranslator {
                         content: Some(self.entry_update(session, event, *entry)),
                     },
                     _ => plain(ServerChange::Other),
+                }
+            }
+            // A child session's spawn and end are the same kind of
+            // re-read hint an OpenCode tool call or finish gives: the
+            // parent's job list gains or settles the child on the next
+            // read. Other resources (processes, worktrees) carry no
+            // job change here.
+            amaretto_proto::events::RESOURCE_STARTED => {
+                match payload_of::<ResourceStartedPayload>(event) {
+                    Some(payload) if payload.kind == SUBAGENT_RESOURCE_KIND => {
+                        plain(ServerChange::ToolCalled { session: sid })
+                    }
+                    Some(_) => plain(ServerChange::Other),
+                    None => plain(ServerChange::Undecodable(event.kind.clone())),
+                }
+            }
+            amaretto_proto::events::RESOURCE_ENDED => {
+                match payload_of::<ResourceEndedPayload>(event) {
+                    Some(payload) if payload.kind == SUBAGENT_RESOURCE_KIND => {
+                        plain(ServerChange::ToolFinished { session: sid })
+                    }
+                    Some(_) => plain(ServerChange::Other),
+                    None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
             }
             amaretto_proto::events::CONFIG_CHANGED => plain(ServerChange::Reload),
