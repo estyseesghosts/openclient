@@ -74,6 +74,7 @@ impl Actor {
                 scenario_queue: counters.scenario_queue.clone(),
                 in_flight: HashMap::new(),
                 request_seq: 0,
+                request_seq_exhausted: false,
                 history_tails: HashMap::new(),
                 history_older: HashMap::new(),
                 history_dirty: std::collections::HashSet::new(),
@@ -145,6 +146,7 @@ impl Actor {
                 connection_revision: 0,
                 shell_output_revision: 0,
                 live_revision: 0,
+                diagnostics_revision: 0,
                 last_live: None,
                 last_interaction_revision: 0,
                 publication_revision: 0,
@@ -307,8 +309,17 @@ impl Actor {
 
     pub(super) fn next_request(&mut self) -> RequestId {
         let id = RequestId(self.requests.request_seq);
-        self.requests.request_seq = self.requests.request_seq.saturating_add(1);
+        match self.requests.request_seq.checked_add(1) {
+            Some(next) => self.requests.request_seq = next,
+            None => self.requests.request_seq_exhausted = true,
+        }
         id
+    }
+
+    /// Whether request ids are exhausted; new targeted work is refused
+    /// rather than reusing an id and overwriting its reservation.
+    pub(super) fn requests_exhausted(&self) -> bool {
+        self.requests.request_seq_exhausted
     }
 
     /// Admits one urgent operation into the bounded local urgent queue.
@@ -1254,7 +1265,7 @@ impl Actor {
                 let _ = completion.send(result.map_err(|error| error.message));
             }
             Completion::DefaultModel { completion, result } => {
-                let _ = completion.send(result.ok().flatten());
+                let _ = completion.send(result.map_err(|error| error.message));
             }
             Completion::Files { completion, result } => {
                 let _ = completion.send(result.map_err(|error| error.message));
@@ -1549,7 +1560,9 @@ impl Actor {
     }
 
     pub(super) fn target_is_current(&self, target: &OperationTarget) -> bool {
-        target.session().server() == self.config.server
+        !self.requests_exhausted()
+            && target.expected_binding().get() != u64::MAX
+            && target.session().server() == self.config.server
             && target.expected_connection() == self.connection.epoch
             && target.expected_binding() == self.binding_for(target.session())
             && self
@@ -1579,6 +1592,9 @@ impl Actor {
         }
         if target.expected_connection() != self.connection.epoch
             || target.expected_binding() != self.binding_for(target.session())
+            || target.expected_binding().get() == u64::MAX
+            || self.binding_for(target.session()).get() == u64::MAX
+            || self.requests_exhausted()
         {
             return Some(ActionBlock::StaleTarget);
         }
@@ -1635,6 +1651,10 @@ impl Actor {
     }
 
     /// Advances one session's binding and keeps the active projection in sync.
+    ///
+    /// `u64::MAX` is terminal: once reached it stays there and
+    /// `action_block` refuses mutations against it, instead of letting
+    /// a stale target carrying `MAX` stay current forever.
     pub(super) fn bump_binding(&mut self, session: &SessionKey) -> BindingRevision {
         let next = self
             .binding_for(session)

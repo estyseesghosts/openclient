@@ -186,10 +186,10 @@ impl Actor {
     pub(super) fn default_model(
         &mut self,
         directory: String,
-        completion: oneshot::Sender<Option<harness_api::ModelInfo>>,
+        completion: oneshot::Sender<Result<Option<harness_api::ModelInfo>, String>>,
     ) {
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(None);
+            let _ = completion.send(Err("offline; the default model is unavailable".into()));
             return;
         };
         let id = self.next_request();

@@ -112,7 +112,8 @@ impl Actor {
         }
 
         match fetch_sessions(client.as_ref(), self.config.server, deadline).await {
-            Ok(mut sessions) => {
+            Ok(listing) => {
+                let mut sessions = listing.sessions;
                 for summary in &mut sessions {
                     summary.binding = self
                         .sessions

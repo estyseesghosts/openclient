@@ -783,8 +783,9 @@ pub enum ServerCommand {
     DefaultModel {
         /// Location in the server's spelling.
         directory: String,
-        /// Completion channel; `None` when the server does not say.
-        completion: oneshot::Sender<Option<harness_api::ModelInfo>>,
+        /// Completion channel; `Ok(None)` when the server does not say,
+        /// `Err` when the read failed.
+        completion: oneshot::Sender<Result<Option<harness_api::ModelInfo>, String>>,
     },
     /// Searches the server's files under a location.
     FindFiles {

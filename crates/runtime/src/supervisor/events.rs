@@ -71,7 +71,9 @@ impl Actor {
         if busy && observed_ms > 0 && summary.busy_ms.is_none() {
             summary.busy_ms = Some(observed_ms as f64);
         }
-        summary.status_observed_ms = observed_ms;
+        // An unstamped event (0) must not erase a stamped observation:
+        // keeping the maximum preserves the stale protection.
+        summary.status_observed_ms = summary.status_observed_ms.max(observed_ms);
         if !changed {
             // The observation is newer even when the visible value is not;
             // future list responses must see that this session was observed.
@@ -112,7 +114,9 @@ impl Actor {
                 summary.last_execution = Some(result);
                 summary.activity = SessionActivity::Idle;
                 summary.busy = false;
-                summary.status_observed_ms = observed_ms;
+                // An unstamped event (0) must not erase a stamped observation:
+                // keeping the maximum preserves the stale protection.
+                summary.status_observed_ms = summary.status_observed_ms.max(observed_ms);
                 self.live.forget(&key);
                 if changed {
                     self.publication.sessions_revision =
@@ -135,7 +139,9 @@ impl Actor {
                 if observed_ms > 0 && summary.busy_ms.is_none() {
                     summary.busy_ms = Some(observed_ms as f64);
                 }
-                summary.status_observed_ms = observed_ms;
+                // An unstamped event (0) must not erase a stamped observation:
+                // keeping the maximum preserves the stale protection.
+                summary.status_observed_ms = summary.status_observed_ms.max(observed_ms);
                 if changed {
                     self.publication.sessions_revision =
                         self.publication.sessions_revision.wrapping_add(1);
@@ -149,6 +155,8 @@ impl Actor {
     /// publishes the change. Diagnostics carry no user content, only the
     /// server's notice text or an event type name.
     fn push_diagnostic(&mut self, kind: DiagnosticKind, text: String, at_ms: i64) {
+        self.publication.diagnostics_revision =
+            self.publication.diagnostics_revision.wrapping_add(1);
         self.connection
             .diagnostics
             .push_back(crate::snapshot::Diagnostic { kind, text, at_ms });
@@ -976,7 +984,8 @@ mod tests {
     fn unstamped_incoming_observations_apply_as_documented() {
         // An event with no server time (0) cannot prove it is older
         // than the stamp, so it applies: activity and execution both
-        // land, and the stamp becomes the unstamped 0 they carried.
+        // land, but the earlier stamp survives so stale protection
+        // against a later list entry remains.
         let (mut actor, key, session) = actor_with_busy_session();
         actor.apply_session_activity(&session, SessionActivity::Idle, 0);
         let summary = summary_for(&actor, &key);
@@ -985,7 +994,10 @@ mod tests {
             SessionActivity::Idle,
             "unstamped idle applies"
         );
-        assert_eq!(summary.status_observed_ms, 0);
+        assert_eq!(
+            summary.status_observed_ms, 200,
+            "an unstamped event must not erase the stamp"
+        );
 
         let (mut actor, key, session) = actor_with_busy_session();
         actor.apply_session_execution(&session, ExecutionPhase::Failed, 0);
@@ -996,7 +1008,10 @@ mod tests {
             "unstamped terminal execution applies"
         );
         assert_eq!(summary.last_execution, Some(ExecutionResult::Failed));
-        assert_eq!(summary.status_observed_ms, 0);
+        assert_eq!(
+            summary.status_observed_ms, 200,
+            "an unstamped execution must not erase the stamp"
+        );
         assert!(
             !actor.queues.is_armed_for_test(&key),
             "the queue turn end was consumed"
@@ -1013,6 +1028,115 @@ mod tests {
     fn same_instant_and_newer_observations_apply() {
         assert!(!observation_is_stale(200, 200));
         assert!(!observation_is_stale(200, 201));
+    }
+
+    #[test]
+    fn incomplete_root_listing_keeps_known_roots() {
+        let (mut actor, key, _session) = actor_with_busy_session();
+        let kept = actor.reconcile_session_list(Vec::new(), false, 0);
+        assert!(
+            kept.iter().any(|summary| summary.key == key),
+            "an incomplete listing must not drop known roots past the page cap"
+        );
+        let dropped = actor.reconcile_session_list(Vec::new(), true, 0);
+        assert!(
+            !dropped.iter().any(|summary| summary.key == key),
+            "a complete listing that omits a root still drops it"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_and_fork_refuse_sessions_absent_from_the_catalog() {
+        use super::super::SessionMutationKind;
+        use crate::commands::SessionMutationOutcome;
+        use identity::BindingRevision;
+        use identity::OperationTarget;
+
+        let (mut actor, key, _session) = actor_with_busy_session();
+        let absent = SessionKey::new(
+            key.server(),
+            SessionId::try_new("ses_absent").expect("session id"),
+        );
+        let target = OperationTarget::new(
+            absent.clone(),
+            BindingRevision::INITIAL,
+            ConnectionEpoch::INITIAL,
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        actor.session_mutation(
+            target.clone(),
+            SessionMutationKind::Rename,
+            sender,
+            Some("x".into()),
+            None,
+        );
+        let outcome = receiver.await.expect("mutation outcome");
+        assert!(
+            matches!(outcome, SessionMutationOutcome::Failed { .. }),
+            "absent-session mutation must fail closed, got {outcome:?}"
+        );
+        if let SessionMutationOutcome::Failed { reason } = outcome {
+            assert!(
+                reason.contains("no longer in the session list"),
+                "reason: {reason}"
+            );
+        }
+
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        actor.fork_session(target, None, sender);
+        let outcome = receiver.await.expect("fork outcome");
+        assert!(matches!(outcome, SessionMutationOutcome::Failed { .. }));
+        if let SessionMutationOutcome::Failed { reason } = outcome {
+            assert!(
+                reason.contains("no longer in the session list"),
+                "reason: {reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proved_mutation_on_an_old_epoch_reports_its_outcome() {
+        use super::super::Completion;
+        use super::super::SessionMutationKind;
+        use crate::commands::SessionMutationOutcome;
+
+        let (mut actor, key, _session) = actor_with_busy_session();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        actor.complete_session_mutation(Completion::SessionMutation {
+            epoch: ConnectionEpoch::new(999),
+            session: key,
+            kind: SessionMutationKind::Rename,
+            completion: sender,
+            result: Box::new(Ok(None)),
+        });
+        let outcome = receiver.await.expect("mutation outcome");
+        assert_eq!(outcome, SessionMutationOutcome::Succeeded);
+    }
+
+    #[test]
+    fn terminal_binding_and_exhausted_request_ids_refuse_work() {
+        use identity::BindingRevision;
+        use identity::OperationTarget;
+
+        let (mut actor, key, _session) = actor_with_busy_session();
+        actor
+            .sessions
+            .bindings
+            .insert(key.clone(), BindingRevision::new(u64::MAX));
+        let target = OperationTarget::new(
+            key.clone(),
+            BindingRevision::new(u64::MAX),
+            ConnectionEpoch::INITIAL,
+        );
+        assert!(
+            actor.action_block(&target).is_some(),
+            "a MAX binding is terminal and refuses mutations"
+        );
+        assert!(!actor.target_is_current(&target));
+
+        actor.requests.request_seq = u64::MAX;
+        let _ = actor.next_request();
+        assert!(actor.requests_exhausted(), "overflow must stop id reuse");
     }
 
     #[test]

@@ -389,7 +389,7 @@ enum Completion {
         /// Catalog generation when the list request began. Local observations
         /// newer than this survive the response.
         started_generation: u64,
-        result: Result<Vec<SessionSummary>, BackendError>,
+        result: Result<SessionListing, BackendError>,
     },
     CreateSession {
         epoch: ConnectionEpoch,
@@ -446,7 +446,7 @@ enum Completion {
         result: Result<(), BackendError>,
     },
     DefaultModel {
-        completion: oneshot::Sender<Option<harness_api::ModelInfo>>,
+        completion: oneshot::Sender<Result<Option<harness_api::ModelInfo>, String>>,
         result: Result<Option<harness_api::ModelInfo>, BackendError>,
     },
     Files {
@@ -610,8 +610,9 @@ struct PublicationSignature {
     turn_work: Option<std::sync::Arc<crate::snapshot::TurnWork>>,
     live: Option<std::sync::Arc<crate::snapshot::LiveState>>,
     live_revision: u64,
-    diagnostics: Vec<crate::snapshot::Diagnostic>,
-    child_activity: std::collections::BTreeMap<SessionKey, crate::snapshot::ChildActivity>,
+    diagnostics_revision: u64,
+    child_activity:
+        std::sync::Arc<std::collections::BTreeMap<SessionKey, crate::snapshot::ChildActivity>>,
 }
 
 /// Bounded opt-in watch on one parent's running child sessions (A8).
@@ -687,6 +688,9 @@ struct RequestState {
     scenario_queue: Arc<tokio::sync::Semaphore>,
     in_flight: HashMap<RequestId, TrackedHandle>,
     request_seq: u64,
+    /// Set once `request_seq` can no longer advance: further work is
+    /// refused at the action gate instead of reusing a request id.
+    request_seq_exhausted: bool,
     history_tails: HashMap<SessionKey, RequestId>,
     history_older: HashMap<SessionKey, OlderHistoryFlight>,
     history_dirty: std::collections::HashSet<SessionKey>,
@@ -994,6 +998,7 @@ struct PublicationState {
     connection_revision: u64,
     shell_output_revision: u64,
     live_revision: u64,
+    diagnostics_revision: u64,
     last_live: Option<Arc<crate::snapshot::LiveState>>,
     last_interaction_revision: u64,
     publication_revision: u64,
@@ -1147,16 +1152,23 @@ const SHELL_INSPECT_LIMIT: u64 = 64 * 1024;
 const SESSION_PAGE_LIMIT: u32 = 200;
 const MAX_SESSION_PAGES: usize = 10;
 
+/// Root session listing. `complete` is false when the page cap stopped the
+/// walk, so a root missing from `sessions` proves nothing.
+pub(super) struct SessionListing {
+    pub(super) sessions: Vec<SessionSummary>,
+    pub(super) complete: bool,
+}
+
 /// Lists every session by following the server's page cursor.
 ///
 /// The cap keeps a misbehaving server from making discovery unbounded; ten
 /// pages of two hundred is far beyond the product target, and hitting the cap
-/// still leaves a usable, explicitly partial list.
+/// still leaves a usable, explicitly partial list marked incomplete.
 async fn fetch_sessions(
     client: &dyn Connection,
     server: ServerId,
     deadline: std::time::Instant,
-) -> Result<Vec<SessionSummary>, BackendError> {
+) -> Result<SessionListing, BackendError> {
     let mut sessions = Vec::new();
     let mut cursor = None;
     for _ in 0..MAX_SESSION_PAGES {
@@ -1191,7 +1203,10 @@ async fn fetch_sessions(
             break;
         }
     }
-    Ok(sessions)
+    Ok(SessionListing {
+        sessions,
+        complete: cursor.is_none(),
+    })
 }
 
 /// Lists direct children of one session, following server cursors.

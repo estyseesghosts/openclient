@@ -240,24 +240,14 @@ impl Actor {
         let failed = |reason: &str| SessionMutationOutcome::Failed {
             reason: reason.into(),
         };
-        if target.session().server() != self.config.server {
-            let _ = completion.send(failed("session belongs to another server"));
-            return;
-        }
-        if target.expected_connection() != self.connection.epoch
-            || target.expected_binding() != self.binding_for(target.session())
-        {
-            let _ = completion.send(failed("session target is stale; refresh the session list"));
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::SessionEditing) {
+            let _ = completion.send(failed(block.message()));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
             let _ = completion.send(failed("offline; the session was not changed"));
             return;
         };
-        if !client.supports(harness_api::Feature::SessionEditing) {
-            let _ = completion.send(failed("this harness does not support the action"));
-            return;
-        }
         let epoch = self.connection.epoch;
         let session = target.session().clone();
         let id = self.next_request();
@@ -424,24 +414,14 @@ impl Actor {
         let failed = |reason: &str| SessionMutationOutcome::Failed {
             reason: reason.into(),
         };
-        if target.session().server() != self.config.server {
-            let _ = completion.send(failed("session belongs to another server"));
-            return;
-        }
-        if target.expected_connection() != self.connection.epoch
-            || target.expected_binding() != self.binding_for(target.session())
-        {
-            let _ = completion.send(failed("fork target is stale; refresh the session list"));
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::Fork) {
+            let _ = completion.send(failed(block.message()));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
             let _ = completion.send(failed("offline; the session was not forked"));
             return;
         };
-        if !client.supports(harness_api::Feature::Fork) {
-            let _ = completion.send(failed("this harness does not support the action"));
-            return;
-        }
         let epoch = self.connection.epoch;
         let session = target.session().clone();
         let id = self.next_request();
@@ -591,9 +571,10 @@ impl Actor {
     /// tombstones are preserved independently, so a move during a refresh does
     /// not roll back to the earlier directory and a rename does not resurrect
     /// an old title.
-    fn reconcile_session_list(
+    pub(super) fn reconcile_session_list(
         &mut self,
         fetched: Vec<SessionSummary>,
+        complete: bool,
         started_generation: u64,
     ) -> Vec<SessionSummary> {
         let mut merged = Vec::with_capacity(fetched.len());
@@ -655,6 +636,17 @@ impl Actor {
                 && observation.deletion <= started_generation
             {
                 merged.insert(0, old.clone());
+            } else if !complete && old.parent.is_none() && observation.deletion == 0 {
+                // An incomplete root listing proves nothing about roots it
+                // never reached, so keep previously known roots.
+                let mut kept = old.clone();
+                kept.binding = self
+                    .sessions
+                    .bindings
+                    .get(&old.key)
+                    .copied()
+                    .unwrap_or(BindingRevision::INITIAL);
+                merged.push(kept);
             } else if old.parent.is_some() && observation.deletion == 0 {
                 // A root refresh cannot list children on every backend, so
                 // its absence proves nothing. Only a deletion or a complete
@@ -696,9 +688,12 @@ impl Actor {
                 self.sessions.refresh_request = None;
                 let refresh_again = std::mem::take(&mut self.sessions.refresh_again);
                 match result {
-                    Ok(sessions) => {
-                        self.sessions.all =
-                            self.reconcile_session_list(sessions, started_generation);
+                    Ok(listing) => {
+                        self.sessions.all = self.reconcile_session_list(
+                            listing.sessions,
+                            listing.complete,
+                            started_generation,
+                        );
                         self.ledger
                             .retain(self.sessions.all.iter().map(|summary| summary.key.clone()));
                         self.persist_sessions().await;
@@ -815,11 +810,32 @@ impl Actor {
                 let result = *result;
                 if epoch != self.connection.epoch {
                     // A mutation result from a replaced connection is
-                    // historical. Report it as unknown without touching the
-                    // replacement generation's catalog or diagnostics.
-                    let reason =
-                        "connection changed before the session mutation settled".to_owned();
-                    let _ = completion.send(SessionMutationOutcome::Unknown { reason });
+                    // historical and must not touch the replacement
+                    // generation's catalog or diagnostics, but an Ok is
+                    // proof the mutation applied: report the proved
+                    // outcome. Reserve Unknown for an uncertain error.
+                    let outcome = match result {
+                        Ok(info) => match kind {
+                            SessionMutationKind::Fork => info.map_or_else(
+                                || SessionMutationOutcome::Failed {
+                                    reason: "the fork response carried no session".into(),
+                                },
+                                |info| SessionMutationOutcome::Forked {
+                                    session: SessionKey::new(self.config.server, info.id),
+                                },
+                            ),
+                            _ => SessionMutationOutcome::Succeeded,
+                        },
+                        Err(error) if error.kind.admission_unknown() => {
+                            SessionMutationOutcome::Unknown {
+                                reason: format!("{}; the connection was replaced", error.message),
+                            }
+                        }
+                        Err(error) => SessionMutationOutcome::Failed {
+                            reason: error.message,
+                        },
+                    };
+                    let _ = completion.send(outcome);
                     return;
                 }
                 let outcome = match result {
@@ -1101,11 +1117,16 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_entry_without_an_instant_cannot_prove_it_is_newer() {
+    fn an_entry_without_timestamps_is_unknown_not_busy() {
+        // summary_from_info maps (None, None) to Unknown, so a list entry
+        // with no busy instant never reaches list_predates_idle as Busy.
         let idle = observed_idle(200);
-        let mut unstamped = list_entry(Some(300.0), None);
-        unstamped.busy_ms = None;
-        assert!(list_predates_idle(&idle, &unstamped));
+        let unstamped = list_entry(None, None);
+        assert_eq!(unstamped.activity, SessionActivity::Unknown);
+        assert!(
+            !list_predates_idle(&idle, &unstamped),
+            "an Unknown unstamped entry cannot resurrect Busy"
+        );
     }
 
     #[test]

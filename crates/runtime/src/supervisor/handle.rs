@@ -84,11 +84,26 @@ impl ServerHandle {
     /// logged and the published snapshot is forced to `Stopped`, so a dead
     /// supervisor never hides behind a live-looking snapshot.
     pub async fn shutdown(&self) {
-        let _ = self.send(ServerCommand::Shutdown).await;
+        // Take the join handle first and never block on an unbounded send:
+        // a wedged actor with a full mailbox would otherwise make the
+        // bounded abort below unreachable. A failed try_send (full or
+        // closed) falls through to the bounded join/abort, which stops
+        // the actor regardless.
         let handle = {
             let mut slot = self.actor.lock().await;
             slot.take()
         };
+        if handle.is_some() {
+            match self.commands.try_send(ServerCommand::Shutdown) {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::error!(
+                        server = %self.server,
+                        "shutdown signal could not be queued ({error}); abort path will stop the actor"
+                    );
+                }
+            }
+        }
         let Some(mut handle) = handle else {
             return;
         };
@@ -784,10 +799,13 @@ impl ServerHandle {
     }
 
     /// Asks the server which model it would use by default at a location.
+    ///
+    /// The inner result distinguishes a failed read (`Err`) from a
+    /// server that reports no default (`Ok(None)`).
     pub async fn default_model(
         &self,
         directory: String,
-    ) -> Result<Option<harness_api::ModelInfo>, RuntimeError> {
+    ) -> Result<Result<Option<harness_api::ModelInfo>, String>, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::DefaultModel {
             directory,

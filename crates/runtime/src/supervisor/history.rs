@@ -68,6 +68,16 @@ async fn list_message_page_bounded(
     session: SessionKey,
     cursor: Option<String>,
 ) -> Result<MessagePageRead, BackendError> {
+    list_message_page_bounded_with_timeout(client, session, cursor, super::ACTOR_NETWORK_TIMEOUT)
+        .await
+}
+
+async fn list_message_page_bounded_with_timeout(
+    client: Arc<dyn Connection>,
+    session: SessionKey,
+    cursor: Option<String>,
+    timeout: Duration,
+) -> Result<MessagePageRead, BackendError> {
     let mut oversize = None;
     for limit in HISTORY_PAGE_LIMITS {
         let query = HistoryQuery {
@@ -75,16 +85,25 @@ async fn list_message_page_bounded(
             order: Some(PageOrder::Descending),
             cursor: cursor.clone(),
         };
-        match client.history(&session, &query).await {
-            Ok(page) => {
+        // Bound each attempt like every other actor network read: a hung
+        // adapter must settle and release its bulk permit instead of
+        // holding the history tail reservation indefinitely.
+        match tokio::time::timeout(timeout, client.history(&session, &query)).await {
+            Ok(Ok(page)) => {
                 let history = page.records.into_iter().collect();
                 return Ok(MessagePageRead {
                     history,
                     next: page.next,
                 });
             }
-            Err(error) if error.too_large => oversize = Some(error),
-            Err(error) => return Err(error),
+            Ok(Err(error)) if error.too_large => oversize = Some(error),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(BackendError::new(
+                    harness_api::ErrorKind::Timeout,
+                    "reading session history timed out",
+                ));
+            }
         }
     }
     Err(oversize.unwrap_or_else(|| BackendError::decode("history page could not be read")))
@@ -854,6 +873,97 @@ impl Actor {
                 }
             }
             _ => unreachable!("complete_history received another completion"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_message_page_bounded_with_timeout;
+    use harness_api::BackendError;
+    use harness_api::Pending;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct PendingHistory;
+
+    fn ready<'a, T: Send + 'a>(value: Result<T, BackendError>) -> Pending<'a, T> {
+        Box::pin(async move { value })
+    }
+
+    impl harness_api::SessionBackend for PendingHistory {
+        fn info(&self) -> Pending<'_, harness_api::BackendInfo> {
+            ready(Ok(harness_api::BackendInfo {
+                version: "test".into(),
+            }))
+        }
+        fn events(&self) -> Pending<'_, Box<dyn harness_api::EventSource>> {
+            ready(Err(BackendError::unsupported("events")))
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            _filter: &'a harness_api::SessionFilter,
+        ) -> Pending<'a, harness_api::SessionPage> {
+            ready(Ok(harness_api::SessionPage {
+                sessions: Vec::new(),
+                next: None,
+            }))
+        }
+        fn session<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+        ) -> Pending<'a, harness_api::SessionRecord> {
+            ready(Err(BackendError::unsupported("session")))
+        }
+        fn create_session<'a>(
+            &'a self,
+            _new: &'a harness_api::NewSession,
+        ) -> Pending<'a, harness_api::SessionRecord> {
+            ready(Err(BackendError::unsupported("create")))
+        }
+        fn history<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _query: &'a harness_api::HistoryQuery,
+        ) -> Pending<'a, harness_api::HistoryPage> {
+            Box::pin(std::future::pending())
+        }
+        fn message<'a>(
+            &'a self,
+            _message: &'a identity::MessageKey,
+        ) -> Pending<'a, harness_api::HistoryRecord> {
+            ready(Err(BackendError::unsupported("message")))
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            _target: &'a identity::OperationTarget,
+            _draft: &'a harness_api::PromptDraft,
+        ) -> Pending<'a, harness_api::InboxUser> {
+            ready(Err(BackendError::unsupported("prompt")))
+        }
+        fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+            ready(Ok(false))
+        }
+    }
+    impl harness_api::Connection for PendingHistory {}
+
+    #[tokio::test]
+    async fn a_pending_history_read_settles_at_the_timeout() {
+        let client: Arc<dyn harness_api::Connection> = Arc::new(PendingHistory);
+        let server = ServerId::new();
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_history").expect("session id"),
+        );
+        let result =
+            list_message_page_bounded_with_timeout(client, key, None, Duration::from_millis(20))
+                .await;
+        match result {
+            Ok(_) => panic!("a hung history read must settle, not pend forever"),
+            Err(error) => assert_eq!(error.kind, harness_api::ErrorKind::Timeout),
         }
     }
 }

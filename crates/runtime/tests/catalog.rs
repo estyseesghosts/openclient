@@ -1282,8 +1282,8 @@ async fn a_rename_acknowledged_after_reconnect_does_not_mutate_the_replacement()
     gate.release.add_permits(1);
     let outcome = rename.await.expect("rename task");
     assert!(
-        matches!(outcome, SessionMutationOutcome::Unknown { .. }),
-        "a mutation from a replaced connection is unknown: {outcome:?}"
+        matches!(outcome, SessionMutationOutcome::Succeeded),
+        "a proved mutation from a replaced connection reports success without mutating the replacement: {outcome:?}"
     );
     let snapshot = handle.snapshot();
     assert_eq!(snapshot.sessions[0].title, "replacement");

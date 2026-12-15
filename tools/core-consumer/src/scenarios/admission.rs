@@ -893,7 +893,8 @@ pub(crate) async fn file_search_asks_the_server() {
         .handle(0)
         .default_model("C:\remote".into())
         .await
-        .expect("dispatch");
+        .expect("dispatch")
+        .expect("default model read");
     assert!(default.is_some());
     assert!(harness.shutdown().await, "storage file was not released");
 }

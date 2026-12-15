@@ -512,8 +512,11 @@ impl ConversationState {
             evicted,
             resident_views: self.views.len(),
             estimated_bytes,
-            leased_over_budget: (self.views.len() > budget.max_unleased_views && leased_views > 0)
-                || (estimated_bytes > budget.max_unleased_bytes && leased_bytes > 0),
+            // Only leased totals count: unleased views are within budget
+            // by construction after eviction, so testing totals would
+            // flag a healthy cache whenever any lease exists.
+            leased_over_budget: leased_views > budget.max_unleased_views
+                || leased_bytes > budget.max_unleased_bytes,
         }
     }
 
@@ -752,6 +755,38 @@ mod tests {
         assert!(report.estimated_bytes > 0);
         assert!(state.view_for(&a).is_none());
         assert!(state.view_for(&b).is_some());
+    }
+
+    #[test]
+    fn leased_views_within_limits_are_not_over_budget() {
+        // 1 leased + 1 active + 8 unleased against a limit of 8: totals
+        // exceed the limit, but leased totals do not, so no flag.
+        let server = ServerId::new();
+        let mut state = ConversationState::new();
+        let mut keys = Vec::new();
+        for index in 0..10 {
+            let key = session(server, &format!("ses_{index}"));
+            state.acquire(
+                key.clone(),
+                ConnectionEpoch::new(1),
+                BindingRevision::new(1),
+            );
+            keys.push(key);
+        }
+        assert!(state.lease(ViewReader(9), &keys[0]));
+        let budget = ResidencyBudget {
+            max_unleased_views: 8,
+            max_unleased_bytes: usize::MAX,
+        };
+        let report = state.enforce_budget(budget);
+        assert!(
+            report.evicted.is_empty(),
+            "unleased views are within budget"
+        );
+        assert!(
+            !report.leased_over_budget,
+            "leased totals are within the limit even though total views exceed it"
+        );
     }
 
     #[test]

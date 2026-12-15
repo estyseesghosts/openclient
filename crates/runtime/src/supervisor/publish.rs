@@ -592,8 +592,8 @@ impl Actor {
             queue: queue.clone(),
             turn_work: turn_work.clone(),
             live: live.clone(),
-            diagnostics: self.connection.diagnostics.iter().cloned().collect(),
-            child_activity: self.publication.child_activity.as_ref().clone(),
+            diagnostics_revision: self.publication.diagnostics_revision,
+            child_activity: self.publication.child_activity.clone(),
         };
         if self.publication.published_signature.as_ref() == Some(&signature) {
             return;
