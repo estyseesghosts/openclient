@@ -82,6 +82,22 @@ pub fn state_home() -> Result<PathBuf, RegistrationError> {
     Ok(PathBuf::from(home).join(".local").join("state"))
 }
 
+/// Discovers the first valid registration under `state_home`, released
+/// channel first, then the local development channel.
+///
+/// This is the order profiles discovery uses. A malformed or unsafe record
+/// is reported rather than skipped in favour of the other channel, so a
+/// tampered released record cannot be hidden by a local one.
+pub(crate) fn discover_first_registered(
+    state_home: &Path,
+) -> Result<Option<DiscoveredLocalService>, RegistrationError> {
+    for channel in [ServiceChannel::Default, ServiceChannel::Local] {
+        if let Some(discovered) = ServiceRegistrationFile::new(state_home, channel).discover()? {
+            return Ok(Some(discovered));
+        }
+    }
+    Ok(None)
+}
 /// One candidate registration file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceRegistrationFile {
@@ -187,6 +203,11 @@ impl ServiceRegistrationFile {
                 path: self.path.clone(),
             });
         }
+        // Recheck the mode on the opened file, not only the pre-open
+        // metadata: a same-user swap between the two could substitute a
+        // world-readable file, as the Windows handle ACL check covers.
+        #[cfg(unix)]
+        require_private_permissions(&opened)?;
         require_private_record(&file, directory)?;
 
         let mut bytes = Vec::new();
@@ -262,7 +283,7 @@ impl ServiceRegistration {
         let password = match wire.password {
             Some(value) if value.is_empty() => None,
             Some(value) => {
-                validate_token("password", &value, MAX_PASSWORD_BYTES)?;
+                validate_password(&value)?;
                 Some(SecretString::new(value))
             }
             None => None,
@@ -423,7 +444,8 @@ fn require_private_permissions(metadata: &fs::Metadata) -> Result<(), Registrati
 }
 
 /// Verifies the ACL of the opened record and of its containing directory on
-/// Windows. Unix has no ACL stage; its mode is checked before the open.
+/// Windows. Unix has no ACL stage; its mode is checked before the open
+/// and rechecked on the opened file.
 #[cfg(windows)]
 fn require_private_record(file: &fs::File, directory: &Path) -> Result<(), RegistrationError> {
     acl::require_private_file(file, "file")?;
@@ -432,7 +454,7 @@ fn require_private_record(file: &fs::File, directory: &Path) -> Result<(), Regis
 
 #[cfg(unix)]
 fn require_private_record(_file: &fs::File, _directory: &Path) -> Result<(), RegistrationError> {
-    // Unix has no ACL stage; the mode was checked before the open.
+    // Unix has no ACL stage; the mode is rechecked on the opened file.
     Ok(())
 }
 
@@ -494,6 +516,19 @@ fn validate_token(
     Ok(value.to_owned())
 }
 
+/// Passwords are printable ASCII including the space character, which
+/// `is_ascii_graphic` excludes. Control characters and non-ASCII remain
+/// rejected, matching the documented printable-ASCII bound.
+fn validate_password(value: &str) -> Result<String, RegistrationError> {
+    if value.is_empty()
+        || value.len() > MAX_PASSWORD_BYTES
+        || !value.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+    {
+        return Err(RegistrationError::InvalidField { field: "password" });
+    }
+    Ok(value.to_owned())
+}
+
 fn validate_endpoint(value: &str) -> Result<Url, RegistrationError> {
     if value.is_empty() || value.len() > MAX_URL_BYTES {
         return Err(RegistrationError::InvalidField { field: "url" });
@@ -519,6 +554,13 @@ fn validate_endpoint(value: &str) -> Result<Url, RegistrationError> {
     if url.query().is_some() {
         return Err(RegistrationError::UnsafeEndpoint {
             reason: "URL has a query",
+        });
+    }
+    // The record names an origin, not a service-chosen subpath: calls
+    // must stay at the root the service advertises.
+    if !matches!(url.path(), "" | "/") {
+        return Err(RegistrationError::UnsafeEndpoint {
+            reason: "URL has a non-root path",
         });
     }
     if url.port().is_none() {
@@ -751,6 +793,31 @@ mod tests {
     }
 
     #[test]
+    fn a_password_containing_spaces_is_accepted() {
+        let registration =
+            parse(r#"{"url":"http://localhost:4096","pid":1,"password":"a correct horse"}"#);
+
+        assert_eq!(
+            registration
+                .password()
+                .expect("password should be present")
+                .expose(),
+            "a correct horse"
+        );
+    }
+
+    #[test]
+    fn a_space_in_an_identifier_is_still_rejected() {
+        let error =
+            ServiceRegistration::parse(r#"{"id":"svc 1","url":"http://localhost:4096","pid":1}"#)
+                .expect_err("record should be rejected");
+
+        assert!(matches!(
+            error,
+            RegistrationError::InvalidField { field: "id" }
+        ));
+    }
+    #[test]
     fn an_empty_password_is_treated_as_no_authentication() {
         let registration = parse(r#"{"url":"http://localhost:4096","pid":1,"password":""}"#);
 
@@ -795,6 +862,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn non_root_paths_are_rejected() {
+        for url in [
+            "http://127.0.0.1:4096/api",
+            "http://127.0.0.1:4096/api/v2",
+            "http://0.0.0.0:4096/service",
+        ] {
+            let text = format!(r#"{{"url":"{url}","pid":1}}"#);
+            let error = ServiceRegistration::parse(&text).expect_err("record should be rejected");
+            assert!(
+                matches!(error, RegistrationError::UnsafeEndpoint { .. }),
+                "expected unsafe endpoint for {url}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_root_path_is_accepted() {
+        let text = r#"{"url":"http://127.0.0.1:4096/","pid":1}"#;
+        let registration = parse(text);
+        assert_eq!(registration.url().as_str(), "http://127.0.0.1:4096/");
+    }
     #[test]
     fn non_http_schemes_are_rejected() {
         let error = ServiceRegistration::parse(r#"{"url":"ftp://127.0.0.1:4096","pid":1}"#)
@@ -855,6 +944,35 @@ mod tests {
             .ends_with(Path::new("opencode").join("service-local.json")));
     }
 
+    #[test]
+    fn discovery_prefers_the_released_channel_over_the_local_one() {
+        let root = super::private_temp_root();
+        write_record(
+            root.path(),
+            ServiceChannel::Local,
+            r#"{"id":"svc_local","url":"http://127.0.0.1:4097","pid":2}"#,
+        );
+        write_record(root.path(), ServiceChannel::Default, VALID);
+
+        let discovered = super::discover_first_registered(root.path())
+            .expect("discovery should succeed")
+            .expect("record should exist");
+
+        assert_eq!(discovered.service().service_id(), Some("svc_1"));
+        assert_eq!(discovered.service().endpoint(), "http://127.0.0.1:4096/");
+    }
+
+    #[test]
+    fn discovery_falls_back_to_the_local_channel() {
+        let root = super::private_temp_root();
+        write_record(root.path(), ServiceChannel::Local, VALID);
+
+        let discovered = super::discover_first_registered(root.path())
+            .expect("discovery should succeed")
+            .expect("record should exist");
+
+        assert_eq!(discovered.service().service_id(), Some("svc_1"));
+    }
     #[test]
     fn a_missing_registration_is_not_an_error() {
         let root = super::private_temp_root();
@@ -988,6 +1106,27 @@ mod tests {
         assert!(matches!(
             error,
             RegistrationError::InsecurePermissions { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_post_open_mode_check_rejects_a_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = super::private_temp_root();
+        let path = root.path().join("record.json");
+        fs::write(&path, VALID).expect("record should be written");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .expect("permissions should be set");
+
+        let opened = fs::File::open(&path).expect("record should open");
+        let metadata = opened.metadata().expect("opened metadata");
+        let error = super::require_private_permissions(&metadata)
+            .expect_err("a world-readable opened file must be rejected");
+        assert!(matches!(
+            error,
+            RegistrationError::InsecurePermissions { mode: 0o644 }
         ));
     }
 

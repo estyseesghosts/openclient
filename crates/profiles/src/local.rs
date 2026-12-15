@@ -618,6 +618,9 @@ fn persist(
         let old: SecretRef = old
             .parse()
             .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+        if !old.names_server(server) {
+            return Err(ProfileError::InvalidCredentialRef { server });
+        }
         if staged
             .store
             .get(&old)?
@@ -683,6 +686,9 @@ impl<'a> StagedLocalSecret<'a> {
             let old: SecretRef = value
                 .parse()
                 .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+            if !old.names_server(server) {
+                return Err(ProfileError::InvalidCredentialRef { server });
+            }
             if let Some(secret) = store.get(&old)? {
                 store.put(&result.staged, &secret)?;
             }

@@ -16,8 +16,11 @@
 //! [`SecretServiceStore`], the freedesktop Secret Service through
 //! `secret-tool`, whose `open()` fails closed when no service is reachable. On
 //! every other target it is [`UnverifiedSecretStore`], a fail-closed stub
-//! whose status is reported by [`PLATFORM_STATUS`]. No target except Windows has a local-service adapter,
-//! even when its server URL points at loopback.
+//! whose status is reported by [`PLATFORM_STATUS`]. Registration discovery
+//! is the same validated file reading on every target, released channel
+//! first, but binding a discovered service still needs a working secret
+//! store, so an unverified target gains no local capability from a loopback
+//! URL or a registration file alone.
 
 mod capability;
 mod local_service;

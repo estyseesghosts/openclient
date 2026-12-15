@@ -11,7 +11,7 @@ use keyring_core::{CredentialStore, Entry};
 use windows_native_keyring_store::Store;
 
 use crate::registration::{
-    DiscoveredLocalService, RegistrationError, ServiceChannel, ServiceRegistrationFile,
+    discover_first_registered, state_home, DiscoveredLocalService, RegistrationError,
 };
 use crate::secret::{SecretRef, SecretStore, SecretStoreError, SecretString};
 
@@ -76,12 +76,14 @@ impl SecretStore for WindowsSecretStore {
     }
 }
 
-/// Discovers the local development service registered for this user.
+/// Discovers the local service registered for this user, released channel
+/// first and then the local development channel, matching profiles
+/// discovery.
 ///
-/// This reads the same record the OpenCode client reads; it never starts,
+/// This reads the same records the OpenCode client reads; it never starts,
 /// stops or reconfigures the service.
 pub fn discover_local_service() -> Result<Option<DiscoveredLocalService>, RegistrationError> {
-    ServiceRegistrationFile::from_environment(ServiceChannel::Local)?.discover()
+    discover_first_registered(&state_home()?)
 }
 
 /// Opens a hardcoded official documentation URL in the user's browser.

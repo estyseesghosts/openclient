@@ -219,6 +219,9 @@ fn stored_credential(
     let reference: SecretRef = value
         .parse()
         .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+    if !reference.names_server(server) {
+        return Err(ProfileError::InvalidCredentialRef { server });
+    }
     let password = secrets
         .get(&reference)?
         .ok_or(ProfileError::MissingCredential { server })?;
@@ -557,6 +560,48 @@ mod tests {
         assert_eq!(stored.alias.as_deref(), Some("Keep me"));
         assert_eq!(stored.paired_at_ms, 42);
         assert_eq!(stored.endpoint, "https://new.example.test");
+    }
+
+    #[test]
+    fn a_credential_reference_naming_another_server_is_rejected_at_resolve() {
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let foreign = SecretRef::for_server(ServerId::new(), CredentialSlot::AuthToken);
+        secrets
+            .put(&foreign, &SecretString::new("other-server-secret"))
+            .expect("credential");
+        let profile = ServerProfile {
+            codex: None,
+            amaretto: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: None,
+            endpoint: "https://example.test".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: Some(foreign.as_str().into()),
+            allow_plaintext: false,
+            paired_at_ms: 1,
+        };
+        store.put_profile(server, &profile).expect("profile");
+
+        let error = resolve_manual(&store, &secrets, server)
+            .expect_err("a foreign reference must not resolve");
+        assert!(matches!(
+            error,
+            super::ProfileError::InvalidCredentialRef { server: found } if found == server
+        ));
+        assert_eq!(
+            secrets
+                .get(&foreign)
+                .expect("read")
+                .expect("still stored")
+                .expose(),
+            "other-server-secret",
+            "the other server's credential must be untouched"
+        );
     }
 
     #[test]

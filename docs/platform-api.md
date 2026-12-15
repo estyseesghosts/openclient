@@ -50,11 +50,14 @@ adapter even when its endpoint is loopback.
   wrappers, so the workspace keeps `unsafe_code = "forbid"`;
 - `id` and `version` must be non-empty printable ASCII within bounds;
 - `pid` must be greater than zero;
-- `password`, when non-empty, must be printable ASCII within bounds;
-- `url` must parse as absolute HTTP(S), name an explicit port, contain no
-  userinfo, fragment or query, and resolve to a loopback address (`127.0.0.0/8`,
-  `::1`, or the name `localhost`);
-- discovery rejects a record without `id` rather than inventing one.
+- `password`, when non-empty, must be printable ASCII within bounds, space
+  included;
+- `url` must parse as absolute HTTP(S), name an explicit port, sit at the
+  root path, contain no userinfo, fragment or query, and resolve to a loopback
+  address (`127.0.0.0/8`, `::1`, or the name `localhost`);
+- a record without `id` is accepted. OpenCode declares the identifier
+  optional and regenerates it on every daemon start, so trust is keyed by the
+  validated registration source, not by that transient identifier.
 
 Unknown JSON fields are ignored for forward compatibility, matching how the
 OpenCode client decodes the record.
@@ -69,6 +72,12 @@ Profiles persist only a `SecretRef` such as `server-<uuid>-auth`; the credential
 is a generic credential in the Windows Credential Manager, reached through
 `keyring-core` and `windows-native-keyring-store`. Those crates provide safe
 wrappers, so the workspace keeps `unsafe_code = "forbid"`.
+
+On Linux the adapter is `SecretServiceStore`, which drives `secret-tool`
+against the freedesktop Secret Service. It fails closed when no service is
+reachable, sends the secret only over the child's stdin, and bounds every
+call with a timeout, so a locked collection reports unavailable instead of
+blocking pairing forever.
 
 `SecretString` lives in `crates/secrets` and is shared with the transport. Its
 `Debug` is redacted and its buffer is zeroed on drop. `MemorySecretStore` exists
@@ -107,7 +116,7 @@ for development.
 
 ## Verified
 
-- 63 `platform-api` unit tests: capability fail-closed cases, endpoint and field
+- `platform-api` unit tests: capability fail-closed cases, endpoint and field
   rejection, oversized and symlinked records, missing identifiers, discovery of
   a valid record, secret-reference validation, memory-store isolation, and a
   live Credential Manager write/overwrite/read/delete round trip.
@@ -128,10 +137,12 @@ for development.
 ## macOS and iOS build stubs
 
 `PlatformSecretStore` is the application-facing name for the credential store.
-On Windows it resolves to the tested `WindowsSecretStore`. On macOS and iOS it
-resolves to `UnverifiedSecretStore`, which fails closed on every operation and
-reports `PLATFORM_STATUS` for diagnostics; `discover_local_service` reports no
-installation so those builds require manual pairing. The stubs exist so the
+On Windows it resolves to the tested `WindowsSecretStore`, and on Linux to
+`SecretServiceStore`. On macOS and iOS it resolves to `UnverifiedSecretStore`,
+which fails closed on every operation and reports `PLATFORM_STATUS` for
+diagnostics. Registration discovery is shared validated file reading on every
+target, released channel first, but binding still needs a working secret
+store, so those builds require manual pairing. The stubs exist so the
 workspace surface stays honest and buildable, not as a supported product.
 
 These stubs have **not** been compiled for macOS or iOS in this environment:
@@ -157,6 +168,7 @@ unverified until native hardware testing is recorded in the release checklist.
   check and the open is not fully eliminated. The opened final component is
   checked again, and the state directory is user-private, but this is not a
   kernel-enforced directory-relative walk.
-- No Linux or macOS credential adapter. Linux is deferred
-  ([ADR 0001](../../sandcat/adr/0001-platform-scope-windows-android.md)); Android has no
-  local-service adapter.
+- No macOS credential adapter; the fail-closed stub above is the entire
+  implementation there. Linux has `SecretServiceStore`, exercised against a
+  recording stand-in for `secret-tool` rather than a live session keyring in
+  routine tests. Android has no local-service adapter.

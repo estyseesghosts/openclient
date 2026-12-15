@@ -1,16 +1,18 @@
 //! Unverified build stubs for every non-Windows target.
 //!
 //! These targets expose the same application-facing surface as the Windows
-//! adapter, but no native credential store or local-service discovery has been
-//! implemented or tested. Every secret-store operation fails closed and
-//! discovery reports no installation, so a build cannot silently act as though
-//! it were Windows.
+//! adapter, but no native credential store has been implemented or tested.
+//! Every secret-store operation fails closed. Discovery uses the shared
+//! validated registration-file reading, so it cannot diverge from profiles
+//! discovery; binding still fails here because the secret store refuses.
 //!
 //! This module exists to keep the workspace buildable and to make the
 //! unverified status explicit in code and diagnostics. It is not a product
 //! claim; see `sandcat/docs/release-checklist.md` for the native-testing gate.
 
-use crate::registration::{DiscoveredLocalService, RegistrationError};
+use crate::registration::{
+    discover_first_registered, state_home, DiscoveredLocalService, RegistrationError,
+};
 use crate::secret::{SecretRef, SecretStore, SecretStoreError, SecretString};
 
 /// Human-readable status for diagnostics, logs and release notes.
@@ -44,12 +46,15 @@ impl SecretStore for UnverifiedSecretStore {
     }
 }
 
-/// Reports that no local service adapter exists on this platform.
+/// Discovers a local service registration by the same validated file
+/// reading every platform uses, released channel first.
 ///
-/// This is not an error: mobile and macOS builds simply have no trusted
-/// discovery path yet, and the caller must use manual pairing.
+/// Discovery alone grants nothing: binding still needs a working secret
+/// store, which this stub refuses, so callers on unverified platforms must
+/// use manual pairing. Keeping the read here stops this helper from
+/// silently diverging from profiles discovery, which works on Unix.
 pub fn discover_local_service() -> Result<Option<DiscoveredLocalService>, RegistrationError> {
-    Ok(None)
+    discover_first_registered(&state_home()?)
 }
 
 /// Refuses to open external URLs on unverified platforms.
@@ -65,7 +70,6 @@ fn unsupported() -> SecretStoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::discover_local_service;
     use super::UnverifiedSecretStore;
     use crate::secret::CredentialSlot;
     use crate::secret::SecretRef;
@@ -78,8 +82,10 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reports_no_local_installation() {
-        let discovered = discover_local_service().expect("discovery is not an error");
+    fn discovery_reports_no_installation_in_an_empty_state_home() {
+        let root = tempfile::TempDir::new().expect("temporary directory");
+        let discovered = crate::registration::discover_first_registered(root.path())
+            .expect("discovery is not an error");
         assert!(discovered.is_none());
     }
 
