@@ -91,8 +91,6 @@ impl<D> RetiredPrompt<D> {
 pub enum PromptSettlement<D> {
     /// The outcome settled the stored submission.
     Finished(FinishedSubmission<D>),
-    /// Reserved for compatibility with clients handling older coordinators.
-    Stopped,
     /// A duplicate or cancelled outcome found no matching submission.
     Ignored,
 }
@@ -176,9 +174,13 @@ mod tests {
             SessionKey::new(server, SessionId::try_new("ses_shown").expect("session id"));
         let request = SessionKey::new(server, SessionId::try_new("ses_child").expect("session id"));
         let mut client = ClientCoordinator::<String>::new();
-        client
-            .verified_ancestry
-            .insert((displayed, request), ConnectionEpoch::new(1));
+        client.verified_ancestry.insert(
+            (displayed, request),
+            super::AncestryProof {
+                epoch: ConnectionEpoch::new(1),
+                supervisor_token: 1,
+            },
+        );
         client.shutdown();
         assert!(
             client.verified_ancestry.is_empty(),
@@ -199,21 +201,27 @@ mod tests {
         let request = SessionKey::new(server, SessionId::try_new("ses_child").expect("session id"));
         let key = (displayed.clone(), request.clone());
         let mut client = ClientCoordinator::<String>::new();
-        client
-            .verified_ancestry
-            .insert(key.clone(), ConnectionEpoch::new(2));
+        client.supervisor_tokens.insert(server, 7);
+        client.verified_ancestry.insert(
+            key.clone(),
+            super::AncestryProof {
+                epoch: ConnectionEpoch::new(2),
+                supervisor_token: 7,
+            },
+        );
 
         // An older check (epoch 1) finishing after the newer proof lands.
         let stale = AncestryCheck {
             displayed: displayed.clone(),
             request: request.clone(),
             epoch: ConnectionEpoch::new(1),
+            supervisor_token: 7,
             verdict: AncestryVerdict::Verified { depth: 0 },
         };
         client.record_ancestry(&stale);
         assert_eq!(
-            client.verified_ancestry.get(&key),
-            Some(&ConnectionEpoch::new(2)),
+            client.verified_ancestry.get(&key).map(|proof| proof.epoch),
+            Some(ConnectionEpoch::new(2)),
             "the stale check must not evict the newer proof"
         );
 
@@ -222,10 +230,64 @@ mod tests {
             displayed,
             request,
             epoch: ConnectionEpoch::new(2),
+            supervisor_token: 7,
             verdict: AncestryVerdict::Unrelated(runtime::ancestry::UnrelatedReason::ReachedRoot),
         };
         client.record_ancestry(&current);
         assert!(!client.verified_ancestry.contains_key(&key));
+    }
+
+    #[test]
+    fn a_check_from_a_replaced_supervisor_cannot_land_on_its_replacement() {
+        use identity::ConnectionEpoch;
+
+        use super::AncestryCheck;
+        use runtime::ancestry::AncestryVerdict;
+
+        let server = ServerId::new();
+        let displayed =
+            SessionKey::new(server, SessionId::try_new("ses_shown").expect("session id"));
+        let request = SessionKey::new(server, SessionId::try_new("ses_child").expect("session id"));
+        let key = (displayed.clone(), request.clone());
+        let mut client = ClientCoordinator::<String>::new();
+        // The replacement supervisor is attached with token 8 and, having
+        // restarted, is also on epoch 1. No attached snapshot exists in
+        // this unit test, so epoch equality alone would have admitted
+        // the dead supervisor's check; the token must refuse it.
+        client.supervisor_tokens.insert(server, 8);
+        let dead = AncestryCheck {
+            displayed,
+            request,
+            epoch: ConnectionEpoch::new(1),
+            supervisor_token: 7,
+            verdict: AncestryVerdict::Verified { depth: 0 },
+        };
+        client.record_ancestry(&dead);
+        assert!(
+            !client.verified_ancestry.contains_key(&key),
+            "a proof from the dead supervisor must not authorize a reply on its replacement"
+        );
+
+        // Nor may the dead supervisor's refutation evict a proof the
+        // replacement recorded in the meantime.
+        client.verified_ancestry.insert(
+            key.clone(),
+            super::AncestryProof {
+                epoch: ConnectionEpoch::new(1),
+                supervisor_token: 8,
+            },
+        );
+        let dead_refutation = AncestryCheck {
+            epoch: ConnectionEpoch::new(1),
+            supervisor_token: 7,
+            verdict: AncestryVerdict::Unrelated(runtime::ancestry::UnrelatedReason::ReachedRoot),
+            ..dead.clone()
+        };
+        client.record_ancestry(&dead_refutation);
+        assert!(
+            client.verified_ancestry.contains_key(&key),
+            "the dead supervisor must not evict the replacement's proof"
+        );
     }
 }
 
@@ -235,10 +297,17 @@ pub struct ClientCoordinator<D> {
     servers: ServerSet,
     /// One ancestry verifier per attached supervisor, created on first use.
     verifiers: std::collections::HashMap<identity::ServerId, runtime::ancestry::AncestryVerifier>,
-    /// Server-proven `(displayed, request)` descendant pairs and the
-    /// connection epoch they were proven on.
-    verified_ancestry:
-        std::collections::HashMap<(SessionKey, SessionKey), identity::ConnectionEpoch>,
+    /// Server-proven `(displayed, request)` descendant pairs, the
+    /// connection epoch they were proven on, and the supervisor-instance
+    /// token of the attachment that produced them. Epochs restart at 1 on
+    /// a replacement supervisor, so the token is what separates a proof
+    /// from the dead supervisor from one proven on its replacement.
+    verified_ancestry: std::collections::HashMap<(SessionKey, SessionKey), AncestryProof>,
+    /// Supervisor-instance token per attached server, minted on attach and
+    /// on replacement. Zero is never minted, so a check captured before
+    /// any attach fails closed.
+    supervisor_tokens: std::collections::HashMap<identity::ServerId, u64>,
+    next_supervisor_token: u64,
     actions: ActionCoordinator,
     drafts: DraftCoordinator<D>,
     navigation: NavigationCoordinator,
@@ -253,6 +322,8 @@ impl<D> ClientCoordinator<D> {
             servers: ServerSet::new(),
             verifiers: std::collections::HashMap::new(),
             verified_ancestry: std::collections::HashMap::new(),
+            supervisor_tokens: std::collections::HashMap::new(),
+            next_supervisor_token: 0,
             actions: ActionCoordinator::new(),
             drafts: DraftCoordinator::new(),
             navigation: NavigationCoordinator::new(),
@@ -273,11 +344,16 @@ impl<D> ClientCoordinator<D> {
         let previous = self.servers.attach(handle);
         if replacing {
             self.forget_ancestry(server);
+            let token = self.fresh_supervisor_token();
+            self.supervisor_tokens.insert(server, token);
             self.overview.invalidate_server(server);
             if self.navigation.server() == Some(server) {
                 self.navigation.clear();
                 self.navigation.select_server(server);
             }
+        } else if !self.supervisor_tokens.contains_key(&server) {
+            let token = self.fresh_supervisor_token();
+            self.supervisor_tokens.insert(server, token);
         }
         self.refresh_overview();
         previous
@@ -332,15 +408,21 @@ impl<D> ClientCoordinator<D> {
                 )
             })
             .clone();
+        // Capture the supervisor-instance token and the epoch now, at call
+        // time. Capturing either inside the future would let a check
+        // started before a supervisor replacement be stamped with the
+        // replacement's restarting epoch after its first poll.
+        let supervisor_token = self.supervisor_tokens.get(&server).copied().unwrap_or(0);
+        let epoch = handle.snapshot().epoch;
         let displayed = displayed.clone();
         let request = request.clone();
         Ok(async move {
-            let epoch = handle.snapshot().epoch;
             let verdict = verifier.verify(&displayed, &request).await;
             AncestryCheck {
                 displayed,
                 request,
                 epoch,
+                supervisor_token,
                 verdict,
             }
         })
@@ -351,22 +433,42 @@ impl<D> ClientCoordinator<D> {
     /// Only a `Verified` result proven on the server's current connection is
     /// kept; it is dropped again when the connection or attachment changes.
     pub fn record_ancestry(&mut self, check: &AncestryCheck) {
-        let current = self
-            .servers
-            .snapshot(check.displayed.server())
-            .map(|snapshot| snapshot.epoch);
+        let server = check.displayed.server();
+        let current = self.servers.snapshot(server).map(|snapshot| snapshot.epoch);
+        // The check must have been started on the supervisor instance
+        // attached now. A replacement supervisor restarts its epochs, so
+        // epoch equality alone would let a proof from the dead
+        // connection authorize a reply on its replacement.
+        let same_supervisor = check.supervisor_token != 0
+            && self.supervisor_tokens.get(&server) == Some(&check.supervisor_token);
         let key = (check.displayed.clone(), check.request.clone());
-        if check.verdict.is_owned() && current == Some(check.epoch) {
-            self.verified_ancestry.insert(key, check.epoch);
-        } else if self.verified_ancestry.get(&key) == Some(&check.epoch) {
-            // Only the check's own epoch may evict its proof. Two checks
-            // finishing out of order must not let the older one delete a
-            // newer proof recorded in between.
+        let proof = AncestryProof {
+            epoch: check.epoch,
+            supervisor_token: check.supervisor_token,
+        };
+        if check.verdict.is_owned() && same_supervisor && current == Some(check.epoch) {
+            self.verified_ancestry.insert(key, proof);
+        } else if self.verified_ancestry.get(&key) == Some(&proof) {
+            // Only the check's own epoch and supervisor may evict its
+            // proof. Two checks finishing out of order must not let the
+            // older one delete a newer proof recorded in between.
             self.verified_ancestry.remove(&key);
         }
     }
 
+    fn fresh_supervisor_token(&mut self) -> u64 {
+        // Never mint zero (the unattached sentinel). Wrapping past the
+        // ceiling would take astronomically many replacements and is
+        // unreachable in practice; skipping zero keeps the sentinel safe.
+        self.next_supervisor_token = self.next_supervisor_token.wrapping_add(1);
+        if self.next_supervisor_token == 0 {
+            self.next_supervisor_token = 1;
+        }
+        self.next_supervisor_token
+    }
+
     fn forget_ancestry(&mut self, server: identity::ServerId) {
+        self.supervisor_tokens.remove(&server);
         self.verifiers.remove(&server);
         self.verified_ancestry
             .retain(|(displayed, _), _| displayed.server() != server);
@@ -394,6 +496,10 @@ impl<D> ClientCoordinator<D> {
         // dead handle behind its verifier) must not survive shutdown.
         self.verifiers.clear();
         self.verified_ancestry.clear();
+        // Tokens are forgotten, but the mint counter is not reset: a check
+        // captured before shutdown must never collide with a token minted
+        // for a supervisor attached to a reused coordinator afterwards.
+        self.supervisor_tokens.clear();
         self.servers.clear();
         self.navigation.clear();
         self.drafts.clear();
@@ -979,10 +1085,15 @@ impl<D> ClientCoordinator<D> {
             return Ok(());
         }
         if ownership.is_unknown() {
+            let current_token = self.supervisor_tokens.get(&displayed.server()).copied();
             let proven = self
                 .verified_ancestry
                 .get(&(displayed.clone(), request.clone()))
-                .is_some_and(|epoch| *epoch == snapshot.epoch);
+                .is_some_and(|proof| {
+                    proof.epoch == snapshot.epoch
+                        && current_token.is_some()
+                        && Some(proof.supervisor_token) == current_token
+                });
             if proven {
                 return Ok(());
             }
@@ -1029,6 +1140,18 @@ pub struct AncestryCheck {
     pub request: SessionKey,
     /// Connection the verification started on.
     pub epoch: identity::ConnectionEpoch,
+    /// Supervisor-instance token captured at call time. Private so a
+    /// check cannot be forged for a supervisor it did not run on;
+    /// obtained only from [`ClientCoordinator::verify_request_ancestry`].
+    supervisor_token: u64,
     /// The verifier's answer.
     pub verdict: runtime::ancestry::AncestryVerdict,
+}
+
+/// A recorded ancestry proof: the epoch it was proven on and the
+/// supervisor-instance token of the attachment that produced it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AncestryProof {
+    epoch: identity::ConnectionEpoch,
+    supervisor_token: u64,
 }
