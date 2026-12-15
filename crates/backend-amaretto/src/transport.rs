@@ -571,6 +571,12 @@ impl Transport {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Marks this generation unusable, so the next caller reconnects
+    /// rather than reusing a transport that missed a re-attach.
+    pub(crate) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     /// Why the reader stopped, when it stopped on a bad frame or EOF.
     pub(crate) fn terminal_error(&self) -> Option<BackendError> {
         self.shared

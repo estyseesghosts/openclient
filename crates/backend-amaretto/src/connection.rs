@@ -580,6 +580,7 @@ impl AmarettoConnection {
                 .lock()
                 .map(|set| set.iter().cloned().collect())
                 .unwrap_or_default();
+            let mut refused: Option<BackendError> = None;
             for sid in attached {
                 let body = json!({
                     "replay_limit": HISTORY_REPLAY_LIMIT,
@@ -600,8 +601,17 @@ impl AmarettoConnection {
                             set.remove(&sid);
                         }
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        refused.get_or_insert(error);
+                    }
                 }
+            }
+            if let Some(error) = refused {
+                // This generation is missing a session it was asked to
+                // re-attach, so it must not be handed out as healthy.
+                // Closing it makes the next call reconnect and retry.
+                transport.mark_closed();
+                return Err(error);
             }
             Ok(transport)
         }
@@ -3140,5 +3150,114 @@ mod tests {
         };
         assert_eq!(error.kind, ErrorKind::Transport);
         daemon.shutdown().await;
+    }
+
+    fn attach_reply() -> amaretto_proto::client::SessionAttachRes {
+        amaretto_proto::client::SessionAttachRes {
+            session: session_meta(SID),
+            events: Vec::new(),
+            live: amaretto_proto::live::LiveState::default(),
+            prompt: None,
+            state: amaretto_proto::client::SessionState {
+                core: amaretto_proto::client::CorePresence::Ready,
+                turn: amaretto_proto::client::TurnState::Idle,
+            },
+            status: None,
+            commands: Vec::new(),
+        }
+    }
+
+    /// Answers one attach on the first connection, then hangs up.
+    /// Every later connection refuses attach with `internal`; other
+    /// requests get an empty reply.
+    fn refusing_reattach_daemon(socket: &std::path::Path) {
+        let listener = tokio::net::UnixListener::bind(socket).expect("bind refusing daemon");
+        tokio::spawn(async move {
+            let mut connections = 0_usize;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                connections += 1;
+                let first = connections == 1;
+                tokio::spawn(async move {
+                    let Ok(Some(hello)) = amaretto_proto::codec::read_frame(&mut stream).await
+                    else {
+                        return;
+                    };
+                    let hello_reply = amaretto_proto::codec::Envelope::reply_ok(
+                        hello.id.unwrap_or(1),
+                        json!({
+                            "protocol": amaretto_proto::PROTOCOL_VERSION,
+                            "daemon": "amaretto-daemon/test",
+                        }),
+                    );
+                    if amaretto_proto::codec::write_frame(&mut stream, &hello_reply)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(Some(frame)) = amaretto_proto::codec::read_frame(&mut stream).await
+                    {
+                        let id = frame.id.unwrap_or(0);
+                        let attach = frame.t == amaretto_proto::client::SESSION_ATTACH;
+                        let reply = if attach && !first {
+                            amaretto_proto::codec::Envelope::reply_err(
+                                id,
+                                "internal",
+                                "refused for a reason",
+                            )
+                        } else if attach {
+                            let body = serde_json::to_value(attach_reply())
+                                .expect("attach reply serialises");
+                            amaretto_proto::codec::Envelope::reply_ok(id, body)
+                        } else {
+                            amaretto_proto::codec::Envelope::reply_ok(id, json!({}))
+                        };
+                        if amaretto_proto::codec::write_frame(&mut stream, &reply)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if attach && first {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_reattach_fails_the_reconnect_instead_of_hiding_the_session() {
+        let socket = std::env::temp_dir().join(format!(
+            "openclient-refused-reattach-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&socket);
+        refusing_reattach_daemon(&socket);
+        let (daemon_name, stream) = crate::handshake_async(&socket).await.expect("async hello");
+        let connection = AmarettoConnection::new(
+            ServerId::new(),
+            ConnectionEpoch::new(7),
+            daemon_name,
+            stream,
+            Some(socket.clone()),
+            Arc::new(DeferredAgents::new()),
+        );
+        connection.attach(SID, 0).await.expect("first attach");
+        for _ in 0..200 {
+            if connection.transport().expect("transport").is_closed() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        let Err(error) = connection.live_transport().await else {
+            panic!("a reconnect whose re-attach was refused must not hand out a healthy transport");
+        };
+        assert_eq!(error.kind, ErrorKind::ServerFailure);
+        let _ = std::fs::remove_file(&socket);
     }
 }
