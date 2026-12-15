@@ -141,7 +141,11 @@ impl ModelInfo {
         self.model_id
             .as_deref()
             .filter(|identifier| !identifier.is_empty())
-            .or_else(|| self.id.as_deref().filter(|identifier| !identifier.is_empty()))
+            .or_else(|| {
+                self.id
+                    .as_deref()
+                    .filter(|identifier| !identifier.is_empty())
+            })
             .unwrap_or_default()
     }
 }
@@ -191,7 +195,7 @@ mod tests {
     #[test]
     fn an_empty_model_id_falls_back_to_a_real_id() {
         let list: ModelList = serde_json::from_str(
-            r#"{"data":[{"modelID":"","id":"real","providerID":"p","enabled":true}]}"#
+            r#"{"data":[{"modelID":"","id":"real","providerID":"p","enabled":true}]}"#,
         )
         .expect("catalog with an empty modelID and a real id");
         assert_eq!(list.data[0].model_id(), "real");
