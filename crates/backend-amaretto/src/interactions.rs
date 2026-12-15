@@ -160,6 +160,7 @@ pub(crate) fn form_info(session: &SessionKey, prompt: &Prompt) -> Result<FormInf
         when: Vec::new(),
         default: None,
         custom: prompt.allow_text,
+        url: None,
     };
     Ok(FormInfo {
         id,

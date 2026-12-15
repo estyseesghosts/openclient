@@ -100,6 +100,9 @@ pub struct FormField {
     pub default: Option<AnswerValue>,
     /// Whether a choice field accepts values beyond its declared options.
     pub custom: bool,
+    /// External acknowledgment URL for an external field, when the
+    /// server supplied one. None for ordinary fields.
+    pub url: Option<String>,
 }
 
 /// A visibility condition on an earlier answer.
