@@ -163,6 +163,16 @@ impl Actor {
         event: ServerEvent,
         inputs: &mut mpsc::Receiver<Input>,
     ) {
+        // OC-13#13: producers build through the validating
+        // constructors, and the supervisor re-checks at ingestion so
+        // a literal-built or mismatched event can never be applied
+        // to the wrong session.
+        if let Err(error) = event.validate() {
+            self.connection.last_error =
+                Some(format!("inconsistent server event dropped: {error}"));
+            self.publish();
+            return;
+        }
         let created_ms = event.created.map_or(0, |created| created as i64);
         if created_ms > self.connection.server_now_ms {
             self.connection.server_now_ms = created_ms;
@@ -222,6 +232,12 @@ impl Actor {
 
         match &event.change {
             ServerChange::PermissionAsked(request) => {
+                if let Err(error) = request.validate() {
+                    self.connection.last_error =
+                        Some(format!("unanswerable permission request dropped: {error}"));
+                    self.publish();
+                    return;
+                }
                 let key = SessionKey::new(self.config.server, request.session_id.clone());
                 let binding = self.binding_for(&key);
                 self.note_pending_change(&key);

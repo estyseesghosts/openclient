@@ -682,6 +682,26 @@ fn migrated_profile_is_rebuilt_under_the_given_state_root() {
 }
 
 #[test]
+fn a_relative_stored_source_path_is_not_a_trust_anchor() {
+    // Regression for OC-13#5: a relative stored registration path
+    // would resolve under the process working directory.
+    let relative =
+        storage_redb::LocalSourceRecord::new("default", "checkout/opencode/service.json");
+    assert!(profiles::source_from_record(&relative).is_none());
+    let empty = storage_redb::LocalSourceRecord::new("default", "");
+    assert!(profiles::source_from_record(&empty).is_none());
+    let absolute = storage_redb::LocalSourceRecord::new(
+        "default",
+        "/home/tester/.local/state/opencode/service.json",
+    );
+    let source = profiles::source_from_record(&absolute).expect("absolute path converts");
+    assert_eq!(
+        source.path(),
+        Path::new("/home/tester/.local/state/opencode/service.json")
+    );
+}
+
+#[test]
 fn repair_refuses_a_manual_remote_profile() {
     // Regression for OC-13#6: repair must not retarget a manual
     // remote profile at the discovered loopback daemon.

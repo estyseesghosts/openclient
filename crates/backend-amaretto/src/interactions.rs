@@ -113,20 +113,21 @@ pub(crate) fn permission_request(
     } else {
         vec![prompt.detail.clone()]
     };
-    Ok(PermissionRequest {
+    PermissionRequest::new(
         id,
-        session_id: session.session().clone(),
-        action: prompt.title.clone(),
+        session.session().clone(),
+        prompt.title.clone(),
         resources,
         save,
-        message: if prompt.detail.is_empty() {
+        if prompt.detail.is_empty() {
             None
         } else {
             Some(prompt.detail.clone())
         },
         decisions,
         remember_scope,
-    })
+    )
+    .map_err(|error| BackendError::decode(format!("approval prompt is not answerable: {error}")))
 }
 
 /// Translates a question prompt into a one-field form.

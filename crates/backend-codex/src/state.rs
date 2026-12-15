@@ -27,6 +27,22 @@ use crate::rpc::Rpc;
 use crate::wire::Thread;
 use crate::wire::ThreadStatus;
 
+/// Builds a ServerEvent through its validating constructor; a
+/// session mismatch (an adapter bug, never trusted wire data alone)
+/// degrades to the bare change with no content, so the supervisor
+/// re-reads instead of applying mismatched content.
+fn checked_server_event(
+    created: Option<f64>,
+    change: harness_api::ServerChange,
+    content: Option<harness_api::ContentUpdate>,
+) -> harness_api::ServerEvent {
+    match harness_api::ServerEvent::new(created, change.clone(), content) {
+        Ok(event) => event,
+        Err(_) => harness_api::ServerEvent::new(created, change, None)
+            .expect("a content-less event cannot mismatch"),
+    }
+}
+
 /// Events the supervisor has not yet taken.
 const EVENT_QUEUE: usize = 1024;
 /// Server requests that may wait for a person at once.
@@ -177,11 +193,7 @@ impl Inner {
             return;
         };
         if self.lost {
-            let reload = ServerEvent {
-                created: None,
-                change: ServerChange::Reload,
-                content: None,
-            };
+            let reload = checked_server_event(None, ServerChange::Reload, None);
             if events.try_send(Ok(reload)).is_err() {
                 return;
             }
@@ -207,11 +219,7 @@ mod tests {
     use super::*;
 
     fn event(change: ServerChange) -> ServerEvent {
-        ServerEvent {
-            created: None,
-            change,
-            content: None,
-        }
+        checked_server_event(None, change, None)
     }
 
     #[test]

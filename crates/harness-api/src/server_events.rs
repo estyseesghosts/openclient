@@ -109,6 +109,12 @@ impl std::fmt::Display for EventMismatch {
 impl std::error::Error for EventMismatch {}
 
 /// Transcript content carried by an event.
+///
+/// Fields are public because adapters and tests across the workspace
+/// construct and read these values directly; the session invariant
+/// is owned by [`ContentUpdate::new`], which every adapter producer
+/// now uses, and re-checked by [`ContentUpdate::validate`] at the
+/// supervisor boundary. Literal construction must call `validate`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContentUpdate {
     /// Owning session.
@@ -626,6 +632,12 @@ impl ServerChange {
 }
 
 /// One live event.
+///
+/// Fields are public on the same terms as [`ContentUpdate`]: the
+/// change/content session agreement is owned by
+/// [`ServerEvent::new`], used by every adapter producer, and
+/// re-checked by [`ServerEvent::validate`] when the supervisor
+/// ingests the event. Literal construction must call `validate`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerEvent {
     /// Server timestamp in milliseconds, when provided.

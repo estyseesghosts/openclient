@@ -7,6 +7,12 @@ use identity::PermissionId;
 use identity::SessionId;
 
 /// A pending request to allow an action.
+///
+/// Fields are public because adapters and tests across the workspace
+/// construct and read these values directly; the decision-list
+/// invariant is owned by [`PermissionRequest::new`], which every
+/// adapter producer now uses. Literal construction must call
+/// [`PermissionRequest::validate`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionRequest {
     /// Request identity.
@@ -39,7 +45,9 @@ pub enum PermissionRequestError {
     /// The same reply was offered twice.
     DuplicateDecision(PermissionReply),
     /// An Always reply was offered without the scope a remembered
-    /// decision is kept at, or without any pattern to remember.
+    /// decision is kept at. (Patterns to remember are
+    /// harness-specific: OpenCode carries them in `save`, while
+    /// daemon-side grants such as Amaretto's carry none.)
     AlwaysWithoutScope,
 }
 
@@ -50,9 +58,7 @@ impl std::fmt::Display for PermissionRequestError {
             Self::DuplicateDecision(reply) => {
                 write!(f, "permission request offers {reply:?} twice")
             }
-            Self::AlwaysWithoutScope => {
-                f.write_str("an Always reply requires a remember scope and a save pattern")
-            }
+            Self::AlwaysWithoutScope => f.write_str("an Always reply requires a remember scope"),
         }
     }
 }
@@ -60,10 +66,7 @@ impl std::error::Error for PermissionRequestError {}
 
 impl PermissionRequest {
     /// Builds a request, rejecting empty or duplicated decision lists
-    /// and an Always reply with no remember scope or save pattern
-    /// (OC-13#13). The public fields remain for adapters that decode
-    /// a harness payload verbatim; supervisors re-check with
-    /// [`Self::validate`].
+    /// and an Always reply with no remember scope (OC-13#13).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: PermissionId,
@@ -99,9 +102,7 @@ impl PermissionRequest {
                 return Err(PermissionRequestError::DuplicateDecision(*decision));
             }
         }
-        if self.decisions.contains(&PermissionReply::Always)
-            && (self.remember_scope.is_none() || self.save.is_empty())
-        {
+        if self.decisions.contains(&PermissionReply::Always) && self.remember_scope.is_none() {
             return Err(PermissionRequestError::AlwaysWithoutScope);
         }
         Ok(())
@@ -158,6 +159,13 @@ mod tests {
             vec![PermissionReply::Once, PermissionReply::Reject],
             vec![],
             None,
+        )
+        .is_ok());
+        // Daemon-side grants (Amaretto) remember without client patterns.
+        assert!(build(
+            vec![PermissionReply::Always, PermissionReply::Reject],
+            vec![],
+            Some(PermissionScope::Session),
         )
         .is_ok());
     }

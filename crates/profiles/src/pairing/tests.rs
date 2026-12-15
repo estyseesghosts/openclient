@@ -135,6 +135,72 @@ async fn manual_pairing_verifies_before_storing_anything() {
 }
 
 #[tokio::test]
+async fn a_failed_displaced_secret_delete_after_commit_still_pairs() {
+    // Regression for OC-13#4 on the async pair() path (the manual
+    // path has its own fault-injection test): re-pairing replaces the
+    // credential, the displaced-secret delete fails after the commit,
+    // and pairing must still succeed with the profile stored.
+    struct FailDelete {
+        inner: std::sync::Arc<MemorySecretStore>,
+    }
+    impl SecretStore for FailDelete {
+        fn put(
+            &self,
+            reference: &SecretRef,
+            secret: &SecretString,
+        ) -> Result<(), platform_api::SecretStoreError> {
+            self.inner.put(reference, secret)
+        }
+        fn get(
+            &self,
+            reference: &SecretRef,
+        ) -> Result<Option<SecretString>, platform_api::SecretStoreError> {
+            self.inner.get(reference)
+        }
+        fn delete(&self, _reference: &SecretRef) -> Result<bool, platform_api::SecretStoreError> {
+            Err(platform_api::SecretStoreError::Unavailable {
+                reason: "injected delete failure".into(),
+            })
+        }
+    }
+    let fake = server(Some("right"), &[]).await;
+    let directory = TempDir::new().expect("temporary directory");
+    let store = Store::open(&directory.path().join("profiles.redb")).expect("open");
+    let secrets = FailDelete {
+        inner: std::sync::Arc::new(MemorySecretStore::new()),
+    };
+    let options = PairOptions::default();
+    let first = pair(
+        &store,
+        &secrets,
+        PairRequest::Manual {
+            url: fake.base_url(),
+            password: Some(SecretString::new("right")),
+        },
+        &options,
+    )
+    .await
+    .expect("first pair");
+    let server = first.resolved.server();
+    let second = pair(
+        &store,
+        &secrets,
+        PairRequest::Manual {
+            url: fake.base_url(),
+            password: Some(SecretString::new("right")),
+        },
+        &options,
+    )
+    .await
+    .expect("re-pair succeeds despite the post-commit delete failure");
+    assert!(second.updated_existing);
+    assert_eq!(second.resolved.server(), server);
+    let stored = store.profile(server).expect("read").expect("profile");
+    assert_eq!(stored.endpoint, fake.base_url());
+    fake.shutdown();
+}
+
+#[tokio::test]
 async fn addresses_are_checked_before_any_request() {
     let host = host();
     let options = PairOptions::default();

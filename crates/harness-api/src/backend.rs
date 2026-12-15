@@ -1166,12 +1166,16 @@ impl PromptPolicy {
 /// One connection: sessions plus whichever capabilities the adapter has.
 ///
 /// Publication contract (OC-13#8): supports is the publication half
-/// and the sub-backend getters are the implementation half, and an
-/// adapter must keep them coherent. A feature whose backing getter
-/// still returns the unsupported sentinel must not be reported
-/// supported, and a feature backed by a real sub-backend must not be
-/// reported unsupported. supports_coherence_violations is the
-/// contract-test helper adapters run against themselves.
+/// and the sub-backend getters are the implementation half. The one
+/// hard rule is one-directional: a feature must never be reported
+/// supported while the sub-backend that backs it still returns the
+/// unsupported sentinel, because its calls can then only fail. The
+/// reverse is not incoherence: a present sub-backend object (often
+/// the connection itself) implements each method individually and
+/// may still report unsupported per method, and some features are
+/// version-gated at runtime. supports_coherence_violations checks
+/// exactly the hard rule and nothing else, so it is truthful for
+/// real adapters; adapters run it in their contract tests.
 ///
 /// Precedence for the rewind/goal models: the rewind_model and
 /// goal_model accessors win over the matching PromptPolicy fields.
@@ -1182,11 +1186,14 @@ pub trait Connection: SessionBackend {
     fn supports(&self, _feature: Feature) -> bool {
         false
     }
-    /// Features whose publication disagrees with the sub-backend that
-    /// backs them: reported supported while the getter returns the
-    /// unsupported sentinel, or the reverse. Features with no single
-    /// sub-backend (side questions ride the session backend) are not
-    /// listed. Adapters assert this is empty in their contract tests.
+    /// Features reported supported whose backing sub-backend getter
+    /// still returns the unsupported sentinel: every call into them
+    /// can only fail, so the publication is certainly wrong. The
+    /// reverse (a present sub-backend behind an unsupported feature)
+    /// is not listed: presence says nothing about individual
+    /// methods, and features may be gated per version. Features with
+    /// no single sub-backend (side questions ride the session
+    /// backend) are not listed.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
         use std::ptr::eq as ptr_eq;
         let management = !ptr_eq(self.management(), &UNSUPPORTED_BACKEND);
@@ -1196,13 +1203,14 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 20] = [
+        let backed: [(Feature, bool); 21] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
             (Feature::AgentSelection, management),
             (Feature::ReadReceipts, management),
             (Feature::HistoryRevert, management),
+            (Feature::NativeReview, management),
             (Feature::Models, catalogs),
             (Feature::Agents, catalogs),
             (Feature::Mcp, catalogs),
@@ -1220,15 +1228,17 @@ pub trait Connection: SessionBackend {
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
-            .filter(|(feature, present)| self.supports(*feature) != *present)
+            .filter(|(feature, present)| self.supports(*feature) && !*present)
             .map(|(feature, _)| feature)
             .collect();
+        // Goals, UsageLimits and PermissionPolicy are inspection
+        // backed too; the same one-directional rule applies.
         for feature in [
             Feature::UsageLimits,
             Feature::Goals,
             Feature::PermissionPolicy,
         ] {
-            if self.supports(feature) != inspection {
+            if self.supports(feature) && !inspection {
                 violations.push(feature);
             }
         }
@@ -1675,6 +1685,89 @@ mod tests {
             "backing Jobs with a real sub-backend is coherent: {:?}",
             incoherent.supports_coherence_violations()
         );
+        // Real adapters return themselves from every getter while
+        // supports() publishes a subset (OpenCode: inspection is
+        // present but UsageLimits/PermissionPolicy are not; Codex:
+        // Goals tracks the live version). The reverse direction is
+        // not a violation, so both patterns must pass clean.
+        struct FakeInspection;
+        impl InspectionBackend for FakeInspection {}
+        struct SubsetConnection {
+            inspection: FakeInspection,
+            goals_by_version: bool,
+        }
+        impl super::SessionBackend for SubsetConnection {
+            fn info(&self) -> Pending<'_, super::BackendInfo> {
+                super::unsupported("info")
+            }
+            fn events(&self) -> Pending<'_, Box<dyn super::EventSource>> {
+                Box::pin(async move { Ok(Box::new(EmptyEvents) as Box<dyn super::EventSource>) })
+            }
+            fn list_sessions<'a>(
+                &'a self,
+                _filter: &'a super::SessionFilter,
+            ) -> Pending<'a, super::SessionPage> {
+                super::unsupported("list")
+            }
+            fn session<'a>(
+                &'a self,
+                _session: &'a SessionKey,
+            ) -> Pending<'a, super::SessionRecord> {
+                super::unsupported("session")
+            }
+            fn create_session<'a>(
+                &'a self,
+                _new: &'a super::NewSession,
+            ) -> Pending<'a, super::SessionRecord> {
+                super::unsupported("create")
+            }
+            fn history<'a>(
+                &'a self,
+                _session: &'a SessionKey,
+                _query: &'a super::HistoryQuery,
+            ) -> Pending<'a, super::HistoryPage> {
+                super::unsupported("history")
+            }
+            fn message<'a>(
+                &'a self,
+                _message: &'a super::MessageKey,
+            ) -> Pending<'a, super::HistoryRecord> {
+                super::unsupported("message")
+            }
+            fn send_prompt<'a>(
+                &'a self,
+                _target: &'a OperationTarget,
+                _draft: &'a super::PromptDraft,
+            ) -> Pending<'a, super::InboxUser> {
+                super::unsupported("prompt")
+            }
+            fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+                super::unsupported("interrupt")
+            }
+        }
+        impl super::Connection for SubsetConnection {
+            fn supports(&self, feature: Feature) -> bool {
+                match feature {
+                    Feature::Diff => true,
+                    Feature::Goals => self.goals_by_version,
+                    _ => false,
+                }
+            }
+            fn inspection(&self) -> &dyn InspectionBackend {
+                &self.inspection
+            }
+        }
+        for goals_by_version in [true, false] {
+            let subset = SubsetConnection {
+                inspection: FakeInspection,
+                goals_by_version,
+            };
+            assert!(
+                subset.supports_coherence_violations().is_empty(),
+                "present inspection behind unsupported UsageLimits/PermissionPolicy, and version-gated Goals, are coherent: {:?}",
+                subset.supports_coherence_violations()
+            );
+        }
     }
 
     #[test]

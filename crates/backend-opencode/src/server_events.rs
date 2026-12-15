@@ -1,6 +1,5 @@
 //! Translation of one OpenCode SSE envelope into the neutral event stream.
 
-use harness_api::ContentUpdate;
 use harness_api::ContentUpdateError;
 use harness_api::Delivery;
 use harness_api::ExecutionPhase;
@@ -19,6 +18,45 @@ use crate::interactions::form_info;
 use crate::interactions::permission_request;
 use crate::session_values::goal_state;
 use crate::session_values::revert_state;
+
+/// Builds a ServerEvent through its validating constructor; a
+/// session mismatch (an adapter bug, never trusted wire data alone)
+/// degrades to the bare change with no content, so the supervisor
+/// re-reads instead of applying mismatched content.
+fn checked_server_event(
+    created: Option<f64>,
+    change: harness_api::ServerChange,
+    content: Option<harness_api::ContentUpdate>,
+) -> harness_api::ServerEvent {
+    match harness_api::ServerEvent::new(created, change.clone(), content) {
+        Ok(event) => event,
+        Err(_) => harness_api::ServerEvent::new(created, change, None)
+            .expect("a content-less event cannot mismatch"),
+    }
+}
+
+/// Builds a ContentUpdate through its validating constructor; a
+/// session mismatch degrades the event to a translation error, which
+/// the supervisor answers with a history re-read (OC-13#13).
+fn checked_content_update(
+    session: identity::SessionId,
+    message: identity::MessageId,
+    streamed: bool,
+    event: Result<Option<harness_api::ConversationEvent>, harness_api::ContentUpdateError>,
+) -> harness_api::ContentUpdate {
+    match harness_api::ContentUpdate::new(session.clone(), message.clone(), streamed, event) {
+        Ok(update) => update,
+        Err(_) => harness_api::ContentUpdate::new(
+            session,
+            message,
+            streamed,
+            Err(harness_api::ContentUpdateError::new(
+                "translated content belonged to another session",
+            )),
+        )
+        .expect("an error event cannot mismatch"),
+    }
+}
 
 /// The owner OpenCode names on forms that belong to a location.
 const LOCATION_OWNER: &str = "global";
@@ -82,11 +120,11 @@ impl ServerEventTranslator {
         let decoded = match envelope.decode() {
             Ok(decoded) => decoded,
             Err(error) => {
-                return vec![ServerEvent {
+                return vec![checked_server_event(
                     created,
-                    change: ServerChange::Undecodable(error.to_string()),
-                    content: None,
-                }];
+                    ServerChange::Undecodable(error.to_string()),
+                    None,
+                )];
             }
         };
         let streamed = matches!(
@@ -101,49 +139,42 @@ impl ServerEventTranslator {
             .map_err(|error| error.to_string());
         let server_change = change(decoded);
         let Some((session, message)) = target else {
-            return vec![ServerEvent {
-                created,
-                change: server_change,
-                content: None,
-            }];
+            return vec![checked_server_event(created, server_change, None)];
         };
         match translated {
-            Err(error) => vec![ServerEvent {
+            Err(error) => vec![checked_server_event(
                 created,
-                change: server_change,
-                content: Some(ContentUpdate {
+                server_change,
+                Some(checked_content_update(
                     session,
                     message,
                     streamed,
-                    event: Err(ContentUpdateError::new(error)),
-                }),
-            }],
-            Ok(events) if events.is_empty() => vec![ServerEvent {
+                    Err(ContentUpdateError::new(error)),
+                )),
+            )],
+            Ok(events) if events.is_empty() => vec![checked_server_event(
                 created,
-                change: server_change,
-                content: Some(ContentUpdate {
-                    session,
-                    message,
-                    streamed,
-                    event: Ok(None),
-                }),
-            }],
+                server_change,
+                Some(checked_content_update(session, message, streamed, Ok(None))),
+            )],
             Ok(events) => events
                 .into_iter()
                 .enumerate()
-                .map(|(index, event)| ServerEvent {
-                    created,
-                    change: if index == 0 {
-                        server_change.clone()
-                    } else {
-                        ServerChange::Other
-                    },
-                    content: Some(ContentUpdate {
-                        session: session.clone(),
-                        message: message.clone(),
-                        streamed,
-                        event: Ok(Some(event)),
-                    }),
+                .map(|(index, event)| {
+                    checked_server_event(
+                        created,
+                        if index == 0 {
+                            server_change.clone()
+                        } else {
+                            ServerChange::Other
+                        },
+                        Some(checked_content_update(
+                            session.clone(),
+                            message.clone(),
+                            streamed,
+                            Ok(Some(event)),
+                        )),
+                    )
                 })
                 .collect(),
         }

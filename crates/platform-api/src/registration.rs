@@ -1315,6 +1315,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn relative_state_home_values_are_ignored() {
+        // Regression for OC-13#5: relative XDG_STATE_HOME / HOME values
+        // must never anchor discovery under the working directory,
+        // the XDG convention says to ignore them outright.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["XDG_STATE_HOME", "HOME", "USERPROFILE"]
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+        let restore = |saved: &Vec<(&str, Option<std::ffi::OsString>)>| {
+            for (name, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+        // Relative XDG with an absolute HOME falls back to HOME.
+        std::env::set_var("XDG_STATE_HOME", "relative/state");
+        std::env::set_var("HOME", "/home/tester");
+        std::env::set_var("USERPROFILE", "/home/tester");
+        assert_eq!(
+            super::state_home().expect("absolute home fallback"),
+            std::path::PathBuf::from("/home/tester")
+                .join(".local")
+                .join("state")
+        );
+        // Relative everywhere has no usable state home at all.
+        std::env::set_var("HOME", "relative/home");
+        std::env::set_var("USERPROFILE", "relative/home");
+        assert!(matches!(
+            super::state_home(),
+            Err(RegistrationError::StateDirectoryUnavailable)
+        ));
+        // An absolute XDG_STATE_HOME still wins, as before.
+        std::env::set_var("XDG_STATE_HOME", "/var/state");
+        assert_eq!(
+            super::state_home().expect("absolute xdg"),
+            std::path::PathBuf::from("/var/state")
+        );
+        restore(&saved);
+    }
+
     #[cfg(windows)]
     fn grant_everyone(path: &Path, rights: &str) {
         let status = std::process::Command::new("icacls")
