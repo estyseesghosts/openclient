@@ -190,20 +190,28 @@ pub(crate) fn settle_credentials_locked(
     if journaled.is_empty() {
         return Ok(());
     }
-    let mut referenced: std::collections::HashSet<String> = store
-        .profiles()?
-        .into_iter()
-        .filter_map(|(_, profile)| profile.auth_ref)
+    let profiles = store.profiles()?;
+    let mut referenced: std::collections::HashSet<String> = profiles
+        .iter()
+        .filter_map(|(_, profile)| profile.auth_ref.clone())
         .collect();
-    for (_, pending) in store.pending_unpairs()? {
+    let mut known_servers: std::collections::HashSet<ServerId> =
+        profiles.into_iter().map(|(server, _)| server).collect();
+    for (server, pending) in store.pending_unpairs()? {
+        known_servers.insert(server);
         referenced.extend(pending.profile.auth_ref);
         referenced.extend(pending.backup_ref);
     }
     for value in journaled {
         if !referenced.contains(&value) {
-            // A value that is not a reference names no secret to delete.
+            // A value that is not a reference, or that does not name a
+            // server with a profile (or pending unpair) in this store,
+            // names no secret this installation may delete: a tampered
+            // journal must not delete another server's credential.
             if let Ok(reference) = value.parse::<SecretRef>() {
-                secrets.delete(&reference)?;
+                if reference_owner(&reference).is_some_and(|owner| known_servers.contains(&owner)) {
+                    secrets.delete(&reference)?;
+                }
             }
         }
         store.forget_credential(&value)?;
@@ -211,14 +219,30 @@ pub(crate) fn settle_credentials_locked(
     Ok(())
 }
 
+fn checked_reference(value: &str, server: ServerId) -> Result<SecretRef, ProfileError> {
+    let reference: SecretRef = value
+        .parse()
+        .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+    if !reference.names_server(server) {
+        return Err(ProfileError::InvalidCredentialRef { server });
+    }
+    Ok(reference)
+}
+
+/// The server a well-formed reference names, when it names any.
+fn reference_owner(reference: &SecretRef) -> Option<ServerId> {
+    let rest = reference.as_str().strip_prefix("server-")?;
+    let owner: ServerId = rest.get(..36)?.parse().ok()?;
+    reference.names_server(owner).then_some(owner)
+}
+
 fn recover_unpairs_locked(store: &Store, secrets: &dyn SecretStore) -> Result<(), ProfileError> {
     for (server, mut pending) in store.pending_unpairs()? {
         let backup = pending
             .backup_ref
             .as_deref()
-            .map(str::parse::<SecretRef>)
-            .transpose()
-            .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+            .map(|value| checked_reference(value, server))
+            .transpose()?;
         if backup
             .as_ref()
             .is_some_and(|backup| pending.profile.auth_ref.as_deref() == Some(backup.as_str()))
@@ -233,13 +257,14 @@ fn recover_unpairs_locked(store: &Store, secrets: &dyn SecretStore) -> Result<()
             }
             storage_redb::UnpairPhase::BackupReady => {
                 if let Some(backup) = &backup {
-                    let original: SecretRef = pending
-                        .profile
-                        .auth_ref
-                        .as_deref()
-                        .ok_or(ProfileError::InvalidCredentialRef { server })?
-                        .parse()
-                        .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+                    let original = checked_reference(
+                        pending
+                            .profile
+                            .auth_ref
+                            .as_deref()
+                            .ok_or(ProfileError::InvalidCredentialRef { server })?,
+                        server,
+                    )?;
                     let secret = secrets
                         .get(backup)?
                         .ok_or(ProfileError::MissingCredential { server })?;
@@ -288,9 +313,8 @@ pub fn unpair_server(
     let original = profile
         .auth_ref
         .as_deref()
-        .map(str::parse::<SecretRef>)
-        .transpose()
-        .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+        .map(|value| checked_reference(value, server))
+        .transpose()?;
     let secret = match &original {
         Some(reference) => secrets.get(reference)?,
         None => None,
@@ -528,6 +552,126 @@ mod tests {
         recover_unpairs(&store, &secrets).expect("recovery");
         assert_eq!(store.profile(server).expect("profile"), None);
         assert!(secrets.get(&backup).expect("read").is_none());
+    }
+
+    #[test]
+    fn unpair_refuses_a_foreign_auth_ref_and_keeps_the_other_secret() {
+        let directory = TempDir::new().expect("directory");
+        let store = Store::open(&directory.path().join("profiles.redb")).expect("open");
+        let secrets = MemorySecretStore::new();
+        let attacker = ServerId::new();
+        let victim = ServerId::new();
+        let victim_ref = SecretRef::for_server(victim, CredentialSlot::AuthToken);
+        secrets
+            .put(&victim_ref, &SecretString::new("victim"))
+            .expect("secret");
+        let mut victim_profile = profile("https://victim.test", 1);
+        victim_profile.auth_ref = Some(victim_ref.as_str().into());
+        store.put_profile(victim, &victim_profile).expect("profile");
+        let mut attacker_profile = profile("https://attacker.test", 2);
+        attacker_profile.auth_ref = Some(victim_ref.as_str().into());
+        store
+            .put_profile(attacker, &attacker_profile)
+            .expect("profile");
+
+        assert!(matches!(
+            unpair_server(&store, &secrets, attacker),
+            Err(crate::ProfileError::InvalidCredentialRef { server }) if server == attacker
+        ));
+        assert_eq!(
+            secrets
+                .get(&victim_ref)
+                .expect("read")
+                .expect("secret")
+                .expose(),
+            "victim"
+        );
+        assert_eq!(
+            store.profile(attacker).expect("read"),
+            Some(attacker_profile)
+        );
+        assert!(store.pending_unpairs().expect("journal").is_empty());
+    }
+
+    #[test]
+    fn recovery_refuses_a_foreign_original_before_putting_any_secret() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("profiles.redb");
+        let attacker = ServerId::new();
+        let victim = ServerId::new();
+        let victim_ref = SecretRef::for_server(victim, CredentialSlot::AuthToken);
+        let backup = SecretRef::for_binding(attacker, CredentialSlot::AuthToken);
+        let secrets = MemorySecretStore::new();
+        secrets
+            .put(&victim_ref, &SecretString::new("victim"))
+            .expect("secret");
+        secrets
+            .put(&backup, &SecretString::new("backup"))
+            .expect("backup");
+        let mut stored = profile("https://attacker.test", 1);
+        stored.auth_ref = Some(victim_ref.as_str().into());
+        {
+            let store = Store::open(&path).expect("open");
+            store.put_profile(attacker, &stored).expect("profile");
+            store
+                .put_profile(victim, &profile("https://victim.test", 1))
+                .expect("profile");
+            let mut pending = storage_redb::PendingUnpair {
+                identity: store
+                    .profile_snapshot(attacker)
+                    .expect("snapshot")
+                    .identity
+                    .expect("identity"),
+                operation: ServerId::new(),
+                profile: stored.clone(),
+                backup_ref: Some(backup.as_str().into()),
+                phase: storage_redb::UnpairPhase::Preparing,
+            };
+            store.begin_unpair(attacker, &pending).expect("reserve");
+            let mut ready = pending.clone();
+            ready.phase = storage_redb::UnpairPhase::BackupReady;
+            store
+                .replace_pending_unpair(attacker, &pending, Some(&ready))
+                .expect("phase");
+        }
+        let store = Store::open(&path).expect("reopen");
+        assert!(matches!(
+            recover_unpairs(&store, &secrets),
+            Err(crate::ProfileError::InvalidCredentialRef { server }) if server == attacker
+        ));
+        assert_eq!(
+            secrets
+                .get(&victim_ref)
+                .expect("read")
+                .expect("secret")
+                .expose(),
+            "victim"
+        );
+        assert!(
+            secrets.get(&backup).expect("read").is_some(),
+            "backup is untouched"
+        );
+    }
+
+    #[test]
+    fn settling_never_deletes_a_journaled_ref_for_an_unknown_server() {
+        let directory = TempDir::new().expect("directory");
+        let store = Store::open(&directory.path().join("profiles.redb")).expect("open");
+        let known = ServerId::new();
+        let foreign = SecretRef::for_server(ServerId::new(), CredentialSlot::AuthToken);
+        let secrets = MemorySecretStore::new();
+        secrets
+            .put(&foreign, &SecretString::new("foreign"))
+            .expect("secret");
+        store
+            .journal_credentials(&[foreign.as_str()])
+            .expect("journal");
+        store
+            .put_profile(known, &profile("https://known.test", 1))
+            .expect("profile");
+        recover_unpairs(&store, &secrets).expect("recovery");
+        assert!(secrets.get(&foreign).expect("read").is_some());
+        assert!(store.journaled_credentials().expect("journal").is_empty());
     }
 
     use super::recover_unpairs;
