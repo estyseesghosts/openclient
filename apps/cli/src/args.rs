@@ -62,11 +62,21 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Opt
             "--help" | "-h" => return Ok(None),
             "--continue" => set_target(&mut options, Target::Continue)?,
             "--resume" => {
-                // The id is optional: `--resume` alone continues the latest
-                // session, matching the print contract. Only an upstream id
-                // shape is consumed as a value so a prompt is never eaten.
+                // The next word, when there is one and it is not a flag, is
+                // the id the user named. Sniffing for a `ses_` prefix here
+                // would quietly turn any other id into prompt text and send
+                // the prompt to the latest session instead. With no word
+                // before the next flag (or the end), `--resume` alone
+                // continues the latest session.
                 let id = match args.peek() {
-                    Some(next) if next.starts_with("ses_") => Some(args.next().unwrap_or_default()),
+                    Some(next) if !next.is_empty() && !next.starts_with('-') => {
+                        let next = args.next().unwrap_or_default();
+                        Some(
+                            identity::SessionId::try_new(&next)
+                                .map_err(|error| format!("--resume needs a session id: {error}"))?
+                                .into_string(),
+                        )
+                    }
                     _ => None,
                 };
                 set_target(&mut options, id.map_or(Target::Continue, Target::Resume))?;
@@ -188,8 +198,22 @@ mod tests {
 
     #[test]
     fn resume_without_an_id_continues_the_latest_session() {
-        let options = of("--resume say hi").expect("valid").expect("run");
+        let options = of("--resume --print say hi").expect("valid").expect("run");
         assert_eq!(options.target, Target::Continue);
+        assert_eq!(options.prompt, "say hi");
+    }
+
+    #[test]
+    fn resume_consumes_any_named_id_not_just_ses_prefixed_ones() {
+        // Regression (audit #235): an id without the ses_ prefix used to be
+        // left in the prompt while the latest session was chosen instead.
+        let options = of("--resume native-42 say hi")
+            .expect("valid")
+            .expect("run");
+        assert_eq!(options.target, Target::Resume("native-42".into()));
+        assert_eq!(options.prompt, "say hi");
+        let options = of("--resume ses_1 say hi").expect("valid").expect("run");
+        assert_eq!(options.target, Target::Resume("ses_1".into()));
         assert_eq!(options.prompt, "say hi");
     }
 }

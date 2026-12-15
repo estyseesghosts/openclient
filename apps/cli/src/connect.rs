@@ -42,12 +42,35 @@ fn limits() -> ClientLimits {
 }
 
 fn data_directory() -> Result<PathBuf, String> {
-    if let Some(directory) = std::env::var_os("SANDCAT_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(directory));
-    }
-    std::env::var_os("LOCALAPPDATA")
+    let sandcat_dir = std::env::var_os("SANDCAT_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let windows_base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
-        .map(|base| PathBuf::from(base).join("sandcat"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    // The XDG state home platform-api already resolves for the local
+    // service record ($XDG_STATE_HOME, else ~/.local/state). Reusing it
+    // keeps the CLI working out of the box on Unix instead of dead-ending
+    // on "set SANDCAT_DATA_DIR".
+    let state_home = platform_api::state_home().ok();
+    resolve_data_directory(sandcat_dir, windows_base, state_home)
+}
+
+/// Picks the CLI data directory from its three sources, in order.
+fn resolve_data_directory(
+    sandcat_dir: Option<PathBuf>,
+    windows_base: Option<PathBuf>,
+    state_home: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(directory) = sandcat_dir {
+        return Ok(directory);
+    }
+    if let Some(base) = windows_base {
+        return Ok(base.join("sandcat"));
+    }
+    state_home
+        .map(|base| base.join("sandcat"))
         .ok_or_else(|| "set SANDCAT_DATA_DIR".to_owned())
 }
 
@@ -85,11 +108,24 @@ fn from_environment(url: &str, remote: bool) -> Result<Connection, String> {
     })
 }
 
+/// Whether an environment URL may be used alongside the choices already
+/// made on the command line. An explicit flag wins by being an error, never
+/// by being silently ignored: the environment is ambient, the flag was typed.
+fn environment_url_allowed(options: &Options) -> Result<(), String> {
+    if options.remote.is_some() || options.local || options.start_server {
+        return Err(
+            "SANDCAT_SERVER_URL and --remote/--local/--start-server exclude each other".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn resolve(options: &Options) -> Result<Connection, String> {
     if let Some(url) = std::env::var("SANDCAT_SERVER_URL")
         .ok()
         .filter(|value| !value.is_empty())
     {
+        environment_url_allowed(options)?;
         return from_environment(&url, options.remote.is_some());
     }
     let path = data_directory()?.join("profiles.redb");
@@ -212,5 +248,65 @@ const fn permission(start: bool) -> profiles::StartPermission {
         profiles::StartPermission::Allowed
     } else {
         profiles::StartPermission::Forbidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::environment_url_allowed;
+    use crate::args::Options;
+
+    #[test]
+    fn environment_url_excludes_explicit_server_flags() {
+        assert_eq!(environment_url_allowed(&Options::default()), Ok(()));
+        for options in [
+            Options {
+                remote: Some("named".to_owned()),
+                ..Options::default()
+            },
+            Options {
+                local: true,
+                ..Options::default()
+            },
+            Options {
+                start_server: true,
+                ..Options::default()
+            },
+        ] {
+            let error = environment_url_allowed(&options).expect_err("conflict is an error");
+            assert!(error.contains("exclude each other"), "{error}");
+        }
+    }
+
+    #[test]
+    fn data_directory_falls_back_to_the_xdg_state_home_on_unix() {
+        use std::path::PathBuf;
+
+        use super::resolve_data_directory;
+
+        // Regression (audit #236): with neither SANDCAT_DATA_DIR nor the
+        // Windows variables set, Unix used to dead-end.
+        assert_eq!(
+            resolve_data_directory(None, None, Some(PathBuf::from("/home/u/.local/state"))),
+            Ok(PathBuf::from("/home/u/.local/state/sandcat"))
+        );
+        // The explicit variable and the Windows base keep their precedence.
+        assert_eq!(
+            resolve_data_directory(
+                Some(PathBuf::from("/chosen")),
+                Some(PathBuf::from(r"C:\Users\u\AppData\Local")),
+                Some(PathBuf::from("/home/u/.local/state")),
+            ),
+            Ok(PathBuf::from("/chosen"))
+        );
+        assert_eq!(
+            resolve_data_directory(
+                None,
+                Some(PathBuf::from(r"C:\Users\u\AppData\Local")),
+                Some(PathBuf::from("/home/u/.local/state")),
+            ),
+            Ok(PathBuf::from(r"C:\Users\u\AppData\Local").join("sandcat"))
+        );
+        assert!(resolve_data_directory(None, None, None).is_err());
     }
 }

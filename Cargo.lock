@@ -1670,6 +1670,7 @@ name = "sandcat-cli"
 version = "0.2.2"
 dependencies = [
  "client-core",
+ "diagnostics",
  "fake-opencode",
  "harness-api",
  "identity",

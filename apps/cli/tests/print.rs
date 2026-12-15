@@ -241,20 +241,31 @@ async fn a_failed_turn_exits_nonzero() {
 }
 
 #[tokio::test]
-async fn a_remote_session_requires_an_absolute_cwd() {
+async fn environment_url_excludes_explicit_server_flags() {
     let fake = FakeServer::start(config(false, "succeeded", &["answer"]))
         .await
         .expect("fake server");
     let data = TempDir::new().expect("temporary directory");
-    let child = cli(
-        &fake,
-        &data,
-        &["--remote", "named", "--cwd", "relative", "--print", "hi"],
+    for flags in [
+        vec!["--remote", "named"],
+        vec!["--local"],
+        vec!["--start-server"],
+    ] {
+        let mut args = flags;
+        args.extend(["hi"]);
+        let child = cli(&fake, &data, &args);
+        let output = finish(child).await;
+        let (_, stderr) = text(&output);
+        assert!(!output.status.success(), "stderr: {stderr}");
+        assert!(
+            stderr.contains("SANDCAT_SERVER_URL") && stderr.contains("exclude each other"),
+            "stderr: {stderr}"
+        );
+    }
+    assert!(
+        fake.state().lock().await.admitted_prompts.is_empty(),
+        "a conflicting invocation must never reach the server"
     );
-    let output = finish(child).await;
-    let (_, stderr) = text(&output);
-    assert!(!output.status.success());
-    assert!(stderr.contains("absolute"), "stderr: {stderr}");
 }
 
 #[tokio::test]
@@ -270,4 +281,27 @@ async fn invalid_arguments_never_reach_the_network() {
     let (_, stderr) = text(&output);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr.contains("--json needs --print"), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn data_directory_falls_back_to_xdg_without_sandcat_data_dir() {
+    // Regression (audit #236): on Unix with neither SANDCAT_DATA_DIR nor the
+    // Windows variables, the CLI used to fail with "set SANDCAT_DATA_DIR"
+    // before it ever looked for a profile database.
+    let state = TempDir::new().expect("temporary directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_sandcat-cli"))
+        .args(["--remote", "named", "hi"])
+        .env("XDG_STATE_HOME", state.path())
+        .env_remove("SANDCAT_DATA_DIR")
+        .env_remove("SANDCAT_SERVER_URL")
+        .env_remove("LOCALAPPDATA")
+        .env_remove("APPDATA")
+        .output()
+        .expect("sandcat-cli runs");
+    let (_, stderr) = text(&output);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("no paired server"),
+        "expected the profile lookup under the XDG state home, got: {stderr}"
+    );
 }
