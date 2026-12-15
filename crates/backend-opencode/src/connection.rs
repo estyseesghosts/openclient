@@ -827,9 +827,26 @@ impl domain::RewindBackend for OpenCodeConnection {
         target: &'a OperationTarget,
         boundary: &'a MessageId,
     ) -> Pending<'a, domain::RevertState> {
-        call(self.client.revert_stage(target, boundary), |state| {
+        // The plain stage is the default options: restore files.
+        call(self.client.revert_stage(target, boundary, true), |state| {
             Ok(session_values::revert_state(&state))
         })
+    }
+    fn stage_with_options<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        boundary: &'a MessageId,
+        options: domain::RewindOptions,
+    ) -> Pending<'a, domain::RevertState> {
+        // Thread the files choice into the transport body. A
+        // conversation-only stage goes out as `files: false`; it is
+        // never silently expressed as a restore. `force` is a
+        // commit-time option and is not consumed at stage time.
+        let restore_files = options.files == domain::RewindFiles::Restore;
+        call(
+            self.client.revert_stage(target, boundary, restore_files),
+            |state| Ok(session_values::revert_state(&state)),
+        )
     }
     fn commit<'a>(
         &'a self,
