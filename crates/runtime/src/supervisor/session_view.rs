@@ -368,6 +368,34 @@ impl ConversationState {
             .expect("resident view was inserted")
     }
 
+    /// Ensures a resident view for a background reader without selecting it.
+    ///
+    /// The view carries a fresh generation (and the current epoch and
+    /// binding) so a history read started for it is accepted, but `active`
+    /// is untouched: watching a child must never hijack the displayed
+    /// session's view.
+    pub(super) fn ensure_resident_fresh(
+        &mut self,
+        key: SessionKey,
+        epoch: ConnectionEpoch,
+        binding: BindingRevision,
+    ) -> &mut ConversationView {
+        self.next_generation = self
+            .next_generation
+            .checked_next()
+            .expect("conversation view generation exhausted");
+        let generation = self.next_generation;
+        let view = self
+            .views
+            .entry(key.clone())
+            .or_insert_with(|| ConversationView::new(key.clone(), epoch, binding, generation));
+        view.epoch = epoch;
+        view.binding = binding;
+        view.generation = generation;
+        view.estimated_bytes_cache.set(None);
+        view
+    }
+
     /// Releases the selected view and returns its identity.
     pub(super) fn release(&mut self) -> Option<SessionKey> {
         let key = self.active.take()?;
@@ -654,6 +682,29 @@ mod tests {
         assert_eq!(state.release(), Some(b.clone()));
         assert!(state.view_for(&b).is_none());
         assert!(state.view_for(&a).is_some());
+    }
+
+    #[test]
+    fn a_fresh_resident_view_for_a_child_leaves_the_active_view_alone() {
+        let server = ServerId::new();
+        let parent = session(server, "ses_parent");
+        let child = session(server, "ses_child");
+        let mut state = ConversationState::new();
+        state.acquire(parent.clone(), ConnectionEpoch::new(1), BindingRevision::new(1));
+        let parent_generation = state.view().expect("parent view").generation;
+
+        let view = state.ensure_resident_fresh(
+            child.clone(),
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+        );
+        assert_ne!(view.generation, parent_generation);
+        assert_eq!(
+            state.view().map(|view| &view.key),
+            Some(&parent),
+            "watching a child must not hijack the active view"
+        );
+        assert!(state.view_for(&child).is_some());
     }
 
     #[test]

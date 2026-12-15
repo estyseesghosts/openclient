@@ -530,7 +530,7 @@ impl Actor {
     }
 
     /// Applies a shell output page or one-off read.
-    pub(super) fn complete_shell_output(&mut self, completion: Completion) {
+    pub(super) fn complete_shell_output(&mut self, id: RequestId, completion: Completion) {
         match completion {
             Completion::ShellOutput {
                 epoch,
@@ -539,7 +539,19 @@ impl Actor {
                 cursor,
                 result,
             } => {
-                self.shell.in_flight.remove(&key);
+                // A poll completion owns its in-flight entry only while the
+                // stored request is still this request. A stale completion
+                // from before a reconnect must neither delete the new poll's
+                // entry nor append its page a second time, so polls that do
+                // not match returns early below (after settling a one-off
+                // caller, which polls never have).
+                let is_current_poll = self.shell.in_flight.get(&key) == Some(&id);
+                if completion.is_none() && !is_current_poll {
+                    return;
+                }
+                if is_current_poll {
+                    self.shell.in_flight.remove(&key);
+                }
                 if epoch != self.connection.epoch {
                     if let Some(completion) = completion {
                         let _ = completion.send(ShellOutputOutcome::Unavailable {
@@ -562,7 +574,15 @@ impl Actor {
                 let mut visible_changed = false;
                 match result {
                     Ok(page) => {
-                        if let Some(poll) = self.shell.polls.get_mut(&key) {
+                        // A page that starts behind the poll cursor was
+                        // already consumed; applying it would move the
+                        // cursor backwards and duplicate output.
+                        if let Some(poll) = self
+                            .shell
+                            .polls
+                            .get_mut(&key)
+                            .filter(|poll| cursor >= poll.cursor)
+                        {
                             if !page.text.is_empty() {
                                 poll.tail.push_str(&page.text);
                                 bound_shell_tail(&mut poll.tail);
@@ -656,5 +676,148 @@ mod retained_bytes_tests {
             "poll buffers and both published copies must contribute"
         );
         assert_eq!(state.estimated_retained_bytes(&second), 0);
+    }
+}
+
+#[cfg(test)]
+mod stale_poll_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
+    use identity::ConnectionEpoch;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use tokio::sync::mpsc;
+    use tokio::sync::watch;
+
+    use super::super::requests::RequestId;
+    use super::super::Actor;
+    use super::super::Completion;
+    use super::ShellPoll;
+    use crate::snapshot::Capabilities;
+    use crate::snapshot::ConnectionStatus;
+    use crate::snapshot::ServerSnapshot;
+
+    #[derive(Debug)]
+    struct NeverConnector;
+
+    impl Connector for NeverConnector {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            Err(BackendError::decode("test actor never connects"))
+        }
+    }
+
+    fn test_actor(server: ServerId) -> Actor {
+        let initial = Arc::new(ServerSnapshot {
+            server,
+            epoch: ConnectionEpoch::INITIAL,
+            status: ConnectionStatus::Connecting,
+            version: None,
+            server_now_ms: 0,
+            sessions: Arc::from(Vec::new()),
+            resources: Arc::from(Vec::new()),
+            models: Arc::from(Vec::new()),
+            agents: Arc::from(Vec::new()),
+            commands: Arc::from(Vec::new()),
+            mcp_servers: Arc::from(Vec::new()),
+            location_catalogs: Arc::from(Vec::new()),
+            capabilities: Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
+            inbox: Arc::from(Vec::new()),
+            queue: None,
+            turn_work: None,
+            live: None,
+            live_revision: 0,
+            active: None,
+            revert_phase: None,
+            jobs: Default::default(),
+            goal: Default::default(),
+            compaction: None,
+            permissions: Arc::from(Vec::new()),
+            forms: Arc::from(Vec::new()),
+            location_forms: Arc::from(Vec::new()),
+            shell_outputs: Arc::from(Vec::new()),
+            last_error: None,
+            diagnostics: Arc::from(Vec::new()),
+            child_activity: BTreeMap::new(),
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        });
+        let (updates, _rx) = watch::channel(initial);
+        let (inputs, _in_rx) = mpsc::channel(8);
+        let (completions, _c_rx) = mpsc::channel(8);
+        let (advisories, _a_rx) = mpsc::channel(8);
+        let config = super::super::SupervisorConfig {
+            server,
+            connection: super::super::ConnectionSpec {
+                connector: Arc::new(NeverConnector),
+            },
+            initial_session: None,
+            storage: None,
+            residency: super::super::ResidencyBudget::default(),
+        };
+        Actor::new(
+            config,
+            updates,
+            inputs,
+            completions,
+            advisories,
+            Arc::new(super::super::RequestCounters::default()),
+        )
+    }
+
+    #[test]
+    fn a_stale_poll_completion_keeps_the_new_polls_entry_and_page() {
+        let server = ServerId::new();
+        let session = SessionKey::new(
+            server,
+            SessionId::try_new("ses_shell").expect("session id"),
+        );
+        let key = (session, "sh_1".to_owned());
+        let mut actor = test_actor(server);
+        let mut poll = ShellPoll::new();
+        poll.cursor = 10;
+        actor.shell.polls.insert(key.clone(), poll);
+        actor.shell.in_flight.insert(key.clone(), RequestId(2));
+
+        actor.complete_shell_output(
+            RequestId(1),
+            Completion::ShellOutput {
+                epoch: ConnectionEpoch::INITIAL,
+                key: key.clone(),
+                completion: None,
+                cursor: 0,
+                result: Ok(harness_api::ShellOutput {
+                    text: "duplicate".into(),
+                    cursor: 19,
+                    size: 19,
+                    truncated: false,
+                }),
+            },
+        );
+
+        assert_eq!(
+            actor.shell.in_flight.get(&key),
+            Some(&RequestId(2)),
+            "the stale completion must not delete the new poll's entry"
+        );
+        let poll = actor.shell.polls.get(&key).expect("poll retained");
+        assert_eq!(poll.cursor, 10, "the stale page must not move the cursor");
+        assert!(poll.tail.is_empty(), "the stale page must not append");
     }
 }

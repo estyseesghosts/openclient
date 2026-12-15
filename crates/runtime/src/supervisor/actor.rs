@@ -1159,7 +1159,7 @@ impl Actor {
                 self.complete_catalogs(completion);
             }
             completion @ Completion::SessionDiff { .. } => self.complete_session_diff(completion),
-            completion @ Completion::ShellOutput { .. } => self.complete_shell_output(completion),
+            completion @ Completion::ShellOutput { .. } => self.complete_shell_output(id, completion),
             completion @ Completion::Inspection { .. } => self.complete_inspection(completion),
             completion @ (Completion::Background { .. } | Completion::CommandRun { .. }) => {
                 self.complete_action(completion, inputs).await;

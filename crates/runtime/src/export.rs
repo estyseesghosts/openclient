@@ -203,6 +203,34 @@ pub async fn export_session(
     }
 }
 
+/// A `.partial` export file that removes itself unless it is committed.
+///
+/// Aborting the export task (a reconnect does this) drops the future at
+/// whatever await it sits on, so cleanup cannot live only on the explicit
+/// error paths: the guard owns it on every exit, including cancellation.
+struct PartialFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartialFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 async fn export_inner(
     client: &dyn Connection,
     key: &SessionKey,
@@ -210,28 +238,25 @@ async fn export_inner(
     format: ExportFormat,
     include_reasoning: bool,
 ) -> Result<usize, String> {
-    let temp = temporary_path(destination);
-    if let Some(parent) = temp.parent() {
+    let mut guard = PartialFileGuard::new(temporary_path(destination));
+    if let Some(parent) = guard.path.parent().map(Path::to_path_buf) {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&parent))
+                .await
+                .map_err(|error| format!("the export directory task failed: {error}"))?
                 .map_err(|error| format!("could not create the export directory: {error}"))?;
         }
     }
 
-    let result = write_pages(client, key, &temp, format, include_reasoning).await;
-    match result {
-        Ok(messages) => {
-            std::fs::rename(&temp, destination).map_err(|error| {
-                let _ = std::fs::remove_file(&temp);
-                format!("could not place the completed export: {error}")
-            })?;
-            Ok(messages)
-        }
-        Err(reason) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(reason)
-        }
-    }
+    let messages = write_pages(client, key, &guard.path, format, include_reasoning).await?;
+    let temp = guard.path.clone();
+    let target = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::rename(&temp, &target))
+        .await
+        .map_err(|error| format!("the export rename task failed: {error}"))?
+        .map_err(|error| format!("could not place the completed export: {error}"))?;
+    guard.disarm();
+    Ok(messages)
 }
 
 async fn write_pages(
@@ -241,9 +266,13 @@ async fn write_pages(
     format: ExportFormat,
     include_reasoning: bool,
 ) -> Result<usize, String> {
-    let file = Arc::new(Mutex::new(std::fs::File::create(temp).map_err(
-        |error| format!("could not create the temporary export: {error}"),
-    )?));
+    let create_path = temp.to_path_buf();
+    let created = tokio::task::spawn_blocking(move || std::fs::File::create(&create_path))
+        .await
+        .map_err(|error| format!("the export create task failed: {error}"))?;
+    let file = Arc::new(Mutex::new(
+        created.map_err(|error| format!("could not create the temporary export: {error}"))?,
+    ));
     let mut written = 0_usize;
     let mut seen_messages: HashSet<harness_api::MessageId> = HashSet::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -340,11 +369,16 @@ async fn write_pages(
         append(&file, "]}\n".into()).await?;
     }
     {
-        let file = file
-            .lock()
-            .map_err(|_| "the export writer was poisoned".to_owned())?;
-        file.sync_all()
-            .map_err(|error| format!("the export could not be flushed: {error}"))?;
+        let file = file.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = file
+                .lock()
+                .map_err(|_| "the export writer was poisoned".to_owned())?;
+            file.sync_all()
+                .map_err(|error| format!("the export could not be flushed: {error}"))
+        })
+        .await
+        .map_err(|error| format!("the export flush task failed: {error}"))??;
     }
     Ok(written)
 }
@@ -561,6 +595,26 @@ mod tests {
         format!(
             r#"{{"schema":"{schema}","session":{{"id":"ses_a","server":"{SERVER}","title":"T","exported_ms":1}},"messages":[{messages}]}}"#
         )
+    }
+
+    #[test]
+    fn an_armed_partial_guard_removes_its_file_on_drop() {
+        use super::PartialFileGuard;
+
+        let path = std::env::temp_dir().join(format!(
+            "sandcat-partial-guard-test-{}.partial",
+            std::process::id()
+        ));
+        std::fs::write(&path, "partial").expect("seed partial file");
+        drop(PartialFileGuard::new(path.clone()));
+        assert!(!path.exists(), "an aborted export leaves no .partial behind");
+
+        std::fs::write(&path, "complete").expect("seed completed file");
+        let mut guard = PartialFileGuard::new(path.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(path.exists(), "a committed export is kept");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
