@@ -308,11 +308,11 @@ async fn every_harness_keeps_the_same_contract() {
             "{kind:?}: {foreign:?}"
         );
 
-        // A native collaboration mode is never claimed where the harness has
-        // not negotiated one; a plan document is not a substitute.
+        // Codex reports its permission policy through inspection, so
+        // the feature backing that operation is advertised.
         let capabilities = first.handle.snapshot().capabilities;
-        assert_eq!(
-            capabilities.state(Feature::CollaborationMode),
+        assert_ne!(
+            capabilities.state(Feature::PermissionPolicy),
             Capability::Unsupported,
             "{kind:?}"
         );
