@@ -213,50 +213,99 @@ fn wire_order(order: domain::PageOrder) -> transport::SessionOrder {
     }
 }
 
-struct Events {
-    server: ServerId,
-    client: OpenCodeClient,
-    /// Sessions whose history tail was already refetched to seed tool
-    /// names this stream never heard named.
-    seeded: std::collections::HashSet<String>,
-    stream: transport::EventStream,
-    /// Stateful translator remembering tool names so only execute
-    /// targets derive children live.
-    translator: server_events::ServerEventTranslator,
-    /// Server events translated from one envelope but not yet
-    /// handed out: one envelope can carry more than one change.
-    pending: std::collections::VecDeque<domain::ServerEvent>,
+/// Most sessions whose tool names one stream may seed before the
+/// oldest seeding is forgotten and may be fetched again. A hostile
+/// or merely busy server naming a fresh session per event cannot
+/// grow this set without bound for the stream's life.
+const SEED_SESSION_CAP: usize = 128;
+/// History page size for a seeding refetch.
+const SEED_PAGE_LIMIT: u32 = 50;
+/// Pages a seeding refetch may scan. The scan stops earlier when
+/// it finds the tool that triggered it or the history ends; this
+/// bound is the end for a target older than the scanned tail.
+const SEED_MAX_PAGES: usize = 10;
+
+/// Bounded FIFO set of sessions already seeded (or being seeded)
+/// on one stream. Inserting past the cap evicts the oldest entry.
+#[derive(Default)]
+struct SeededSessions {
+    set: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
 }
 
-impl Events {
-    /// Refetches one session tail (once per stream) and seeds the
-    /// names of its still-running tools, so execute children derive
-    /// live even when this stream attached or reconnected mid-turn,
-    /// after the naming event. Best-effort: a failed refetch leaves
-    /// the gate closed and the idle history re-read still reconciles.
-    async fn seed_session(&mut self, session_id: &str) {
-        if !self.seeded.insert(session_id.to_owned()) {
+impl SeededSessions {
+    fn contains(&self, session_id: &str) -> bool {
+        self.set.contains(session_id)
+    }
+
+    fn insert(&mut self, session_id: &str) {
+        if !self.set.insert(session_id.to_owned()) {
             return;
         }
-        let Ok(session) = identity::SessionId::try_new(session_id) else {
-            return;
-        };
-        let key = SessionKey::new(self.server, session);
-        let Ok(page) = self
-            .client
+        self.order.push_back(session_id.to_owned());
+        while self.set.len() > SEED_SESSION_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, session_id: &str) {
+        self.set.remove(session_id);
+        self.order.retain(|queued| queued != session_id);
+    }
+}
+
+/// Tool names learned by one background seeding refetch, reported
+/// back to the pump when the fetch settles. `seeded` is false when
+/// any page failed, so the session is un-marked and a later event
+/// may retry instead of gating that session for the stream's life.
+struct SeedOutcome {
+    session_id: String,
+    tools: Vec<(String, String, String)>,
+    seeded: bool,
+}
+
+/// Pages one session's history newest-first until the triggering
+/// tool is found, the history ends, or the page bound is hit, and
+/// collects the names of every still-running tool passed on the way.
+/// Runs off the event pump in a spawned task.
+async fn fetch_seed_tools(
+    client: OpenCodeClient,
+    server: ServerId,
+    session: identity::SessionId,
+    target_message: String,
+    target_tool: String,
+    outcome: std::sync::mpsc::Sender<SeedOutcome>,
+) {
+    let session_id = session.as_str().to_owned();
+    let key = SessionKey::new(server, session);
+    let mut tools: Vec<(String, String, String)> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seeded = true;
+    for _ in 0..SEED_MAX_PAGES {
+        let page = client
             .list_raw_messages(
                 &key,
                 &transport::MessageQuery {
-                    limit: Some(50),
-                    order: Some(transport::SessionOrder::Descending),
-                    cursor: None,
+                    limit: Some(SEED_PAGE_LIMIT),
+                    order: cursor
+                        .is_none()
+                        .then_some(transport::SessionOrder::Descending),
+                    cursor: cursor.clone(),
                     kind: None,
                 },
             )
-            .await
-        else {
-            return;
+            .await;
+        let Ok(page) = page else {
+            seeded = false;
+            break;
         };
+        if page.data.is_empty() {
+            break;
+        }
+        let mut found = false;
         for row in &page.data {
             let Ok(domain::HistoryRecord::Entry(entry)) = history_record(&key, row) else {
                 continue;
@@ -271,25 +320,107 @@ impl Events {
                 let domain::ContentPart::Tool(tool) = part else {
                     continue;
                 };
+                if message.native() == target_message && tool.id == target_tool {
+                    found = true;
+                }
                 if matches!(
                     tool.state,
                     domain::ToolState::Running { .. } | domain::ToolState::Streaming { .. }
                 ) {
-                    self.translator.seed_tool_name(
-                        session_id,
-                        message.native(),
-                        &tool.id,
-                        &tool.name,
-                    );
+                    tools.push((
+                        message.native().to_owned(),
+                        tool.id.clone(),
+                        tool.name.clone(),
+                    ));
                 }
             }
         }
+        if found {
+            break;
+        }
+        match page.cursor.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let _ = outcome.send(SeedOutcome {
+        session_id,
+        tools,
+        seeded,
+    });
+}
+
+struct Events {
+    server: ServerId,
+    client: OpenCodeClient,
+    /// Sessions whose history tail was already refetched (or is
+    /// being refetched) to seed tool names this stream never heard
+    /// named. Bounded: the oldest entry is evicted past the cap.
+    seeded: SeededSessions,
+    /// Sessions with a seeding refetch currently in flight.
+    seeding: std::collections::HashSet<String>,
+    seed_sender: std::sync::mpsc::Sender<SeedOutcome>,
+    seed_receiver: std::sync::mpsc::Receiver<SeedOutcome>,
+    stream: transport::EventStream,
+    /// Stateful translator remembering tool names so only execute
+    /// targets derive children live.
+    translator: server_events::ServerEventTranslator,
+    /// Server events translated from one envelope but not yet
+    /// handed out: one envelope can carry more than one change.
+    pending: std::collections::VecDeque<domain::ServerEvent>,
+}
+
+impl Events {
+    /// Applies every seeding outcome that has already settled,
+    /// without waiting for any fetch still in flight. A failed
+    /// fetch un-marks its session so a later event retries it.
+    fn drain_seed_outcomes(&mut self) {
+        while let Ok(outcome) = self.seed_receiver.try_recv() {
+            self.seeding.remove(&outcome.session_id);
+            if outcome.seeded {
+                self.seeded.insert(&outcome.session_id);
+                for (message, tool, name) in &outcome.tools {
+                    self.translator
+                        .seed_tool_name(&outcome.session_id, message, tool, name);
+                }
+            } else {
+                self.seeded.remove(&outcome.session_id);
+            }
+        }
+    }
+
+    /// Queues a background seeding refetch for one session. The
+    /// pump never awaits it: the triggering event is delivered
+    /// ungated and later events pick the learned names up once
+    /// the outcome drains. Deduped per session while queued, in
+    /// flight, or seeded.
+    fn queue_seed(&mut self, session_id: &str, message_id: &str, tool_id: &str) {
+        if self.seeded.contains(session_id) || self.seeding.contains(session_id) {
+            return;
+        }
+        let Ok(session) = identity::SessionId::try_new(session_id) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.seeded.insert(session_id);
+        self.seeding.insert(session_id.to_owned());
+        handle.spawn(fetch_seed_tools(
+            self.client.clone(),
+            self.server,
+            session,
+            message_id.to_owned(),
+            tool_id.to_owned(),
+            self.seed_sender.clone(),
+        ));
     }
 }
 
 impl domain::EventSource for Events {
     fn next(&mut self) -> domain::NextEvent<'_> {
         Box::pin(async move {
+            self.drain_seed_outcomes();
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
             }
@@ -297,9 +428,9 @@ impl domain::EventSource for Events {
             if let Ok(envelope) = &next {
                 record::record_envelope(envelope);
                 // Only a metadata-bearing tool event whose name this
-                // stream never learned triggers the refetch; other
-                // events flow straight through (a gated history read
-                // must never stall the pump behind unrelated events).
+                // stream never learned triggers seeding, and seeding
+                // runs in the background: a slow or failing refetch
+                // must never stall event delivery behind it.
                 if matches!(
                     envelope.kind.as_str(),
                     "session.tool.progress" | "session.tool.success" | "session.tool.failed"
@@ -321,7 +452,9 @@ impl domain::EventSource for Events {
                             .knows_tool_name(session_id, message_id, tool_id)
                         {
                             let session_id = session_id.to_owned();
-                            self.seed_session(&session_id).await;
+                            let message_id = message_id.to_owned();
+                            let tool_id = tool_id.to_owned();
+                            self.queue_seed(&session_id, &message_id, &tool_id);
                         }
                     }
                 }
@@ -353,10 +486,14 @@ impl domain::SessionBackend for OpenCodeConnection {
         let server = self.server;
         let client = self.client.clone();
         call(self.client.event_stream(), move |stream| {
+            let (seed_sender, seed_receiver) = std::sync::mpsc::channel();
             Ok(Box::new(Events {
                 server,
                 client,
-                seeded: std::collections::HashSet::new(),
+                seeded: SeededSessions::default(),
+                seeding: std::collections::HashSet::new(),
+                seed_sender,
+                seed_receiver,
                 stream,
                 translator: server_events::ServerEventTranslator::new(),
                 pending: std::collections::VecDeque::new(),
@@ -896,7 +1033,9 @@ impl domain::InspectionBackend for OpenCodeConnection {
 #[cfg(test)]
 mod tests {
     use super::open_code_prompt_policy;
+    use super::SeededSessions;
     use super::MAX_ATTACHMENT_BYTES;
+    use super::SEED_SESSION_CAP;
     use harness_api::AttachmentKind;
     use harness_api::GoalModel;
     use harness_api::MentionDialect;
@@ -921,5 +1060,29 @@ mod tests {
         assert_eq!(policy.mention_dialect, MentionDialect::OpenCodeUri);
         assert_eq!(policy.rewind_model, RewindModel::StagedFiles);
         assert_eq!(policy.goal_model, GoalModel::Rounds);
+    }
+
+    #[test]
+    fn seeded_sessions_are_bounded_and_removable_for_retry() {
+        let mut seeded = SeededSessions::default();
+        seeded.insert("ses_0");
+        seeded.insert("ses_0");
+        assert!(seeded.contains("ses_0"));
+        for index in 1..=SEED_SESSION_CAP {
+            seeded.insert(&format!("ses_{index}"));
+        }
+        assert_eq!(seeded.set.len(), SEED_SESSION_CAP);
+        assert!(
+            !seeded.contains("ses_0"),
+            "the oldest seeded session is evicted past the cap"
+        );
+        assert!(seeded.contains(&format!("ses_{SEED_SESSION_CAP}")));
+
+        // A failed refetch un-marks its session so a later event retries it.
+        let newest = format!("ses_{SEED_SESSION_CAP}");
+        seeded.remove(&newest);
+        assert!(!seeded.contains(&newest));
+        seeded.insert(&newest);
+        assert!(seeded.contains(&newest));
     }
 }

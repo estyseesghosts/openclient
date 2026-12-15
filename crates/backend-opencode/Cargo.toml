@@ -20,4 +20,5 @@ protocol-v2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 transport.workspace = true
