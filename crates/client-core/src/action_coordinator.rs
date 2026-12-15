@@ -44,12 +44,20 @@ impl ActionCoordinator {
     }
 
     /// Issues one identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the identity space is exhausted. Issuing at the
+    /// ceiling would reissue `u64::MAX` forever and later operations
+    /// would share an identity, so the duplicate guard would refuse
+    /// their prompts; exhaustion needs one user action per value in
+    /// the whole `u64` range and is a programming error, not a runtime
+    /// condition callers can recover from.
     pub fn issue(&mut self) -> OperationId {
-        // Saturating, never wrapping: a wrapped counter would reissue
-        // identities still in flight. Exhaustion is unreachable in
-        // practice (one issue per user action), and stopping at the
-        // ceiling keeps every issued identity distinct until then.
-        self.issued = self.issued.saturating_add(1);
+        self.issued = self
+            .issued
+            .checked_add(1)
+            .expect("operation identity exhausted at the u64 ceiling");
         OperationId::new(self.issued)
     }
 }
@@ -639,17 +647,20 @@ mod tests {
         let second = actions.issue();
         assert!(second > first, "identities must increase");
         assert_ne!(first, second);
-        // At the ceiling the counter saturates instead of wrapping to
-        // an identity that may still be in flight.
+        // The last issuable identity is the ceiling itself.
+        let mut actions = ActionCoordinator::new();
+        actions.issued = u64::MAX - 1;
+        assert_eq!(
+            actions.issue(),
+            crate::operation::OperationId::new(u64::MAX)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "operation identity exhausted at the u64 ceiling")]
+    fn issuing_past_the_ceiling_refuses_instead_of_reissuing() {
         let mut actions = ActionCoordinator::new();
         actions.issued = u64::MAX;
-        assert_eq!(
-            actions.issue(),
-            crate::operation::OperationId::new(u64::MAX)
-        );
-        assert_eq!(
-            actions.issue(),
-            crate::operation::OperationId::new(u64::MAX)
-        );
+        actions.issue();
     }
 }
