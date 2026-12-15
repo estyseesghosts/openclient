@@ -418,6 +418,10 @@ fn change(event: DecodedEvent) -> ServerChange {
         // Lifetime counters move only on a step boundary; a reload
         // re-reads them instead of letting the display go stale.
         DecodedEvent::UsageUpdated { .. } => ServerChange::Reload,
+        // Pinned session-scoped changes applied elsewhere (fork,
+        // synthetic message, permissions, ...): reload re-reads the
+        // session so they appear live rather than on the next refresh.
+        DecodedEvent::SessionChanged { .. } => ServerChange::Reload,
         // Compaction summary text streams here; reloading re-reads the
         // session so the text does not sit stale until the end event.
         DecodedEvent::CompactionDelta { .. } => ServerChange::Reload,
@@ -842,6 +846,19 @@ mod audit_regressions {
             json!({"sessionID": "ses_1", "text": "summary so far"}),
         );
         assert_eq!(event.change, ServerChange::Reload);
+    }
+
+    #[test]
+    fn pinned_session_scoped_changes_trigger_reload() {
+        let mut t = fresh();
+        for kind in ["session.forked", "session.synthetic", "session.permissions"] {
+            let event = feed_one(&mut t, kind, json!({"sessionID": "ses_1"}));
+            assert_eq!(
+                event.change,
+                ServerChange::Reload,
+                "{kind} must reload its session instead of decoding to Unknown"
+            );
+        }
     }
 
     #[test]
