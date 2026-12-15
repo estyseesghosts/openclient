@@ -616,7 +616,7 @@ mod tests {
             store
                 .put_profile(victim, &profile("https://victim.test", 1))
                 .expect("profile");
-            let mut pending = storage_redb::PendingUnpair {
+            let pending = storage_redb::PendingUnpair {
                 identity: store
                     .profile_snapshot(attacker)
                     .expect("snapshot")
