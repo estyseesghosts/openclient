@@ -150,10 +150,15 @@ pub use workspace::ProjectInfo;
 pub use workspace::ProjectTime;
 pub use workspace::WorktreeDirectory;
 
-/// Current client age relative to the pinned contract, for diagnostics.
+/// Whether a server version advertises the v2 major line.
 ///
-/// A server advertising a different major line is not automatically
-/// incompatible; capability probing and explicit feature gates decide that.
+/// This is a display and diagnostic hint only; it is not a compatibility
+/// gate and no caller may treat `true` as evidence that any operation is
+/// supported. Compatibility decisions route through [`declared_in`] and
+/// the capability evidence in [`crate::capability`], which know exact
+/// per-version operation sets. Preferring evidence over this hint is
+/// deliberate: a future `2.x` this client has never seen must not pass a
+/// gate merely for sharing the major line.
 #[must_use]
 pub fn looks_compatible(server_version: &str) -> bool {
     let major = server_version.split('.').next().unwrap_or_default();
@@ -170,5 +175,14 @@ mod tests {
         assert!(!looks_compatible("1.18.0"));
         assert!(!looks_compatible("3.0.0"));
         assert!(!looks_compatible(""));
+    }
+
+    #[test]
+    fn the_version_hint_is_not_operation_evidence() {
+        // The hint stays major-line for display, while the evidence path
+        // refuses to guess for a version this build has not pinned.
+        assert!(looks_compatible("2.999.0"));
+        assert_eq!(declared_in("2.999.0", "session.prompt"), None);
+        assert_eq!(declared_in("2.4.4", "session.prompt"), Some(true));
     }
 }
