@@ -150,7 +150,63 @@ fn recorded_traces_stream_to_their_history() {
             let Some(method) = message["method"].as_str() else {
                 continue;
             };
-            if line["from"] != "server" || message.get("id").is_some() {
+            if line["from"] != "server" {
+                continue;
+            }
+            if message.get("id").is_some() {
+                // A server request: hold it open as the live path does,
+                // and check the decisions it was narrowed to.
+                if message["method"].as_str() == Some("item/commandExecution/requestApproval") {
+                    let held = incoming.request(
+                        message["id"].clone(),
+                        "item/commandExecution/requestApproval",
+                        message["params"].clone(),
+                    );
+                    assert!(held.is_none(), "{name}: approval must be held open");
+                    let inner = shared.lock();
+                    assert_eq!(inner.requests.len(), 1, "{name}");
+                    let open = inner.requests.values().next().expect("open request");
+                    let crate::state::Ask::Approval(request, reject) = &open.ask else {
+                        panic!("{name}: expected an approval ask");
+                    };
+                    assert_eq!(
+                        *reject, "cancel",
+                        "{name}: cancel is the only reject offered"
+                    );
+                    assert!(
+                        !request
+                            .decisions
+                            .contains(&harness_api::PermissionReply::Always),
+                        "{name}: acceptForSession was not offered as Always"
+                    );
+                    assert!(
+                        request
+                            .decisions
+                            .contains(&harness_api::PermissionReply::Once),
+                        "{name}"
+                    );
+                    drop(inner);
+                } else if message["method"].as_str() == Some("item/fileChange/requestApproval") {
+                    let held = incoming.request(
+                        message["id"].clone(),
+                        "item/fileChange/requestApproval",
+                        message["params"].clone(),
+                    );
+                    assert!(held.is_none(), "{name}: approval must be held open");
+                    let inner = shared.lock();
+                    let open = inner.requests.values().next().expect("open request");
+                    let crate::state::Ask::Approval(request, reject) = &open.ask else {
+                        panic!("{name}: expected an approval ask");
+                    };
+                    // No availableDecisions in the trace: the default decline applies.
+                    assert_eq!(*reject, "decline", "{name}");
+                    assert!(
+                        request
+                            .decisions
+                            .contains(&harness_api::PermissionReply::Always),
+                        "{name}"
+                    );
+                }
                 continue;
             }
             let params = message["params"].clone();
@@ -197,8 +253,10 @@ fn recorded_traces_stream_to_their_history() {
             "{:?}",
             stored.iter().map(|e| &e.content).collect::<Vec<_>>()
         );
-        let quoted = format!("{answers:?}");
-        assert!(text.contains(quoted.trim_matches('"')), "{name}: {quoted}");
+        if !answers.is_empty() {
+            let quoted = format!("{answers:?}");
+            assert!(text.contains(quoted.trim_matches('"')), "{name}: {quoted}");
+        }
     }
 }
 

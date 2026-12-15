@@ -150,7 +150,8 @@ use serde_json::Value;
 use tokio::io::split;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -180,9 +181,6 @@ pub const UPLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum decoded bytes in one blob.append chunk (4 MiB).
 pub const UPLOAD_CHUNK_MAX: usize = 4 * 1024 * 1024;
 
-/// Frames queued for one client writer before senders wait
-/// for room instead of dropping frames.
-const WRITER_CAPACITY: usize = 1_024;
 /// Serialized-size cap on one history page and one attach
 /// reply, matching the real daemon (6 MiB).
 pub const MAX_REPLY_BYTES: usize = 6 * 1024 * 1024;
@@ -246,7 +244,7 @@ struct Upload {
 
 struct ClientReg {
     id: u64,
-    tx: Sender<Envelope>,
+    tx: UnboundedSender<Envelope>,
     attached: BTreeSet<String>,
     close: std::sync::Arc<Notify>,
 }
@@ -267,7 +265,7 @@ struct State {
 struct Inner {
     scenario: Scenario,
     state: Mutex<State>,
-    shutdown: Notify,
+    shutdown: watch::Sender<bool>,
     started: Instant,
 }
 
@@ -278,6 +276,7 @@ struct Inner {
 /// socket file.
 pub struct FakeDaemon {
     socket_path: PathBuf,
+    socket_inode: Option<u64>,
     inner: std::sync::Arc<Inner>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -311,11 +310,36 @@ impl FakeDaemon {
                     source,
                 })?;
         }
-        let _ = tokio::fs::remove_file(&socket_path).await;
+        if let Ok(metadata) = tokio::fs::metadata(&socket_path).await {
+            use std::os::unix::fs::FileTypeExt as _;
+            if !metadata.file_type().is_socket() {
+                return Err(FakeError::Bind {
+                    path: socket_path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "socket path is not a socket",
+                    ),
+                });
+            }
+            if UnixStream::connect(&socket_path).await.is_ok() {
+                return Err(FakeError::Bind {
+                    path: socket_path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "a live daemon owns this socket path",
+                    ),
+                });
+            }
+            let _ = tokio::fs::remove_file(&socket_path).await;
+        }
         let listener = UnixListener::bind(&socket_path).map_err(|source| FakeError::Bind {
             path: socket_path.clone(),
             source,
         })?;
+        let socket_inode = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&socket_path).ok().map(|m| m.ino())
+        };
 
         let records: Vec<SessionRecord> = scenario.sessions.iter().map(session_record).collect();
         let inner = std::sync::Arc::new(Inner {
@@ -324,7 +348,7 @@ impl FakeDaemon {
                 sessions: records,
                 ..State::default()
             }),
-            shutdown: Notify::new(),
+            shutdown: watch::Sender::new(false),
             started: Instant::now(),
         });
         let accept_inner = inner.clone();
@@ -333,6 +357,7 @@ impl FakeDaemon {
         });
         Ok(Self {
             socket_path,
+            socket_inode,
             inner,
             accept_task: Mutex::new(Some(accept_task)),
         })
@@ -383,19 +408,22 @@ impl FakeDaemon {
     /// `daemon.shutdown`, [`FakeDaemon::request_shutdown`], or
     /// [`FakeDaemon::shutdown`].
     pub async fn wait_shutdown(&self) {
-        self.inner.shutdown.notified().await;
+        let mut receiver = self.inner.shutdown.subscribe();
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() || *receiver.borrow() {
+                return;
+            }
+        }
     }
 
     /// Asks the accept loop to stop. Client connections are left
     /// to finish their current frame; call [`FakeDaemon::shutdown`]
     /// for an immediate stop.
     pub fn request_shutdown(&self) {
-        {
-            let mut state = self.lock();
-            state.shutdown = true;
-            state.clients.clear();
-        }
-        self.inner.shutdown.notify_waiters();
+        signal_shutdown(&self.inner);
     }
 
     /// Stops accepting, drops every client sender, and removes
@@ -410,7 +438,7 @@ impl FakeDaemon {
         {
             task.abort();
         }
-        let _ = tokio::fs::remove_file(&self.socket_path).await;
+        self.remove_owned_socket();
     }
 
     /// Sends one envelope to every connected client.
@@ -686,6 +714,16 @@ impl FakeDaemon {
         self.broadcast_prompt(sid, &prompt);
     }
 
+    fn remove_owned_socket(&self) {
+        use std::os::unix::fs::MetadataExt as _;
+        let owned = self.socket_inode.is_some_and(|inode| {
+            std::fs::metadata(&self.socket_path).is_ok_and(|m| m.ino() == inode)
+        });
+        if owned {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner
             .state
@@ -696,6 +734,7 @@ impl FakeDaemon {
 
 impl Drop for FakeDaemon {
     fn drop(&mut self) {
+        signal_shutdown(&self.inner);
         if let Some(task) = self
             .accept_task
             .lock()
@@ -704,7 +743,21 @@ impl Drop for FakeDaemon {
         {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        self.remove_owned_socket();
+    }
+}
+
+fn signal_shutdown(inner: &Inner) {
+    let closes: Vec<std::sync::Arc<Notify>> = {
+        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+        state.shutdown = true;
+        let closes = state.clients.iter().map(|c| c.close.clone()).collect();
+        state.clients.clear();
+        closes
+    };
+    let _ = inner.shutdown.send(true);
+    for close in closes {
+        close.notify_one();
     }
 }
 
@@ -713,7 +766,7 @@ fn find_session<'a>(state: &'a mut State, sid: &str) -> Option<&'a mut SessionRe
 }
 
 fn body_value<T: Serialize>(body: T) -> Value {
-    serde_json::to_value(body).unwrap_or(Value::Null)
+    serde_json::to_value(body).expect("proto frame bodies are plain data and must serialise")
 }
 
 fn commit_event(record: &mut SessionRecord, kind: String, payload: Value) -> Event {
@@ -747,10 +800,11 @@ fn not_found(id: u64, sid: &str) -> Envelope {
 }
 
 async fn accept_loop(listener: UnixListener, inner: std::sync::Arc<Inner>) {
+    let mut shutdown_rx = inner.shutdown.subscribe();
     loop {
         tokio::select! {
             biased;
-            _ = inner.shutdown.notified() => break,
+            _ = shutdown_rx.changed() => break,
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { break };
                 let conn_inner = inner.clone();
@@ -764,9 +818,10 @@ async fn accept_loop(listener: UnixListener, inner: std::sync::Arc<Inner>) {
 
 async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
     let (mut reader, mut writer) = split(stream);
-    // Bounded, so a client that stops reading cannot grow
-    // this queue without limit in a long-lived fake.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Envelope>(WRITER_CAPACITY);
+    // One ordered queue per client: frames are written by a
+    // single task in enqueue order, so backpressure can never
+    // let a later frame overtake an earlier one.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if write_frame(&mut writer, &frame).await.is_err() {
@@ -865,6 +920,14 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
             let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
             push_received_frame(&mut state.received, frame.clone());
         }
+        if inner
+            .state
+            .lock()
+            .expect("fake daemon state lock poisoned")
+            .shutdown
+        {
+            break;
+        }
         let stop = dispatch(&inner, client_id, &tx, frame).await;
         if stop {
             break;
@@ -879,7 +942,7 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
 async fn dispatch(
     inner: &std::sync::Arc<Inner>,
     client_id: u64,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     frame: Envelope,
 ) -> bool {
     let req_id = frame.id.unwrap_or(0);
@@ -908,11 +971,7 @@ async fn dispatch(
         amaretto_proto::client::DAEMON_SHUTDOWN => {
             enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
             tokio::time::sleep(Duration::from_millis(10)).await;
-            {
-                let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
-                state.shutdown = true;
-            }
-            inner.shutdown.notify_waiters();
+            signal_shutdown(inner);
             true
         }
         BLOB_BEGIN | BLOB_APPEND | BLOB_COMMIT | BLOB_ABORT => {
@@ -1346,7 +1405,14 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         events,
         live: LiveState::default(),
         prompt: None,
-        state: state_of_src,
+        state: SessionState {
+            core: state_of_src.core,
+            turn: if state_of_src.turn == TurnState::Running {
+                TurnState::Idle
+            } else {
+                state_of_src.turn
+            },
+        },
         status,
         commands,
         active_turn: None,
@@ -1395,15 +1461,24 @@ fn handle_status(inner: &Inner, req_id: u64) -> Envelope {
             active_cores: u64::try_from(active_cores).unwrap_or(0),
             config_error: None,
             providers: inner.scenario.providers.clone(),
-            uploads_in_flight: 0,
-            session_procs_running: 0,
-            children_running: 0,
+            uploads_in_flight: state.uploads.len() as u64,
+            session_procs_running: state
+                .sessions
+                .iter()
+                .flat_map(|s| s.jobs.iter())
+                .filter(|j| j.state == JobState::Running)
+                .count() as u64,
+            children_running: state
+                .sessions
+                .iter()
+                .filter(|s| s.meta.parent_id.is_some() && s.state.turn == TurnState::Running)
+                .count() as u64,
             models: inner.scenario.models.clone(),
         }),
     )
 }
 
-fn senders_attached(state: &State, sid: &str) -> Vec<Sender<Envelope>> {
+fn senders_attached(state: &State, sid: &str) -> Vec<UnboundedSender<Envelope>> {
     state
         .clients
         .iter()
@@ -1412,30 +1487,14 @@ fn senders_attached(state: &State, sid: &str) -> Vec<Sender<Envelope>> {
         .collect()
 }
 
-/// Queues one frame for a client writer, applying backpressure
-/// instead of dropping it when the writer queue is full: a slow
-/// reader makes the sender wait (on a spawned task, so the
-/// handler itself never blocks) until the writer drains a
-/// slot, where the old try-and-drop behavior lost replies and
-/// hung the client until its request timeout. A closed writer
-/// drops, as before, and a full queue under no runtime at all
-/// has nowhere to wait, so only that case still drops.
-fn enqueue(tx: &Sender<Envelope>, frame: Envelope) {
-    match tx.try_send(frame) {
-        Ok(()) => {}
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-        Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let tx = tx.clone();
-                handle.spawn(async move {
-                    let _ = tx.send(frame).await;
-                });
-            }
-        }
-    }
+/// Queues one frame for a client's single writer task. The
+/// queue is unbounded so enqueue order is delivery order:
+/// a slow reader delays this client's writer, never reorders.
+fn enqueue(tx: &UnboundedSender<Envelope>, frame: Envelope) {
+    let _ = tx.send(frame);
 }
 
-fn broadcast_to(senders: &[Sender<Envelope>], frame: &Envelope) {
+fn broadcast_to(senders: &[UnboundedSender<Envelope>], frame: &Envelope) {
     for tx in senders {
         enqueue(tx, frame.clone());
     }
@@ -1462,7 +1521,7 @@ fn event_notif(sid: &str, event: &Event) -> Envelope {
 async fn handle_session_frame(
     inner: &std::sync::Arc<Inner>,
     client_id: u64,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     frame: &Envelope,
 ) {
@@ -1693,7 +1752,13 @@ fn history_page_bytes(events: &[Event]) -> usize {
 /// Serves one `session.history` page with the daemon's cursor semantics:
 /// `Older` reads below the cursor newest-first, `Newer` above it, and the
 /// page comes back ascending with `has_more` when anything lies beyond it.
-fn handle_history(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_history(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: amaretto_proto::client::SessionHistoryReq = match serde_json::from_value(body.clone())
     {
         Ok(req) => req,
@@ -1733,14 +1798,10 @@ fn handle_history(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
         // saying has_more, so large-event paging folds empty
         // pages exactly as against the real daemon.
         while matching.len() > 1 && history_page_bytes(&matching) > MAX_REPLY_BYTES {
-            if matches!(
-                req.direction,
-                amaretto_proto::client::HistoryDirection::Older
-            ) {
-                drop(matching.remove(0));
-            } else {
-                drop(matching.pop());
-            }
+            // Both directions drop the far side: Newer's tail is its
+            // end, Older's tail (pre-reverse) is its oldest end, so
+            // the page stays contiguous with the cursor.
+            drop(matching.pop());
             has_more = true;
         }
         if matches!(
@@ -1760,7 +1821,7 @@ fn handle_history(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
 fn handle_attach(
     inner: &Inner,
     client_id: u64,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -1774,10 +1835,16 @@ fn handle_attach(
     };
     let (result, dropped) = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
-        let Some(record) = find_session(&mut state, sid) else {
+        let Some(index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
             enqueue(tx, not_found(req_id, sid));
             return;
         };
+        // Register in the same lock acquisition that builds the
+        // snapshot, so no committed event can fall between them.
+        if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
+            client.attached.insert(sid.to_owned());
+        }
+        let record = &mut state.sessions[index];
         if record.meta.archived_at.is_some() {
             enqueue(
                 tx,
@@ -1822,12 +1889,6 @@ fn handle_attach(
         }
         (res, dropped)
     };
-    {
-        let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
-        if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
-            client.attached.insert(sid.to_owned());
-        }
-    }
     enqueue(tx, Envelope::reply_ok(req_id, body_value(result)));
     if dropped > 0 {
         enqueue(
@@ -1848,7 +1909,7 @@ fn handle_attach(
 
 fn handle_input(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     text: String,
@@ -1968,7 +2029,13 @@ fn handle_input(
     }
 }
 
-fn handle_command(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, text: &str) {
+fn handle_command(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    text: &str,
+) {
     if !text.starts_with('/') {
         enqueue(
             tx,
@@ -2042,7 +2109,7 @@ fn respond_choice_valid(prompt: &amaretto_proto::client::Prompt, req: &SessionRe
 
 fn handle_respond(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     req: &SessionRespondReq,
@@ -2108,7 +2175,7 @@ fn handle_respond(
     }
 }
 
-fn handle_interrupt(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
+fn handle_interrupt(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
     let outcome = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
@@ -2157,7 +2224,7 @@ fn handle_interrupt(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
 // a plugin is unmounted, and queue cancel as a no-op for an
 // unknown id.
 
-fn handle_agents_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
+fn handle_agents_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2175,7 +2242,13 @@ fn handle_agents_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
     );
 }
 
-fn handle_agent_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, name: &str) {
+fn handle_agent_set(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    name: &str,
+) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2215,7 +2288,13 @@ fn handle_agent_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
     enqueue(tx, Envelope::reply_ok(req_id, body_value(reply)));
 }
 
-fn handle_model_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, model: &str) {
+fn handle_model_set(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    model: &str,
+) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2284,7 +2363,7 @@ fn handle_catalog(inner: &Inner, req_id: u64, frame_type: &str, body: &Value) ->
     Envelope::reply_ok(req_id, result)
 }
 
-fn handle_mcp_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
+fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2315,7 +2394,7 @@ fn handle_mcp_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str)
 
 fn handle_goal(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     frame_type: &str,
@@ -2371,7 +2450,7 @@ fn handle_goal(
     enqueue(tx, Envelope::reply_ok(req_id, body_value(snapshot)));
 }
 
-fn handle_queue_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
+fn handle_queue_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2399,7 +2478,13 @@ fn handle_queue_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &st
     );
 }
 
-fn handle_queue_cancel(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, id: &str) {
+fn handle_queue_cancel(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    id: &str,
+) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2430,7 +2515,7 @@ fn handle_queue_cancel(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &
 /// nothing and answers `updated: false`.
 fn handle_queue_update(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     id: &str,
@@ -2502,7 +2587,7 @@ fn path_matches(path: &str, query: &str) -> bool {
 
 fn handle_files_search(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     req: &SessionFilesSearchReq,
@@ -2544,7 +2629,7 @@ fn handle_files_search(
     );
 }
 
-fn handle_usage(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
+fn handle_usage(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2569,7 +2654,13 @@ fn busy_reply(id: u64, message: &str) -> Envelope {
     err_reply(id, ErrorCode::Busy, message)
 }
 
-fn handle_diff(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_diff(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: SessionDiffReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -2614,7 +2705,7 @@ fn handle_diff(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, bod
 
 fn handle_checkpoints_list(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -2647,7 +2738,7 @@ fn handle_checkpoints_list(
 
 fn handle_checkpoint_rewind(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -2695,12 +2786,7 @@ fn handle_checkpoint_rewind(
             .map(|e| e.seq)
             .collect();
         let derived = match checkpoint.seq {
-            Some(seq) => boundaries
-                .iter()
-                .copied()
-                .rfind(|b| *b < seq)
-                .or_else(|| boundaries.last().copied())
-                .unwrap_or(0),
+            Some(seq) => boundaries.iter().copied().rfind(|b| *b < seq).unwrap_or(0),
             None => boundaries.last().copied().unwrap_or(0),
         };
         let fork_seq = req.fork_seq.unwrap_or(derived);
@@ -2846,7 +2932,13 @@ fn handle_checkpoint_rewind(
     enqueue(tx, Envelope::reply_ok(req_id, body_value(outcome)));
 }
 
-fn handle_jobs_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_jobs_list(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: SessionJobsListReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -2888,7 +2980,13 @@ fn finished_job(job: &mut JobInfo) {
     });
 }
 
-fn handle_jobs_output(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_jobs_output(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: SessionJobsOutputReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -2916,11 +3014,30 @@ fn handle_jobs_output(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
         return;
     };
     let all = record.job_outputs.get(&req.id).cloned().unwrap_or_default();
-    let offset = req.offset.unwrap_or(0) as usize;
-    let start = offset.min(all.len());
-    let end = match req.limit {
-        Some(limit) => (start + limit as usize).min(all.len()),
-        None => all.len(),
+    // Mirror the real daemon: an omitted offset returns a bounded
+    // tail (64 KiB default, 1 MiB cap); reads cap at 1 MiB.
+    const READ_CAP: u64 = 1024 * 1024;
+    const TAIL_DEFAULT: u64 = 64 * 1024;
+    let (requested_start, _tail_dropped) = match req.offset {
+        Some(offset) => (usize::try_from(offset).unwrap_or(usize::MAX), 0_u64),
+        None => {
+            let tail = if req.tail_bytes == 0 {
+                TAIL_DEFAULT
+            } else {
+                req.tail_bytes.min(READ_CAP)
+            };
+            let tail = usize::try_from(tail).unwrap_or(usize::MAX);
+            let start = all.len().saturating_sub(tail);
+            (start, start as u64)
+        }
+    };
+    let start = requested_start.min(all.len());
+    let limit = req.limit.unwrap_or(READ_CAP).min(READ_CAP);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let end = start.saturating_add(limit).min(all.len());
+    let dropped_before = match req.offset {
+        Some(_) => 0,
+        None => start as u64,
     };
     let mut start = start;
     while start < end && !all.is_char_boundary(start) {
@@ -2939,7 +3056,7 @@ fn handle_jobs_output(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
                 data: all[start..end].to_owned(),
                 offset: start as u64,
                 next_offset: end as u64,
-                dropped_before: 0,
+                dropped_before,
                 finished: job.state == JobState::Finished,
                 exit: job.exit.clone(),
             }),
@@ -2949,7 +3066,7 @@ fn handle_jobs_output(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
 
 fn handle_jobs_kill(
     inner: &Inner,
-    tx: &Sender<Envelope>,
+    tx: &UnboundedSender<Envelope>,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -3011,7 +3128,13 @@ fn handle_jobs_kill(
     }
 }
 
-fn handle_jobs_detach(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_jobs_detach(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: SessionJobsDetachReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3055,7 +3178,11 @@ fn handle_jobs_detach(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
     }
     let already_detached = job.id.starts_with('p');
     if !already_detached {
+        let old_id = job.id.clone();
         job.id = format!("p{next_p}");
+        if let Some(output) = record.job_outputs.remove(&old_id) {
+            record.job_outputs.insert(job.id.clone(), output);
+        }
     }
     let reply_job = job.clone();
     enqueue(
@@ -3071,7 +3198,13 @@ fn handle_jobs_detach(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
     );
 }
 
-fn handle_shell_run(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_shell_run(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: SessionShellRunReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3120,7 +3253,13 @@ fn handle_shell_run(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
     );
 }
 
-fn handle_rename(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
+fn handle_rename(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    body: &Value,
+) {
     let req: SessionRenameReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3152,7 +3291,13 @@ fn handle_rename(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, b
     );
 }
 
-fn handle_archive(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, archive: bool) {
+fn handle_archive(
+    inner: &Inner,
+    tx: &UnboundedSender<Envelope>,
+    req_id: u64,
+    sid: &str,
+    archive: bool,
+) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     // Like the real daemon, archiving refuses while any client
     // is attached (unarchiving does not: an archived session
@@ -3185,7 +3330,7 @@ fn handle_archive(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
     );
 }
 
-fn handle_delete(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
+fn handle_delete(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -3276,18 +3421,21 @@ mod tests {
     use amaretto_proto::codec::Envelope;
 
     #[tokio::test]
-    async fn enqueue_waits_for_room_instead_of_dropping() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let first = Envelope::notify("probe", None, serde_json::json!({"n": 1}));
-        let second = Envelope::notify("probe", None, serde_json::json!({"n": 2}));
-        enqueue(&tx, first.clone());
-        // The queue is full now: the old try-send dropped this.
-        enqueue(&tx, second.clone());
-        assert_eq!(rx.recv().await, Some(first));
-        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("the queued frame is delivered once room frees");
-        assert_eq!(delivered, Some(second));
+    async fn enqueue_preserves_order_past_a_full_queue() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frames: Vec<_> = (1..=4)
+            .map(|n| Envelope::notify("probe", None, serde_json::json!({"n": n})))
+            .collect();
+        for frame in &frames {
+            enqueue(&tx, frame.clone());
+        }
+        for frame in &frames {
+            let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("frame delivered")
+                .expect("channel open");
+            assert_eq!(&delivered, frame);
+        }
     }
 
     #[test]

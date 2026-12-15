@@ -1098,3 +1098,121 @@ async fn history_and_attach_pages_cut_at_the_byte_budget() {
     );
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn older_history_byte_budget_keeps_page_adjacent_to_cursor() {
+    let session = SessionScenario::new(session_meta("s-1"));
+    let (daemon, mut client) = daemon_with(session).await;
+    for _ in 0..8 {
+        daemon.append_event(
+            "s-1",
+            amaretto_proto::events::USER_MESSAGE,
+            serde_json::json!({"content": [{"type": "text", "text": "x".repeat(1024 * 1024)}], "steer": false}),
+        );
+    }
+    // Older below cursor 9 (past the end): page must end at seq 8,
+    // contiguous with the cursor, not skip the newest events.
+    let reply = client
+        .request(
+            21,
+            amaretto_proto::client::SESSION_HISTORY,
+            Some("s-1"),
+            serde_json::to_value(SessionHistoryReq {
+                direction: HistoryDirection::Older,
+                cursor: Some(9),
+                limit: 500,
+            })
+            .expect("history body"),
+        )
+        .await;
+    let page: SessionHistoryRes =
+        serde_json::from_value(reply.body["result"].clone()).expect("history result");
+    assert!(page.has_more);
+    assert!(page.events.len() < 8);
+    assert_eq!(
+        page.events.last().expect("last event").seq,
+        8,
+        "page stays adjacent to cursor"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_shutdown_resolves_after_request_and_stops_established_clients() {
+    let session = SessionScenario::new(session_meta("s-1"));
+    let (daemon, mut client) = daemon_with(session).await;
+    let _ = client.attach("s-1", 0).await;
+    daemon.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait_shutdown())
+        .await
+        .expect("wait_shutdown after request_shutdown resolves");
+    // Established connection is closed by shutdown.
+    let closed = tokio::time::timeout(Duration::from_secs(5), client.frames.recv()).await;
+    assert!(
+        matches!(closed, Ok(None)),
+        "established client connection closed: {closed:?}"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn jobs_output_huge_limit_and_tail_and_detach_output() {
+    let session = SessionScenario::new(session_meta("s-1"))
+        .job(fake_amaretto::running_shell_job("7", "echo hi"))
+        .job_output("7", "x".repeat(100) + "tail-end");
+    let (daemon, mut client) = daemon_with(session).await;
+    // Huge limit must not panic.
+    let reply = client
+        .request(
+            30,
+            amaretto_proto::client::SESSION_JOBS_OUTPUT,
+            Some("s-1"),
+            serde_json::json!({"id": "7", "offset": 0, "limit": u64::MAX}),
+        )
+        .await;
+    assert_eq!(reply.body["ok"], serde_json::json!(true), "{reply:?}");
+    let data = reply.body["result"]["data"].as_str().expect("data");
+    assert_eq!(data.len(), 108);
+    // Tail: omitted offset with tail_bytes 8 returns last 8 bytes.
+    let reply = client
+        .request(
+            31,
+            amaretto_proto::client::SESSION_JOBS_OUTPUT,
+            Some("s-1"),
+            serde_json::json!({"id": "7", "tail_bytes": 8}),
+        )
+        .await;
+    assert_eq!(reply.body["result"]["data"], serde_json::json!("tail-end"));
+    assert_eq!(
+        reply.body["result"]["dropped_before"],
+        serde_json::json!(100)
+    );
+    // Detach renames id; output must follow.
+    let reply = client
+        .request(
+            32,
+            amaretto_proto::client::SESSION_JOBS_DETACH,
+            Some("s-1"),
+            serde_json::json!({"id": "7"}),
+        )
+        .await;
+    assert_eq!(reply.body["ok"], serde_json::json!(true), "{reply:?}");
+    let new_id = reply.body["result"]["id"]
+        .as_str()
+        .expect("new id")
+        .to_owned();
+    assert!(new_id.starts_with('p'));
+    let reply = client
+        .request(
+            33,
+            amaretto_proto::client::SESSION_JOBS_OUTPUT,
+            Some("s-1"),
+            serde_json::json!({"id": new_id, "offset": 0}),
+        )
+        .await;
+    assert_eq!(
+        reply.body["result"]["data"].as_str().expect("data").len(),
+        108
+    );
+    daemon.shutdown().await;
+}

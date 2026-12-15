@@ -313,25 +313,35 @@ impl CodexConnection {
             ]);
         }
         let page: wire::Page<wire::Thread> = self.ask("thread/list", params).await?;
-        let mut threads = page.data;
-        if filter.cursor.is_none() {
-            let provisional: Vec<wire::Thread> = {
-                let inner = self.shared.lock();
-                inner
-                    .threads
-                    .values()
-                    .filter_map(|state| state.provisional.as_ref())
-                    .filter(|new| !threads.iter().any(|thread| thread.id == new.id))
-                    .map(copy_thread)
-                    .collect()
-            };
-            threads.splice(0..0, provisional);
+        let threads = page.data;
+        let mut provisional: Vec<wire::Thread> = Vec::new();
+        if filter.cursor.is_none() && !archived {
+            let inner = self.shared.lock();
+            provisional = inner
+                .threads
+                .values()
+                .filter_map(|state| state.provisional.as_ref())
+                .filter(|new| !threads.iter().any(|thread| thread.id == new.id))
+                .map(copy_thread)
+                .collect();
         }
-        let sessions = threads
+        let mut sessions = Vec::new();
+        for thread in threads
             .into_iter()
             .filter(|thread| listed(thread, filter.parent.as_ref()))
-            .map(|thread| self.record(thread, Some(archived)))
-            .collect::<Result<_, _>>()?;
+        {
+            sessions.push(self.record(thread, Some(archived))?);
+        }
+        // Provisional threads were never listed in either bucket, so
+        // recording one must not overwrite archived state from it.
+        let mut provisional_sessions = Vec::new();
+        for thread in provisional
+            .into_iter()
+            .filter(|thread| listed(thread, filter.parent.as_ref()) && !archived)
+        {
+            provisional_sessions.push(self.record(thread, None)?);
+        }
+        sessions.splice(0..0, provisional_sessions);
         let next = match page.next_cursor {
             Some(cursor) => Some(format!("{}:{cursor}", if archived { "a" } else { "n" })),
             None => (!archived).then(|| "a:".to_owned()),
@@ -516,7 +526,16 @@ impl CodexConnection {
                     }
                 }
                 let started = self.call("turn/start", params).await?;
-                if let Some(turn) = started.pointer("/turn/id").and_then(Value::as_str) {
+                let Some(turn) = started
+                    .pointer("/turn/id")
+                    .and_then(Value::as_str)
+                    .filter(|turn| !turn.is_empty())
+                else {
+                    return Err(BackendError::decode(
+                        "Codex answered turn/start without a turn id",
+                    ));
+                };
+                {
                     let mut inner = self.shared.lock();
                     let state = inner.thread(&thread);
                     if state.execution_revision == revision
@@ -763,20 +782,32 @@ impl domain::SessionBackend for CodexConnection {
     fn message<'a>(&'a self, message: &'a MessageKey) -> Pending<'a, domain::HistoryRecord> {
         Box::pin(async move {
             let session = message.session().clone();
-            let query = domain::HistoryQuery::default();
-            let wanted = message.message().as_str();
-            self.page(&session, &query)
-                .await?
-                .records
-                .into_iter()
-                .find(|record| match record {
+            let wanted = message.message().as_str().to_owned();
+            let mut cursor: Option<String> = None;
+            // Page the full history: one page is only the newest
+            // TURNS_PER_PAGE turns. Bounded, with a repeated-cursor guard.
+            for _ in 0..200 {
+                let query = domain::HistoryQuery {
+                    limit: None,
+                    order: None,
+                    cursor: cursor.clone(),
+                };
+                let page = self.page(&session, &query).await?;
+                if let Some(record) = page.records.into_iter().find(|record| match record {
                     domain::HistoryRecord::Entry(entry) => {
                         entry.item().native() == wanted
                             || entry.message().is_some_and(|id| id.native() == wanted)
                     }
                     domain::HistoryRecord::Diagnostic(_) => false,
-                })
-                .ok_or_else(|| BackendError::new(ErrorKind::NotFound, "no such message"))
+                }) {
+                    return Ok(record);
+                }
+                match page.next {
+                    Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+                    _ => break,
+                }
+            }
+            Err(BackendError::new(ErrorKind::NotFound, "no such message"))
         })
     }
 
