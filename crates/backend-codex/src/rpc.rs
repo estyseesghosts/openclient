@@ -24,6 +24,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+/// How long the reader may go without bytes before the stream is
+/// treated as ended. No cadence is documented for Codex notifications
+/// in this repository, so 90s is a chosen bound: a process that holds
+/// its stream open but stops producing is closed through the same
+/// path as a process that exits, so reconnect machinery takes over
+/// instead of the pump blocking forever. Any byte resets the budget;
+/// pending callers already carry their own per-call budgets on top.
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Largest accepted incoming line.
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Largest outgoing line, which bounds inline attachments.
@@ -84,6 +93,19 @@ impl Rpc {
         writer: impl AsyncWrite + Unpin + Send + 'static,
         handler: Arc<dyn Handler>,
     ) -> Self {
+        Self::start_with_idle_timeout(reader, writer, handler, STREAM_IDLE_TIMEOUT)
+    }
+
+    /// Like [`Self::start`], with an explicit bound on how long the
+    /// reader waits for bytes. Expiry ends the stream exactly like
+    /// end-of-file: waiting callers fail as closed and the handler is
+    /// told, so the reconnect path takes over.
+    pub(crate) fn start_with_idle_timeout(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        handler: Arc<dyn Handler>,
+        idle_timeout: Duration,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(WRITE_QUEUE);
         let pending = Arc::new(Mutex::new(Pending::default()));
         tokio::spawn(write_loop(writer, receiver));
@@ -92,6 +114,7 @@ impl Rpc {
             Arc::clone(&pending),
             sender.downgrade(),
             handler,
+            idle_timeout,
         ));
         Self {
             pending,
@@ -189,11 +212,22 @@ enum Line {
 async fn read_line(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,
+    idle_timeout: Duration,
 ) -> std::io::Result<Option<Line>> {
     let mut line = Vec::new();
     let mut oversized = false;
     loop {
-        let available = reader.fill_buf().await?;
+        // The budget covers each individual wait for bytes, so a peer
+        // that keeps producing, however slowly, is never cut off.
+        let available = match tokio::time::timeout(idle_timeout, reader.fill_buf()).await {
+            Ok(available) => available?,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the Codex stream went silent",
+                ));
+            }
+        };
         if available.is_empty() {
             // A final line without its terminator is incomplete input.
             return Ok(None);
@@ -251,9 +285,10 @@ async fn read_loop(
     pending: Arc<Mutex<Pending>>,
     writer: mpsc::WeakSender<Vec<u8>>,
     handler: Arc<dyn Handler>,
+    idle_timeout: Duration,
 ) {
     let reason = loop {
-        let bytes = match read_line(&mut reader, MAX_LINE_BYTES).await {
+        let bytes = match read_line(&mut reader, MAX_LINE_BYTES, idle_timeout).await {
             Ok(Some(Line::Complete(bytes))) => bytes,
             Ok(Some(Line::Oversized(start))) => {
                 match leading_id(&start).and_then(|id| lock(&pending).waiting.remove(&id)) {
@@ -270,6 +305,9 @@ async fn read_loop(
                 }
             }
             Ok(None) => break "the Codex process closed its stream",
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                break "the Codex stream went silent; treating it as closed"
+            }
             Err(_) => break "reading from the Codex process failed",
         };
         if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -351,9 +389,13 @@ mod tests {
     );
 
     fn connect(handler: Arc<Recorder>) -> (Rpc, Server) {
+        connect_with_idle(handler, STREAM_IDLE_TIMEOUT)
+    }
+
+    fn connect_with_idle(handler: Arc<Recorder>, idle_timeout: Duration) -> (Rpc, Server) {
         let (client, server) = tokio::io::duplex(64);
         let (read, write) = tokio::io::split(client);
-        let rpc = Rpc::start(BufReader::new(read), write, handler);
+        let rpc = Rpc::start_with_idle_timeout(BufReader::new(read), write, handler, idle_timeout);
         let (read, write) = tokio::io::split(server);
         (rpc, (BufReader::new(read).lines(), write))
     }
@@ -430,13 +472,82 @@ mod tests {
     #[tokio::test]
     async fn oversized_lines_are_bounded_and_keep_their_request_id() {
         let mut input = BufReader::with_capacity(4, &b"{\"id\":12,\"result\":\"xxxx\"}\nok\n"[..]);
-        let Some(Line::Oversized(start)) = read_line(&mut input, 12).await.unwrap() else {
+        let Some(Line::Oversized(start)) = read_line(&mut input, 12, Duration::from_secs(5))
+            .await
+            .unwrap()
+        else {
             panic!("expected an oversized line");
         };
         assert_eq!(leading_id(&start), Some(12));
-        let Some(Line::Complete(next)) = read_line(&mut input, 12).await.unwrap() else {
+        let Some(Line::Complete(next)) = read_line(&mut input, 12, Duration::from_secs(5))
+            .await
+            .unwrap()
+        else {
             panic!("expected the following line");
         };
         assert_eq!(next, b"ok");
+    }
+
+    #[tokio::test]
+    async fn silent_stream_times_out_and_closes_the_rpc() {
+        let seen = Arc::new(Recorder::default());
+        let (rpc, (mut lines, _write)) =
+            connect_with_idle(Arc::clone(&seen), Duration::from_millis(100));
+        let call = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { rpc.call("a", json!({}), BUDGET).await }
+        });
+        lines.next_line().await.unwrap();
+        // Never answer and never close: the wedged-but-open shape.
+        let error = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("idle expiry must fail the waiter, not hang it")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.kind.admission_unknown(), "{error:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let recorded = lock(&seen.0).clone();
+            if recorded.iter().any(|entry| entry.contains("went silent")) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "handler was never told the stream ended: {recorded:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_within_the_idle_budget_keep_the_rpc_open() {
+        let seen = Arc::new(Recorder::default());
+        let (rpc, (mut lines, mut write)) =
+            connect_with_idle(Arc::clone(&seen), Duration::from_millis(150));
+        let call = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { rpc.call("a", json!({}), BUDGET).await }
+        });
+        lines.next_line().await.unwrap();
+        // Six notifications at 40ms intervals: each resets the 150ms
+        // budget, so the reply lands after the budget in total.
+        for _ in 0..6 {
+            write.write_all(b"{\"method\":\"beat\"}\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        write.write_all(b"{\"id\":1,\"result\":7}\n").await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("a yielding stream must not be cut off")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, json!(7));
+        let recorded = lock(&seen.0).clone();
+        assert_eq!(
+            recorded.len(),
+            6,
+            "every beat arrived, none closed: {recorded:?}"
+        );
+        assert!(recorded.iter().all(|entry| entry == "beat"), "{recorded:?}");
     }
 }
