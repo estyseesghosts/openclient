@@ -132,24 +132,38 @@ fn remove_userinfo(input: &str) -> String {
 
 /// Redacts one untrusted string.
 ///
-/// Applied to panic payloads, error text and any string copied into an
-/// exported document. The result is safe to log and bounded in size.
+/// This is a best-effort scrub, not a guarantee that the result is safe to
+/// log. It removes terminal escapes and URL userinfo, bounds the length,
+/// preserves the input's whitespace (including newlines and tabs, so
+/// multiline panic text stays multiline), and replaces recognized secret
+/// shapes: credential values after `authorization:`, `password:`,
+/// `token:` or `secret:`, `Basic`/`Bearer` credentials, values of
+/// deny-listed `key=value` pairs, and token-looking words (known prefixes
+/// and JWT-shaped strings). Shapeless prose secrets it cannot recognize do
+/// pass through unchanged: in `password is hunter2` nothing marks
+/// `hunter2` as the credential, so it survives. Callers must not treat
+/// this output as proof that no secret remains.
 #[must_use]
 pub fn redact_text(input: &str) -> String {
     let cleaned = remove_userinfo(&strip_controls(input));
-    let words: Vec<&str> = cleaned.split_whitespace().collect();
     let mut output = String::with_capacity(cleaned.len());
-    let mut index = 0;
     let mut hide_next = false;
-    while index < words.len() {
-        let word = words[index];
+    let mut rest = cleaned.as_str();
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        output.push_str(&rest[..rest.len() - trimmed.len()]);
+        if trimmed.is_empty() {
+            break;
+        }
+        let word_end = trimmed
+            .find(|character: char| character.is_whitespace())
+            .unwrap_or(trimmed.len());
+        let word = &trimmed[..word_end];
+        rest = &trimmed[word_end..];
         let lowered = word.to_ascii_lowercase();
         let mut replaced = false;
 
         if hide_next && is_punctuation_only(word) {
-            // A punctuation word does not consume the shield: in
-            // "Bearer , <token>" the comma passes through and the token
-            // that follows it is still hidden.
             output.push_str(word);
             replaced = true;
         } else if hide_next {
@@ -186,10 +200,6 @@ pub fn redact_text(input: &str) -> String {
                 output.push_str(word);
             }
         }
-        index += 1;
-        if index < words.len() {
-            output.push(' ');
-        }
     }
     output
 }
@@ -221,11 +231,16 @@ fn looks_like_token(word: &str) -> bool {
         || is_jwt_like(core)
 }
 
-/// A real JWT is three base64url segments joined by single dots. Requiring
-/// every segment to be at least 20 characters keeps ordinary dotted words
-/// (host names, file names) from being redacted while catching live tokens
-/// that arrive with no Bearer or token= context. Trailing '=' padding on a
-/// segment is tolerated, as some encoders pad each segment.
+/// A real JWT is three base64url segments joined by single dots and its
+/// first segment almost always starts with `eyJ` (the base64url of `{"`).
+/// Requiring every segment to be at least 20 characters keeps ordinary
+/// dotted words (host names, file names) from being redacted while catching
+/// live tokens that arrive with no Bearer or token= context, but it misses
+/// real JWTs whose payload or signature segment is short. For `eyJ`-led
+/// tokens that prefix is already a strong signal, so the floor drops to 8
+/// characters; the tradeoff is that a contrived dotted word starting with
+/// `eyJ` may be redacted needlessly. Trailing '=' padding on a segment is
+/// tolerated, as some encoders pad each segment.
 fn is_jwt_like(core: &str) -> bool {
     let mut segments = core.split('.');
     let Some(first) = segments.next() else {
@@ -240,10 +255,11 @@ fn is_jwt_like(core: &str) -> bool {
     if segments.next().is_some() {
         return false;
     }
+    let minimum = if first.starts_with("eyJ") { 8 } else { 20 };
     [first, second, third].iter().all(|segment| {
         let unpadded = segment.trim_end_matches('=');
         segment.len() - unpadded.len() <= 2
-            && unpadded.len() >= 20
+            && unpadded.len() >= minimum
             && unpadded
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -396,6 +412,20 @@ mod tests {
         let redacted = redact_text("Bearer , abcdefghijklmnopqrstuvwx");
         assert!(!redacted.contains("abcdefghijklmnopqrstuvwx"));
         assert!(redacted.contains(" , "));
+    }
+
+    #[test]
+    fn multiline_text_keeps_its_line_breaks() {
+        let redacted = redact_text("first line\nsecond\tline\nthird");
+        assert_eq!(redacted, "first line\nsecond\tline\nthird");
+    }
+
+    #[test]
+    fn short_segment_eyj_jwt_is_redacted() {
+        let short = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart123";
+        let redacted = redact_text(&format!("leaked {short} here"));
+        assert!(!redacted.contains(short), "{redacted}");
+        assert!(redacted.contains("[redacted]"));
     }
 
     #[test]

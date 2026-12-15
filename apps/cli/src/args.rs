@@ -81,9 +81,24 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Opt
                 };
                 set_target(&mut options, id.map_or(Target::Continue, Target::Resume))?;
             }
-            "--print" => options.print = true,
-            "--json" => options.json = true,
-            "--local" => options.local = true,
+            "--print" => {
+                if options.print {
+                    return Err("--print given twice".into());
+                }
+                options.print = true;
+            }
+            "--json" => {
+                if options.json {
+                    return Err("--json given twice".into());
+                }
+                options.json = true;
+            }
+            "--local" => {
+                if options.local {
+                    return Err("--local given twice".into());
+                }
+                options.local = true;
+            }
             "--start-server" | "--no-start-server" => {
                 let wanted = arg == "--start-server";
                 if start.is_some_and(|previous| previous != wanted) {
@@ -91,12 +106,24 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Opt
                 }
                 start = Some(wanted);
             }
-            "--remote" => options.remote = Some(value(&mut args, "--remote")?),
-            "--cwd" => options.cwd = Some(value(&mut args, "--cwd")?),
-            "--provider" => options.provider = Some(value(&mut args, "--provider")?),
-            "--model" => options.model = Some(value(&mut args, "--model")?),
-            "--variant" => options.variant = Some(value(&mut args, "--variant")?),
-            "--agent" => options.agent = Some(value(&mut args, "--agent")?),
+            "--remote" => set_value(
+                &mut options.remote,
+                value(&mut args, "--remote")?,
+                "--remote",
+            )?,
+            "--cwd" => set_value(&mut options.cwd, value(&mut args, "--cwd")?, "--cwd")?,
+            "--provider" => set_value(
+                &mut options.provider,
+                value(&mut args, "--provider")?,
+                "--provider",
+            )?,
+            "--model" => set_value(&mut options.model, value(&mut args, "--model")?, "--model")?,
+            "--variant" => set_value(
+                &mut options.variant,
+                value(&mut args, "--variant")?,
+                "--variant",
+            )?,
+            "--agent" => set_value(&mut options.agent, value(&mut args, "--agent")?, "--agent")?,
             "--" => words.extend(args.by_ref()),
             flag if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
             _ => words.push(arg),
@@ -139,6 +166,16 @@ fn set_target(options: &mut Options, target: Target) -> Result<(), String> {
     Ok(())
 }
 
+/// Sets a value option, rejecting a second occurrence instead of silently
+/// keeping the last one.
+fn set_value(slot: &mut Option<String>, value: String, name: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{name} given twice"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 fn value(args: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
     args.next()
         .filter(|value| !value.starts_with("--") && !value.is_empty())
@@ -173,6 +210,15 @@ mod tests {
             "--nope hi",
             "--start-server --no-start-server hi",
             "--start-server --remote a hi",
+            "--remote a --remote b hi",
+            "--cwd a --cwd b hi",
+            "--provider p --provider q --model p/m hi",
+            "--model p/m --model p/n hi",
+            "--variant a --variant b --model p/m hi",
+            "--agent a --agent b hi",
+            "--local --local hi",
+            "--print --print hi",
+            "--print --json --json hi",
         ] {
             assert!(of(bad).is_err(), "{bad}");
         }
