@@ -388,6 +388,20 @@ impl Events {
         }
     }
 
+    /// Per-envelope preprocessing for every envelope read from the
+    /// stream, whether it is the first or a follow-up read inside
+    /// the empty-translation loop: record the raw envelope, then
+    /// queue a background seed when it is a metadata-bearing tool
+    /// event whose name this stream never learned. Seeding runs in
+    /// the background, so a slow or failing refetch never stalls
+    /// event delivery behind it.
+    fn preprocess_envelope(&mut self, envelope: &protocol_v2::EventEnvelope) {
+        record::record_envelope(envelope);
+        if let Some((session_id, message_id, tool_id)) = seed_target(envelope, &self.translator) {
+            self.queue_seed(&session_id, &message_id, &tool_id);
+        }
+    }
+
     /// Queues a background seeding refetch for one session. The
     /// pump never awaits it: the triggering event is delivered
     /// ungated and later events pick the learned names up once
@@ -416,6 +430,42 @@ impl Events {
     }
 }
 
+/// The tool target an envelope needs seeded, when it is a
+/// metadata-bearing tool event naming a target this translator
+/// has not learned the name of. Other envelopes, and targets
+/// whose names are already known, need no seed.
+fn seed_target(
+    envelope: &protocol_v2::EventEnvelope,
+    translator: &server_events::ServerEventTranslator,
+) -> Option<(String, String, String)> {
+    if !matches!(
+        envelope.kind.as_str(),
+        "session.tool.progress" | "session.tool.success" | "session.tool.failed"
+    ) {
+        return None;
+    }
+    let session_id = envelope
+        .data
+        .get("sessionID")
+        .and_then(serde_json::Value::as_str)?;
+    let message_id = envelope
+        .data
+        .get("assistantMessageID")
+        .and_then(serde_json::Value::as_str)?;
+    let tool_id = envelope
+        .data
+        .get("id")
+        .and_then(serde_json::Value::as_str)?;
+    if translator.knows_tool_name(session_id, message_id, tool_id) {
+        return None;
+    }
+    Some((
+        session_id.to_owned(),
+        message_id.to_owned(),
+        tool_id.to_owned(),
+    ))
+}
+
 impl domain::EventSource for Events {
     fn next(&mut self) -> domain::NextEvent<'_> {
         Box::pin(async move {
@@ -425,38 +475,7 @@ impl domain::EventSource for Events {
             }
             let mut next = self.stream.next().await?;
             if let Ok(envelope) = &next {
-                record::record_envelope(envelope);
-                // Only a metadata-bearing tool event whose name this
-                // stream never learned triggers seeding, and seeding
-                // runs in the background: a slow or failing refetch
-                // must never stall event delivery behind it.
-                if matches!(
-                    envelope.kind.as_str(),
-                    "session.tool.progress" | "session.tool.success" | "session.tool.failed"
-                ) {
-                    let session_id = envelope
-                        .data
-                        .get("sessionID")
-                        .and_then(serde_json::Value::as_str);
-                    let message_id = envelope
-                        .data
-                        .get("assistantMessageID")
-                        .and_then(serde_json::Value::as_str);
-                    let tool_id = envelope.data.get("id").and_then(serde_json::Value::as_str);
-                    if let (Some(session_id), Some(message_id), Some(tool_id)) =
-                        (session_id, message_id, tool_id)
-                    {
-                        if !self
-                            .translator
-                            .knows_tool_name(session_id, message_id, tool_id)
-                        {
-                            let session_id = session_id.to_owned();
-                            let message_id = message_id.to_owned();
-                            let tool_id = tool_id.to_owned();
-                            self.queue_seed(&session_id, &message_id, &tool_id);
-                        }
-                    }
-                }
+                self.preprocess_envelope(envelope);
             }
             // Loop rather than expect: a translator that ever
             // yields no event for an envelope must not panic the
@@ -470,7 +489,7 @@ impl domain::EventSource for Events {
                         }
                         next = self.stream.next().await?;
                         if let Ok(envelope) = &next {
-                            record::record_envelope(envelope);
+                            self.preprocess_envelope(envelope);
                         }
                     }
                     Err(error) => return Some(Err(backend_error(error))),
@@ -1112,6 +1131,52 @@ mod tests {
         assert_eq!(policy.mention_dialect, MentionDialect::OpenCodeUri);
         assert_eq!(policy.rewind_model, RewindModel::StagedFiles);
         assert_eq!(policy.goal_model, GoalModel::Rounds);
+    }
+
+    #[test]
+    fn a_later_tool_envelope_still_needs_a_seed() {
+        use serde_json::json;
+
+        use super::seed_target;
+        use crate::server_events::ServerEventTranslator;
+
+        // A stream that has learned no tool names. The first
+        // envelope is an ordinary text delta: it yields the event
+        // the loop returns at once in production.
+        let translator = ServerEventTranslator::new();
+        let first: protocol_v2::EventEnvelope = serde_json::from_value(json!({
+            "id": "evt_1",
+            "type": "session.text.delta",
+            "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "delta": "hi"}
+        }))
+        .expect("first envelope decodes");
+        assert_eq!(
+            seed_target(&first, &translator),
+            None,
+            "a non-tool envelope never needs a seed"
+        );
+
+        // The second envelope -- e.g. one read inside the
+        // empty-translation loop after a first envelope translated
+        // to nothing -- is a tool progress event for a target this
+        // stream never heard named. It must still be recognised as
+        // needing a seed, or its live children are lost.
+        let second: protocol_v2::EventEnvelope = serde_json::from_value(json!({
+            "id": "evt_2",
+            "type": "session.tool.progress",
+            "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1", "metadata": {}}
+        }))
+        .expect("second envelope decodes");
+        assert_eq!(
+            seed_target(&second, &translator),
+            Some(("ses_1".to_owned(), "msg_1".to_owned(), "call_1".to_owned())),
+            "a later tool envelope for an unknown target needs a seed"
+        );
+
+        // Once the name is known, the same envelope needs no seed.
+        let mut seeded = ServerEventTranslator::new();
+        seeded.seed_tool_name("ses_1", "msg_1", "call_1", "execute");
+        assert_eq!(seed_target(&second, &seeded), None);
     }
 
     #[test]
