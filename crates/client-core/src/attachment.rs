@@ -227,16 +227,20 @@ fn image_for_extension(extension: &str) -> Option<ImageKind> {
 }
 
 fn sniff_image(bytes: &[u8]) -> Option<ImageKind> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    // Magic bytes alone are not an image: each format must also carry
+    // its minimal structure (a first chunk or segment with plausible
+    // dimensions and lengths), so garbage that merely starts with a
+    // signature is not sent as an image.
+    if looks_like_png(bytes) {
         return Some(ImageKind::Png);
     }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    if looks_like_jpeg(bytes) {
         return Some(ImageKind::Jpeg);
     }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+    if looks_like_gif(bytes) {
         return Some(ImageKind::Gif);
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    if looks_like_webp(bytes) {
         return Some(ImageKind::WebP);
     }
     if looks_like_bmp(bytes) {
@@ -245,15 +249,96 @@ fn sniff_image(bytes: &[u8]) -> Option<ImageKind> {
     None
 }
 
+fn looks_like_png(bytes: &[u8]) -> bool {
+    // Signature, then the first chunk must be a well-formed IHDR:
+    // declared length 13, non-zero dimensions, and a legal bit
+    // depth / colour type pair. The full first chunk including its
+    // CRC field must be present (33 bytes minimum); the CRC value
+    // itself is not verified.
+    if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    if u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) != 13
+        || &bytes[12..16] != b"IHDR"
+    {
+        return false;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    width != 0
+        && height != 0
+        && matches!(bytes[24], 1 | 2 | 4 | 8 | 16)
+        && matches!(bytes[25], 0 | 2 | 3 | 4 | 6)
+}
+
+fn looks_like_jpeg(bytes: &[u8]) -> bool {
+    // SOI, one length-bearing marker segment that fits in the
+    // payload, and an EOI marker as the final two bytes.
+    if bytes.len() < 6 || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return false;
+    }
+    let marker = bytes[3];
+    if matches!(marker, 0x00 | 0xFF | 0xD8 | 0xD9) {
+        return false;
+    }
+    let segment_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    segment_len >= 2 && 4 + segment_len <= bytes.len() && bytes.ends_with(&[0xFF, 0xD9])
+}
+
+fn looks_like_gif(bytes: &[u8]) -> bool {
+    // Header, a logical screen descriptor with non-zero dimensions,
+    // and the 0x3B trailer as the final byte.
+    if bytes.len() < 14 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return false;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]);
+    width != 0 && height != 0 && bytes[bytes.len() - 1] == 0x3B
+}
+
+fn looks_like_webp(bytes: &[u8]) -> bool {
+    // RIFF container whose declared size fits, holding a WebP chunk
+    // whose declared size also fits.
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let riff_span = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize + 8;
+    if riff_span > bytes.len() || riff_span < 20 {
+        return false;
+    }
+    if !matches!(&bytes[12..16], b"VP8 " | b"VP8L" | b"VP8X") {
+        return false;
+    }
+    let chunk_span = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    20 + chunk_span <= bytes.len()
+}
+
 fn looks_like_bmp(bytes: &[u8]) -> bool {
     // "BM" alone is two text bytes. A BMP file header also carries zero
-    // reserved fields and a pixel-data offset past the header, so a text
-    // file that merely starts with those letters is not claimed as BMP.
-    if bytes.len() < 14 || !bytes.starts_with(b"BM") || bytes[6..10] != [0, 0, 0, 0] {
+    // reserved fields, a known DIB header size, non-zero dimensions,
+    // and a pixel-data offset past the headers and inside the file,
+    // so a text file that merely starts with those letters is not
+    // claimed as BMP and a header-only stub is not admitted either.
+    if bytes.len() < 26 || !bytes.starts_with(b"BM") || bytes[6..10] != [0, 0, 0, 0] {
         return false;
     }
     let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-    data_offset == 0 || (14..=bytes.len()).contains(&data_offset)
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    if !matches!(dib_size, 12 | 16 | 40 | 52 | 56 | 108 | 124) {
+        return false;
+    }
+    if data_offset < 14 + dib_size as usize || data_offset >= bytes.len() {
+        return false;
+    }
+    if dib_size >= 40 {
+        let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        width != 0 && height != 0
+    } else {
+        let width = u16::from_le_bytes([bytes[18], bytes[19]]);
+        let height = u16::from_le_bytes([bytes[20], bytes[21]]);
+        width != 0 && height != 0
+    }
 }
 
 fn looks_like_pdf(bytes: &[u8]) -> bool {
@@ -299,7 +384,11 @@ mod tests {
         backend_opencode::open_code_prompt_policy()
     }
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    // Minimal structurally complete PNG: signature, a 13-byte IHDR
+    // chunk (1x1, 8-bit truecolour) and its CRC field. The CRC value
+    // is not verified by the sniffer.
+    const PNG: &[u8] =
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x00\x00\x00\x00";
 
     fn pdf() -> Vec<u8> {
         let mut bytes = b"%PDF-1.7\n".to_vec();
@@ -314,6 +403,69 @@ mod tests {
             admit_bytes("pixel.png", PNG, policy()),
             Ok(Admitted::Image(ImageKind::Png))
         );
+    }
+
+    #[test]
+    fn bare_magic_bytes_are_not_admitted_as_images() {
+        // Signature only: no IHDR chunk follows the PNG signature.
+        let bare_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        assert!(matches!(
+            admit_bytes("bare.png", bare_png, policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
+        // SOI and a marker prefix, with no segment or EOI after it.
+        assert!(matches!(
+            admit_bytes("bare.jpg", &[0xFF, 0xD8, 0xFF, 0xE0], policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
+        // PNG signature followed by a zero-dimension IHDR.
+        let mut zero_width = PNG.to_vec();
+        zero_width[16..20].copy_from_slice(&0_u32.to_be_bytes());
+        assert!(matches!(
+            admit_bytes("zero.png", &zero_width, policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn jpeg_gif_and_webp_with_minimal_structure_are_admitted() {
+        // SOI, one APP0 segment of declared length 16, then EOI.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend_from_slice(b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(
+            admit_bytes("photo.jpg", &jpeg, policy()),
+            Ok(Admitted::Image(ImageKind::Jpeg))
+        );
+
+        // Header, 1x1 logical screen descriptor, trailer byte.
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x3b";
+        assert_eq!(
+            admit_bytes("anim.gif", gif, policy()),
+            Ok(Admitted::Image(ImageKind::Gif))
+        );
+
+        // RIFF of size 12 holding an empty VP8 chunk.
+        let webp = b"RIFF\x0c\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
+        assert_eq!(
+            admit_bytes("pic.webp", webp, policy()),
+            Ok(Admitted::Image(ImageKind::WebP))
+        );
+    }
+
+    #[test]
+    fn a_bmp_with_a_zero_pixel_data_offset_is_rejected() {
+        let mut bmp = vec![0_u8; 58];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58_u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&0_u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1_i32.to_le_bytes());
+        assert!(matches!(
+            admit_bytes("stub.bmp", &bmp, policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
     }
 
     #[test]
@@ -396,11 +548,13 @@ mod tests {
             Ok(Admitted::File("text/plain"))
         );
         // A header-shaped BMP is still claimed by sniffing.
-        let mut bmp = vec![0_u8; 54];
+        let mut bmp = vec![0_u8; 58];
         bmp[0..2].copy_from_slice(b"BM");
-        bmp[2..6].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[2..6].copy_from_slice(&58_u32.to_le_bytes());
         bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
         bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1_i32.to_le_bytes());
         assert_eq!(
             admit_bytes("image.bmp", &bmp, policy()),
             Ok(Admitted::Image(ImageKind::Bmp))
