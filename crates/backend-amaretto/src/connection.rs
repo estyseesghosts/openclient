@@ -559,7 +559,10 @@ impl AmarettoConnection {
                 })?;
                 *epoch = next;
             }
-            if let Ok(mut version) = self.version.lock() {
+            {
+                let mut version = self.version.lock().map_err(|_| {
+                    BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+                })?;
                 *version = daemon;
             }
             let transport = match shared {
@@ -3087,6 +3090,53 @@ mod tests {
             "live cache after reconnect equals the re-attached snapshot"
         );
         assert_eq!(block_texts(&cached), vec!["partial".to_owned()]);
+        daemon.shutdown().await;
+    }
+
+    async fn connection_to(daemon: &FakeDaemon) -> AmarettoConnection {
+        let (daemon_name, stream) = crate::handshake_async(daemon.socket_path())
+            .await
+            .expect("async hello");
+        AmarettoConnection::new(
+            ServerId::new(),
+            ConnectionEpoch::new(7),
+            daemon_name,
+            stream,
+            Some(daemon.socket_path().to_path_buf()),
+            Arc::new(DeferredAgents::new()),
+        )
+    }
+
+    /// Drops the client socket and waits until the reader sees it.
+    async fn drop_and_wait(daemon: &FakeDaemon, connection: &AmarettoConnection) {
+        daemon.drop_client_connections();
+        for _ in 0..200 {
+            if connection.transport().expect("transport").is_closed() {
+                return;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        panic!("the reader never saw the dropped connection");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_with_a_poisoned_version_lock_reports_failure() {
+        let daemon = FakeDaemon::start(Scenario::default())
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        drop_and_wait(&daemon, &connection).await;
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _held = connection.version.lock().expect("version lock");
+                panic!("poison the version lock");
+            });
+            assert!(poisoner.join().is_err(), "the poisoning thread panics");
+        });
+        let Err(error) = connection.live_transport().await else {
+            panic!("a reconnect that cannot store the daemon version must not succeed");
+        };
+        assert_eq!(error.kind, ErrorKind::Transport);
         daemon.shutdown().await;
     }
 }
