@@ -117,6 +117,10 @@ pub(crate) struct SessionCache {
     /// child session that owns it, so two sessions never share a
     /// slot and answering one cannot clobber the other.
     pub prompts: Vec<Prompt>,
+    /// Set once the cap has dropped a pending prompt from `prompts`.
+    /// After that an id missing from the cache proves nothing: the
+    /// daemon may still hold the dropped prompt open.
+    pub prompts_evicted: bool,
     /// Staged rewind for this session, when one is staged.
     pub staged_rewind: Option<StagedRewind>,
     /// Last reported core and turn state.
@@ -159,6 +163,7 @@ impl SessionCache {
         let excess = self.prompts.len().saturating_sub(MAX_PENDING_PROMPTS);
         if excess > 0 {
             self.prompts.drain(..excess);
+            self.prompts_evicted = true;
         }
     }
 }
@@ -949,6 +954,38 @@ mod tests {
         let cache = state.sessions.get("s-1").expect("cache");
         assert_eq!(cache.last_seq, Some(7));
         assert_eq!(cache.unknown_events, vec!["future.thing".to_owned()]);
+    }
+
+    #[test]
+    fn prompt_eviction_marks_the_cache_incomplete() {
+        use amaretto_proto::client::PromptKind;
+        let prompt = |prompt_id: &str| Prompt {
+            prompt_id: prompt_id.to_owned(),
+            tool_call_id: "call".to_owned(),
+            title: "Run?".to_owned(),
+            detail: "ls".to_owned(),
+            choices: Vec::new(),
+            kind: PromptKind::Approval,
+            allow_text: false,
+            text_placeholder: None,
+            timeout_s: None,
+            via_child: None,
+        };
+        let mut cache = SessionCache::default();
+        cache.note_prompt(prompt("p-first"));
+        assert!(!cache.prompts_evicted, "a cache under the cap is complete");
+        for n in 0..MAX_PENDING_PROMPTS {
+            cache.note_prompt(prompt(&format!("p-{n}")));
+        }
+        assert_eq!(cache.prompts.len(), MAX_PENDING_PROMPTS);
+        assert!(
+            cache.prompt_by_id("p-first").is_none(),
+            "the oldest is dropped"
+        );
+        assert!(
+            cache.prompts_evicted,
+            "a dropped prompt must leave the cache marked incomplete"
+        );
     }
 
     #[test]
