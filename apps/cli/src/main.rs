@@ -121,18 +121,36 @@ fn directory(options: &Options, remote: bool) -> Result<String, String> {
     let given = options.cwd.as_deref();
     if remote {
         let path = given.ok_or("a remote server needs --cwd for a new session")?;
-        let absolute = path.starts_with('/')
-            || path.starts_with("\\\\")
-            || path.as_bytes().get(1) == Some(&b':');
-        return absolute
-            .then(|| path.to_owned())
-            .ok_or_else(|| "--cwd must be absolute on a remote server".to_owned());
+        return absolute_on_server(path);
     }
     let here = std::env::current_dir().map_err(|error| error.to_string())?;
     Ok(given
         .map_or_else(|| here.clone(), |path| here.join(path))
         .display()
         .to_string())
+}
+
+/// The spelling a continued session must have. On a remote server there is
+/// no local current directory to fall back to, so --cwd is required, as it
+/// already was for a new session; without it "continue" would pick the most
+/// recently updated session in any directory the server knows about.
+fn continue_directory(options: &Options, remote: bool) -> Result<String, String> {
+    if remote {
+        let path = options
+            .cwd
+            .as_deref()
+            .ok_or("a remote server needs --cwd to continue a session in that directory")?;
+        return absolute_on_server(path);
+    }
+    directory(options, false)
+}
+
+fn absolute_on_server(path: &str) -> Result<String, String> {
+    let absolute =
+        path.starts_with('/') || path.starts_with("\\\\") || path.as_bytes().get(1) == Some(&b':');
+    absolute
+        .then(|| path.to_owned())
+        .ok_or_else(|| "--cwd must be absolute on a remote server".to_owned())
 }
 
 async fn run(options: Options) -> Result<ExitCode, String> {
@@ -182,17 +200,13 @@ async fn run(options: Options) -> Result<ExitCode, String> {
             SessionId::try_new(id.as_str()).map_err(|error| error.to_string())?,
         ),
         Target::Continue => {
-            let location = if remote && options.cwd.is_none() {
-                None
-            } else {
-                Some(directory(&options, remote)?)
-            };
+            let location = continue_directory(&options, remote)?;
             handle
                 .snapshot()
                 .sessions
                 .iter()
                 .filter(|session| session.parent.is_none())
-                .filter(|session| location.as_ref().is_none_or(|l| &session.location == l))
+                .filter(|session| session.location == location)
                 .max_by_key(|session| session.updated_ms)
                 .map(|session| session.key.clone())
                 .ok_or("there is no session to continue there")?
@@ -376,8 +390,11 @@ fn print_answer(options: &Options, session: &str, answer: &str) -> Result<(), St
 mod tests {
     use std::time::Duration;
 
+    use super::continue_directory;
+    use super::directory;
     use super::redacted;
     use super::with_deadline;
+    use crate::args::Options;
 
     #[tokio::test]
     async fn a_deadline_bounds_a_wait_that_never_finishes() {
@@ -406,9 +423,52 @@ mod tests {
         let printed = redacted(
             "connect failed password=hunter2 Bearer abcdef-secret-token https://opencode:swordfish@example.test:4096 token=tok_secretvalue",
         );
-        for secret in ["hunter2", "abcdef-secret-token", "swordfish", "tok_secretvalue"] {
+        for secret in [
+            "hunter2",
+            "abcdef-secret-token",
+            "swordfish",
+            "tok_secretvalue",
+        ] {
             assert!(!printed.contains(secret), "{printed}");
         }
         assert!(printed.contains("[redacted]"), "{printed}");
+    }
+
+    #[test]
+    fn remote_continue_requires_an_absolute_cwd() {
+        // Regression (audit #239): remote --continue with no --cwd used to
+        // pick the latest session across every directory on the server.
+        let error = continue_directory(&Options::default(), true)
+            .expect_err("remote continue without --cwd is an error");
+        assert!(error.contains("--cwd"), "{error}");
+        let relative = Options {
+            cwd: Some("relative".to_owned()),
+            ..Options::default()
+        };
+        let error = continue_directory(&relative, true).expect_err("relative --cwd is an error");
+        assert!(error.contains("absolute"), "{error}");
+        let absolute = Options {
+            cwd: Some("/srv/work".to_owned()),
+            ..Options::default()
+        };
+        assert_eq!(
+            continue_directory(&absolute, true).expect("absolute --cwd"),
+            "/srv/work"
+        );
+        // A new remote session keeps the same absolute-cwd rule.
+        assert!(directory(&relative, true).is_err());
+        assert_eq!(
+            directory(&absolute, true).expect("absolute --cwd"),
+            "/srv/work"
+        );
+    }
+
+    #[test]
+    fn local_continue_defaults_to_the_current_directory() {
+        let here = std::env::current_dir().expect("current directory");
+        assert_eq!(
+            continue_directory(&Options::default(), false).expect("local continue"),
+            here.display().to_string()
+        );
     }
 }
