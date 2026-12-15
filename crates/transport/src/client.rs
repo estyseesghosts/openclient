@@ -98,6 +98,17 @@ pub struct ClientLimits {
     pub sse_buffer_bytes: usize,
     /// Maximum single SSE event payload.
     pub sse_event_bytes: usize,
+    /// How long a live event stream may go without a chunk before it
+    /// expires. Each chunk that arrives resets the budget, so a healthy
+    /// long-lived subscription is not cut off. Expiry surfaces as a
+    /// clean end-of-stream, so the caller's reconnect path takes over
+    /// instead of the pump blocking forever on a wedged connection.
+    ///
+    /// No heartbeat cadence is documented for the pinned server in this
+    /// repository, so the 90s default is a chosen bound: long enough to
+    /// absorb a quiet server, short enough that a silent freeze is
+    /// noticed and reconnected.
+    pub stream_idle_timeout: Duration,
 }
 
 impl Default for ClientLimits {
@@ -109,6 +120,7 @@ impl Default for ClientLimits {
             max_error_bytes: 64 * 1024,
             sse_buffer_bytes: 1024 * 1024,
             sse_event_bytes: 512 * 1024,
+            stream_idle_timeout: Duration::from_secs(90),
         }
     }
 }
@@ -1670,11 +1682,13 @@ impl OpenCodeClient {
         if let Some(credential) = &self.credential {
             request = credential.apply(request);
         }
-        // Bound only the header phase: a server that accepts and never
-        // sends headers must fail here so reconnect machinery engages.
-        // The streaming body that follows is deliberately unbounded by
-        // this deadline; a reqwest request timeout would kill a healthy
-        // long-lived subscription at the same duration.
+        // Bound the header phase: a server that accepts and never sends
+        // headers must fail here so reconnect machinery engages. The
+        // streaming body that follows is not bounded by this deadline;
+        // `EventStream::next` bounds each individual read by
+        // `stream_idle_timeout` instead, and every chunk resets that
+        // budget, so a healthy long-lived subscription survives while a
+        // silent one expires into the reconnect path.
         let response = match tokio::time::timeout(self.limits.request_timeout, request.send()).await
         {
             Ok(result) => result.map_err(|error| TransportError::from_reqwest(&error))?,
@@ -1701,6 +1715,8 @@ impl OpenCodeClient {
             parser: SseParser::new(self.limits.sse_buffer_bytes, self.limits.sse_event_bytes),
             pending: VecDeque::new(),
             terminal_error: None,
+            idle_timeout: self.limits.stream_idle_timeout,
+            ended: false,
             server: self.server,
             epoch: self.epoch,
         })
@@ -1825,6 +1841,8 @@ pub struct EventStream {
     parser: SseParser,
     pending: VecDeque<SseEvent>,
     terminal_error: Option<TransportError>,
+    idle_timeout: Duration,
+    ended: bool,
     server: ServerId,
     epoch: ConnectionEpoch,
 }
@@ -1844,7 +1862,10 @@ impl EventStream {
 
     /// Produces the next decoded event.
     ///
-    /// Returns `None` at clean end-of-stream. A payload decode error is
+    /// Returns `None` at clean end-of-stream, and also when no chunk
+    /// arrives within `stream_idle_timeout`: idle expiry is a stream
+    /// end, not an error, so the caller's reconnect path takes over
+    /// exactly as it does for a clean close. A payload decode error is
     /// returned for that event only and the stream remains usable. A parser
     /// failure is terminal: the parser state is unrecoverable, so the same
     /// error is returned by every later call and the caller must reconnect.
@@ -1856,8 +1877,15 @@ impl EventStream {
             if let Some(event) = self.pending.pop_front() {
                 return Some(decode_envelope(&event));
             }
-            match self.response.chunk().await {
-                Ok(Some(chunk)) => match self.parser.push(&chunk) {
+            if self.ended {
+                return None;
+            }
+            match tokio::time::timeout(self.idle_timeout, self.response.chunk()).await {
+                Err(_) => {
+                    self.ended = true;
+                    return None;
+                }
+                Ok(Ok(Some(chunk))) => match self.parser.push(&chunk) {
                     Ok(events) => self.pending.extend(events),
                     Err(error) => {
                         let error =
@@ -1866,7 +1894,7 @@ impl EventStream {
                         return Some(Err(error));
                     }
                 },
-                Ok(None) => match self.parser.finish() {
+                Ok(Ok(None)) => match self.parser.finish() {
                     Ok(events) if !events.is_empty() => self.pending.extend(events),
                     Ok(_) => return None,
                     Err(error) => {
@@ -1876,7 +1904,7 @@ impl EventStream {
                         return Some(Err(error));
                     }
                 },
-                Err(error) => return Some(Err(TransportError::from_reqwest(&error))),
+                Ok(Err(error)) => return Some(Err(TransportError::from_reqwest(&error))),
             }
         }
     }
@@ -2293,6 +2321,118 @@ mod tests {
             .expect("terminal result kept")
             .expect_err("same terminal failure");
         assert_eq!(second.message, first.message);
+    }
+
+    #[tokio::test]
+    async fn a_silent_event_stream_expires_as_clean_end() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                // Hold the connection open and never send a chunk: the
+                // wedged-but-open shape that used to block forever.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let limits = ClientLimits {
+            stream_idle_timeout: Duration::from_millis(100),
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            limits,
+        )
+        .expect("client");
+        let mut stream = client.event_stream().await.expect("subscription opens");
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("idle expiry must not hang the pump");
+        assert!(first.is_none(), "idle expiry is a clean stream end");
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("an expired stream stays ended");
+        assert!(second.is_none(), "idle expiry is latched, not flaky");
+    }
+
+    #[tokio::test]
+    async fn chunks_within_the_idle_budget_keep_the_event_stream_alive() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        fn chunk(payload: &str) -> String {
+            format!("{:x}\r\n{payload}\r\n", payload.len())
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                // Six heartbeats at 40ms intervals: each chunk resets the
+                // 150ms idle budget, so the stream outlives the budget in
+                // total without ever expiring.
+                for _ in 0..6 {
+                    let _ = socket.write_all(chunk(": heartbeat\n\n").as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                let event =
+                    "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
+                let _ = socket.write_all(chunk(event).as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let limits = ClientLimits {
+            stream_idle_timeout: Duration::from_millis(150),
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            limits,
+        )
+        .expect("client");
+        let mut stream = client.event_stream().await.expect("subscription opens");
+        let envelope = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a yielding stream must not be cut off")
+            .expect("event result")
+            .expect("event decodes");
+        assert_eq!(envelope.kind, "server.connected");
     }
 
     #[test]

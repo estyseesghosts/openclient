@@ -47,6 +47,15 @@ use tokio::sync::oneshot;
 
 /// How long one request may wait for the daemon's reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the reader may go without a complete frame before the
+/// connection is treated as ended. No frame cadence is documented for
+/// the daemon in this repository or the proto crate, so 90s is a
+/// chosen bound: a silent-but-open socket expires into the existing
+/// closed-transport reconnect path instead of blocking the reader
+/// forever, while any frame at all resets the budget. Expiry is a
+/// transport end, so pending waiters fail admission-unknown rather
+/// than being told the daemon refused them.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Broadcast depth for notifications. A subscriber that falls further
 /// behind is told its stream lagged rather than silently losing frames.
 const NOTIFICATION_CAPACITY: usize = 256;
@@ -491,6 +500,19 @@ impl Transport {
     /// Like spawn, but inherits a previous generation cache so a
     /// reconnect keeps seq memory and retained diagnostics.
     pub(crate) fn spawn_with_shared(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> Self {
+        Self::spawn_with_idle_timeout(stream, shared, STREAM_IDLE_TIMEOUT)
+    }
+
+    /// Like [`Self::spawn_with_shared`], with an explicit bound on how
+    /// long the reader waits for the next frame. Expiry ends the
+    /// transport exactly like a closed stream: pending waiters fail
+    /// admission-unknown and `is_closed` starts reporting true, so
+    /// the reconnect path takes over.
+    pub(crate) fn spawn_with_idle_timeout(
+        stream: UnixStream,
+        shared: Arc<Mutex<SharedState>>,
+        idle_timeout: Duration,
+    ) -> Self {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (writer_tx, mut writer_rx) = mpsc::channel::<Envelope>(WRITER_CAPACITY);
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
@@ -522,8 +544,19 @@ impl Transport {
             tokio::spawn(async move {
                 let mut read_half = read_half;
                 let terminal: BackendError = loop {
-                    match amaretto_proto::codec::read_frame(&mut read_half).await {
-                        Ok(Some(frame)) => {
+                    let read = tokio::time::timeout(
+                        idle_timeout,
+                        amaretto_proto::codec::read_frame(&mut read_half),
+                    )
+                    .await;
+                    match read {
+                        Err(_) => {
+                            break BackendError::new(
+                                ErrorKind::Transport,
+                                "amaretto connection went silent; treating it as closed",
+                            );
+                        }
+                        Ok(Ok(Some(frame))) => {
                             if frame.t == "reply" {
                                 if let Some(id) = frame.id {
                                     let waiter =
@@ -541,13 +574,13 @@ impl Transport {
                                 body: frame.body.clone(),
                             });
                         }
-                        Ok(None) => {
+                        Ok(Ok(None)) => {
                             break BackendError::new(
                                 ErrorKind::Transport,
                                 "amaretto connection closed",
                             );
                         }
-                        Err(error) => break frame_failure(&error),
+                        Ok(Err(error)) => break frame_failure(&error),
                     }
                 };
                 if let Ok(mut state) = shared.lock() {
@@ -1265,5 +1298,65 @@ mod tests {
             assert_eq!(again.kind, error.kind);
             server.await.expect("server task");
         }
+    }
+
+    #[tokio::test]
+    async fn silent_daemon_times_out_the_reader_and_closes_the_transport() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("pair");
+        let transport = Transport::spawn_with_idle_timeout(
+            client_stream,
+            Arc::new(Mutex::new(SharedState::default())),
+            Duration::from_millis(100),
+        );
+        let server = tokio::spawn(async move {
+            let _request = server_reads_one(&mut server_stream).await;
+            // Never reply and never close: the wedged-but-open shape.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            transport.request_with_id("daemon.status", None, serde_json::json!({})),
+        )
+        .await
+        .expect("idle expiry must fail the waiter, not hang it")
+        .expect_err("silent daemon");
+        assert_eq!(error.kind, ErrorKind::Transport);
+        assert!(error.kind.admission_unknown(), "{error:?}");
+        assert!(error.message.contains("went silent"), "{error:?}");
+        assert!(transport.is_closed(), "expiry closes the transport");
+        let terminal = transport.terminal_error().expect("terminal error kept");
+        assert!(terminal.message.contains("went silent"), "{terminal:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn frames_within_the_idle_budget_keep_the_transport_open() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("pair");
+        let transport = Transport::spawn_with_idle_timeout(
+            client_stream,
+            Arc::new(Mutex::new(SharedState::default())),
+            Duration::from_millis(150),
+        );
+        let mut notifications = transport.subscribe();
+        let server = tokio::spawn(async move {
+            // Six frames at 40ms intervals: each resets the 150ms
+            // budget, so the stream outlives it in total.
+            for _ in 0..6 {
+                let frame = Envelope::notify("state", None, serde_json::json!({ "beat": true }));
+                amaretto_proto::codec::write_frame(&mut server_stream, &frame)
+                    .await
+                    .expect("heartbeat write");
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+        for _ in 0..6 {
+            let received = tokio::time::timeout(Duration::from_secs(5), notifications.recv())
+                .await
+                .expect("a yielding daemon must not be cut off")
+                .expect("notification");
+            assert_eq!(received.t, "state");
+        }
+        assert!(!transport.is_closed(), "yielding stream stays open");
+        server.await.expect("server task");
     }
 }
