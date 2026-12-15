@@ -19,7 +19,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use platform_api::LocalRegistrationSource;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::sync::Mutex;
 
 use profiles::probe;
@@ -93,15 +93,42 @@ pub struct EnsureReady {
     pub version: String,
 }
 
-enum Slot {
-    Idle,
-    Running(Vec<oneshot::Sender<Arc<Result<EnsureReady, EnsureFailure>>>>),
+/// Which managed command an attempt runs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnsureOperation {
+    /// `opencode service start`.
+    Start,
+    /// `opencode service restart`.
+    Restart,
+}
+
+type AttemptOutcome = Arc<Result<EnsureReady, EnsureFailure>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AttemptKey {
+    command: std::path::PathBuf,
+    source: LocalRegistrationSource,
+    operation: EnsureOperation,
+}
+
+struct RunningAttempt {
+    key: AttemptKey,
+    sender: watch::Sender<Option<AttemptOutcome>>,
 }
 
 /// Shares one in-progress ensure attempt across retries, windows and
 /// reconnect/bootstrap races.
+///
+/// Attempts are keyed by command and registration source, so a caller never
+/// receives a result verified against somebody else's source. A caller asking
+/// for the other operation (start versus restart) against the same command
+/// and source waits for the running attempt to finish and then runs its own,
+/// rather than racing it. The attempt itself runs in a detached task owned by
+/// the coordinator: dropping or cancelling one caller's future never cancels
+/// the attempt, so a cancelled leader cannot wedge the slot for later callers.
 pub struct EnsureCoordinator {
-    state: Mutex<Slot>,
+    state: Arc<Mutex<Vec<RunningAttempt>>>,
 }
 
 impl Default for EnsureCoordinator {
@@ -115,72 +142,108 @@ impl EnsureCoordinator {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(Slot::Idle),
+            state: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Ensures the default service, joining an in-progress attempt if present.
+    /// Ensures the default service, joining an in-progress start for the
+    /// same command and source if present.
     pub async fn ensure(
         &self,
         command: &Path,
         source: LocalRegistrationSource,
         runner: Arc<dyn EnsureRunner>,
         timeout: Duration,
-    ) -> Arc<Result<EnsureReady, EnsureFailure>> {
-        let receiver = {
-            let mut slot = self.state.lock().await;
-            match &mut *slot {
-                Slot::Running(waiters) => {
-                    let (sender, receiver) = oneshot::channel();
-                    waiters.push(sender);
-                    Some(receiver)
-                }
-                Slot::Idle => {
-                    *slot = Slot::Running(Vec::new());
-                    None
-                }
-            }
-        };
-        if let Some(receiver) = receiver {
-            return receiver.await.unwrap_or_else(|_| {
-                Arc::new(Err(EnsureFailure::StartFailed {
-                    reason: "the ensure attempt was cancelled".into(),
-                }))
-            });
-        }
-
-        let outcome = Arc::new(self.run_once(command, source, runner, timeout).await);
-        let mut slot = self.state.lock().await;
-        let waiters = match std::mem::replace(&mut *slot, Slot::Idle) {
-            Slot::Running(waiters) => waiters,
-            Slot::Idle => Vec::new(),
-        };
-        drop(slot);
-        for waiter in waiters {
-            let _ = waiter.send(outcome.clone());
-        }
-        outcome
+    ) -> AttemptOutcome {
+        self.attempt(EnsureOperation::Start, command, source, runner, timeout)
+            .await
     }
 
-    async fn run_once(
+    /// Runs the explicit repair command, joining an in-progress restart for
+    /// the same command and source if present.
+    pub async fn restart(
         &self,
         command: &Path,
         source: LocalRegistrationSource,
         runner: Arc<dyn EnsureRunner>,
         timeout: Duration,
-    ) -> Result<EnsureReady, EnsureFailure> {
-        let command = command.to_owned();
-        let started = tokio::task::spawn_blocking(move || runner.start(&command, timeout))
+    ) -> AttemptOutcome {
+        self.attempt(EnsureOperation::Restart, command, source, runner, timeout)
             .await
-            .unwrap_or_else(|_| StartOutcome::Failed("the starter task stopped".into()));
+    }
+
+    async fn attempt(
+        &self,
+        operation: EnsureOperation,
+        command: &Path,
+        source: LocalRegistrationSource,
+        runner: Arc<dyn EnsureRunner>,
+        timeout: Duration,
+    ) -> AttemptOutcome {
+        loop {
+            let (mut receiver, join_other_operation) = {
+                let mut running = self.state.lock().await;
+                let existing = running
+                    .iter()
+                    .find(|entry| entry.key.command == command && entry.key.source == source);
+                match existing {
+                    Some(entry) => (entry.sender.subscribe(), entry.key.operation != operation),
+                    None => {
+                        let key = AttemptKey {
+                            command: command.to_owned(),
+                            source: source.clone(),
+                            operation,
+                        };
+                        let (sender, receiver) = watch::channel(None);
+                        running.push(RunningAttempt {
+                            key: key.clone(),
+                            sender: sender.clone(),
+                        });
+                        drop(running);
+                        let state = self.state.clone();
+                        let command = command.to_owned();
+                        let source = source.clone();
+                        let runner = runner.clone();
+                        tokio::spawn(async move {
+                            let outcome = Arc::new(
+                                Self::run_once(operation, command, source, runner, timeout).await,
+                            );
+                            {
+                                let mut running = state.lock().await;
+                                running.retain(|entry| entry.key != key);
+                            }
+                            let _ = sender.send(Some(outcome));
+                        });
+                        (receiver, false)
+                    }
+                }
+            };
+            let outcome = await_outcome(&mut receiver).await;
+            if join_other_operation {
+                continue;
+            }
+            return outcome;
+        }
+    }
+
+    async fn run_once(
+        operation: EnsureOperation,
+        command: std::path::PathBuf,
+        source: LocalRegistrationSource,
+        runner: Arc<dyn EnsureRunner>,
+        timeout: Duration,
+    ) -> Result<EnsureReady, EnsureFailure> {
+        let started = tokio::task::spawn_blocking(move || match operation {
+            EnsureOperation::Start => runner.start(&command, timeout),
+            EnsureOperation::Restart => runner.restart(&command, timeout),
+        })
+        .await
+        .unwrap_or_else(|_| StartOutcome::Failed("the starter task stopped".into()));
         match started {
             StartOutcome::Succeeded => {}
             StartOutcome::Failed(reason) => return Err(EnsureFailure::StartFailed { reason }),
             StartOutcome::TimedOut => return Err(EnsureFailure::TimedOut),
         }
-
-        // The command's stdout is not authority. Rediscover and verify the
-        // registration and PID before this can become a connection source.
         match probe(
             &source,
             None,
@@ -199,10 +262,23 @@ impl EnsureCoordinator {
     /// Whether an attempt is currently in progress.
     #[must_use]
     pub async fn is_running(&self) -> bool {
-        matches!(*self.state.lock().await, Slot::Running(_))
+        !self.state.lock().await.is_empty()
     }
 }
 
+async fn await_outcome(receiver: &mut watch::Receiver<Option<AttemptOutcome>>) -> AttemptOutcome {
+    match receiver.wait_for(|value| value.is_some()).await {
+        Ok(value) => match &*value {
+            Some(outcome) => outcome.clone(),
+            None => Arc::new(Err(EnsureFailure::StartFailed {
+                reason: "the ensure attempt was cancelled".into(),
+            })),
+        },
+        Err(_) => Arc::new(Err(EnsureFailure::StartFailed {
+            reason: "the ensure attempt was cancelled".into(),
+        })),
+    }
+}
 /// Runs `opencode service start` with no console window and closed stdin.
 #[must_use]
 pub fn run_service_start(command: &Path, timeout: Duration) -> StartOutcome {
@@ -274,9 +350,23 @@ fn run_service_command(command: &Path, arguments: &[&str], timeout: Duration) ->
 
 fn read_bounded(stream: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
+        // Keep draining past the cap. Stopping at the cap would leave the
+        // child blocked on a full pipe while the caller waits for it to exit.
         let mut bytes = Vec::new();
-        let mut limited = stream.take(CAPTURE_LIMIT);
-        let _ = std::io::Read::read_to_end(&mut limited, &mut bytes);
+        let mut stream = stream;
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match std::io::Read::read(&mut stream, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let remaining = CAPTURE_LIMIT.saturating_sub(bytes.len() as u64) as usize;
+                    if remaining > 0 {
+                        let kept = remaining.min(read);
+                        bytes.extend_from_slice(&chunk[..kept]);
+                    }
+                }
+            }
+        }
         String::from_utf8_lossy(&bytes).into_owned()
     })
 }
@@ -292,6 +382,7 @@ mod tests {
 
     struct FakeRunner {
         starts: AtomicUsize,
+        restarts: AtomicUsize,
         outcome: Mutex<StartOutcome>,
         gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
@@ -300,6 +391,7 @@ mod tests {
         fn new(outcome: StartOutcome) -> Self {
             Self {
                 starts: AtomicUsize::new(0),
+                restarts: AtomicUsize::new(0),
                 outcome: Mutex::new(outcome),
                 gate: Mutex::new(None),
             }
@@ -309,6 +401,7 @@ mod tests {
             let (sender, receiver) = std::sync::mpsc::channel();
             let runner = Self {
                 starts: AtomicUsize::new(0),
+                restarts: AtomicUsize::new(0),
                 outcome: Mutex::new(StartOutcome::Succeeded),
                 gate: Mutex::new(Some(receiver)),
             };
@@ -326,8 +419,13 @@ mod tests {
             self.outcome.lock().expect("outcome").clone()
         }
 
-        fn restart(&self, command: &Path, timeout: Duration) -> StartOutcome {
-            self.start(command, timeout)
+        fn restart(&self, _command: &Path, _timeout: Duration) -> StartOutcome {
+            self.restarts.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().expect("gate").take();
+            if let Some(receiver) = gate {
+                let _ = receiver.recv();
+            }
+            self.outcome.lock().expect("outcome").clone()
         }
     }
 
@@ -408,5 +506,214 @@ mod tests {
             *second,
             Err(EnsureFailure::InvalidRegistration { .. })
         ));
+    }
+
+    fn other_source() -> LocalRegistrationSource {
+        LocalRegistrationSource::new(
+            platform_api::ServiceChannel::Default,
+            PathBuf::from("/nowhere/opencode/other-service.json"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_leader_does_not_wedge_later_callers() {
+        let (runner, release) = FakeRunner::gated();
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let leader = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(coordinator.is_running().await);
+        leader.abort();
+        let _ = leader.await;
+
+        // A later caller joins the still-running detached attempt instead of
+        // waiting on a slot nobody will settle.
+        let later = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.send(()).expect("release");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), later)
+            .await
+            .expect("later ensure completes after the leader was cancelled")
+            .expect("later ensure task");
+        // The fake start succeeded but wrote no registration, so completion
+        // surfaces as the verification failure, not a hang.
+        assert!(matches!(
+            *outcome,
+            Err(EnsureFailure::InvalidRegistration { .. })
+        ));
+        assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_joining_caller_with_a_different_source_runs_its_own_attempt() {
+        let (leader_runner, release) = FakeRunner::gated();
+        *leader_runner.outcome.lock().expect("outcome") =
+            StartOutcome::Failed("leader failed".into());
+        let joiner_runner = Arc::new(FakeRunner::new(StartOutcome::Failed(
+            "joiner failed".into(),
+        )));
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let leader = {
+            let coordinator = coordinator.clone();
+            let runner = leader_runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let joiner = {
+            let coordinator = coordinator.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        other_source(),
+                        joiner_runner.clone(),
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        // The joiner must not wait for, or receive, the leader's outcome.
+        let joiner_outcome = tokio::time::timeout(Duration::from_secs(5), joiner)
+            .await
+            .expect("joiner completes without the leader being released")
+            .expect("joiner task");
+        assert!(matches!(
+            &*joiner_outcome,
+            Err(EnsureFailure::StartFailed { reason }) if reason == "joiner failed"
+        ));
+        release.send(()).expect("release");
+        let leader_outcome = leader.await.expect("leader task");
+        assert!(matches!(
+            &*leader_outcome,
+            Err(EnsureFailure::StartFailed { reason }) if reason == "leader failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_restarts_share_one_command() {
+        let (runner, release) = FakeRunner::gated();
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tasks.push(tokio::spawn(async move {
+                coordinator
+                    .restart(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release.send(()).expect("release");
+        for task in tasks {
+            let _ = task.await.expect("restart task");
+        }
+        assert_eq!(runner.restarts.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restart_waits_for_a_running_start_then_runs_its_own_command() {
+        let (runner, release) = FakeRunner::gated();
+        *runner.outcome.lock().expect("outcome") = StartOutcome::Failed("boom".into());
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let start = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let restart = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .restart(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            runner.restarts.load(Ordering::SeqCst),
+            0,
+            "restart must wait"
+        );
+        release.send(()).expect("release");
+        let _ = start.await.expect("start task");
+        let _ = restart.await.expect("restart task");
+        assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_service_command_is_drained_past_the_capture_cap() {
+        let directory = tempfile::TempDir::new().expect("temp dir");
+        let script = directory.path().join("opencode");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'x'\nexit 0\n",
+        )
+        .expect("script");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable script");
+
+        let outcome = run_service_start(&script, Duration::from_secs(10));
+
+        assert_eq!(outcome, StartOutcome::Succeeded);
     }
 }
