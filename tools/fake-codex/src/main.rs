@@ -370,6 +370,7 @@ impl Server {
                 json!({})
             }
             "thread/delete" => {
+                self.thread(&thread_id).ok_or_else(missing)?;
                 self.threads.retain(|t| t.id != thread_id);
                 json!({})
             }

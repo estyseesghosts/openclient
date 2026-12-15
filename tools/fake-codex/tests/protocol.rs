@@ -243,3 +243,32 @@ fn turns_list_unsupported_knob_restores_the_legacy_refusal() {
         "the knob pins the old behavior: {page}"
     );
 }
+
+#[test]
+fn deleting_an_unknown_thread_is_refused() {
+    let mut fake = Fake::spawn(&[]);
+    fake.send(r#"{"id":2,"method":"thread/delete","params":{"threadId":"missing"}}"#);
+    let reply = fake.until("\"id\":2").pop().expect("the delete reply");
+    assert!(
+        reply.contains("\"code\":-32600") && reply.contains("thread not found"),
+        "deleting a missing thread is refused like its siblings: {reply}"
+    );
+
+    let thread = fake.thread();
+    fake.send(&format!(
+        r#"{{"id":3,"method":"thread/delete","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let reply = fake.until("\"id\":3").pop().expect("the delete reply");
+    assert!(
+        reply.contains("\"result\":{}"),
+        "an existing thread deletes: {reply}"
+    );
+    fake.send(&format!(
+        r#"{{"id":4,"method":"thread/read","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let reply = fake.until("\"id\":4").pop().expect("the read reply");
+    assert!(
+        reply.contains("\"code\":-32600"),
+        "the deleted thread is gone: {reply}"
+    );
+}
