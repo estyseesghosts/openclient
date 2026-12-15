@@ -535,6 +535,12 @@ impl AmarettoConnection {
                 // surfaced, not swallowed into a successful
                 // outcome that names no session: the rewind did
                 // fork, and the error says so.
+                // The fork reply has landed, so any stage that
+                // led here is spent before the attach below: a
+                // failed attach must not leave a stage a retry
+                // could commit into a second fork. (A direct
+                // rewind has no stage; clearing is a no-op.)
+                transport.clear_staged_rewind(sid);
                 if let Ok(mut set) = self.attached.lock() {
                     set.remove(sid);
                     set.insert(new_sid.clone());
@@ -874,6 +880,10 @@ impl ManagementBackend for AmarettoConnection {
                 transport.clear_staged_rewind(&sid);
             }
             self.deferred_agents.remove(&sid);
+            self.forget_subagent(&sid);
+            if let Ok(mut map) = self.compact_requests.lock() {
+                map.retain(|_, request| request.sid != sid);
+            }
             Ok(())
         })
     }
@@ -984,6 +994,21 @@ fn subagent_job(meta: &SessionMeta, status: &str, parent: &SessionId) -> JobInfo
 }
 
 impl AmarettoConnection {
+    /// Forgets one child everywhere it was remembered: the
+    /// known-subagent set that id-only job cancels consult, its
+    /// cached outcome, and its parent link.
+    fn forget_subagent(&self, child: &str) {
+        if let Ok(mut set) = self.subagents.lock() {
+            set.remove(child);
+        }
+        if let Ok(mut map) = self.subagent_outcomes.lock() {
+            map.remove(child);
+        }
+        if let Ok(mut map) = self.subagent_parents.lock() {
+            map.remove(child);
+        }
+    }
+
     /// The subagent jobs of one parent session. The daemon's job list
     /// holds only shells and calls, so children come from the session
     /// list, which the daemon answers for a parent filter.
@@ -1000,6 +1025,7 @@ impl AmarettoConnection {
             .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
             .await?;
         let mut jobs = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for meta in reply
             .sessions
             .iter()
@@ -1007,14 +1033,39 @@ impl AmarettoConnection {
         {
             let status = match self.subagent_status(&meta.id).await {
                 Ok(status) => status,
-                // Deleted between the list and the read: no longer a job.
-                Err(error) if error.kind == ErrorKind::NotFound => continue,
+                // Deleted between the list and the read: no longer a job,
+                // and no longer remembered either.
+                Err(error) if error.kind == ErrorKind::NotFound => {
+                    self.forget_subagent(&meta.id);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
+            seen.push(meta.id.clone());
             if let Ok(mut set) = self.subagents.lock() {
                 set.insert(meta.id.clone());
             }
+            if let Ok(mut map) = self.subagent_parents.lock() {
+                map.insert(meta.id.clone(), parent.as_str().to_owned());
+            }
             jobs.push(subagent_job(meta, status, parent));
+        }
+        // Children of this parent that stopped appearing are
+        // pruned everywhere, so the maps hold only live links.
+        let stale: Vec<String> = self
+            .subagent_parents
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|(child, owner)| {
+                        owner.as_str() == parent.as_str() && !seen.contains(child)
+                    })
+                    .map(|(child, _)| child.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for child in stale {
+            self.forget_subagent(&child);
         }
         Ok(jobs)
     }
@@ -1299,10 +1350,19 @@ impl JobBackend for AmarettoConnection {
             if reply.finished {
                 self.forget_job(shell, &sid);
             }
+            // The daemon reply carries no total, so a limited
+            // read that stopped mid-output cannot know the
+            // retained size: `size` is next_offset only when
+            // this read reached the end of what is retained
+            // (the job finished, no limit was asked, or fewer
+            // bytes came back than the limit), and 0 while the
+            // total is still past the page.
+            let reached_end =
+                reply.finished || limit.is_none_or(|limit| (reply.data.len() as u64) < limit);
             Ok(ShellOutput {
                 text: reply.data,
                 cursor: reply.next_offset,
-                size: reply.next_offset,
+                size: if reached_end { reply.next_offset } else { 0 },
                 truncated: reply.dropped_before > 0,
             })
         })
@@ -1523,6 +1583,10 @@ impl AmarettoConnection {
                 "amaretto forked a conversation-only rewind into its source session",
             ));
         }
+        // The fork exists now, so the stage is spent: consume it
+        // before attaching the fork. Keeping it across a failed
+        // attach would invite a retry that forks a second session.
+        transport.clear_staged_rewind(sid);
         if let Ok(mut set) = self.attached.lock() {
             set.remove(sid);
             set.insert(new_sid.clone());

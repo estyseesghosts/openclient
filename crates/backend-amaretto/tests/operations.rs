@@ -584,6 +584,19 @@ async fn jobs_shells_background_and_detach_lifecycle() {
         .await
         .expect("output page");
     assert_eq!(page.text, "world");
+    assert_eq!(
+        page.size, 0,
+        "a limited read that stopped mid-output does not know the retained total"
+    );
+    let page = jobs
+        .shell_output(&session, None, "p1", Some(11), None)
+        .await
+        .expect("output tail");
+    assert_eq!(page.text, "\n");
+    assert_eq!(
+        page.size, 12,
+        "a read at the end reports the retained total"
+    );
     let error = jobs
         .shell_output(&session, None, "p99", None, None)
         .await
@@ -975,6 +988,114 @@ async fn cancelling_a_child_job_interrupts_that_child() {
     assert_eq!(listed_job(&listed, &format!("{SID}#p1")).status, "running");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_whose_attach_fails_still_consumes_the_stage() {
+    // No checkpoints scripted, so the stage is conversation-only.
+    // The fork it commits is born archived in the fake, so the
+    // attach that follows the fork refuses busy.
+    let daemon = FakeDaemon::start(
+        Scenario::default().with_session(two_turn_events().fork_attach_refused()),
+    )
+    .await
+    .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let boundary = MessageId::try_new("user-6").expect("boundary");
+    connection
+        .rewind()
+        .stage_with_options(
+            &target(&session),
+            &boundary,
+            harness_api::RewindOptions::conversation_only(),
+        )
+        .await
+        .expect("stage conversation-only");
+
+    let error = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect_err("the fork attaches refused");
+    assert!(
+        error.message.contains("attaching it failed"),
+        "the error names the forked session and the failed attach: {}",
+        error.message
+    );
+    assert_eq!(
+        daemon.received_of_type("session.fork").len(),
+        1,
+        "exactly one fork happened"
+    );
+
+    // The stage was consumed when the fork landed, before the
+    // attach: session reads report no revert, and a second
+    // commit conflicts locally instead of forking again.
+    let record = connection.session(&session).await.expect("session reads");
+    assert!(record.revert.is_none(), "no stage survives the fork");
+    let error = connection
+        .rewind()
+        .commit(&target(&session))
+        .await
+        .expect_err("second commit after the fork");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error.message.contains("no staged rewind"),
+        "the stage is gone: {}",
+        error.message
+    );
+    assert_eq!(
+        daemon.received_of_type("session.fork").len(),
+        1,
+        "the retry sent no second fork"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_child_prunes_it_from_the_job_memory() {
+    let daemon = FakeDaemon::start(subagent_scenario())
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+    let _ = connection
+        .history(&session, &HistoryQuery::default())
+        .await
+        .expect("attach parent");
+    let jobs = connection.jobs();
+    assert_eq!(
+        listed_job(&jobs.list(&session).await.expect("list"), DONE).status,
+        "completed",
+        "the child is listed (and remembered) first"
+    );
+
+    let done = key(server, DONE);
+    connection
+        .management()
+        .delete_session(&target(&done))
+        .await
+        .expect("delete the child");
+
+    // Pruned locally: an id-only cancel now answers unknown job
+    // from this connection's own memory, not a daemon interrupt
+    // against a deleted session.
+    let error = jobs
+        .cancel(DONE)
+        .await
+        .expect_err("cancel the deleted child");
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    assert!(
+        error.message.contains("unknown job"),
+        "the child was forgotten locally: {}",
+        error.message
+    );
+    let listed = jobs.list(&session).await.expect("relist");
+    assert!(
+        listed.iter().all(|job| job.id != DONE),
+        "the deleted child no longer lists"
+    );
+    daemon.shutdown().await;
+}
 /// The re-read hints (`ToolCalled`, `ToolFinished`) of one source, up to
 /// and including the first `ToolFinished`.
 async fn hints_until_finished(source: &mut Box<dyn harness_api::EventSource>) -> Vec<ServerChange> {

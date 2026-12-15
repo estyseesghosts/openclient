@@ -17,12 +17,15 @@ use fake_amaretto::user_message_event;
 use fake_amaretto::FakeDaemon;
 use fake_amaretto::Scenario;
 use fake_amaretto::SessionScenario;
+use harness_api::CompactionStatus;
 use harness_api::Connection;
 use harness_api::Connector;
 use harness_api::Delivery;
+use harness_api::EntryContent;
 use harness_api::ErrorKind;
 use harness_api::EventSource;
 use harness_api::HistoryQuery;
+use harness_api::HistoryRecord;
 use harness_api::PromptDraft;
 use harness_api::PromptFileAttachment;
 use harness_api::PromptFileSource;
@@ -31,6 +34,7 @@ use harness_api::SessionFilter;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::MessageId;
+use identity::MessageKey;
 use identity::OperationTarget;
 use identity::ServerId;
 use identity::SessionId;
@@ -372,6 +376,57 @@ async fn compact_command_is_observed_as_a_compaction_event() {
     daemon.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_alias_settles_through_the_read_path() {
+    let daemon = FakeDaemon::start(Scenario::default().with_session(parent_scenario()))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let parent = key(server, PARENT);
+    let _ = connection
+        .history(&parent, &HistoryQuery::default())
+        .await
+        .expect("attach");
+
+    let compaction = connection
+        .inbox()
+        .compact(&target(&parent))
+        .await
+        .expect("compact");
+
+    // The fake commits the compaction event with the command,
+    // so by read time nothing is pending any more.
+    let pending = connection
+        .inbox()
+        .pending_compactions(&parent)
+        .await
+        .expect("pending");
+    assert!(pending.is_empty(), "the landed compaction is not pending");
+
+    // The alias compact returned names no history entry of its
+    // own; the read path resolves it to the compaction entry.
+    let record = connection
+        .message(&MessageKey::new(parent.clone(), compaction.id.clone()))
+        .await
+        .expect("the compact alias resolves to its compaction entry");
+    match record {
+        HistoryRecord::Entry(entry) => match entry.content {
+            EntryContent::Compaction(content) => {
+                assert_eq!(content.status, CompactionStatus::Completed);
+            }
+            other => panic!("expected a compaction entry, got {other:?}"),
+        },
+        other => panic!("expected an entry, got {other:?}"),
+    }
+
+    // Resolution consumed the tracking: the alias reads as a
+    // plain unknown message now, not a second compaction.
+    let again = connection
+        .message(&MessageKey::new(parent, compaction.id))
+        .await;
+    assert!(matches!(&again, Err(error) if error.kind == ErrorKind::NotFound));
+    daemon.shutdown().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
     let daemon = FakeDaemon::start(Scenario::default().with_session(parent_scenario()))
