@@ -1169,11 +1169,7 @@ impl JobBackend for AmarettoConnection {
         })
     }
 
-    fn cancel_at<'a>(
-        &'a self,
-        target: &'a OperationTarget,
-        job: &'a str,
-    ) -> Pending<'a, ()> {
+    fn cancel_at<'a>(&'a self, target: &'a OperationTarget, job: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
             if job.trim().is_empty() {
                 return Err(BackendError::new(

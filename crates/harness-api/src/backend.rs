@@ -1186,17 +1186,17 @@ mod tests {
     use super::GoalModel;
     use super::InspectionBackend;
     use super::JobBackend;
-    use super::Pending;
-    use super::RewindBackend;
+    use super::MentionDialect;
     use super::MessageId;
     use super::OperationTarget;
+    use super::Pending;
+    use super::PromptPolicy;
+    use super::RewindBackend;
+    use super::RewindModel;
     use super::RewindOptions;
     use super::ServerId;
     use super::SessionId;
     use super::SessionKey;
-    use super::MentionDialect;
-    use super::PromptPolicy;
-    use super::RewindModel;
 
     #[test]
     fn the_default_policy_refuses_attachments_and_sends_plain_text() {
@@ -1320,10 +1320,7 @@ mod tests {
             })
         }
 
-        fn commit<'a>(
-            &'a self,
-            _target: &'a OperationTarget,
-        ) -> Pending<'a, Option<SessionId>> {
+        fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
             self.commits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move { Ok(None) })
@@ -1343,9 +1340,11 @@ mod tests {
             identity::ConnectionEpoch::new(1),
         );
         let boundary = MessageId::try_new("msg_1").expect("message id");
-        let error = poll_ready(
-            fake.stage_with_options(&target, &boundary, RewindOptions::conversation_only()),
-        )
+        let error = poll_ready(fake.stage_with_options(
+            &target,
+            &boundary,
+            RewindOptions::conversation_only(),
+        ))
         .expect_err("conversation-only stage must not silently restore files");
         assert_eq!(error.kind, ErrorKind::Incompatible);
         assert_eq!(fake.stages.load(SeqCst), 0);
@@ -1364,10 +1363,7 @@ mod tests {
 
     impl JobBackend for JobFake {
         fn cancel<'a>(&'a self, job: &'a str) -> Pending<'a, ()> {
-            self.cancelled
-                .lock()
-                .expect("lock")
-                .push(job.to_owned());
+            self.cancelled.lock().expect("lock").push(job.to_owned());
             Box::pin(async move { Ok(()) })
         }
     }
@@ -1383,10 +1379,7 @@ mod tests {
             identity::ConnectionEpoch::new(1),
         );
         poll_ready(fake.cancel_at(&target, "job-1")).expect("cancel delegates by default");
-        assert_eq!(
-            fake.cancelled.lock().expect("lock").as_slice(),
-            ["job-1"]
-        );
+        assert_eq!(fake.cancelled.lock().expect("lock").as_slice(), ["job-1"]);
     }
 
     #[test]

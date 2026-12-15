@@ -224,6 +224,7 @@ impl McpStatus {
 
 #[cfg(test)]
 mod tests {
+    use super::check_model;
     use super::AgentInfo;
     use super::AgentMode;
     use super::McpServerInfo;
@@ -231,7 +232,6 @@ mod tests {
     use super::ModelInfo;
     use super::ModelRef;
     use super::ModelUnavailable;
-    use super::check_model;
 
     fn model(id: &str, provider_id: &str) -> ModelRef {
         ModelRef {
