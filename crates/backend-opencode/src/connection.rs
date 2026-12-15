@@ -216,19 +216,31 @@ fn wire_order(order: domain::PageOrder) -> transport::SessionOrder {
 struct Events {
     server: ServerId,
     stream: transport::EventStream,
+    /// Server events translated from one envelope but not yet
+    /// handed out: one envelope can carry more than one change.
+    pending: std::collections::VecDeque<domain::ServerEvent>,
 }
 
 impl domain::EventSource for Events {
     fn next(&mut self) -> domain::NextEvent<'_> {
         Box::pin(async move {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(Ok(event));
+            }
             let next = self.stream.next().await?;
             if let Ok(envelope) = &next {
                 record::record_envelope(envelope);
             }
-            Some(
-                next.map(|envelope| server_events::server_event(self.server, &envelope))
-                    .map_err(backend_error),
-            )
+            match next.map(|envelope| server_events::server_event(self.server, &envelope)) {
+                Ok(events) => {
+                    self.pending.extend(events);
+                    Some(Ok(self
+                        .pending
+                        .pop_front()
+                        .expect("pending was just extended")))
+                }
+                Err(error) => Some(Err(backend_error(error))),
+            }
         })
     }
 }
@@ -245,7 +257,11 @@ impl domain::SessionBackend for OpenCodeConnection {
     fn events(&self) -> Pending<'_, Box<dyn domain::EventSource>> {
         let server = self.server;
         call(self.client.event_stream(), move |stream| {
-            Ok(Box::new(Events { server, stream }) as Box<dyn domain::EventSource>)
+            Ok(Box::new(Events {
+                server,
+                stream,
+                pending: std::collections::VecDeque::new(),
+            }) as Box<dyn domain::EventSource>)
         })
     }
 

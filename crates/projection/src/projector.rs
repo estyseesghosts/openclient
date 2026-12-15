@@ -1118,9 +1118,11 @@ mod tests {
             let envelope: protocol_v2::EventEnvelope =
                 serde_json::from_value(serde_json::json!({"id": id, "type": kind, "data": data}))
                     .expect("event fixture");
-            let event = backend_opencode::translate_event(self.0.session().server(), &envelope)
-                .expect("event translates")
-                .expect("transcript event");
+            let mut events =
+                backend_opencode::translate_event(self.0.session().server(), &envelope)
+                    .expect("event translates");
+            assert_eq!(events.len(), 1, "fixture events translate to one change");
+            let event = events.pop().expect("transcript event");
             self.0.apply_event(&event)
         }
     }

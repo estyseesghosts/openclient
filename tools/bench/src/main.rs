@@ -487,7 +487,9 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
     let server = ServerId::new();
     results.push(measure("opencode_sse_text_delta_100", iterations, || {
         for _ in 0..100 {
-            let translated = backend_opencode::server_event(server, &envelope);
+            let mut translated = backend_opencode::server_event(server, &envelope);
+            assert_eq!(translated.len(), 1, "text delta translates to one event");
+            let translated = translated.pop().expect("one text delta event");
             let content = translated.content.expect("text delta has content");
             assert!(content.streamed);
             let event = content.event.expect("text delta translates");

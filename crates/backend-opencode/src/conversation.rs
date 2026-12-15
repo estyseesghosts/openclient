@@ -145,7 +145,323 @@ fn contents(
         .collect()
 }
 
-fn tool(value: wire::ToolPart, raw: Option<&Value>) -> Result<domain::ToolCall, TranslationError> {
+/// Children derived from one execute call's metadata, plus the first
+/// diagnostic for anything in it that could not be represented.
+///
+/// `applicable` is false when the metadata is not an execute-shaped
+/// object at all (no `toolCalls`/`files`, or `toolCalls` is not an
+/// array): callers must not read that as "the script made no calls"
+/// and clear children an earlier event installed.
+struct DerivedChildren {
+    applicable: bool,
+    children: Vec<domain::ToolCall>,
+    diagnostic: Option<domain::Diagnostic>,
+}
+
+/// Derives nested calls from execute metadata
+/// (`{toolCalls: [{tool, status, input?}], files?: [{file, status,
+/// patch?}]}`), in order. Rows that do not parse are skipped and
+/// noted, never invented. A file patch attaches to the one derived
+/// child naming that file; with no unambiguous match it becomes a
+/// synthetic `edit` child carrying `{filePath, patchText}`, so a
+/// patch is never dropped silently.
+fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
+    let not_applicable = |diagnostic: Option<domain::Diagnostic>| DerivedChildren {
+        applicable: false,
+        children: Vec::new(),
+        diagnostic,
+    };
+    let Some(object) = metadata.as_object() else {
+        return not_applicable(None);
+    };
+    let calls_raw = object.get("toolCalls");
+    let files_raw = object.get("files");
+    if calls_raw.is_none() && files_raw.is_none() {
+        return not_applicable(None);
+    }
+    if let Some(calls) = calls_raw {
+        if !calls.is_array() {
+            return not_applicable(Some(diagnostic("execute-tool-calls", calls)));
+        }
+    }
+    let mut diagnostics: Vec<domain::Diagnostic> = Vec::new();
+    let mut note = |kind: &str, raw: &Value| {
+        if diagnostics.is_empty() {
+            diagnostics.push(diagnostic(kind, raw));
+        }
+    };
+    let mut children: Vec<domain::ToolCall> = Vec::new();
+    if let Some(calls) = calls_raw.and_then(Value::as_array) {
+        for (index, row) in calls.iter().enumerate() {
+            let Some(row_object) = row.as_object() else {
+                note("execute-tool-calls", row);
+                continue;
+            };
+            let Some(tool_name) = row_object
+                .get("tool")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                note("execute-tool-calls", row);
+                continue;
+            };
+            let input = match row_object.get("input") {
+                None => domain::DataValue::Null,
+                Some(value) => match data(value) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        note("execute-tool-calls", row);
+                        continue;
+                    }
+                },
+            };
+            let (state, executed) = match row_object.get("status").and_then(Value::as_str) {
+                Some("running") => (
+                    domain::ToolState::Running {
+                        input,
+                        metadata: domain::DataValue::Null,
+                    },
+                    false,
+                ),
+                Some("completed") => (
+                    domain::ToolState::Completed {
+                        input,
+                        content: Vec::new(),
+                        metadata: domain::DataValue::Null,
+                    },
+                    true,
+                ),
+                Some("error") => (
+                    domain::ToolState::Error {
+                        input,
+                        // The wire row carries no per-call error text;
+                        // the host call's own error/context stands for
+                        // the failure as a whole.
+                        error: domain::ContentError {
+                            kind: "tool_error".to_owned(),
+                            message: "tool failed".to_owned(),
+                            status: None,
+                            response_body: None,
+                            retry_after_ms: None,
+                        },
+                        content: Vec::new(),
+                        metadata: domain::DataValue::Null,
+                    },
+                    true,
+                ),
+                _ => {
+                    note("execute-tool-calls", row);
+                    continue;
+                }
+            };
+            children.push(domain::ToolCall {
+                id: format!("{parent_id}/call-{index}"),
+                name: tool_name.to_owned(),
+                executed,
+                state,
+                time: domain::ConversationTime::default(),
+                children: Vec::new(),
+            });
+        }
+    }
+    let derived_count = children.len();
+    if let Some(files) = files_raw {
+        let Some(entries) = files.as_array() else {
+            note("execute-files", files);
+            return DerivedChildren {
+                applicable: true,
+                children,
+                diagnostic: diagnostics.into_iter().next(),
+            };
+        };
+        for entry in entries {
+            let Some(entry_object) = entry.as_object() else {
+                note("execute-files", entry);
+                continue;
+            };
+            let Some(file) = entry_object
+                .get("file")
+                .and_then(Value::as_str)
+                .filter(|file| !file.is_empty())
+            else {
+                note("execute-files", entry);
+                continue;
+            };
+            // An entry without a patch is counts-only evidence; there
+            // is nothing to attach or synthesise from it.
+            let Some(patch) = entry_object.get("patch").and_then(Value::as_str) else {
+                continue;
+            };
+            let matches: Vec<usize> = (0..derived_count)
+                .filter(|&index| {
+                    child_input_file(&children[index]) == Some(file)
+                        && !child_carries_patch(&children[index])
+                })
+                .collect();
+            if matches.len() == 1 && attach_patch(&mut children[matches[0]], patch) {
+                continue;
+            }
+            // No unambiguous owner: synthesise an edit child for the
+            // file, after the derived calls, carrying the patch as
+            // input `patchText` (the derivation projection's
+            // `edit_diff` reads). Its metadata origin marks it as
+            // synthesised from execute file metadata, not reported
+            // as a call row.
+            children.push(domain::ToolCall {
+                id: format!("{parent_id}/call-{}", children.len()),
+                name: "edit".to_owned(),
+                executed: true,
+                state: domain::ToolState::Completed {
+                    input: domain::DataValue::Object(
+                        [
+                            (
+                                "filePath".to_owned(),
+                                domain::DataValue::Text(file.to_owned()),
+                            ),
+                            (
+                                "patchText".to_owned(),
+                                domain::DataValue::Text(patch.to_owned()),
+                            ),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ),
+                    content: Vec::new(),
+                    metadata: domain::DataValue::Object(
+                        [(
+                            "origin".to_owned(),
+                            domain::DataValue::Text("execute-metadata-file".to_owned()),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                },
+                time: domain::ConversationTime::default(),
+                children: Vec::new(),
+            });
+        }
+    }
+    DerivedChildren {
+        applicable: true,
+        children,
+        diagnostic: diagnostics.into_iter().next(),
+    }
+}
+
+/// The file path a derived child's input names (`filePath`, else
+/// `path`), when it names one as text.
+fn child_input_file(child: &domain::ToolCall) -> Option<&str> {
+    let input = match &child.state {
+        domain::ToolState::Running { input, .. }
+        | domain::ToolState::Completed { input, .. }
+        | domain::ToolState::Error { input, .. } => input,
+        _ => return None,
+    };
+    let domain::DataValue::Object(fields) = input else {
+        return None;
+    };
+    match fields.get("filePath").or_else(|| fields.get("path")) {
+        Some(domain::DataValue::Text(path)) => Some(path.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether the child already carries a patch anywhere projection's
+/// `edit_diff` would read one.
+fn child_carries_patch(child: &domain::ToolCall) -> bool {
+    let (input, metadata) = match &child.state {
+        domain::ToolState::Running {
+            input, metadata, ..
+        }
+        | domain::ToolState::Completed {
+            input, metadata, ..
+        }
+        | domain::ToolState::Error {
+            input, metadata, ..
+        } => (input, metadata),
+        _ => return false,
+    };
+    let has = |value: &domain::DataValue, keys: &[&str]| match value {
+        domain::DataValue::Object(fields) => keys.iter().any(|key| fields.contains_key(*key)),
+        _ => false,
+    };
+    has(input, &["patchText", "patch"]) || has(metadata, &["patch", "patchText", "diff"])
+}
+
+/// Attaches a file patch to its owning child: as input `patchText`
+/// when the input is an object (or absent), else as a metadata
+/// `patch`, which `edit_diff` also reads.
+fn attach_patch(child: &mut domain::ToolCall, patch: &str) -> bool {
+    let (input, metadata) = match &mut child.state {
+        domain::ToolState::Running {
+            input, metadata, ..
+        }
+        | domain::ToolState::Completed {
+            input, metadata, ..
+        }
+        | domain::ToolState::Error {
+            input, metadata, ..
+        } => (input, metadata),
+        _ => return false,
+    };
+    match input {
+        domain::DataValue::Object(fields) => {
+            if fields.contains_key("patchText") || fields.contains_key("patch") {
+                return false;
+            }
+            fields.insert(
+                "patchText".to_owned(),
+                domain::DataValue::Text(patch.to_owned()),
+            );
+            true
+        }
+        domain::DataValue::Null => {
+            *input = domain::DataValue::Object(
+                [(
+                    "patchText".to_owned(),
+                    domain::DataValue::Text(patch.to_owned()),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            true
+        }
+        _ => match metadata {
+            domain::DataValue::Object(fields) => {
+                fields.insert(
+                    "patch".to_owned(),
+                    domain::DataValue::Text(patch.to_owned()),
+                );
+                true
+            }
+            domain::DataValue::Null => {
+                *metadata = domain::DataValue::Object(
+                    [(
+                        "patch".to_owned(),
+                        domain::DataValue::Text(patch.to_owned()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+fn tool(
+    value: wire::ToolPart,
+    raw: Option<&Value>,
+) -> Result<(domain::ToolCall, Option<domain::Diagnostic>), TranslationError> {
+    // An execute part carries its nested calls in state metadata; keep
+    // the raw value for derivation before the state is translated.
+    let execute_metadata = (value.name == "execute").then(|| match &value.state {
+        wire::ToolState::Running(state) => state.metadata.clone(),
+        wire::ToolState::Completed(state) => state.metadata.clone(),
+        wire::ToolState::Error(state) => state.metadata.clone(),
+        wire::ToolState::Streaming { .. } | wire::ToolState::Unknown => Value::Null,
+    });
     let raw_state = raw.and_then(|raw| raw.get("state"));
     let state = match value.state {
         wire::ToolState::Streaming { input } => domain::ToolState::Streaming { input },
@@ -174,42 +490,59 @@ fn tool(value: wire::ToolPart, raw: Option<&Value>) -> Result<domain::ToolCall, 
             domain::ToolState::Unknown(raw_state.map(|raw| diagnostic("tool-state", raw)))
         }
     };
-    Ok(domain::ToolCall {
-        id: value.id,
-        name: value.name,
-        executed: value.executed,
-        state,
-        time: time(value.time),
-        children: Vec::new(),
-    })
+    let (children, children_diagnostic) = match &execute_metadata {
+        Some(metadata) => {
+            let derived = execute_children(&value.id, metadata);
+            (derived.children, derived.diagnostic)
+        }
+        None => (Vec::new(), None),
+    };
+    Ok((
+        domain::ToolCall {
+            id: value.id,
+            name: value.name,
+            executed: value.executed,
+            state,
+            time: time(value.time),
+            children,
+        },
+        children_diagnostic,
+    ))
 }
 
 fn assistant(
     value: wire::AssistantMessage,
     raw: &Value,
 ) -> Result<domain::AssistantContent, TranslationError> {
-    let parts = value
-        .content
-        .into_iter()
-        .enumerate()
-        .map(|(index, part)| {
-            let raw = raw.get("content").and_then(|content| content.get(index));
-            Ok(match part {
-                wire::AssistantPart::Text(value) => domain::ContentPart::Text(value.text),
-                wire::AssistantPart::Reasoning(value) => domain::ContentPart::Reasoning {
+    let mut parts = Vec::new();
+    for (index, part) in value.content.into_iter().enumerate() {
+        let raw = raw.get("content").and_then(|content| content.get(index));
+        match part {
+            wire::AssistantPart::Text(value) => parts.push(domain::ContentPart::Text(value.text)),
+            wire::AssistantPart::Reasoning(value) => {
+                parts.push(domain::ContentPart::Reasoning {
                     text: value.text,
                     created: value.time.map(|time| time.created),
                     completed: value.time.and_then(|time| time.completed),
-                },
-                wire::AssistantPart::Tool(value) => {
-                    domain::ContentPart::Tool(Box::new(tool(value, raw)?))
+                });
+            }
+            wire::AssistantPart::Tool(value) => {
+                let (tool, children_diagnostic) = tool(value, raw)?;
+                parts.push(domain::ContentPart::Tool(Box::new(tool)));
+                // A malformed part of an execute call's nested-call
+                // metadata is retained as an unknown part carrying the
+                // bounded diagnostic, right after the call it came from.
+                if let Some(detail) = children_diagnostic {
+                    parts.push(domain::ContentPart::Unknown(Some(detail)));
                 }
-                wire::AssistantPart::Unknown => {
-                    domain::ContentPart::Unknown(raw.map(|raw| diagnostic("assistant-part", raw)))
-                }
-            })
-        })
-        .collect::<Result<_, TranslationError>>()?;
+            }
+            wire::AssistantPart::Unknown => {
+                parts.push(domain::ContentPart::Unknown(
+                    raw.map(|raw| diagnostic("assistant-part", raw)),
+                ));
+            }
+        }
+    }
     let finish = value.finish.map(|value| match value {
         wire::FinishReason::Stop => domain::FinishReason::Stop,
         wire::FinishReason::Length => domain::FinishReason::Length,
@@ -421,13 +754,48 @@ fn tool_target(
         .map_err(|error| TranslationError::Identity(error.to_string()))
 }
 
-/// Translate transcript events. Other known event families return `None` and
-/// remain the responsibility of their own capability; unknown events become
-/// bounded diagnostics. Malformed known events return an error for repair.
+/// The changes an execute target's metadata-bearing event adds
+/// besides its own: the wholesale child replacement derived from
+/// that metadata, and a bounded diagnostic when part of the metadata
+/// could not be represented. Metadata that is not execute-shaped at
+/// all adds nothing, so other tools keep their single change.
+fn children_changes(
+    server: ServerId,
+    session: &SessionId,
+    message: &identity::MessageId,
+    tool: &ToolCallId,
+    metadata: &Value,
+) -> Result<Vec<domain::ConversationChange>, TranslationError> {
+    let derived = execute_children(tool.as_str(), metadata);
+    if !derived.applicable && derived.diagnostic.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut changes = Vec::new();
+    if derived.applicable {
+        changes.push(domain::ConversationChange::ToolChildrenReplaced {
+            target: tool_target(server, session, message, tool)?,
+            children: derived.children,
+        });
+    }
+    if let Some(detail) = derived.diagnostic {
+        changes.push(domain::ConversationChange::Diagnostic(detail));
+    }
+    Ok(changes)
+}
+
+/// Translate transcript events. Other known event families yield no
+/// events and remain the responsibility of their own capability;
+/// unknown events become bounded diagnostics. Malformed known events
+/// return an error for repair. One wire event can yield more than
+/// one change (an execute call's own settle plus its derived
+/// children); the first change carries the envelope's native event
+/// identity and any companions carry none, since their wholesale
+/// replacement is idempotent and the store's duplicate suppression
+/// would otherwise drop the host's own change.
 pub fn translate_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,
-) -> Result<Option<domain::ConversationEvent>, TranslationError> {
+) -> Result<Vec<domain::ConversationEvent>, TranslationError> {
     let event = envelope.decode()?;
     translate_decoded_event(server, envelope, &event)
 }
@@ -436,7 +804,8 @@ pub(crate) fn translate_decoded_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,
     event: &DecodedEvent,
-) -> Result<Option<domain::ConversationEvent>, TranslationError> {
+) -> Result<Vec<domain::ConversationEvent>, TranslationError> {
+    let mut extras: Vec<domain::ConversationChange> = Vec::new();
     let (session, change) = match event {
         DecodedEvent::TextStarted {
             session_id,
@@ -567,27 +936,43 @@ pub(crate) fn translate_decoded_event(
             message_id,
             tool_call_id,
             metadata,
-        } => (
-            session_id,
-            domain::ConversationChange::ToolProgress {
-                target: tool_target(server, session_id, message_id, tool_call_id)?,
-                metadata: data(metadata)?,
-            },
-        ),
+        } => {
+            extras = children_changes(server, session_id, message_id, tool_call_id, metadata)?;
+            (
+                session_id,
+                domain::ConversationChange::ToolProgress {
+                    target: tool_target(server, session_id, message_id, tool_call_id)?,
+                    metadata: data(metadata)?,
+                },
+            )
+        }
         DecodedEvent::ToolSucceeded {
             session_id,
             message_id,
             tool_call_id,
             content,
             executed,
-        } => (
-            session_id,
-            domain::ConversationChange::ToolSucceeded {
-                target: tool_target(server, session_id, message_id, tool_call_id)?,
-                content: contents(content.iter().cloned(), envelope.data.get("content")),
-                executed: *executed,
-            },
-        ),
+        } => {
+            // The decoded success carries no metadata field; the
+            // final metadata rides in the raw envelope data. Derive
+            // from it here, before the store application of the
+            // success below resets the host's metadata to null.
+            extras = children_changes(
+                server,
+                session_id,
+                message_id,
+                tool_call_id,
+                envelope.data.get("metadata").unwrap_or(&Value::Null),
+            )?;
+            (
+                session_id,
+                domain::ConversationChange::ToolSucceeded {
+                    target: tool_target(server, session_id, message_id, tool_call_id)?,
+                    content: contents(content.iter().cloned(), envelope.data.get("content")),
+                    executed: *executed,
+                },
+            )
+        }
         DecodedEvent::ToolFailed {
             session_id,
             message_id,
@@ -595,30 +980,44 @@ pub(crate) fn translate_decoded_event(
             error: failure,
             content,
             executed,
-        } => (
-            session_id,
-            domain::ConversationChange::ToolFailed {
-                target: tool_target(server, session_id, message_id, tool_call_id)?,
-                error: error(failure),
-                content: contents(content.iter().cloned(), envelope.data.get("content")),
-                executed: *executed,
-            },
-        ),
+        } => {
+            extras = children_changes(
+                server,
+                session_id,
+                message_id,
+                tool_call_id,
+                envelope.data.get("metadata").unwrap_or(&Value::Null),
+            )?;
+            (
+                session_id,
+                domain::ConversationChange::ToolFailed {
+                    target: tool_target(server, session_id, message_id, tool_call_id)?,
+                    error: error(failure),
+                    content: contents(content.iter().cloned(), envelope.data.get("content")),
+                    executed: *executed,
+                },
+            )
+        }
         DecodedEvent::Unknown { .. } => {
             // Unknown events need not carry a session ID. Do not invent one.
             let raw = serde_json::to_value(envelope).map_err(TranslationError::EventDiagnostic)?;
             let change = domain::ConversationChange::Diagnostic(diagnostic(&envelope.kind, &raw));
             return domain::ConversationEvent::new(None, change)
-                .map(Some)
+                .map(|event| vec![event])
                 .map_err(|error| TranslationError::Identity(error.to_string()));
         }
-        _ => return Ok(None),
+        _ => return Ok(Vec::new()),
     };
     let id = domain::NativeEventId::try_new(SessionKey::new(server, session.clone()), &envelope.id)
         .map_err(|error| TranslationError::Identity(error.to_string()))?;
-    domain::ConversationEvent::new(Some(id), change)
-        .map(Some)
-        .map_err(|error| TranslationError::Identity(error.to_string()))
+    let identity_error =
+        |error: domain::ForeignEvent| TranslationError::Identity(error.to_string());
+    let mut events = Vec::with_capacity(extras.len() + 1);
+    for extra in extras {
+        events.push(domain::ConversationEvent::new(None, extra).map_err(identity_error)?);
+    }
+    events.push(domain::ConversationEvent::new(Some(id), change).map_err(identity_error)?);
+    Ok(events)
 }
 
 #[cfg(test)]
@@ -742,14 +1141,14 @@ mod tests {
     fn text_final_is_replacement_and_target_is_server_qualified() {
         let server = ServerId::new();
         let envelope: protocol_v2::EventEnvelope = serde_json::from_value(json!({"id":"evt_1","type":"session.text.ended","data":{"sessionID":"ses_test","assistantMessageID":"msg_1","ordinal":2,"text":"final"}})).unwrap();
-        let event = translate_event(server, &envelope).unwrap().unwrap();
+        let mut events = translate_event(server, &envelope).unwrap();
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
         assert!(
             matches!(event.change(), domain::ConversationChange::TextFinalized { target, kind: domain::TextKind::Answer, text } if target.ordinal() == 2 && target.item().session().server() == server && text == "final")
         );
         assert_eq!(event.native_event().unwrap().native(), "evt_1");
-        let other = translate_event(ServerId::new(), &envelope)
-            .unwrap()
-            .unwrap();
+        let other = translate_event(ServerId::new(), &envelope).unwrap()[0].clone();
         assert_ne!(event.native_event(), other.native_event());
     }
 
@@ -805,10 +1204,271 @@ mod tests {
             let envelope: protocol_v2::EventEnvelope =
                 serde_json::from_value(json!({"id":"evt_1", "type":kind, "data":payload})).unwrap();
             assert!(
-                translate_event(server, &envelope).unwrap().is_some(),
+                !translate_event(server, &envelope).unwrap().is_empty(),
                 "missing {kind}"
             );
         }
+    }
+
+    fn host_tool(entry: &domain::ConversationEntry) -> domain::ToolCall {
+        let domain::EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("expected assistant")
+        };
+        let domain::ContentPart::Tool(tool) = &assistant.parts[0] else {
+            panic!("expected tool part")
+        };
+        (**tool).clone()
+    }
+
+    #[test]
+    fn execute_part_derives_children_and_file_patches() {
+        let patch_lib = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let patch_other = "--- a/src/other.rs\n+++ b/src/other.rs\n@@ -0,0 +1 @@\n+added\n";
+        let raw = json!({
+            "type": "assistant", "id": "msg_1", "time": {"created": 1},
+            "content": [{
+                "type": "tool", "id": "call_1", "name": "execute", "executed": true,
+                "time": {"created": 1},
+                "state": {
+                    "status": "completed",
+                    "input": {"code": "run()"},
+                    "metadata": {
+                        "toolCalls": [
+                            {"tool": "bash", "status": "completed", "input": {"command": "cargo test"}},
+                            {"tool": "edit", "status": "completed", "input": {"filePath": "src/lib.rs"}},
+                            {"tool": "read", "status": "error", "input": {"path": "src/read.rs"}}
+                        ],
+                        "files": [
+                            {"file": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1, "patch": patch_lib},
+                            {"file": "src/other.rs", "status": "added", "patch": patch_other}
+                        ]
+                    },
+                    "content": [{"type": "text", "text": "script done"}]
+                }
+            }]
+        });
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        let host = host_tool(&entry);
+        // The host part's own state is untouched by derivation.
+        assert!(
+            matches!(&host.state, domain::ToolState::Completed { content, .. }
+            if content == &[domain::ToolContent::Text("script done".to_owned())])
+        );
+        let children = &host.children;
+        assert_eq!(children.len(), 4);
+        let names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+        assert_eq!(names, ["bash", "edit", "read", "edit"]);
+        let ids: Vec<&str> = children.iter().map(|child| child.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "call_1/call-0",
+                "call_1/call-1",
+                "call_1/call-2",
+                "call_1/call-3"
+            ]
+        );
+        assert!(matches!(
+            &children[0].state,
+            domain::ToolState::Completed { .. }
+        ));
+        assert!(
+            matches!(&children[2].state, domain::ToolState::Error { error, .. }
+            if error.message == "tool failed")
+        );
+        // The matched edit carries the patch as input patchText, which is
+        // what projection's edit_diff renders as a DiffPreview.
+        let domain::DataValue::Object(edit_input) = (match &children[1].state {
+            domain::ToolState::Completed { input, .. } => input,
+            other => panic!("edit child not completed: {other:?}"),
+        }) else {
+            panic!("edit child input is not an object")
+        };
+        assert_eq!(
+            edit_input.get("filePath"),
+            Some(&domain::DataValue::Text("src/lib.rs".to_owned()))
+        );
+        assert_eq!(
+            edit_input.get("patchText"),
+            Some(&domain::DataValue::Text(patch_lib.to_owned()))
+        );
+        // The unmatched patch became a synthetic edit child.
+        let synthetic = &children[3];
+        assert_eq!(synthetic.name, "edit");
+        let domain::ToolState::Completed {
+            input: synthetic_input,
+            metadata: synthetic_metadata,
+            ..
+        } = &synthetic.state
+        else {
+            panic!("synthetic child not completed")
+        };
+        let domain::DataValue::Object(synthetic_input) = synthetic_input else {
+            panic!("synthetic child input is not an object")
+        };
+        assert_eq!(
+            synthetic_input.get("filePath"),
+            Some(&domain::DataValue::Text("src/other.rs".to_owned()))
+        );
+        assert_eq!(
+            synthetic_input.get("patchText"),
+            Some(&domain::DataValue::Text(patch_other.to_owned()))
+        );
+        assert!(
+            matches!(synthetic_metadata, domain::DataValue::Object(fields)
+            if fields.get("origin") == Some(&domain::DataValue::Text("execute-metadata-file".to_owned())))
+        );
+    }
+
+    #[test]
+    fn malformed_execute_metadata_yields_no_invented_children() {
+        let wrong_type = execute_children("call_1", &json!({"toolCalls": {"tool": "bash"}}));
+        assert!(!wrong_type.applicable);
+        assert!(wrong_type.children.is_empty());
+        assert!(wrong_type.diagnostic.is_some());
+
+        let mixed = execute_children(
+            "call_1",
+            &json!({"toolCalls": [{"status": "completed"}, {"tool": "bash", "status": "completed"}]}),
+        );
+        assert!(mixed.applicable);
+        assert_eq!(mixed.children.len(), 1, "the nameless row is skipped");
+        assert_eq!(mixed.children[0].name, "bash");
+        assert_eq!(mixed.children[0].id, "call_1/call-1");
+        assert!(mixed.diagnostic.is_some());
+
+        // Through history, the skipped row's diagnostic rides as an
+        // unknown part right after the execute part.
+        let raw = json!({
+            "type": "assistant", "id": "msg_1", "time": {"created": 1},
+            "content": [{
+                "type": "tool", "id": "call_1", "name": "execute", "executed": true,
+                "time": {"created": 1},
+                "state": {
+                    "status": "completed", "input": {"code": "run()"},
+                    "metadata": {"toolCalls": [{"status": "completed"}, {"tool": "bash", "status": "completed"}]},
+                    "content": []
+                }
+            }]
+        });
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        let host = host_tool(&entry);
+        assert_eq!(host.children.len(), 1);
+        let domain::EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("expected assistant")
+        };
+        assert_eq!(assistant.parts.len(), 2);
+        assert!(
+            matches!(&assistant.parts[1], domain::ContentPart::Unknown(Some(detail))
+            if detail.kind() == "execute-tool-calls")
+        );
+    }
+
+    #[test]
+    fn execute_progress_and_success_install_derived_children() {
+        let session = session();
+        let server = session.server();
+        let raw = json!({
+            "type": "assistant", "id": "msg_1", "time": {"created": 1},
+            "content": [{
+                "type": "tool", "id": "call_1", "name": "execute", "executed": false,
+                "time": {"created": 1},
+                "state": {"status": "running", "input": {"code": "run()"}, "metadata": {}}
+            }]
+        });
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session, &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        let item = entry.item().clone();
+        let mut store = conversations::ConversationStore::new(session.clone());
+        store
+            .apply_event(
+                &domain::ConversationEvent::new(
+                    None,
+                    domain::ConversationChange::EntryStarted((*entry).clone()),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let translate = |id: &str, kind: &str, data: Value| {
+            let envelope: protocol_v2::EventEnvelope =
+                serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
+            translate_event(server, &envelope).unwrap()
+        };
+
+        // Progress: children are replaced alongside the host metadata update.
+        let progress = translate(
+            "evt_progress",
+            "session.tool.progress",
+            json!({
+                "sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1",
+                "metadata": {"toolCalls": [{"tool": "bash", "status": "running", "input": {"command": "cargo test"}}]}
+            }),
+        );
+        assert!(progress.iter().any(|event| matches!(
+            event.change(),
+            domain::ConversationChange::ToolChildrenReplaced { children, .. } if children.len() == 1
+        )));
+        for event in &progress {
+            store.apply_event(event).unwrap();
+        }
+        let host = host_tool(store.message(&item).expect("entry in store"));
+        assert_eq!(host.children.len(), 1);
+        assert_eq!(host.children[0].name, "bash");
+        assert!(matches!(
+            &host.children[0].state,
+            domain::ToolState::Running { .. }
+        ));
+        assert!(
+            matches!(&host.state, domain::ToolState::Running { metadata, .. }
+            if matches!(metadata, domain::DataValue::Object(fields) if fields.contains_key("toolCalls")))
+        );
+
+        // Success: the final children are derived from the envelope's
+        // final metadata and installed before the success change
+        // settles the host (and clears its metadata).
+        let success = translate(
+            "evt_success",
+            "session.tool.success",
+            json!({
+                "sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1",
+                "content": [{"type": "text", "text": "done"}], "executed": true,
+                "metadata": {"toolCalls": [
+                    {"tool": "bash", "status": "completed", "input": {"command": "cargo test"}},
+                    {"tool": "read", "status": "completed", "input": {"path": "src/lib.rs"}}
+                ]}
+            }),
+        );
+        assert!(matches!(
+            success.first().map(|event| event.change()),
+            Some(domain::ConversationChange::ToolChildrenReplaced { children, .. }) if children.len() == 2
+        ));
+        assert!(matches!(
+            success.last().map(|event| event.change()),
+            Some(domain::ConversationChange::ToolSucceeded { .. })
+        ));
+        for event in &success {
+            store.apply_event(event).unwrap();
+        }
+        let host = host_tool(store.message(&item).expect("entry in store"));
+        assert!(
+            matches!(&host.state, domain::ToolState::Completed { metadata, .. }
+            if *metadata == domain::DataValue::Null)
+        );
+        let names: Vec<&str> = host
+            .children
+            .iter()
+            .map(|child| child.name.as_str())
+            .collect();
+        assert_eq!(names, ["bash", "read"]);
+        assert!(host
+            .children
+            .iter()
+            .all(|child| matches!(child.state, domain::ToolState::Completed { .. })));
     }
 
     #[test]
@@ -818,7 +1478,7 @@ mod tests {
             json!({"id":"evt_1", "type":"session.idle", "data":{"sessionID":"ses_test"}}),
         )
         .unwrap();
-        assert!(translate_event(server, &known).unwrap().is_none());
+        assert!(translate_event(server, &known).unwrap().is_empty());
         let malformed: protocol_v2::EventEnvelope = serde_json::from_value(
             json!({"id":"evt_1", "type":"session.text.delta", "data":{"delta":"x"}}),
         )
@@ -828,9 +1488,10 @@ mod tests {
             json!({"id":"evt_1", "type":"session.future", "data":{"detail":"retained"}}),
         )
         .unwrap();
-        let result = translate_event(server, &unknown).unwrap().unwrap();
+        let result = translate_event(server, &unknown).unwrap();
+        assert_eq!(result.len(), 1);
         assert!(
-            matches!(result.change(), domain::ConversationChange::Diagnostic(detail) if detail.excerpt().contains("retained"))
+            matches!(result[0].change(), domain::ConversationChange::Diagnostic(detail) if detail.excerpt().contains("retained"))
         );
     }
 }

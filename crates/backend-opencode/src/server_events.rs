@@ -23,35 +23,82 @@ const LOCATION_OWNER: &str = "global";
 
 /// Translates one envelope. A payload that does not match the pinned schema
 /// becomes [`ServerChange::Undecodable`] rather than a partial mutation.
+///
+/// One envelope can carry more than one transcript change (an
+/// execute call's own settle alongside its derived children), so
+/// this yields one [`ServerEvent`] per change, in application
+/// order: the first carries the envelope's own server change, the
+/// rest are plain content updates.
 #[must_use]
-pub fn server_event(server: ServerId, envelope: &EventEnvelope) -> ServerEvent {
+pub fn server_event(server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEvent> {
     let created = envelope.created;
     let decoded = match envelope.decode() {
         Ok(decoded) => decoded,
         Err(error) => {
-            return ServerEvent {
+            return vec![ServerEvent {
                 created,
                 change: ServerChange::Undecodable(error.to_string()),
                 content: None,
-            }
+            }];
         }
     };
-    let content = content_target(&decoded).map(|(session, message)| ContentUpdate {
-        session: session.clone(),
-        message: message.clone(),
-        streamed: matches!(
-            decoded,
-            DecodedEvent::TextDelta { .. }
-                | DecodedEvent::ReasoningDelta { .. }
-                | DecodedEvent::ToolInputDelta { .. }
-        ),
-        event: translate_decoded_event(server, envelope, &decoded)
-            .map_err(|error| error.to_string()),
-    });
-    ServerEvent {
-        created,
-        change: change(decoded),
-        content,
+    let streamed = matches!(
+        decoded,
+        DecodedEvent::TextDelta { .. }
+            | DecodedEvent::ReasoningDelta { .. }
+            | DecodedEvent::ToolInputDelta { .. }
+    );
+    let target =
+        content_target(&decoded).map(|(session, message)| (session.clone(), message.clone()));
+    let translated =
+        translate_decoded_event(server, envelope, &decoded).map_err(|error| error.to_string());
+    let server_change = change(decoded);
+    let Some((session, message)) = target else {
+        return vec![ServerEvent {
+            created,
+            change: server_change,
+            content: None,
+        }];
+    };
+    match translated {
+        Err(error) => vec![ServerEvent {
+            created,
+            change: server_change,
+            content: Some(ContentUpdate {
+                session,
+                message,
+                streamed,
+                event: Err(error),
+            }),
+        }],
+        Ok(events) if events.is_empty() => vec![ServerEvent {
+            created,
+            change: server_change,
+            content: Some(ContentUpdate {
+                session,
+                message,
+                streamed,
+                event: Ok(None),
+            }),
+        }],
+        Ok(events) => events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| ServerEvent {
+                created,
+                change: if index == 0 {
+                    server_change.clone()
+                } else {
+                    ServerChange::Other
+                },
+                content: Some(ContentUpdate {
+                    session: session.clone(),
+                    message: message.clone(),
+                    streamed,
+                    event: Ok(Some(event)),
+                }),
+            })
+            .collect(),
     }
 }
 
@@ -330,7 +377,9 @@ mod tests {
             metadata: None,
             data: json!({"secret": "private content"}),
         };
-        let event = server_event(ServerId::new(), &envelope);
+        let events = server_event(ServerId::new(), &envelope);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
         assert!(matches!(&event.change, ServerChange::Unknown(_kind)));
         assert!(event.content.is_none());
         assert!(!format!("{event:?}").contains("private content"));
