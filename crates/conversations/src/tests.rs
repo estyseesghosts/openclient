@@ -1196,3 +1196,50 @@ fn replaced_and_started_new_entries_index_their_parts() {
     store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
     assert_eq!(assistant_text(&store), Some("answer continued"));
 }
+
+#[test]
+fn failed_gap_delta_rolls_back_pads_on_a_preexisting_entry() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let mut parts = vec![ContentPart::Text("hi".into())];
+    parts.resize(1020, ContentPart::Unknown(None));
+    assert_eq!(parts.len(), 1020);
+    let row = entry(
+        &s,
+        "msg_1",
+        EntryContent::Assistant(Box::new(AssistantContent {
+            agent: None,
+            model: None,
+            parts,
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        })),
+    );
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![row])
+        .unwrap();
+    // Ordinal 5 is a within-bound gap: append_part pads unknown slots and
+    // records their ordinals before failing at the parts cap. The pads
+    // must not survive the error on a pre-existing entry.
+    let gapped = delta(&s, "evt_gap", 5, "x");
+    assert_eq!(
+        store.apply_event(&gapped),
+        Err(ConversationError::OrdinalTooLarge)
+    );
+    let EntryContent::Assistant(assistant) =
+        &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant");
+    };
+    assert_eq!(assistant.parts.len(), 1020, "gap pads must be rolled back");
+    assert_eq!(assistant_text(&store), Some("hi"));
+    // The event stays unseen, so a redelivery is retried rather than
+    // reported as a duplicate.
+    assert_eq!(
+        store.apply_event(&gapped),
+        Err(ConversationError::OrdinalTooLarge)
+    );
+}

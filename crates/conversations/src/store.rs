@@ -50,7 +50,7 @@ pub struct ConversationStore {
     /// Rebuilt from the parts themselves whenever a snapshot replaces an
     /// entry wholesale.
     pub(crate) part_ordinals: HashMap<(ItemId, bool), Vec<usize>>,
-    changes: StoreChanges,
+    pub(crate) changes: StoreChanges,
     estimated_payloads: RefCell<HashMap<ItemId, usize>>,
     dirty_payload_ids: RefCell<HashSet<ItemId>>,
     estimated_payload_bytes: Cell<usize>,
