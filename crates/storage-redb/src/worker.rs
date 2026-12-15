@@ -606,19 +606,34 @@ impl StorageWorker {
     /// Commits everything pending, stops the worker and waits for it.
     pub async fn shutdown(mut self) -> Result<WorkerStats, StorageError> {
         let (reply, response) = oneshot::channel();
-        self.handle
-            .commands
-            .send(Command::Shutdown { reply: Some(reply) })
-            .await
-            .map_err(|_| StorageError::Worker("worker already stopped".into()))?;
-        let stats = response
-            .await
-            .map_err(|_| StorageError::Worker("worker stopped before shutdown".into()))??;
-        if let Some(join) = self.join.take() {
-            join.await
-                .map_err(|error| StorageError::Worker(format!("worker task failed: {error}")))?;
+        let result = async {
+            self.handle
+                .commands
+                .send(Command::Shutdown { reply: Some(reply) })
+                .await
+                .map_err(|_| StorageError::Worker("worker already stopped".into()))?;
+            let stats = response
+                .await
+                .map_err(|_| {
+                    StorageError::Worker("worker stopped before shutdown".into())
+                })??;
+            Ok::<WorkerStats, StorageError>(stats)
         }
-        Ok(stats)
+        .await;
+        // Always join, including when the flush itself failed: the join
+        // is skipped exactly when something went wrong unless the error
+        // is captured first. The flush error wins if both fail.
+        let join_result = match self.join.take() {
+            Some(join) => join
+                .await
+                .map_err(|error| StorageError::Worker(format!("worker task failed: {error}"))),
+            None => Ok(()),
+        };
+        match (result, join_result) {
+            (Ok(stats), Ok(())) => Ok(stats),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 }
 
@@ -880,10 +895,21 @@ impl Metrics {
     }
 }
 
+/// Identity of one pending record, for arrival-order eviction.
+#[derive(Clone)]
+enum PendingKey {
+    Session(ServerId, SessionId),
+    Message(ServerId, SessionId, String),
+}
+
 #[derive(Default)]
 struct Pending {
-    sessions: BTreeMap<(ServerId, SessionId), (SessionRecord, u64)>,
-    messages: BTreeMap<(ServerId, SessionId, String), (MessageRecord, u64)>,
+    sessions: BTreeMap<(ServerId, SessionId), (SessionRecord, u64, u64)>,
+    messages: BTreeMap<(ServerId, SessionId, String), (MessageRecord, u64, u64)>,
+    /// Arrival sequence of every push, oldest first. Entries superseded
+    /// by a coalescing re-push carry a stale sequence and are skipped.
+    order: std::collections::VecDeque<(u64, PendingKey)>,
+    next_seq: u64,
     bytes: u64,
     /// Hard cap on retained pending bytes. Flush failures restore the batch
     /// and the ticker retries, so without a cap distinct keys would grow
@@ -903,20 +929,52 @@ impl Pending {
         self.sessions.len() + self.messages.len()
     }
 
+    /// Assigns the next arrival sequence and queues the key behind
+    /// every record pushed before it.
+    fn track_arrival(&mut self, key: PendingKey) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.order.push_back((seq, key));
+        seq
+    }
+
     /// Drops oldest pending cache records until the byte cap holds.
+    /// "Oldest" is arrival order across sessions and messages alike,
+    /// not key order: under sustained failure the victim is the record
+    /// that has waited longest, never a just-pushed one.
     fn enforce_cap(&mut self, metrics: &Metrics) {
         if self.cap_bytes == 0 {
             return;
         }
         while self.bytes > self.cap_bytes {
-            let dropped = if let Some((_, (_, size))) = self.sessions.pop_first() {
-                Some(size)
-            } else if let Some((_, (_, size))) = self.messages.pop_first() {
-                Some(size)
-            } else {
-                None
+            let Some((seq, key)) = self.order.pop_front() else {
+                break;
             };
-            let Some(size) = dropped else { break };
+            let dropped = match key {
+                PendingKey::Session(server, session) => {
+                    match self.sessions.get(&(server, session.clone())) {
+                        Some((_, size, current)) if *current == seq => {
+                            self.sessions.remove(&(server, session)).map(|(_, size, _)| size)
+                        }
+                        _ => None,
+                    }
+                }
+                PendingKey::Message(server, session, message_id) => {
+                    match self
+                        .messages
+                        .get(&(server.clone(), session.clone(), message_id.clone()))
+                    {
+                        Some((_, size, current)) if *current == seq => self
+                            .messages
+                            .remove(&(server, session, message_id))
+                            .map(|(_, size, _)| size),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(size) = dropped else {
+                continue;
+            };
             self.bytes = self.bytes.saturating_sub(size);
             metrics
                 .cache_evicted_bytes
@@ -937,7 +995,7 @@ impl Pending {
     ) {
         let size = estimate(&record);
         let key = (server, session);
-        if let Some((existing, old_size)) = self.sessions.get(&key) {
+        if let Some((existing, old_size, _)) = self.sessions.get(&key) {
             if existing.revision > record.revision {
                 metrics.stale_dropped.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -946,7 +1004,8 @@ impl Pending {
             metrics.coalesced.fetch_add(1, Ordering::Relaxed);
         }
         self.bytes = self.bytes.saturating_add(size);
-        self.sessions.insert(key, (record, size));
+        let seq = self.track_arrival(PendingKey::Session(key.0, key.1.clone()));
+        self.sessions.insert(key, (record, size, seq));
         metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
         metrics
             .pending_records
@@ -963,7 +1022,7 @@ impl Pending {
     ) {
         let size = estimate(&record);
         let key = (server, session, record.message_id.clone());
-        if let Some((existing, old_size)) = self.messages.get(&key) {
+        if let Some((existing, old_size, _)) = self.messages.get(&key) {
             if existing.revision > record.revision {
                 metrics.stale_dropped.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -972,7 +1031,12 @@ impl Pending {
             metrics.coalesced.fetch_add(1, Ordering::Relaxed);
         }
         self.bytes = self.bytes.saturating_add(size);
-        self.messages.insert(key, (record, size));
+        let seq = self.track_arrival(PendingKey::Message(
+            key.0,
+            key.1.clone(),
+            key.2.clone(),
+        ));
+        self.messages.insert(key, (record, size, seq));
         metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
         metrics
             .pending_records
@@ -982,12 +1046,13 @@ impl Pending {
 
     fn take_batch(&mut self, metrics: &Metrics) -> StoreBatch {
         let mut batch = StoreBatch::new();
-        for ((server, _), (record, _)) in std::mem::take(&mut self.sessions) {
+        for ((server, _), (record, _, _)) in std::mem::take(&mut self.sessions) {
             batch.push_session(server, record);
         }
-        for ((server, session, _), (record, _)) in std::mem::take(&mut self.messages) {
+        for ((server, session, _), (record, _, _)) in std::mem::take(&mut self.messages) {
             batch.push_message(server, session, record);
         }
+        self.order.clear();
         self.bytes = 0;
         metrics.pending_bytes.store(0, Ordering::Relaxed);
         metrics.pending_records.store(0, Ordering::Relaxed);
@@ -1003,13 +1068,19 @@ impl Pending {
             };
             let size = estimate(&record);
             self.bytes = self.bytes.saturating_add(size);
-            self.sessions.insert((server, session), (record, size));
+            let seq = self.track_arrival(PendingKey::Session(server, session.clone()));
+            self.sessions.insert((server, session), (record, size, seq));
         }
         for (server, session, record) in messages {
             let size = estimate(&record);
             self.bytes = self.bytes.saturating_add(size);
+            let seq = self.track_arrival(PendingKey::Message(
+                server,
+                session.clone(),
+                record.message_id.clone(),
+            ));
             self.messages
-                .insert((server, session, record.message_id.clone()), (record, size));
+                .insert((server, session, record.message_id.clone()), (record, size, seq));
         }
         metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
         metrics
@@ -1614,5 +1685,36 @@ mod tests {
             pending.len()
         );
         assert!(metrics.cache_evicted_bytes.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn pending_cap_evicts_by_arrival_not_key_order() {
+        let metrics = Metrics::default();
+        let server = ServerId::new();
+        let session = SessionId::try_new("ses_1").expect("session");
+        let record = |message_id: &str, revision: u64| MessageRecord {
+            message_id: message_id.into(),
+            session_id: "ses_1".into(),
+            order_ms: revision as i64,
+            payload: serde_json::json!({"blob": "x".repeat(128)}),
+            revision,
+            observed_ms: 1,
+        };
+        let one = estimate(&record("msg_z", 1));
+        let mut pending = Pending {
+            cap_bytes: one + one / 2,
+            ..Pending::default()
+        };
+        let kept = |pending: &Pending, message_id: &str| {
+            pending
+                .messages
+                .contains_key(&(server, session.clone(), message_id.to_owned()))
+        };
+        // msg_z arrives first, msg_a second. Eviction must drop the
+        // oldest arrival (msg_z), not the lexicographically first key.
+        pending.push_message(server, session.clone(), record("msg_z", 1), &metrics);
+        pending.push_message(server, session.clone(), record("msg_a", 2), &metrics);
+        assert!(!kept(&pending, "msg_z"), "oldest arrival must be evicted");
+        assert!(kept(&pending, "msg_a"), "just-pushed record must survive");
     }
 }
