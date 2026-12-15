@@ -19,7 +19,12 @@ use crate::SessionIndex;
 ///
 /// Session membership and parent links change `sessions_revision`; switching
 /// conversation changes the active key without changing the list. Server and
-/// epoch separate one connection's data from a replacement's.
+/// epoch separate one connection's data from a reconnect on the same
+/// supervisor. They do not separate a replacement supervisor, whose epochs
+/// and revisions restart: a replacement can reissue the same server, epoch,
+/// revision and active key over different sessions. Callers that swap the
+/// supervisor behind a snapshot must call [`FamilyCache::invalidate`] (see
+/// its contract) or the stale family survives.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FamilySource {
     server: ServerId,
@@ -69,6 +74,25 @@ impl FamilyCache {
         self.source = Some(source);
         self.rebuilds = self.rebuilds.wrapping_add(1);
         true
+    }
+
+    /// Forgets the cached source and family, so the next [`Self::update`]
+    /// rebuilds even from a snapshot whose key matches the forgotten one.
+    ///
+    /// Call this when the supervisor behind the snapshots is replaced.
+    /// Epochs and session revisions restart per supervisor, so a
+    /// replacement can reissue the exact key this cache holds over
+    /// different sessions; [`Self::update`] cannot tell that apart from a
+    /// transcript-only republication of the same connection. Dropping the
+    /// snapshot (`update(None)`) has the same effect when the caller has
+    /// a gap to put it in.
+    ///
+    /// Returns `true` when cached state was actually dropped.
+    pub fn invalidate(&mut self) -> bool {
+        let changed = self.source.is_some() || self.family != ActiveFamily::default();
+        self.source = None;
+        self.family = ActiveFamily::default();
+        changed
     }
 
     /// The currently derived family.
@@ -276,5 +300,48 @@ mod tests {
         assert!(cache.update(None));
         assert!(!cache.family().contains(&root));
         assert!(!cache.update(None), "clearing twice is a no-op");
+    }
+
+    #[test]
+    fn invalidate_forces_a_rebuild_from_an_identical_replacement_key() {
+        let server = ServerId::new();
+        let root = SessionKey::new(server, SessionId::try_new("ses_root").expect("root"));
+        let mut cache = FamilyCache::new();
+        cache.update(Some(&snapshot(
+            server,
+            vec![session(server, "ses_root")],
+            1,
+            1,
+            Some(root.clone()),
+        )));
+        assert_eq!(cache.rebuilds(), 1);
+
+        // A replacement supervisor restarts at the same epoch and session
+        // revision over a different session list. Without invalidation
+        // the key matches and the stale family is served.
+        let replacement = snapshot(
+            server,
+            vec![session(server, "ses_other")],
+            1,
+            1,
+            Some(root.clone()),
+        );
+        assert!(
+            !cache.update(Some(&replacement)),
+            "an identical key is a cache hit until invalidated"
+        );
+        assert!(cache.invalidate(), "cached state was present to drop");
+        assert!(
+            !cache.invalidate(),
+            "invalidating an already-invalidated cache drops nothing"
+        );
+        assert!(
+            cache.update(Some(&replacement)),
+            "the next update after invalidate must rebuild"
+        );
+        assert_eq!(cache.rebuilds(), 2);
+        // After the rebuild the replacement snapshot caches normally.
+        assert!(!cache.update(Some(&replacement)));
+        assert_eq!(cache.rebuilds(), 2);
     }
 }

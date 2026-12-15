@@ -62,7 +62,10 @@ impl RouteGeneration {
     /// Next generation after an effective route change.
     #[must_use]
     /// Saturates at the ceiling instead of wrapping to a generation an
-    /// old intent may still carry.
+    /// old intent may still carry. This is plain saturating arithmetic;
+    /// [`RouteCoordinator`] refuses to advance past the ceiling (see
+    /// [`RouteCoordinator::route_changed`]), so saturation here is
+    /// never reached through the coordinator.
     pub const fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
@@ -142,19 +145,41 @@ impl RouteCoordinator {
     ///
     /// Call this for sidebar selection, inspector navigation, server changes,
     /// keyboard jumps and programmatic navigation alike.
+    ///
+    /// # Panics
+    ///
+    /// Panics at the generation ceiling instead of saturating and
+    /// leaving intents captured at the ceiling eligible after further
+    /// route changes. Exhaustion needs one effective route change per
+    /// value in the whole `u64` range and is a programming error.
     pub fn route_changed(&mut self) -> RouteGeneration {
-        self.generation = self.generation.next();
+        let next = self
+            .generation
+            .get()
+            .checked_add(1)
+            .expect("route generation exhausted at the u64 ceiling");
+        self.generation = RouteGeneration::new(next);
         self.generation
     }
 
     /// Captures the state a create or fork may navigate from.
+    ///
+    /// # Panics
+    ///
+    /// Panics at the action-identity ceiling instead of reissuing the
+    /// ceiling identity to a later action, which would let an older
+    /// completion look like the latest action. Exhaustion is
+    /// practically unreachable and is a programming error.
     pub fn begin_action(
         &mut self,
         server: ServerId,
         route: Option<SessionKey>,
         epoch: ConnectionEpoch,
     ) -> NavigationIntent {
-        self.actions_issued = self.actions_issued.saturating_add(1);
+        self.actions_issued = self
+            .actions_issued
+            .checked_add(1)
+            .expect("navigation action identity exhausted at the u64 ceiling");
         let action = NavigationActionId::new(self.actions_issued);
         self.latest_action = action;
         NavigationIntent {
@@ -222,6 +247,28 @@ mod tests {
             RouteGeneration::new(u64::MAX).next(),
             RouteGeneration::new(u64::MAX)
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "route generation exhausted at the u64 ceiling")]
+    fn route_changes_at_the_ceiling_refuse_instead_of_saturating() {
+        let mut coordinator = super::RouteCoordinator {
+            generation: RouteGeneration::new(u64::MAX),
+            latest_action: NavigationActionId::new(0),
+            actions_issued: 0,
+        };
+        coordinator.route_changed();
+    }
+
+    #[test]
+    #[should_panic(expected = "navigation action identity exhausted at the u64 ceiling")]
+    fn actions_at_the_ceiling_refuse_instead_of_reissuing() {
+        let mut coordinator = super::RouteCoordinator {
+            generation: RouteGeneration::INITIAL,
+            latest_action: NavigationActionId::new(0),
+            actions_issued: u64::MAX,
+        };
+        coordinator.begin_action(ServerId::new(), None, ConnectionEpoch::new(1));
     }
 
     #[test]
