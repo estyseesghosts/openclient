@@ -114,6 +114,9 @@ fn delete_displaced_secret(
             let reference: platform_api::SecretRef = value
                 .parse()
                 .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
+            if !reference.names_server(server) {
+                return Err(ProfileError::InvalidCredentialRef { server });
+            }
             secrets.delete(&reference)?;
         }
     }

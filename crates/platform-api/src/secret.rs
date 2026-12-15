@@ -80,6 +80,25 @@ impl SecretRef {
         ))
     }
 
+    /// Whether this reference names a slot of `server`.
+    ///
+    /// A reference read from storage is only a naming convention until it
+    /// is checked against the profile that carries it: a corrupted or
+    /// tampered record must not resolve (or delete) another server's
+    /// credential. Both [`SecretRef::for_server`] and
+    /// [`SecretRef::for_binding`] spellings qualify.
+    #[must_use]
+    pub fn names_server(&self, server: ServerId) -> bool {
+        let prefix = format!("server-{server}-");
+        let Some(rest) = self.0.strip_prefix(&prefix) else {
+            return false;
+        };
+        let slot = CredentialSlot::AuthToken.as_str();
+        rest == slot
+            || rest
+                .strip_prefix(slot)
+                .is_some_and(|tail| tail.starts_with('-'))
+    }
     /// The reference as stored.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -226,6 +245,18 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    #[test]
+    fn a_reference_names_only_its_own_server() {
+        let server = identity::ServerId::new();
+        let other = identity::ServerId::new();
+
+        assert!(SecretRef::for_server(server, CredentialSlot::AuthToken).names_server(server));
+        assert!(SecretRef::for_binding(server, CredentialSlot::AuthToken).names_server(server));
+        assert!(!SecretRef::for_server(server, CredentialSlot::AuthToken).names_server(other));
+        assert!(!SecretRef::for_binding(server, CredentialSlot::AuthToken).names_server(other));
+        let arbitrary = SecretRef::new("server-one-auth").expect("reference is valid");
+        assert!(!arbitrary.names_server(server));
+    }
     #[test]
     fn empty_references_are_rejected() {
         assert_eq!(SecretRef::new(""), Err(SecretRefError::Empty));
