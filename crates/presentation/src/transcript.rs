@@ -1567,7 +1567,10 @@ fn push_child_material(material: &mut Vec<String>, child: &ToolChild) {
     material.push(if child.truncated { "truncated" } else { "" }.to_owned());
     material.push(if child.has_full_content { "full" } else { "" }.to_owned());
     if let Some(diff) = &child.diff {
+        material.push(diff.path.clone().unwrap_or_default());
         material.push(diff.counts());
+        material.push(diff.hidden.to_string());
+        material.push(if diff.numbered { "numbered" } else { "" }.to_owned());
         for line in &diff.lines {
             material.push(line.text.clone());
         }
@@ -1686,6 +1689,35 @@ mod tests {
             has_full_content: true,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn child_material_includes_diff_preview_fields() {
+        let material = |child: &ToolChild| {
+            let mut material = Vec::new();
+            super::push_child_material(&mut material, child);
+            material
+        };
+        let base = edit("c1", "file.rs", 1);
+        let base_material = material(&base);
+        let mut by_path = edit("c1", "other.rs", 1);
+        assert_ne!(base_material, material(&by_path));
+        let mut by_hidden = edit("c1", "file.rs", 1);
+        by_hidden
+            .diff
+            .as_mut()
+            .expect("diff")
+            .hidden = 3;
+        assert_ne!(base_material, material(&by_hidden));
+        let mut by_numbered = edit("c1", "file.rs", 1);
+        by_numbered
+            .diff
+            .as_mut()
+            .expect("diff")
+            .numbered = true;
+        assert_ne!(base_material, material(&by_numbered));
+        by_path.diff = None;
+        assert_ne!(base_material, material(&by_path));
     }
 
     fn group(id: &str, children: Vec<ToolChild>) -> Arc<TranscriptItem> {
