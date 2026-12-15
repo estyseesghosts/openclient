@@ -1057,6 +1057,7 @@ impl domain::Connection for CodexConnection {
                 | Feature::FileSearch
                 | Feature::HistoryRevert
                 | Feature::UsageLimits
+                | Feature::PermissionPolicy
         )
     }
     fn management(&self) -> &dyn domain::ManagementBackend {

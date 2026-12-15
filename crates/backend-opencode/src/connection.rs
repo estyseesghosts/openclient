@@ -393,9 +393,10 @@ impl domain::Connection for OpenCodeConnection {
             domain::Feature::HistoryRevert
                 | domain::Feature::UsageLimits
                 | domain::Feature::NativeReview
-                // OpenCode switches named agents; it has no native
-                // collaboration mode negotiated through this contract.
-                | domain::Feature::CollaborationMode
+                // OpenCode reports no permission policy through this
+                // contract; the default inspection method stays
+                // unsupported rather than guessing one.
+                | domain::Feature::PermissionPolicy
         )
     }
     fn management(&self) -> &dyn domain::ManagementBackend {
@@ -747,6 +748,9 @@ impl domain::RewindBackend for OpenCodeConnection {
 }
 
 impl domain::InspectionBackend for OpenCodeConnection {
+    fn goal_model(&self) -> domain::GoalModel {
+        domain::GoalModel::Rounds
+    }
     fn diff<'a>(
         &'a self,
         session: &'a SessionKey,
