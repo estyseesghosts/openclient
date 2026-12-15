@@ -699,9 +699,12 @@ impl AmarettoConnection {
     }
 
     /// The pending prompt with `prompt_id` of one session. A cache
-    /// that knows other prompts but not this one is authoritative:
-    /// the named prompt is no longer pending, and no attach is
-    /// spent re-reading the session to rediscover that.
+    /// that knows other prompts and has never dropped one is
+    /// authoritative: the named prompt is no longer pending, and no
+    /// attach is spent re-reading the session. Once the cap has
+    /// dropped a prompt, a missing id may still be open on the
+    /// daemon, so the lookup asks the daemon instead of answering
+    /// `None`.
     async fn pending_prompt_for(
         &self,
         sid: &str,
@@ -712,7 +715,7 @@ impl AmarettoConnection {
             if let Some(prompt) = cache.prompt_by_id(prompt_id) {
                 return Ok(Some(prompt.clone()));
             }
-            if !cache.prompts.is_empty() {
+            if !cache.prompts.is_empty() && !cache.prompts_evicted {
                 return Ok(None);
             }
         }
@@ -3286,6 +3289,61 @@ mod tests {
         assert!(
             connection.supports(Feature::Commands),
             "the attach reply carries the core's command list"
+        );
+        daemon.shutdown().await;
+    }
+
+    fn approval(prompt_id: &str) -> amaretto_proto::client::Prompt {
+        amaretto_proto::client::Prompt {
+            prompt_id: prompt_id.to_owned(),
+            tool_call_id: "call".to_owned(),
+            title: "Run?".to_owned(),
+            detail: "ls".to_owned(),
+            choices: Vec::new(),
+            kind: amaretto_proto::client::PromptKind::Approval,
+            allow_text: false,
+            text_placeholder: None,
+            timeout_s: None,
+            via_child: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evicted_prompt_is_looked_up_on_the_daemon_not_answered_none() {
+        let session = SessionScenario::new(session_meta(SID));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        connection.attach(SID, 0).await.expect("attach");
+
+        // The first prompt stays open on the daemon. Pushing enough
+        // newer prompts makes the cache drop it.
+        daemon.set_prompt(SID, approval("p-target"));
+        daemon.broadcast_prompt(SID, &approval("p-target"));
+        for n in 0..16 {
+            daemon.broadcast_prompt(SID, &approval(&format!("p-fill-{n}")));
+        }
+        for _ in 0..200 {
+            let evicted = connection
+                .transport()
+                .expect("transport")
+                .session_cache(SID)
+                .is_some_and(|cache| cache.prompts_evicted);
+            if evicted {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+
+        let found = connection
+            .pending_prompt_for(SID, "p-target")
+            .await
+            .expect("lookup");
+        assert_eq!(
+            found.map(|prompt| prompt.prompt_id),
+            Some("p-target".to_owned()),
+            "a prompt the cache dropped is still open on the daemon"
         );
         daemon.shutdown().await;
     }
