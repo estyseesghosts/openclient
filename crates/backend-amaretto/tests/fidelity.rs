@@ -546,7 +546,19 @@ async fn history_pages_through_the_whole_log_past_the_replay_window() {
 
     let mut records = 0_usize;
     let mut query = HistoryQuery::default();
+    // Bound the paging loop: a backend that returns the same cursor
+    // forever must fail here with the cursor named, not hang until
+    // an outer CI timeout. One message per page plus slack is a
+    // generous ceiling for a log of MESSAGES entries.
+    let page_ceiling = usize::try_from(MESSAGES).expect("count") + 16;
+    let mut pages = 0_usize;
     loop {
+        pages += 1;
+        assert!(
+            pages <= page_ceiling,
+            "history paging exceeded {page_ceiling} pages; last cursor: {:?}",
+            query.cursor
+        );
         let page = connection
             .history(&parent, &query)
             .await

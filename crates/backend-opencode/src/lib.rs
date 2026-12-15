@@ -45,6 +45,7 @@ pub use session_values::goal_state;
 pub use session_values::inbox_compaction;
 pub use session_values::inbox_user;
 pub use session_values::revert_state;
+pub use session_values::revert_state_with_mode;
 pub use session_values::session_outcome;
 pub use session_values::shell_output;
 pub use session_values::wire_agent_attachment;

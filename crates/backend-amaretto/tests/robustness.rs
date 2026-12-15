@@ -129,13 +129,21 @@ async fn reconnect_bumps_epoch_reattaches_and_replays_missed_events() {
         },
     );
     daemon.drop_client_connections();
-    // Wait until the backend notices the drop.
+    // Wait until the backend notices the drop, and fail if it
+    // never does: proceeding over the still-live connection would
+    // let assertions meant to prove reattach pass on the wrong path.
+    let mut noticed = false;
     for _ in 0..200 {
         if connection.info().await.is_err() {
+            noticed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        noticed,
+        "backend never noticed the dropped connection within the wait"
+    );
     daemon.append_event(
         SID,
         amaretto_proto::events::USER_MESSAGE,

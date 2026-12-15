@@ -36,8 +36,11 @@ fn open_recorder(path: &std::path::Path) -> Option<File> {
         Err(_) => return None,
     }
     // A pre-existing file (an operator-touched empty capture) is
-    // checked through the open handle, not a path lookup that a
-    // concurrent writer can race, before anything is appended.
+    // checked through the open handle before anything is appended.
+    // A second process can still append between this check and the
+    // first write; the cost is interleaved lines in a debug
+    // capture, which the atomic claim above avoids only for the
+    // brand-new case where this process is the creator.
     let file = OpenOptions::new().append(true).open(path).ok()?;
     if file.metadata().ok()?.len() > 0 {
         return None;
@@ -45,24 +48,28 @@ fn open_recorder(path: &std::path::Path) -> Option<File> {
     Some(file)
 }
 
-fn recorder() -> Option<&'static Mutex<File>> {
-    static RECORDER: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+/// The capture file and its session filter, both resolved once:
+/// the filter is read from the environment here, beside the path,
+/// not re-read from the environment on every envelope.
+fn recorder() -> Option<&'static (Mutex<File>, Option<String>)> {
+    static RECORDER: OnceLock<Option<(Mutex<File>, Option<String>)>> = OnceLock::new();
     RECORDER
         .get_or_init(|| {
             let path = std::env::var_os(RECORD_ENV)?;
             let path = std::path::PathBuf::from(path);
-            open_recorder(&path).map(Mutex::new)
+            let session = std::env::var(RECORD_SESSION_ENV)
+                .ok()
+                .filter(|session| !session.is_empty());
+            let file = open_recorder(&path)?;
+            Some((Mutex::new(file), session))
         })
         .as_ref()
 }
 
-fn wanted(envelope: &EventEnvelope) -> bool {
-    let Ok(wanted) = std::env::var(RECORD_SESSION_ENV) else {
+fn wanted(envelope: &EventEnvelope, filter: Option<&str>) -> bool {
+    let Some(wanted) = filter else {
         return true;
     };
-    if wanted.is_empty() {
-        return true;
-    }
     envelope
         .data
         .get("sessionID")
@@ -75,10 +82,10 @@ fn wanted(envelope: &EventEnvelope) -> bool {
 /// This is best-effort diagnostics: a full disk or a removed file must never
 /// break event delivery, so write failures are ignored.
 pub(crate) fn record_envelope(envelope: &EventEnvelope) {
-    let Some(file) = recorder() else {
+    let Some((file, filter)) = recorder() else {
         return;
     };
-    if !wanted(envelope) {
+    if !wanted(envelope, filter.as_deref()) {
         return;
     }
     let Ok(mut line) = serde_json::to_string(envelope) else {

@@ -169,7 +169,16 @@ fn form_condition(
         Value::Number(value) => match kinds.get(key) {
             Some(&"integer") => match (value.as_i64(), value.as_f64()) {
                 (Some(integer), _) => AnswerValue::Integer(integer),
-                (None, Some(number)) => AnswerValue::Integer(number as i64),
+                // Reject non-integral and out-of-range floats
+                // instead of truncating or saturating them into an
+                // integer nobody sent.
+                (None, Some(number))
+                    if number.fract() == 0.0
+                        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                            .contains(&number) =>
+                {
+                    AnswerValue::Integer(number as i64)
+                }
                 _ => return FormCondition::Invalid,
             },
             Some(&"number") => match value.as_f64() {
@@ -283,6 +292,42 @@ mod tests {
                 value: harness_api::AnswerValue::Number(2.0),
             }],
             "an integral condition on a number field compares as a number"
+        );
+    }
+
+    #[test]
+    fn fractional_and_huge_integer_conditions_are_invalid() {
+        let condition = |value: serde_json::Value| {
+            let wire: protocol_v2::FormInfo = serde_json::from_value(json!({
+                "id": "frm_1",
+                "sessionID": "ses_1",
+                "title": "t",
+                "fields": [
+                    {"key": "count", "type": "integer"},
+                    {"key": "shown", "type": "boolean", "title": "Shown",
+                     "when": [{"key": "count", "op": "eq", "value": value}]}
+                ]
+            }))
+            .expect("wire form decodes");
+            form_info(&wire).fields[1].when.clone()
+        };
+        assert_eq!(
+            condition(json!(2.9)),
+            vec![harness_api::FormCondition::Invalid],
+            "a fractional value must not truncate into an integer condition"
+        );
+        assert_eq!(
+            condition(json!(1e30)),
+            vec![harness_api::FormCondition::Invalid],
+            "a huge float must not saturate into an integer condition"
+        );
+        assert_eq!(
+            condition(json!(2.0)),
+            vec![harness_api::FormCondition::Equal {
+                key: "count".to_owned(),
+                value: harness_api::AnswerValue::Integer(2),
+            }],
+            "an integral float still types as an integer"
         );
     }
 

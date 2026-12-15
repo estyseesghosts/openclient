@@ -20,6 +20,19 @@ fn arguments(action: &NativeGoalAction) -> Result<String, BackendError> {
             token_budget: None,
         } => {
             let objective = objective.trim();
+            // The outer quotes only protect whitespace from the
+            // plugin's argument splitting; nothing in this crate
+            // pins escaping semantics for embedded quotes or
+            // backslashes, and guessing either way (strip-only
+            // leaves them verbatim, a tokenizer breaks on them)
+            // can corrupt the objective. Refuse objectives the
+            // quoting cannot carry unambiguously.
+            if objective.contains('"') || objective.contains('\\') {
+                return Err(BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "the objective must not contain quotes or backslashes",
+                ));
+            }
             if objective.is_empty()
                 || ["pause", "resume", "clear"]
                     .iter()
@@ -58,7 +71,13 @@ fn confirms(
 ) -> bool {
     match (action, current) {
         (NativeGoalAction::Set { objective, .. }, Some(goal)) => {
-            goal.objective == objective.trim() && previous.is_none_or(|old| old.id != goal.id)
+            // Confirm on a real transition, not only an id change:
+            // the plugin may update an existing goal in place
+            // keeping its id, which changes the objective under the
+            // same id. A re-set of the same objective under a new
+            // id is a transition too; an identical goal is not.
+            goal.objective == objective.trim()
+                && previous.is_none_or(|old| old.objective != goal.objective || old.id != goal.id)
         }
         // Only a real transition confirms: pausing an already-paused
         // goal (or resuming a complete one) is a no-op the plugin
@@ -72,7 +91,10 @@ fn confirms(
             goal.status == GoalStatus::Active
                 && previous.is_some_and(|old| old.id == goal.id && old.status == GoalStatus::Paused)
         }
-        (NativeGoalAction::Clear, None) => true,
+        // Only a real transition confirms, as for Pause/Resume:
+        // clearing when there was no goal is a refused no-op, not
+        // a successful clear.
+        (NativeGoalAction::Clear, None) => previous.is_some(),
         _ => false,
     }
 }
@@ -142,6 +164,64 @@ mod tests {
             rounds: 0,
             max_rounds: 12,
         }
+    }
+
+    #[test]
+    fn set_and_clear_require_a_real_transition() {
+        use super::arguments;
+        use harness_api::NativeGoalAction;
+
+        let before = goal(GoalStatus::Active);
+        let mut updated = goal(GoalStatus::Active);
+        updated.objective = "new objective".to_owned();
+        let set_new = NativeGoalAction::Set {
+            objective: "new objective".to_owned(),
+            token_budget: None,
+        };
+        assert!(
+            confirms(&set_new, Some(&before), Some(&updated)),
+            "an in-place update keeping its id confirms when the objective changed"
+        );
+        let set_same = NativeGoalAction::Set {
+            objective: "ship it".to_owned(),
+            token_budget: None,
+        };
+        assert!(
+            !confirms(&set_same, Some(&before), Some(&before)),
+            "re-setting the identical goal confirms nothing"
+        );
+        let mut recreated = goal(GoalStatus::Active);
+        recreated.id = "goal_2".to_owned();
+        assert!(
+            confirms(&set_same, Some(&before), Some(&recreated)),
+            "a fresh goal id for the same objective is a transition"
+        );
+        assert!(confirms(&set_same, None, Some(&before)));
+        assert!(
+            confirms(&NativeGoalAction::Clear, Some(&before), None),
+            "clearing an existing goal confirms"
+        );
+        assert!(
+            !confirms(&NativeGoalAction::Clear, None, None),
+            "clearing no goal is a no-op, not a confirmation"
+        );
+        // Quoting carries whitespace only; embedded quotes are refused.
+        assert_eq!(
+            arguments(&NativeGoalAction::Set {
+                objective: "ship the thing".to_owned(),
+                token_budget: None,
+            })
+            .expect("plain objective quotes"),
+            "\"ship the thing\""
+        );
+        assert!(
+            arguments(&NativeGoalAction::Set {
+                objective: "say \"hi\" now".to_owned(),
+                token_budget: None,
+            })
+            .is_err(),
+            "an objective with embedded quotes is refused, not misquoted"
+        );
     }
 
     #[test]

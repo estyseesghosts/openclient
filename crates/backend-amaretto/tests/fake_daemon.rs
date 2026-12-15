@@ -932,7 +932,7 @@ async fn completion_notes_become_synthetic_and_other_notes_stay_out() {
     // and the user message remains ordinary user text.
     assert_eq!(page.records.len(), 2);
     let harness_api::HistoryRecord::Entry(entry) = &page.records[0] else {
-        return;
+        panic!("expected entry, got {:?}", page.records[0]);
     };
     assert!(matches!(
         &entry.content,
@@ -942,7 +942,7 @@ async fn completion_notes_become_synthetic_and_other_notes_stay_out() {
             && description.as_deref() == Some("background result")
     ));
     let harness_api::HistoryRecord::Entry(entry) = &page.records[1] else {
-        return;
+        panic!("expected entry, got {:?}", page.records[1]);
     };
     assert!(matches!(
         &entry.content,

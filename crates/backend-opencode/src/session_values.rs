@@ -59,15 +59,33 @@ pub fn goal_state(value: &wire::GoalState) -> domain::GoalState {
     }
 }
 
-/// Translates a staged rewind.
+/// Translates a staged rewind whose files mode was chosen by the
+/// caller at stage time. The wire state carries no mode, so the
+/// stage-time choice is the only honest source for it: a
+/// conversation-only stage must never be reported back as a
+/// restore the user did not ask for.
 #[must_use]
-pub fn revert_state(value: &wire::RevertState) -> domain::RevertState {
+pub fn revert_state_with_mode(
+    value: &wire::RevertState,
+    files_mode: domain::RewindFiles,
+) -> domain::RevertState {
     domain::RevertState {
         message_id: value.message_id.clone(),
         snapshot: value.snapshot.clone(),
         files: value.files.iter().map(file_diff).collect(),
-        files_mode: domain::RewindFiles::Restore,
+        files_mode,
     }
+}
+
+/// Translates a staged rewind read back from the server, where no
+/// mode was recorded. The wire state has no mode field, so the
+/// staged choice is unknowable here; report the conservative
+/// conversation-only mode rather than claiming files will be
+/// restored. Callers that staged the rewind use
+/// [`revert_state_with_mode`] with the choice they sent.
+#[must_use]
+pub fn revert_state(value: &wire::RevertState) -> domain::RevertState {
+    revert_state_with_mode(value, domain::RewindFiles::ConversationOnly)
 }
 
 fn wire_mention(value: &domain::PromptMention) -> wire::PromptMention {
@@ -163,5 +181,39 @@ pub fn shell_output(value: wire::ShellOutput) -> domain::ShellOutput {
         cursor: value.cursor,
         size: value.size,
         truncated: value.truncated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::revert_state;
+    use super::revert_state_with_mode;
+    use harness_api::RewindFiles;
+    use protocol_v2::RevertState;
+
+    fn wire() -> RevertState {
+        RevertState {
+            message_id: identity::MessageId::try_new("msg_1").expect("message id"),
+            snapshot: Some("snap_1".to_owned()),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stage_time_mode_is_reported_not_guessed_restore() {
+        assert_eq!(
+            revert_state_with_mode(&wire(), RewindFiles::ConversationOnly).files_mode,
+            RewindFiles::ConversationOnly,
+            "a conversation-only stage must not come back claiming restore"
+        );
+        assert_eq!(
+            revert_state_with_mode(&wire(), RewindFiles::Restore).files_mode,
+            RewindFiles::Restore
+        );
+        assert_eq!(
+            revert_state(&wire()).files_mode,
+            RewindFiles::ConversationOnly,
+            "an unrecorded mode is never claimed as a restore"
+        );
     }
 }

@@ -1593,12 +1593,21 @@ async fn staged_rewind_survives_a_reconnect() {
         .expect("stage");
 
     daemon.drop_client_connections();
+    // Fail if the backend never notices the drop: proceeding over
+    // the still-live connection would prove nothing about the
+    // stage surviving a reconnect.
+    let mut noticed = false;
     for _ in 0..200 {
         if connection.info().await.is_err() {
+            noticed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        noticed,
+        "backend never noticed the dropped connection within the wait"
+    );
     // The reconnect re-reads the session: the stage is still
     // reported from the shared session cache, not lost with the
     // old transport generation.

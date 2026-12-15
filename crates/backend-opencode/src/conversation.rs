@@ -834,22 +834,39 @@ fn tool_target(
 /// tool_call_id) triple, spelled in native ids.
 pub(crate) type ToolNameKey = (String, String, String);
 
+/// Cap on tracked tool targets and remembered diagnostics per
+/// stream. A server that keeps a session busy and mints fresh
+/// targets that never settle must not grow this state forever;
+/// eviction is FIFO, and an evicted name only loses live child
+/// derivation (history re-reads still carry the children).
+pub(crate) const TOOL_TRACKING_CAP: usize = 512;
+
+type DiagnosticKey = (ToolNameKey, String, String);
+
 /// Per-target state a stateful live translation carries between
 /// envelopes: learned tool names (for gating child derivation) and
 /// the diagnostics already emitted per target (so a repeated bad
 /// progress envelope does not re-emit them). Entries are evicted
 /// when a target settles and swept wholesale when its session goes
-/// idle, so targets abandoned by a disconnect leak nothing.
+/// idle, so targets abandoned by a disconnect leak nothing. Both
+/// collections are additionally capped FIFO at
+/// [`TOOL_TRACKING_CAP`]: a busy session that never settles its
+/// targets cannot grow them without bound.
 #[derive(Default)]
 pub(crate) struct ToolTracking {
     names: HashMap<ToolNameKey, String>,
-    diagnostics: HashSet<(ToolNameKey, String, String)>,
+    names_order: std::collections::VecDeque<ToolNameKey>,
+    diagnostics: HashSet<DiagnosticKey>,
+    diagnostics_order: std::collections::VecDeque<DiagnosticKey>,
 }
 
 impl ToolTracking {
     fn sweep_session(&mut self, session: &str) {
         self.names.retain(|key, _| key.0 != session);
+        self.names_order.retain(|key| key.0 != session);
         self.diagnostics.retain(|(key, _, _)| key.0 != session);
+        self.diagnostics_order
+            .retain(|(key, _, _)| key.0 != session);
     }
 
     /// Seeds a running target name from a history tail refetch, for
@@ -861,15 +878,45 @@ impl ToolTracking {
     }
 
     pub(crate) fn seed(&mut self, session: &str, message: &str, tool: &str, name: &str) {
-        self.names.insert(
+        self.record_name(
             (session.to_owned(), message.to_owned(), tool.to_owned()),
             name.to_owned(),
         );
     }
 
+    fn record_name(&mut self, key: ToolNameKey, name: String) {
+        if self.names.insert(key.clone(), name).is_none() {
+            self.names_order.push_back(key);
+            while self.names.len() > TOOL_TRACKING_CAP {
+                let Some(oldest) = self.names_order.pop_front() else {
+                    break;
+                };
+                self.names.remove(&oldest);
+            }
+        }
+    }
+
+    /// Records a diagnostic identity, returning true when it is new
+    /// (and so should be emitted). FIFO-capped like the names.
+    fn record_diagnostic(&mut self, key: DiagnosticKey) -> bool {
+        if !self.diagnostics.insert(key.clone()) {
+            return false;
+        }
+        self.diagnostics_order.push_back(key);
+        while self.diagnostics.len() > TOOL_TRACKING_CAP {
+            let Some(oldest) = self.diagnostics_order.pop_front() else {
+                break;
+            };
+            self.diagnostics.remove(&oldest);
+        }
+        true
+    }
+
     fn evict_target(&mut self, key: &ToolNameKey) {
         self.names.remove(key);
+        self.names_order.retain(|queued| queued != key);
         self.diagnostics.retain(|(seen, _, _)| seen != key);
+        self.diagnostics_order.retain(|(seen, _, _)| seen != key);
     }
 }
 
@@ -897,7 +944,7 @@ fn children_changes(
     tool: &ToolCallId,
     metadata: &Value,
     known_name: Option<&str>,
-    seen_diagnostics: &mut HashSet<(ToolNameKey, String, String)>,
+    tracking: &mut ToolTracking,
 ) -> Result<Vec<domain::ConversationChange>, TranslationError> {
     // Live derivation is gated on the target being an execute call,
     // learned from its input-started event. Any other tool whose
@@ -928,7 +975,7 @@ fn children_changes(
             .diagnostics
             .into_iter()
             .filter(|detail| {
-                seen_diagnostics.insert((
+                tracking.record_diagnostic((
                     key.clone(),
                     detail.kind().to_owned(),
                     detail.excerpt().to_owned(),
@@ -1055,7 +1102,7 @@ pub(crate) fn translate_decoded_event(
             // The only lifecycle event that names the tool (the
             // decoded called event carries no name); remember it so
             // later metadata events for this target can be gated.
-            tracking.names.insert(
+            tracking.record_name(
                 tool_name_key(session_id, message_id, tool_call_id),
                 name.clone(),
             );
@@ -1114,15 +1161,15 @@ pub(crate) fn translate_decoded_event(
             let known = tracking
                 .names
                 .get(&tool_name_key(session_id, message_id, tool_call_id))
-                .map(String::as_str);
+                .cloned();
             extras = children_changes(
                 server,
                 session_id,
                 message_id,
                 tool_call_id,
                 metadata,
-                known,
-                &mut tracking.diagnostics,
+                known.as_deref(),
+                tracking,
             )?;
             (
                 session_id,
@@ -1152,7 +1199,7 @@ pub(crate) fn translate_decoded_event(
                 tool_call_id,
                 envelope.data.get("metadata").unwrap_or(&Value::Null),
                 known.as_deref(),
-                &mut tracking.diagnostics,
+                tracking,
             )?;
             if let Some(metadata) = envelope
                 .data
@@ -1198,7 +1245,7 @@ pub(crate) fn translate_decoded_event(
                 tool_call_id,
                 envelope.data.get("metadata").unwrap_or(&Value::Null),
                 known.as_deref(),
-                &mut tracking.diagnostics,
+                tracking,
             )?;
             if let Some(metadata) = envelope
                 .data
@@ -1773,6 +1820,30 @@ mod tests {
         assert!(ids.contains("call_1/call-1"));
         assert!(ids.contains("call_1/file-0"));
         assert_eq!(derived.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn tool_tracking_is_fifo_capped() {
+        let mut tracking = ToolTracking::default();
+        for index in 0..(TOOL_TRACKING_CAP + 5) {
+            tracking.seed("ses_1", "msg_1", &format!("call_{index}"), "execute");
+            tracking.record_diagnostic((
+                (
+                    "ses_1".to_owned(),
+                    "msg_1".to_owned(),
+                    format!("call_{index}"),
+                ),
+                "kind".to_owned(),
+                "excerpt".to_owned(),
+            ));
+        }
+        assert_eq!(tracking.names.len(), TOOL_TRACKING_CAP);
+        assert_eq!(tracking.diagnostics.len(), TOOL_TRACKING_CAP);
+        assert!(
+            !tracking.knows("ses_1", "msg_1", "call_0"),
+            "the oldest target is evicted first"
+        );
+        assert!(tracking.knows("ses_1", "msg_1", &format!("call_{}", TOOL_TRACKING_CAP + 4)));
     }
 
     #[test]

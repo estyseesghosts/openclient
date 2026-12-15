@@ -110,27 +110,26 @@ impl domain::Connector for OpenCodeConnector {
 pub fn backend_error(error: TransportError) -> BackendError {
     use protocol_v2::ApiErrorKind as Wire;
     let too_large = error.is_response_too_large();
-    BackendError {
-        kind: match error.kind {
-            Wire::InvalidRequest => domain::ErrorKind::InvalidRequest,
-            Wire::Unauthorized => domain::ErrorKind::Unauthorized,
-            Wire::Forbidden => domain::ErrorKind::Forbidden,
-            Wire::NotFound => domain::ErrorKind::NotFound,
-            Wire::Conflict => domain::ErrorKind::Conflict,
-            Wire::Busy => domain::ErrorKind::Busy,
-            Wire::Incompatible => domain::ErrorKind::Incompatible,
-            Wire::Transport => domain::ErrorKind::Transport,
-            Wire::Decode => domain::ErrorKind::Decode,
-            Wire::Cancelled => domain::ErrorKind::Cancelled,
-            Wire::Timeout => domain::ErrorKind::Timeout,
-            Wire::ServerFailure => domain::ErrorKind::ServerFailure,
-            Wire::Unknown => domain::ErrorKind::Unknown,
-        },
-        status: error.status,
-        message: error.message,
-        too_large,
-        conflicts: Vec::new(),
-    }
+    let status = error.status;
+    let kind = match error.kind {
+        Wire::InvalidRequest => domain::ErrorKind::InvalidRequest,
+        Wire::Unauthorized => domain::ErrorKind::Unauthorized,
+        Wire::Forbidden => domain::ErrorKind::Forbidden,
+        Wire::NotFound => domain::ErrorKind::NotFound,
+        Wire::Conflict => domain::ErrorKind::Conflict,
+        Wire::Busy => domain::ErrorKind::Busy,
+        Wire::Incompatible => domain::ErrorKind::Incompatible,
+        Wire::Transport => domain::ErrorKind::Transport,
+        Wire::Decode => domain::ErrorKind::Decode,
+        Wire::Cancelled => domain::ErrorKind::Cancelled,
+        Wire::Timeout => domain::ErrorKind::Timeout,
+        Wire::ServerFailure => domain::ErrorKind::ServerFailure,
+        Wire::Unknown => domain::ErrorKind::Unknown,
+    };
+    let mut backend = BackendError::new(kind, error.message);
+    backend.status = status;
+    backend.too_large = too_large;
+    backend
 }
 
 struct OpenCodeConnection {
@@ -424,7 +423,7 @@ impl domain::EventSource for Events {
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
             }
-            let next = self.stream.next().await?;
+            let mut next = self.stream.next().await?;
             if let Ok(envelope) = &next {
                 record::record_envelope(envelope);
                 // Only a metadata-bearing tool event whose name this
@@ -459,15 +458,23 @@ impl domain::EventSource for Events {
                     }
                 }
             }
-            match next.map(|envelope| self.translator.server_event(self.server, &envelope)) {
-                Ok(events) => {
-                    self.pending.extend(events);
-                    Some(Ok(self
-                        .pending
-                        .pop_front()
-                        .expect("pending was just extended")))
+            // Loop rather than expect: a translator that ever
+            // yields no event for an envelope must not panic the
+            // event task; the next envelope is read instead.
+            loop {
+                match next.map(|envelope| self.translator.server_event(self.server, &envelope)) {
+                    Ok(events) => {
+                        self.pending.extend(events);
+                        if let Some(event) = self.pending.pop_front() {
+                            return Some(Ok(event));
+                        }
+                        next = self.stream.next().await?;
+                        if let Ok(envelope) = &next {
+                            record::record_envelope(envelope);
+                        }
+                    }
+                    Err(error) => return Some(Err(backend_error(error))),
                 }
-                Err(error) => Some(Err(backend_error(error))),
             }
         })
     }
@@ -620,16 +627,40 @@ impl domain::SessionBackend for OpenCodeConnection {
 
 impl domain::Connection for OpenCodeConnection {
     fn supports(&self, feature: domain::Feature) -> bool {
-        !matches!(
-            feature,
+        // Exhaustive on purpose: a future Feature variant must fail
+        // to compile here instead of silently defaulting to true.
+        // HistoryRevert, UsageLimits and NativeReview are not
+        // implemented by this adapter. OpenCode reports no
+        // permission policy through this contract; the default
+        // inspection method stays unsupported rather than guessing one.
+        match feature {
+            domain::Feature::SessionEditing
+            | domain::Feature::Fork
+            | domain::Feature::ModelSelection
+            | domain::Feature::AgentSelection
+            | domain::Feature::Models
+            | domain::Feature::Agents
+            | domain::Feature::Commands
+            | domain::Feature::Mcp
+            | domain::Feature::SideQuestions
+            | domain::Feature::ReadReceipts
+            | domain::Feature::Interactions
+            | domain::Feature::LocationForms
+            | domain::Feature::LocationFormEvents
+            | domain::Feature::Inbox
+            | domain::Feature::Compaction
+            | domain::Feature::Jobs
+            | domain::Feature::BackgroundTools
+            | domain::Feature::Shell
+            | domain::Feature::Rewind
+            | domain::Feature::Diff
+            | domain::Feature::FileSearch
+            | domain::Feature::Goals => true,
             domain::Feature::HistoryRevert
-                | domain::Feature::UsageLimits
-                | domain::Feature::NativeReview
-                // OpenCode reports no permission policy through this
-                // contract; the default inspection method stays
-                // unsupported rather than guessing one.
-                | domain::Feature::PermissionPolicy
-        )
+            | domain::Feature::UsageLimits
+            | domain::Feature::NativeReview
+            | domain::Feature::PermissionPolicy => false,
+        }
     }
     fn management(&self) -> &dyn domain::ManagementBackend {
         self
@@ -966,7 +997,10 @@ impl domain::RewindBackend for OpenCodeConnection {
     ) -> Pending<'a, domain::RevertState> {
         // The plain stage is the default options: restore files.
         call(self.client.revert_stage(target, boundary, true), |state| {
-            Ok(session_values::revert_state(&state))
+            Ok(session_values::revert_state_with_mode(
+                &state,
+                domain::RewindFiles::Restore,
+            ))
         })
     }
     fn stage_with_options<'a>(
@@ -980,9 +1014,10 @@ impl domain::RewindBackend for OpenCodeConnection {
         // never silently expressed as a restore. `force` is a
         // commit-time option and is not consumed at stage time.
         let restore_files = options.files == domain::RewindFiles::Restore;
+        let files_mode = options.files;
         call(
             self.client.revert_stage(target, boundary, restore_files),
-            |state| Ok(session_values::revert_state(&state)),
+            move |state| Ok(session_values::revert_state_with_mode(&state, files_mode)),
         )
     }
     fn commit<'a>(
