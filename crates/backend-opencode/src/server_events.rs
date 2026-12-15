@@ -12,10 +12,8 @@ use identity::SessionId;
 use protocol_v2::DecodedEvent;
 use protocol_v2::EventEnvelope;
 
-use std::collections::HashMap;
-
 use crate::conversation::translate_decoded_event;
-use crate::conversation::ToolNameKey;
+use crate::conversation::ToolTracking;
 use crate::interactions::form_info;
 use crate::interactions::permission_request;
 use crate::session_values::goal_state;
@@ -24,14 +22,23 @@ use crate::session_values::revert_state;
 /// The owner OpenCode names on forms that belong to a location.
 const LOCATION_OWNER: &str = "global";
 
-/// Translates one envelope. A payload that does not match the pinned schema
-/// becomes [`ServerChange::Undecodable`] rather than a partial mutation.
+/// Translates one envelope with a fresh, stateless translator. A
+/// payload that does not match the pinned schema becomes
+/// [`ServerChange::Undecodable`] rather than a partial mutation.
 ///
 /// One envelope can carry more than one transcript change (an
 /// execute call's own settle alongside its derived children), so
 /// this yields one [`ServerEvent`] per change, in application
 /// order: the first carries the envelope's own server change, the
 /// rest are plain content updates.
+///
+/// **Stateless — no live execute children.** Each call builds a new
+/// translator that has learned no tool names, and live child
+/// derivation is gated on the target being an `execute` call, so
+/// this free function never emits `ToolChildrenReplaced` for live
+/// events. Hold a [`ServerEventTranslator`] for a live stream
+/// instead; history parts are unaffected (they derive from the
+/// part's own name).
 #[must_use]
 pub fn server_event(server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEvent> {
     ServerEventTranslator::new().server_event(server, envelope)
@@ -41,10 +48,12 @@ pub fn server_event(server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEve
 /// target's name from its input-started event so metadata-bearing
 /// events are only expanded into children for execute targets; the
 /// stateless free function above learns nothing and so never
-/// derives children.
+/// derives children. Names and emitted diagnostics are swept when
+/// a session goes idle and evicted per target on settle, so
+/// targets abandoned by a disconnect leave nothing behind.
 #[derive(Default)]
 pub struct ServerEventTranslator {
-    tool_names: HashMap<ToolNameKey, String>,
+    tracking: ToolTracking,
 }
 
 impl ServerEventTranslator {
@@ -76,7 +85,7 @@ impl ServerEventTranslator {
         );
         let target =
             content_target(&decoded).map(|(session, message)| (session.clone(), message.clone()));
-        let translated = translate_decoded_event(server, envelope, &decoded, &mut self.tool_names)
+        let translated = translate_decoded_event(server, envelope, &decoded, &mut self.tracking)
             .map_err(|error| error.to_string());
         let server_change = change(decoded);
         let Some((session, message)) = target else {
@@ -392,6 +401,186 @@ const fn execution_phase(phase: protocol_v2::ExecutionPhase) -> ExecutionPhase {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn feed(
+        translator: &mut ServerEventTranslator,
+        server: ServerId,
+        id: &str,
+        kind: &str,
+        data: serde_json::Value,
+    ) -> Vec<ServerEvent> {
+        let envelope: EventEnvelope =
+            serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
+        translator.server_event(server, &envelope)
+    }
+
+    fn has_change(
+        events: &[ServerEvent],
+        predicate: fn(&harness_api::ConversationChange) -> bool,
+    ) -> bool {
+        events.iter().any(|event| {
+            event
+                .content
+                .as_ref()
+                .and_then(|content| content.event.as_ref().ok())
+                .and_then(|maybe| maybe.as_ref())
+                .map(|translated| translated.change())
+                .filter(|change| predicate(change))
+                .is_some()
+        })
+    }
+
+    fn has_children(events: &[ServerEvent]) -> bool {
+        has_change(events, |change| {
+            matches!(
+                change,
+                harness_api::ConversationChange::ToolChildrenReplaced { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn settle_paths_gate_and_evict_and_unknown_names_drop_children() {
+        let server = ServerId::new();
+        let mut translator = ServerEventTranslator::new();
+        let shaped = json!({"toolCalls": [{"tool": "read", "status": "completed", "input": {"path": "a.rs"}}]});
+
+        // Unknown name: an execute-shaped progress before any
+        // input-started learns nothing and derives nothing.
+        let events = feed(
+            &mut translator,
+            server,
+            "evt_unknown",
+            "session.tool.progress",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped.clone()}),
+        );
+        assert!(
+            !has_children(&events),
+            "unknown-name target derives nothing"
+        );
+
+        // A bash target's success stays gated even though its final
+        // envelope metadata is execute-shaped.
+        feed(
+            &mut translator,
+            server,
+            "evt_bash_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "name": "bash"}),
+        );
+        let events = feed(
+            &mut translator,
+            server,
+            "evt_bash_done",
+            "session.tool.success",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "content": [{"type": "text", "text": "ok"}], "executed": true, "metadata": shaped.clone()}),
+        );
+        assert!(
+            !has_children(&events),
+            "non-execute success derives nothing"
+        );
+
+        // An execute target's failure derives its final children...
+        feed(
+            &mut translator,
+            server,
+            "evt_exec_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+        );
+        let events = feed(
+            &mut translator,
+            server,
+            "evt_exec_failed",
+            "session.tool.failed",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "error": {"type": "failure", "message": "bad"}, "content": [], "executed": true, "metadata": shaped.clone()}),
+        );
+        assert!(has_children(&events), "execute failure derives children");
+
+        // ...and evicts its name, so a later progress for the same
+        // target (now unknown again) derives nothing.
+        let events = feed(
+            &mut translator,
+            server,
+            "evt_exec_late",
+            "session.tool.progress",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped}),
+        );
+        assert!(!has_children(&events), "settled target name was evicted");
+    }
+
+    #[test]
+    fn session_idle_sweeps_abandoned_tool_names() {
+        let server = ServerId::new();
+        let mut translator = ServerEventTranslator::new();
+        feed(
+            &mut translator,
+            server,
+            "evt_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+        );
+        // The tool never settles; the session simply goes idle.
+        feed(
+            &mut translator,
+            server,
+            "evt_idle",
+            "session.idle",
+            json!({"sessionID": "ses_test"}),
+        );
+        let events = feed(
+            &mut translator,
+            server,
+            "evt_after_idle",
+            "session.tool.progress",
+            json!({
+                "sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1",
+                "metadata": {"toolCalls": [{"tool": "read", "status": "completed"}]}
+            }),
+        );
+        assert!(
+            !has_children(&events),
+            "an abandoned target leaves nothing behind to derive from"
+        );
+    }
+
+    #[test]
+    fn repeated_bad_metadata_does_not_repeat_diagnostics() {
+        let server = ServerId::new();
+        let mut translator = ServerEventTranslator::new();
+        feed(
+            &mut translator,
+            server,
+            "evt_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+        );
+        let bad = json!({"toolCalls": {"tool": "bash"}});
+        let has_diagnostic = |events: &[ServerEvent]| {
+            has_change(events, |change| {
+                matches!(change, harness_api::ConversationChange::Diagnostic(_))
+            })
+        };
+        let first = feed(
+            &mut translator,
+            server,
+            "evt_bad_1",
+            "session.tool.progress",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": bad.clone()}),
+        );
+        assert!(has_diagnostic(&first));
+        let second = feed(
+            &mut translator,
+            server,
+            "evt_bad_2",
+            "session.tool.progress",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": bad}),
+        );
+        assert!(
+            !has_diagnostic(&second),
+            "the same bad metadata does not re-emit its diagnostic"
+        );
+    }
 
     #[test]
     fn execute_shaped_metadata_only_derives_children_for_execute_targets() {

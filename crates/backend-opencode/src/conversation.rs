@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use harness_api as domain;
 use harness_api::DecodedHistory;
@@ -160,17 +161,30 @@ const MAX_EXECUTE_CHILD_DIAGNOSTICS: usize = 16;
 
 /// Children derived from one execute call's metadata, plus a bounded
 /// diagnostic for every row in it that could not be represented.
+/// Returned by [`execute_children`].
 ///
 /// `applicable` is false when the metadata is not an execute-shaped
 /// object at all (no `toolCalls`/`files`, or `toolCalls` is not an
 /// array): callers must not read that as "the script made no calls"
 /// and clear children an earlier event installed.
-struct DerivedChildren {
-    applicable: bool,
-    children: Vec<domain::ToolCall>,
-    diagnostics: Vec<domain::Diagnostic>,
+pub struct ExecuteChildren {
+    /// Whether the metadata was execute-shaped at all. When false,
+    /// callers must not read the empty child list as "the script
+    /// made no calls" and clear children an earlier event installed.
+    pub applicable: bool,
+    /// Derived children in row order (synthetic patch children last).
+    pub children: Vec<domain::ToolCall>,
+    /// One bounded diagnostic per skipped row, up to
+    /// `MAX_EXECUTE_CHILD_DIAGNOSTICS`.
+    pub diagnostics: Vec<domain::Diagnostic>,
 }
 
+/// Derives nested calls from execute metadata. This is the pure
+/// building block behind live execute-child derivation: callers who
+/// track tool names themselves (the stateless translators in this
+/// crate deliberately do not) gate on the name being `execute`
+/// before applying the result as a `ToolChildrenReplaced` change.
+///
 /// Derives nested calls from execute metadata
 /// (`{toolCalls: [{tool, status, input?}], files?: [{file, status,
 /// patch?}]}`), in order. Rows that do not parse are skipped and
@@ -178,8 +192,8 @@ struct DerivedChildren {
 /// child naming that file; with no unambiguous match it becomes a
 /// synthetic `edit` child carrying `{filePath, patchText}`, so a
 /// patch is never dropped silently.
-fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
-    let not_applicable = |diagnostics: Vec<domain::Diagnostic>| DerivedChildren {
+pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
+    let not_applicable = |diagnostics: Vec<domain::Diagnostic>| ExecuteChildren {
         applicable: false,
         children: Vec::new(),
         diagnostics,
@@ -285,7 +299,7 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
     if let Some(files) = files_raw {
         let Some(entries) = files.as_array() else {
             note("execute-files", files);
-            return DerivedChildren {
+            return ExecuteChildren {
                 applicable: true,
                 children,
                 diagnostics,
@@ -373,7 +387,7 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
             synthetic_index += 1;
         }
     }
-    DerivedChildren {
+    ExecuteChildren {
         applicable: true,
         children,
         diagnostics,
@@ -790,6 +804,30 @@ fn tool_target(
 /// tool_call_id) triple, spelled in native ids.
 pub(crate) type ToolNameKey = (String, String, String);
 
+/// Per-target state a stateful live translation carries between
+/// envelopes: learned tool names (for gating child derivation) and
+/// the diagnostics already emitted per target (so a repeated bad
+/// progress envelope does not re-emit them). Entries are evicted
+/// when a target settles and swept wholesale when its session goes
+/// idle, so targets abandoned by a disconnect leak nothing.
+#[derive(Default)]
+pub(crate) struct ToolTracking {
+    names: HashMap<ToolNameKey, String>,
+    diagnostics: HashSet<(ToolNameKey, String, String)>,
+}
+
+impl ToolTracking {
+    fn sweep_session(&mut self, session: &str) {
+        self.names.retain(|key, _| key.0 != session);
+        self.diagnostics.retain(|(key, _, _)| key.0 != session);
+    }
+
+    fn evict_target(&mut self, key: &ToolNameKey) {
+        self.names.remove(key);
+        self.diagnostics.retain(|(seen, _, _)| seen != key);
+    }
+}
+
 fn tool_name_key(
     session: &SessionId,
     message: &identity::MessageId,
@@ -814,6 +852,7 @@ fn children_changes(
     tool: &ToolCallId,
     metadata: &Value,
     known_name: Option<&str>,
+    seen_diagnostics: &mut HashSet<(ToolNameKey, String, String)>,
 ) -> Result<Vec<domain::ConversationChange>, TranslationError> {
     // Live derivation is gated on the target being an execute call,
     // learned from its input-started event. Any other tool whose
@@ -836,10 +875,20 @@ fn children_changes(
             children: derived.children,
         });
     }
+    // Repeated envelopes carrying the same bad metadata must not
+    // re-emit the same diagnostics for this target.
+    let key = tool_name_key(session, message, tool);
     changes.extend(
         derived
             .diagnostics
             .into_iter()
+            .filter(|detail| {
+                seen_diagnostics.insert((
+                    key.clone(),
+                    detail.kind().to_owned(),
+                    detail.excerpt().to_owned(),
+                ))
+            })
             .map(domain::ConversationChange::Diagnostic),
     );
     Ok(changes)
@@ -853,23 +902,28 @@ fn children_changes(
 /// children): the envelope's own change comes first and carries its
 /// native event identity, companions carry none, since their
 /// wholesale replacement is idempotent and the store's duplicate
-/// suppression would otherwise drop a companion. This stateless
-/// entry point learns no tool names, so live child derivation stays
-/// gated off here; the stateful server-event translator is the live
-/// path.
+/// suppression would otherwise drop a companion.
+///
+/// **Stateless — no live execute children.** This entry point learns
+/// no tool names, and live child derivation is gated on the target
+/// being an `execute` call, so it never emits `ToolChildrenReplaced`
+/// for live events. Use the stateful `ServerEventTranslator` for a
+/// live stream, or compose [`execute_children`] yourself when you
+/// track names. History translation is unaffected: part translation
+/// derives children from the part's own name.
 pub fn translate_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,
 ) -> Result<Vec<domain::ConversationEvent>, TranslationError> {
     let event = envelope.decode()?;
-    translate_decoded_event(server, envelope, &event, &mut HashMap::new())
+    translate_decoded_event(server, envelope, &event, &mut ToolTracking::default())
 }
 
 pub(crate) fn translate_decoded_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,
     event: &DecodedEvent,
-    tool_names: &mut HashMap<ToolNameKey, String>,
+    tracking: &mut ToolTracking,
 ) -> Result<Vec<domain::ConversationEvent>, TranslationError> {
     let mut extras: Vec<domain::ConversationChange> = Vec::new();
     let (session, change) = match event {
@@ -956,7 +1010,7 @@ pub(crate) fn translate_decoded_event(
             // The only lifecycle event that names the tool (the
             // decoded called event carries no name); remember it so
             // later metadata events for this target can be gated.
-            tool_names.insert(
+            tracking.names.insert(
                 tool_name_key(session_id, message_id, tool_call_id),
                 name.clone(),
             );
@@ -1012,7 +1066,8 @@ pub(crate) fn translate_decoded_event(
             tool_call_id,
             metadata,
         } => {
-            let known = tool_names
+            let known = tracking
+                .names
                 .get(&tool_name_key(session_id, message_id, tool_call_id))
                 .map(String::as_str);
             extras = children_changes(
@@ -1022,6 +1077,7 @@ pub(crate) fn translate_decoded_event(
                 tool_call_id,
                 metadata,
                 known,
+                &mut tracking.diagnostics,
             )?;
             (
                 session_id,
@@ -1043,7 +1099,7 @@ pub(crate) fn translate_decoded_event(
             // from it here, before the store application of the
             // success below resets the host's metadata to null.
             let key = tool_name_key(session_id, message_id, tool_call_id);
-            let known = tool_names.get(&key).cloned();
+            let known = tracking.names.get(&key).cloned();
             extras = children_changes(
                 server,
                 session_id,
@@ -1051,8 +1107,9 @@ pub(crate) fn translate_decoded_event(
                 tool_call_id,
                 envelope.data.get("metadata").unwrap_or(&Value::Null),
                 known.as_deref(),
+                &mut tracking.diagnostics,
             )?;
-            tool_names.remove(&key);
+            tracking.evict_target(&key);
             (
                 session_id,
                 domain::ConversationChange::ToolSucceeded {
@@ -1071,7 +1128,7 @@ pub(crate) fn translate_decoded_event(
             executed,
         } => {
             let key = tool_name_key(session_id, message_id, tool_call_id);
-            let known = tool_names.get(&key).cloned();
+            let known = tracking.names.get(&key).cloned();
             extras = children_changes(
                 server,
                 session_id,
@@ -1079,8 +1136,9 @@ pub(crate) fn translate_decoded_event(
                 tool_call_id,
                 envelope.data.get("metadata").unwrap_or(&Value::Null),
                 known.as_deref(),
+                &mut tracking.diagnostics,
             )?;
-            tool_names.remove(&key);
+            tracking.evict_target(&key);
             (
                 session_id,
                 domain::ConversationChange::ToolFailed {
@@ -1090,6 +1148,18 @@ pub(crate) fn translate_decoded_event(
                     executed: *executed,
                 },
             )
+        }
+        DecodedEvent::SessionIdle { session_id } => {
+            // The turn ended: targets this session never settled
+            // (a disconnect mid-call) leave nothing behind.
+            tracking.sweep_session(session_id.as_str());
+            return Ok(Vec::new());
+        }
+        DecodedEvent::SessionStatus { session_id, status } => {
+            if *status == protocol_v2::SessionStatus::Idle {
+                tracking.sweep_session(session_id.as_str());
+            }
+            return Ok(Vec::new());
         }
         DecodedEvent::Unknown { .. } => {
             // Unknown events need not carry a session ID. Do not invent one.
@@ -1491,12 +1561,12 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let mut tool_names: HashMap<ToolNameKey, String> = HashMap::new();
+        let mut tracking = ToolTracking::default();
         let mut translate = |id: &str, kind: &str, data: Value| {
             let envelope: protocol_v2::EventEnvelope =
                 serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
             let decoded = envelope.decode().unwrap();
-            translate_decoded_event(server, &envelope, &decoded, &mut tool_names).unwrap()
+            translate_decoded_event(server, &envelope, &decoded, &mut tracking).unwrap()
         };
         // The input-started event names the target execute; without
         // it live derivation stays gated off.
