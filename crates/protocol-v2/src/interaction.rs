@@ -42,6 +42,10 @@ pub enum PermissionReply {
     Always,
     /// Deny.
     Reject,
+    /// A future reply value this client does not interpret. Decoding it
+    /// must not fail the surrounding payload.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Pending form request.
@@ -120,6 +124,11 @@ pub enum Delivery {
     Steer,
     /// Queue behind the active turn.
     Queue,
+    /// A future delivery mode this client does not interpret. It is
+    /// treated as non-steerable, never as an immediate delivery, and it
+    /// must not abort an inbox read or prompt acknowledgement.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Acknowledgement of a durably admitted prompt.
@@ -200,6 +209,26 @@ mod tests {
 
         assert_eq!(form.fields[0].kind, "future-picker");
         assert!(form.fields[0].extra.contains_key("futureConstraint"));
+    }
+
+    #[test]
+    fn unknown_delivery_and_reply_values_decode_without_failing() {
+        let inbox: InboxUser = serde_json::from_str(
+            r#"{
+              "id": "msg_1",
+              "sessionID": "ses_1",
+              "time": {"created": 1.0},
+              "payload": {"text": "hi"},
+              "delivery": "carrier-pigeon"
+            }"#,
+        )
+        .expect("decode inbox item with a future delivery mode");
+        assert_eq!(inbox.delivery, Delivery::Unknown);
+        assert_ne!(inbox.delivery, Delivery::Steer);
+
+        let decoded: PermissionReply =
+            serde_json::from_str("\"delegate\"").expect("decode future reply");
+        assert_eq!(decoded, PermissionReply::Unknown);
     }
 
     #[test]

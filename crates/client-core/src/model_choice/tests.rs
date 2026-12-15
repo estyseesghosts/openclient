@@ -28,8 +28,8 @@ fn pin(id: &str) -> Option<SessionPreference> {
 
 fn catalog() -> Vec<ModelInfo> {
     let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_value(serde_json::json!([
-        {"providerID": "p", "modelID": "a", "variants": [{"id": "high"}]},
-        {"providerID": "p", "modelID": "b"},
+        {"providerID": "p", "modelID": "a", "enabled": true, "variants": [{"id": "high"}]},
+        {"providerID": "p", "modelID": "b", "enabled": true},
         {"providerID": "p", "modelID": "off", "enabled": false}
     ]))
     .expect("catalog");

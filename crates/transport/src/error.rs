@@ -36,6 +36,32 @@ impl TransportError {
         }
     }
 
+    /// Builds an HTTP failure carrying a validated retry delay, when the
+    /// server supplied a usable `Retry-After` value.
+    #[must_use]
+    pub fn from_response_with_retry_after(
+        status: u16,
+        wire_tag: Option<String>,
+        message: String,
+        retry_after_ms: Option<u64>,
+    ) -> Self {
+        let mut error = Self::from_response(status, wire_tag, message);
+        error.retry_after_ms = retry_after_ms;
+        error
+    }
+
+    /// Builds a local timeout failure.
+    #[must_use]
+    pub fn timeout() -> Self {
+        Self {
+            kind: ApiErrorKind::Timeout,
+            status: None,
+            wire_tag: None,
+            message: "request timed out".into(),
+            retry_after_ms: None,
+        }
+    }
+
     /// Builds a local transport failure that has no HTTP response.
     #[must_use]
     pub fn transport(message: impl Into<String>) -> Self {
@@ -135,6 +161,83 @@ impl TransportError {
             retry_after_ms: None,
         }
     }
+}
+
+/// Parses a `Retry-After` header value into milliseconds.
+///
+/// Accepts the delta-seconds form directly and the IMF-fixdate HTTP-date
+/// form (converted against the current time; a date in the past is an
+/// immediate retry). Anything else yields `None` rather than a guessed
+/// delay, so callers fall back to their own backoff policy.
+#[must_use]
+pub fn parse_retry_after_ms(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds.saturating_mul(1000));
+    }
+    let now_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    parse_retry_after_http_date_ms(value, now_seconds)
+}
+
+fn parse_retry_after_http_date_ms(value: &str, now_seconds: u64) -> Option<u64> {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT". The weekday carries no
+    // information the date does not, so it is not validated.
+    let (_, rest) = value.split_once(", ")?;
+    let mut parts = rest.split_whitespace();
+    let day: u64 = parts.next()?.parse().ok()?;
+    let month = month_number(parts.next()?)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let mut time_parts = time.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let minute: u64 = time_parts.next()?.parse().ok()?;
+    let second: u64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let target = days
+        .checked_mul(86_400)?
+        .checked_add((hour * 3600 + minute * 60 + second) as i64)?;
+    Some(target.saturating_sub(now_seconds as i64).max(0) as u64 * 1000)
+}
+
+fn month_number(name: &str) -> Option<u64> {
+    match name {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
+    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = ((153 * month_prime + 2) / 5 + day - 1) as i64;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
 }
 
 fn redact_and_bound(message: &str) -> String {
@@ -382,6 +485,33 @@ fn redact_key_values(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_seconds_and_http_dates_parse_to_milliseconds() {
+        assert_eq!(parse_retry_after_ms("2"), Some(2000));
+        assert_eq!(parse_retry_after_ms(" 0 "), Some(0));
+        assert_eq!(parse_retry_after_ms("soon"), None);
+        let now = 784_111_777; // Sun, 06 Nov 1994 08:49:37 GMT
+        assert_eq!(
+            parse_retry_after_http_date_ms("Sun, 06 Nov 1994 08:49:37 GMT", now),
+            Some(0)
+        );
+        assert_eq!(
+            parse_retry_after_http_date_ms("Sun, 06 Nov 1994 08:50:37 GMT", now),
+            Some(60_000)
+        );
+        assert_eq!(
+            parse_retry_after_http_date_ms("Sun, 06 Nov 1994 08:49:37 PST", now),
+            None
+        );
+        let error = TransportError::from_response_with_retry_after(
+            429,
+            None,
+            "slow down".into(),
+            parse_retry_after_ms("3"),
+        );
+        assert_eq!(error.retry_after_ms, Some(3000));
+    }
 
     #[test]
     fn diagnostic_text_is_bounded() {

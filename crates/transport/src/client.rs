@@ -340,8 +340,23 @@ impl OpenCodeClient {
     ) -> Result<Self, TransportError> {
         // Android uses rustls without a default provider so the pure-Rust ring
         // backend is selected. Windows uses Schannel and never reaches this.
+        // A failed install means another provider won the race; that is only
+        // fatal when no provider is installed at all, because TLS would then
+        // fail later with an opaque error instead of naming the cause here.
         #[cfg(target_os = "android")]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        match crypto_provider_outcome(
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .is_err(),
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+        ) {
+            CryptoProviderOutcome::Installed | CryptoProviderOutcome::AlreadyPresent => {}
+            CryptoProviderOutcome::Missing => {
+                return Err(TransportError::transport(
+                    "rustls crypto provider could not be installed",
+                ));
+            }
+        }
         // Redirects are never followed: a redirect could carry the Basic
         // credential or a pairing code to another origin, and an OpenCode API
         // response is never legitimately one.
@@ -598,15 +613,7 @@ impl OpenCodeClient {
     pub async fn active_sessions(&self) -> Result<Vec<SessionId>, TransportError> {
         let request = self.request("session.active", &[], &[])?;
         let snapshot: ActiveSessions = self.send_json(request).await?;
-        let mut running = Vec::new();
-        for (id, state) in snapshot.data {
-            if state.kind == SessionActiveKind::Running {
-                if let Ok(session) = SessionId::try_new(&id) {
-                    running.push(session);
-                }
-            }
-        }
-        Ok(running)
+        running_sessions(&snapshot)
     }
 
     /// Reads the active context messages since compaction for one session.
@@ -792,7 +799,7 @@ impl OpenCodeClient {
         remote_path: &str,
         max_bytes: usize,
     ) -> Result<FileBytes, TransportError> {
-        if remote_path.is_empty() || remote_path.starts_with('/') || remote_path.contains("..") {
+        if !is_valid_remote_path(remote_path) {
             return Err(TransportError {
                 kind: ApiErrorKind::InvalidRequest,
                 status: None,
@@ -830,8 +837,9 @@ impl OpenCodeClient {
             .map_err(|error| TransportError::from_reqwest(&error))?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = retry_after_header(response.headers());
             let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
-            return Err(self.response_error(status, &bytes));
+            return Err(self.response_error(status, &bytes, retry_after_ms));
         }
         let budget = max_bytes.min(self.limits.max_json_bytes);
         if response
@@ -1662,14 +1670,21 @@ impl OpenCodeClient {
         if let Some(credential) = &self.credential {
             request = credential.apply(request);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| TransportError::from_reqwest(&error))?;
+        // Bound only the header phase: a server that accepts and never
+        // sends headers must fail here so reconnect machinery engages.
+        // The streaming body that follows is deliberately unbounded by
+        // this deadline; a reqwest request timeout would kill a healthy
+        // long-lived subscription at the same duration.
+        let response = match tokio::time::timeout(self.limits.request_timeout, request.send()).await
+        {
+            Ok(result) => result.map_err(|error| TransportError::from_reqwest(&error))?,
+            Err(_) => return Err(TransportError::timeout()),
+        };
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = retry_after_header(response.headers());
             let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
-            return Err(self.response_error(status, &bytes));
+            return Err(self.response_error(status, &bytes, retry_after_ms));
         }
         let is_event_stream = response
             .headers()
@@ -1685,6 +1700,7 @@ impl OpenCodeClient {
             response,
             parser: SseParser::new(self.limits.sse_buffer_bytes, self.limits.sse_event_bytes),
             pending: VecDeque::new(),
+            terminal_error: None,
             server: self.server,
             epoch: self.epoch,
         })
@@ -1747,8 +1763,9 @@ impl OpenCodeClient {
             .map_err(|error| TransportError::from_reqwest(&error))?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = retry_after_header(response.headers());
             let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
-            return Err(self.response_error(status, &bytes));
+            return Err(self.response_error(status, &bytes, retry_after_ms));
         }
         if let Some(length) = response.content_length() {
             if length > self.limits.max_json_bytes as u64 {
@@ -1770,8 +1787,9 @@ impl OpenCodeClient {
             .map_err(|error| TransportError::from_reqwest(&error))?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after_ms = retry_after_header(response.headers());
             let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
-            return Err(self.response_error(status, &bytes));
+            return Err(self.response_error(status, &bytes, retry_after_ms));
         }
         // Drain at most the configured success budget; a server that sends an
         // endless body to an empty response cannot consume memory without
@@ -1780,11 +1798,21 @@ impl OpenCodeClient {
         Ok(())
     }
 
-    fn response_error(&self, status: StatusCode, bytes: &[u8]) -> TransportError {
+    fn response_error(
+        &self,
+        status: StatusCode,
+        bytes: &[u8],
+        retry_after_ms: Option<u64>,
+    ) -> TransportError {
         let wire: Option<WireError> = serde_json::from_slice(bytes).ok();
         let tag = wire.as_ref().and_then(|error| error.tag.clone());
         let message = crate::error::safe_server_message(tag.as_deref(), status.as_u16());
-        TransportError::from_response(status.as_u16(), tag, message)
+        TransportError::from_response_with_retry_after(
+            status.as_u16(),
+            tag,
+            message,
+            retry_after_ms,
+        )
     }
 }
 
@@ -1796,6 +1824,7 @@ pub struct EventStream {
     response: Response,
     parser: SseParser,
     pending: VecDeque<SseEvent>,
+    terminal_error: Option<TransportError>,
     server: ServerId,
     epoch: ConnectionEpoch,
 }
@@ -1815,11 +1844,15 @@ impl EventStream {
 
     /// Produces the next decoded event.
     ///
-    /// Returns `None` at clean end-of-stream. A decode error is returned but
-    /// the stream remains usable; callers should schedule reconciliation and
-    /// continue draining.
+    /// Returns `None` at clean end-of-stream. A payload decode error is
+    /// returned for that event only and the stream remains usable. A parser
+    /// failure is terminal: the parser state is unrecoverable, so the same
+    /// error is returned by every later call and the caller must reconnect.
     pub async fn next(&mut self) -> Option<Result<EventEnvelope, TransportError>> {
         loop {
+            if let Some(error) = &self.terminal_error {
+                return Some(Err(error.clone()));
+            }
             if let Some(event) = self.pending.pop_front() {
                 return Some(decode_envelope(&event));
             }
@@ -1827,12 +1860,22 @@ impl EventStream {
                 Ok(Some(chunk)) => match self.parser.push(&chunk) {
                     Ok(events) => self.pending.extend(events),
                     Err(error) => {
-                        return Some(Err(TransportError::decode(format!(
-                            "event stream parse failure: {error}"
-                        ))));
+                        let error =
+                            TransportError::decode(format!("event stream parse failure: {error}"));
+                        self.terminal_error = Some(error.clone());
+                        return Some(Err(error));
                     }
                 },
-                Ok(None) => return None,
+                Ok(None) => match self.parser.finish() {
+                    Ok(events) if !events.is_empty() => self.pending.extend(events),
+                    Ok(_) => return None,
+                    Err(error) => {
+                        let error =
+                            TransportError::decode(format!("event stream parse failure: {error}"));
+                        self.terminal_error = Some(error.clone());
+                        return Some(Err(error));
+                    }
+                },
                 Err(error) => return Some(Err(TransportError::from_reqwest(&error))),
             }
         }
@@ -1932,6 +1975,74 @@ fn refuse_global(session: &SessionKey) -> Result<(), TransportError> {
         message: "a location-owned form needs its location".into(),
         retry_after_ms: None,
     })
+}
+
+/// Reads the server-requested retry delay from response headers, when the
+/// value parses as delta-seconds or an HTTP-date.
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(crate::error::parse_retry_after_ms)
+}
+
+/// Extracts the running sessions from an active-session snapshot.
+///
+/// A running entry whose ID fails structural validation is a decode error,
+/// never a silently dropped session: absence from the result means idle,
+/// so dropping it would silently reclassify a running session.
+fn running_sessions(snapshot: &ActiveSessions) -> Result<Vec<SessionId>, TransportError> {
+    let mut running = Vec::new();
+    for (id, state) in &snapshot.data {
+        if state.kind == SessionActiveKind::Running {
+            let session = SessionId::try_new(id).map_err(|_| {
+                TransportError::decode("active session snapshot contains an invalid session id")
+            })?;
+            running.push(session);
+        }
+    }
+    Ok(running)
+}
+
+/// Whether a remote path is relative and stays within its root.
+///
+/// Both `/` and `\` separate segments, because the server may be on
+/// Windows while the spelling arrives either way. Only an exact `.` or
+/// `..` segment is traversal; a name such as `a..b` is an ordinary file.
+fn is_valid_remote_path(remote_path: &str) -> bool {
+    if remote_path.is_empty() || remote_path.starts_with('/') || remote_path.starts_with('\\') {
+        return false;
+    }
+    remote_path
+        .split(['/', '\\'])
+        .all(|segment| !matches!(segment, "." | ".."))
+}
+
+/// Outcome of installing the Android rustls crypto provider.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CryptoProviderOutcome {
+    /// This call installed the provider.
+    Installed,
+    /// Another provider was already installed and is kept.
+    AlreadyPresent,
+    /// Installation failed and no provider is available.
+    Missing,
+}
+
+/// Decides the Android provider outcome from the install result and
+/// whether a default provider exists afterwards. Production code is
+/// Android-only; the decision itself is tested on every platform.
+#[allow(dead_code)]
+const fn crypto_provider_outcome(
+    install_failed: bool,
+    provider_present: bool,
+) -> CryptoProviderOutcome {
+    match (install_failed, provider_present) {
+        (false, _) => CryptoProviderOutcome::Installed,
+        (true, true) => CryptoProviderOutcome::AlreadyPresent,
+        (true, false) => CryptoProviderOutcome::Missing,
+    }
 }
 
 /// The server decodes this header as a URI component.
@@ -2043,6 +2154,148 @@ mod tests {
     }
 
     #[test]
+    fn remote_paths_reject_traversal_segments_on_either_separator() {
+        assert!(is_valid_remote_path("a..b/file.txt"));
+        assert!(is_valid_remote_path("dir/sub/file.rs"));
+        assert!(!is_valid_remote_path("../secret"));
+        assert!(!is_valid_remote_path("dir/../secret"));
+        assert!(!is_valid_remote_path("..\\secret"));
+        assert!(!is_valid_remote_path("dir/./file"));
+        assert!(!is_valid_remote_path("/absolute/file"));
+        assert!(!is_valid_remote_path("\\absolute\\file"));
+        assert!(!is_valid_remote_path(""));
+    }
+
+    #[test]
+    fn a_running_session_with_an_invalid_id_is_a_decode_error() {
+        let snapshot: ActiveSessions =
+            serde_json::from_str(r#"{"data":{"":{"type":"running"}}}"#).expect("decode snapshot");
+        assert!(running_sessions(&snapshot).is_err());
+
+        let snapshot: ActiveSessions =
+            serde_json::from_str(r#"{"data":{"ses_1":{"type":"running"},"":{"type":"running"}}}"#)
+                .expect("decode snapshot");
+        assert!(running_sessions(&snapshot).is_err());
+    }
+
+    #[test]
+    fn a_missing_crypto_provider_is_fatal_but_a_racing_install_is_not() {
+        assert_eq!(
+            crypto_provider_outcome(false, false),
+            CryptoProviderOutcome::Installed
+        );
+        assert_eq!(
+            crypto_provider_outcome(true, true),
+            CryptoProviderOutcome::AlreadyPresent
+        );
+        assert_eq!(
+            crypto_provider_outcome(true, false),
+            CryptoProviderOutcome::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn event_subscription_times_out_while_waiting_for_headers() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                // Hold the connection open and never send headers.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let limits = ClientLimits {
+            request_timeout: Duration::from_millis(100),
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            limits,
+        )
+        .expect("client");
+        // Bound the whole assertion so a regression hangs the test for
+        // seconds, not forever.
+        let result = tokio::time::timeout(Duration::from_secs(5), client.event_stream())
+            .await
+            .expect("subscription must not hang waiting for headers");
+        let error = match result {
+            Ok(_) => panic!("no headers ever arrive"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ApiErrorKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn a_parser_failure_is_terminal_for_the_event_stream() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                let payload =
+                    "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                // Keep the socket open: a usable stream would block here
+                // waiting for more bytes instead of answering.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let limits = ClientLimits {
+            sse_event_bytes: 8,
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            limits,
+        )
+        .expect("client");
+        let mut stream = client.event_stream().await.expect("subscription opens");
+        let first = stream
+            .next()
+            .await
+            .expect("first result")
+            .expect_err("oversized event is a parse failure");
+        let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("terminal error returns without waiting for more bytes")
+            .expect("terminal result kept")
+            .expect_err("same terminal failure");
+        assert_eq!(second.message, first.message);
+    }
+
+    #[test]
     fn session_queries_are_encoded_as_documented() {
         let query = SessionQuery {
             limit: Some(20),
@@ -2084,7 +2337,9 @@ mod tests {
         let error = client.response_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             br#"{"_tag":"UnknownError","message":"prompt fragment: my password is hunter2 and token sk_live_abc123"}"#,
+            Some(2500),
         );
+        assert_eq!(error.retry_after_ms, Some(2500));
         assert_eq!(error.message, "server error");
         assert!(!error.message.contains("prompt fragment"));
         assert!(!error.message.contains("hunter2"));

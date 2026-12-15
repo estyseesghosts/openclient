@@ -338,6 +338,96 @@ mod tests {
     }
 
     #[test]
+    fn pinned_required_fields_match_the_wire_contract_manifest() {
+        // The wire types decode several payload fields as required (no
+        // serde default), mirroring the pinned schema. This manifest walk
+        // fails CI if a future pin stops requiring one of those fields,
+        // which is how a required field could otherwise silently regress
+        // into a defaulted one (audit #107 family). The third element of
+        // each entry is the schema-relative path below `properties`
+        // (`data` for event payloads, `cache` for token counts).
+        const MANIFEST: &[(&str, &[&str], &[&str])] = &[
+            ("Session.Message.User", &[], &["text"]),
+            ("Session.Message.Synthetic", &[], &["text"]),
+            ("Session.Message.System", &[], &["text"]),
+            ("Session.Message.Skill", &[], &["text", "skill", "name"]),
+            (
+                "Session.Message.Assistant",
+                &[],
+                &["agent", "model", "content"],
+            ),
+            ("Session.Message.Assistant.Text", &[], &["text"]),
+            ("Session.Message.Assistant.Reasoning", &[], &["text"]),
+            ("Session.Message.ToolState.Streaming", &[], &["input"]),
+            (
+                "Session.Message.ToolState.Running",
+                &[],
+                &["input", "metadata"],
+            ),
+            (
+                "Session.Message.ToolState.Completed",
+                &[],
+                &["input", "content"],
+            ),
+            ("Session.Message.ToolState.Error", &[], &["input", "error"]),
+            ("session.text.ended", &["data"], &["text"]),
+            ("session.reasoning.ended", &["data"], &["text"]),
+            ("session.tool.input.ended", &["data"], &["text"]),
+            ("session.tool.called", &["data"], &["input", "executed"]),
+            ("session.tool.progress", &["data"], &["metadata"]),
+            ("session.tool.success", &["data"], &["content", "executed"]),
+            ("session.tool.failed", &["data"], &["executed"]),
+            ("session.inbox.enqueued", &["data"], &["item"]),
+            ("form.replied", &["data"], &["answer"]),
+            (
+                "Model.Info",
+                &[],
+                &["id", "modelID", "providerID", "enabled"],
+            ),
+            ("Agent.Info", &[], &["mode"]),
+            (
+                "TokenUsage.Info",
+                &[],
+                &["input", "output", "reasoning", "cache"],
+            ),
+            ("TokenUsage.Info", &["cache"], &["read", "write"]),
+        ];
+
+        let bytes = fs::read(fixture("openapi.json")).expect("read active pin");
+        let openapi: serde_json::Value = serde_json::from_slice(&bytes).expect("parse active pin");
+        let schemas = openapi
+            .get("components")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|components| components.get("schemas"))
+            .and_then(serde_json::Value::as_object)
+            .expect("openapi schemas");
+
+        for (schema_name, path, fields) in MANIFEST {
+            let mut node = schemas
+                .get(*schema_name)
+                .unwrap_or_else(|| panic!("{schema_name} is missing from the pin"));
+            for segment in *path {
+                node = node
+                    .get("properties")
+                    .and_then(|properties| properties.get(*segment))
+                    .unwrap_or_else(|| panic!("{schema_name} has no pinned property {segment}"));
+            }
+            let required = node
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .unwrap_or_else(|| panic!("{schema_name} declares no required fields"));
+            for field in *fields {
+                assert!(
+                    required
+                        .iter()
+                        .any(|entry| entry.as_str() == Some(*field)),
+                    "{schema_name} no longer requires {field} in the pin;                      update the wire contract and this manifest together"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn declared_operations_are_unique() {
         let mut ids = BTreeSet::new();
         for declared in OPERATIONS {

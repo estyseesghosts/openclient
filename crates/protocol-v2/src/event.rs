@@ -943,7 +943,8 @@ struct TextEndedData {
     #[serde(rename = "assistantMessageID")]
     assistant_message_id: MessageId,
     ordinal: u64,
-    #[serde(default)]
+    // Pinned-required: a missing final text is a decode error, never an
+    // empty authoritative transcript entry.
     text: String,
 }
 
@@ -977,7 +978,6 @@ struct ToolInputEndedData {
     #[serde(rename = "assistantMessageID")]
     assistant_message_id: MessageId,
     id: ToolCallId,
-    #[serde(default)]
     text: String,
 }
 
@@ -989,9 +989,7 @@ struct ToolCalledData {
     #[serde(rename = "assistantMessageID")]
     assistant_message_id: MessageId,
     id: ToolCallId,
-    #[serde(default)]
     input: serde_json::Value,
-    #[serde(default)]
     executed: bool,
 }
 
@@ -1003,7 +1001,6 @@ struct ToolProgressData {
     #[serde(rename = "assistantMessageID")]
     assistant_message_id: MessageId,
     id: ToolCallId,
-    #[serde(default)]
     metadata: serde_json::Value,
 }
 
@@ -1015,9 +1012,7 @@ struct ToolSucceededData {
     #[serde(rename = "assistantMessageID")]
     assistant_message_id: MessageId,
     id: ToolCallId,
-    #[serde(default)]
     content: Vec<ToolContent>,
-    #[serde(default)]
     executed: bool,
 }
 
@@ -1032,7 +1027,7 @@ struct ToolFailedData {
     error: StructuredError,
     #[serde(default)]
     content: Vec<ToolContent>,
-    #[serde(default)]
+    // Pinned-required for a failed tool call; content stays optional.
     executed: bool,
 }
 
@@ -1043,7 +1038,6 @@ struct InboxEnqueuedData {
     session_id: SessionId,
     #[serde(rename = "inboxID")]
     inbox_id: MessageId,
-    #[serde(default)]
     item: serde_json::Value,
 }
 
@@ -1088,7 +1082,6 @@ struct FormRepliedData {
     id: identity::FormId,
     #[serde(rename = "sessionID")]
     session_id: SessionId,
-    #[serde(default)]
     answer: FormAnswer,
 }
 
@@ -1252,6 +1245,26 @@ mod tests {
             (
                 "session.usage.updated",
                 serde_json::json!({"sessionID": "ses_1"}),
+            ),
+            (
+                "session.text.ended",
+                serde_json::json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0}),
+            ),
+            (
+                "session.tool.called",
+                serde_json::json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1"}),
+            ),
+            (
+                "session.tool.success",
+                serde_json::json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1"}),
+            ),
+            (
+                "session.tool.progress",
+                serde_json::json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1"}),
+            ),
+            (
+                "form.replied",
+                serde_json::json!({"id": "frm_1", "sessionID": "ses_1"}),
             ),
         ] {
             assert!(

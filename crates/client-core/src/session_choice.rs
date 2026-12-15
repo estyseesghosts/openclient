@@ -173,13 +173,13 @@ mod tests {
     #[test]
     fn resolution_follows_the_order_and_never_drops_a_variant() {
         let wire: Vec<protocol_v2::ModelInfo> = serde_json::from_value(serde_json::json!([
-            {"providerID": "p", "modelID": "a", "variants": [{"id": "high"}]},
-            {"providerID": "p", "modelID": "b"}
+            {"providerID": "p", "modelID": "a", "enabled": true, "variants": [{"id": "high"}]},
+            {"providerID": "p", "modelID": "b", "enabled": true}
         ]))
         .expect("models");
         let models: Vec<_> = wire.iter().map(backend_opencode::model_info).collect();
         let wire: Vec<protocol_v2::AgentInfo> = serde_json::from_value(serde_json::json!([
-            {"id": "build", "name": "Build"},
+            {"id": "build", "name": "Build", "mode": "primary"},
             {"id": "helper", "name": "Helper", "mode": "subagent"}
         ]))
         .expect("agents");

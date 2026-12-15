@@ -8,7 +8,9 @@ use protocol_v2 as wire;
 pub const fn delivery(value: wire::Delivery) -> domain::Delivery {
     match value {
         wire::Delivery::Steer => domain::Delivery::Steer,
-        wire::Delivery::Queue => domain::Delivery::Queue,
+        // A future delivery mode is non-steerable: it waits like a queued
+        // prompt rather than delivering immediately.
+        wire::Delivery::Queue | wire::Delivery::Unknown => domain::Delivery::Queue,
     }
 }
 

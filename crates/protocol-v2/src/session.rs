@@ -120,28 +120,23 @@ pub struct ModelRef {
 /// Token usage reported by OpenCode v2.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TokenUsage {
-    /// Input tokens.
-    #[serde(default)]
+    /// Input tokens. Required by the pinned contract: an absent count is
+    /// a decode error, so `{}` never masquerades as explicit zeros.
     pub input: f64,
-    /// Output tokens.
-    #[serde(default)]
+    /// Output tokens. Required by the pinned contract.
     pub output: f64,
-    /// Reasoning tokens.
-    #[serde(default)]
+    /// Reasoning tokens. Required by the pinned contract.
     pub reasoning: f64,
-    /// Cache statistics.
-    #[serde(default)]
+    /// Cache statistics. Required by the pinned contract.
     pub cache: TokenCache,
 }
 
 /// Prompt-cache token statistics.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TokenCache {
-    /// Tokens read from cache.
-    #[serde(default)]
+    /// Tokens read from cache. Required by the pinned contract.
     pub read: f64,
-    /// Tokens written to cache.
-    #[serde(default)]
+    /// Tokens written to cache. Required by the pinned contract.
     pub write: f64,
 }
 
@@ -175,6 +170,24 @@ mod tests {
         assert_eq!(page.data[0].id.as_str(), "ses_1");
         assert_eq!(page.data[0].location.directory.as_str(), "/srv/repo");
         assert_eq!(page.cursor.next.as_deref(), Some("cursor-2"));
+    }
+
+    #[test]
+    fn absent_token_counts_are_decode_errors_not_zeros() {
+        assert!(serde_json::from_str::<TokenUsage>("{}").is_err());
+        assert!(
+            serde_json::from_str::<TokenUsage>(r#"{"input": 1, "output": 2, "reasoning": 3}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<TokenUsage>(
+            r#"{"input": 1, "output": 2, "reasoning": 3, "cache": {"read": 4}}"#
+        )
+        .is_err());
+        let usage: TokenUsage = serde_json::from_str(
+            r#"{"input": 1, "output": 2, "reasoning": 3, "cache": {"read": 4, "write": 5}}"#,
+        )
+        .expect("explicit counts decode");
+        assert_eq!(usage.cache.write, 5.0);
     }
 
     #[test]
