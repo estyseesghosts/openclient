@@ -903,6 +903,14 @@ fn cursor_offset(cursor: Option<&str>) -> Result<u64, BackendError> {
     }
 }
 
+/// Whether a session page reaches past the window one `session.list`
+/// read can return. When the window is full and the page needs more
+/// than it holds, the rows beyond it are unknown: the page must fail
+/// rather than report the catalog as ended.
+fn list_window_exceeded(total: u64, offset: u64, limit: u64) -> bool {
+    total >= MAX_LIST_FETCH && offset.saturating_add(limit) > MAX_LIST_FETCH
+}
+
 /// One draft file attachment decoded and validated for upload.
 struct DecodedAttachment {
     /// Inline bytes from the data URI.
@@ -1463,6 +1471,15 @@ impl SessionBackend for AmarettoConnection {
                 .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
                 .await?;
             let total = reply.sessions.len() as u64;
+            if list_window_exceeded(total, offset, limit) {
+                return Err(BackendError::new(
+                    ErrorKind::Unknown,
+                    format!(
+                        "amaretto reads session lists in windows of {MAX_LIST_FETCH}; \
+                         this page lies past the window"
+                    ),
+                ));
+            }
             let mut page: Vec<SessionRecord> = reply
                 .sessions
                 .iter()
@@ -3397,5 +3414,23 @@ mod tests {
             .expect("an older message is found by paging the history");
         assert!(matches!(found, HistoryRecord::Entry(_)));
         daemon.shutdown().await;
+    }
+
+    #[test]
+    fn a_page_past_the_listing_window_is_an_error_not_an_end() {
+        assert!(list_window_exceeded(
+            MAX_LIST_FETCH,
+            MAX_LIST_FETCH - 10,
+            50
+        ));
+        assert!(
+            !list_window_exceeded(MAX_LIST_FETCH, MAX_LIST_FETCH - 50, 50),
+            "a page that ends exactly at the window is answered"
+        );
+        assert!(
+            !list_window_exceeded(3, 0, 50),
+            "a catalog shorter than the window never trips it"
+        );
+        assert!(list_window_exceeded(MAX_LIST_FETCH, u64::MAX, 50));
     }
 }
