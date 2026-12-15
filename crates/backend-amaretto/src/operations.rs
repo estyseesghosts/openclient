@@ -698,7 +698,7 @@ impl ManagementBackend for AmarettoConnection {
             // recorded the older choice (and this switch records
             // over it) or waits, then finds the entry cleared
             // here and sends nothing stale.
-            let _switch = self.deferred_agents.switch_lock.lock().await;
+            let _switch = self.deferred_agents.lock_switch().await?;
             let switched = self.set_agent(&sid, agent).await;
             if switched.is_ok() {
                 self.deferred_agents.remove(&sid);

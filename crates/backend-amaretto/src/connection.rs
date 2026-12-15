@@ -137,6 +137,10 @@ const MAX_LIST_FETCH: u64 = 1_000;
 /// How long a caller waits for the reconnect lock before the
 /// call fails instead of queueing behind a wedged reconnect.
 const RECONNECT_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a caller waits for the agent-switch lock before the
+/// call fails instead of queueing behind a switch whose round
+/// trip is bounded by the transport timeout anyway.
+const SWITCH_LOCK_TIMEOUT: Duration = RECONNECT_LOCK_TIMEOUT;
 /// How long one re-attached session may take on reconnect.
 /// The transport bounds each request at the same span; naming
 /// it here keeps the reconnect loop's worst case readable:
@@ -200,6 +204,29 @@ pub(crate) struct DeferredAgents {
 impl DeferredAgents {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Acquires the switch lock with the standard bound, so no
+    /// caller queues without limit behind a holder whose wire
+    /// round trip already has its own transport timeout.
+    pub(crate) async fn lock_switch(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, BackendError> {
+        self.lock_switch_within(SWITCH_LOCK_TIMEOUT).await
+    }
+
+    async fn lock_switch_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, BackendError> {
+        tokio::time::timeout(timeout, self.switch_lock.lock())
+            .await
+            .map_err(|_| {
+                BackendError::new(
+                    ErrorKind::Timeout,
+                    "timed out waiting for the amaretto agent-switch lock",
+                )
+            })
     }
 
     fn get(&self, sid: &str) -> Option<String> {
@@ -979,7 +1006,7 @@ impl AmarettoConnection {
         // until this older choice is recorded before recording
         // its own. Wire order then always ends at the newest
         // choice, never at a stale deferred one.
-        let _switch = self.deferred_agents.switch_lock.lock().await;
+        let _switch = self.deferred_agents.lock_switch().await?;
         let Some(agent) = self.deferred_agents.get(sid) else {
             return Ok(());
         };
@@ -4006,6 +4033,17 @@ mod tests {
         assert!(decoded_size_upper_bound(&over).expect("estimate") > MAX_ATTACHMENT_BYTES);
         let under = "A".repeat(1_000);
         assert!(decoded_size_upper_bound(&under).expect("estimate") <= MAX_ATTACHMENT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn switch_lock_acquisition_is_bounded() {
+        let agents = DeferredAgents::new();
+        let _held = agents.switch_lock.lock().await;
+        let error = agents
+            .lock_switch_within(Duration::from_millis(20))
+            .await
+            .expect_err("a held switch lock must time out, not queue forever");
+        assert_eq!(error.kind, ErrorKind::Timeout);
     }
 
     #[test]
