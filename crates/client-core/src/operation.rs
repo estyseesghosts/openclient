@@ -50,6 +50,8 @@ pub enum OperationKind {
     Compaction,
     /// A revert step.
     Revert,
+    /// A history revert: later turns are dropped without a file revert.
+    HistoryRevert,
     /// A shell command.
     Shell,
     /// A transient side question was asked without admitting a turn.
@@ -92,6 +94,7 @@ impl OperationKind {
     pub const fn required_feature(self) -> Option<Feature> {
         match self {
             Self::Revert => Some(Feature::Rewind),
+            Self::HistoryRevert => Some(Feature::HistoryRevert),
             Self::Compaction => Some(Feature::Compaction),
             Self::SideQuestion => Some(Feature::SideQuestions),
             Self::QueueMutation => Some(Feature::Inbox),
@@ -203,6 +206,10 @@ mod tests {
         assert_eq!(
             OperationKind::Revert.required_feature(),
             Some(Feature::Rewind)
+        );
+        assert_eq!(
+            OperationKind::HistoryRevert.required_feature(),
+            Some(Feature::HistoryRevert)
         );
         assert_eq!(OperationKind::Prompt.required_feature(), None);
         // A default snapshot declares nothing, so every feature reads as

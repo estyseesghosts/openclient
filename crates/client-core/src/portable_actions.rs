@@ -226,7 +226,7 @@ impl PreparedHistoryRevert {
         let result = self.handle.revert_history(self.target, self.before).await;
         OperationOutcome::new(
             self.operation,
-            OperationKind::SessionMutation,
+            OperationKind::HistoryRevert,
             Some(self.session),
             result,
         )
