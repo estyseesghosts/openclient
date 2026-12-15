@@ -25,6 +25,7 @@ pub struct SseParser {
     buffer: Vec<u8>,
     event: Option<String>,
     id: Option<String>,
+    last_event_id: Option<String>,
     data: String,
     max_buffer_bytes: usize,
     max_event_bytes: usize,
@@ -38,6 +39,7 @@ impl SseParser {
             buffer: Vec::new(),
             event: None,
             id: None,
+            last_event_id: None,
             data: String::new(),
             max_buffer_bytes,
             max_event_bytes,
@@ -53,57 +55,97 @@ impl SseParser {
     /// recoverable; the caller should drop the stream and reconnect.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         self.buffer.extend_from_slice(chunk);
+
+        // Drain complete lines before applying the buffer bound, so one
+        // chunk holding only complete events is not rejected for its size
+        // alone. The bound then applies to what actually remains buffered:
+        // a partial line that can never complete within the limit.
+        let mut events = Vec::new();
+        while let Some(line) = self.take_line()? {
+            self.process_line(&line, &mut events)?;
+        }
         if self.buffer.len() > self.max_buffer_bytes {
             return Err(SseError::Overflow {
                 limit: self.max_buffer_bytes,
             });
         }
+        Ok(events)
+    }
 
+    /// Flushes a pending CR-terminated line at end of stream.
+    ///
+    /// A trailing CR is held by [`Self::push`] because the next byte might
+    /// be the LF of a CRLF pair. At end of stream that byte never comes, so
+    /// the CR terminates the line here. Any remaining unterminated partial
+    /// line is discarded, matching EOF handling for incomplete lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SseError`] when the flushed line is not valid UTF-8 or the
+    /// flushed event exceeds the configured event bound.
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, SseError> {
         let mut events = Vec::new();
-        while let Some(line) = self.take_line()? {
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    let data = mem::take(&mut self.data);
-                    events.push(SseEvent {
-                        event: self.event.take(),
-                        id: self.id.take(),
-                        data,
-                    });
-                } else {
-                    self.event = None;
-                    self.id = None;
-                }
-                continue;
-            }
-            if line.starts_with(':') {
-                continue;
-            }
-            let (field, value) = match line.split_once(':') {
-                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line.as_str(), ""),
-            };
-            match field {
-                "event" => self.event = Some(value.to_string()),
-                "id" => {
-                    if !value.contains('\u{0}') {
-                        self.id = Some(value.to_string());
-                    }
-                }
-                "data" => {
-                    if !self.data.is_empty() {
-                        self.data.push('\n');
-                    }
-                    self.data.push_str(value);
-                    if self.data.len() > self.max_event_bytes {
-                        return Err(SseError::Overflow {
-                            limit: self.max_event_bytes,
-                        });
-                    }
-                }
-                _ => {}
-            }
+        if self.buffer.last() == Some(&b'\r') {
+            let mut line = mem::take(&mut self.buffer);
+            line.pop();
+            let line = String::from_utf8(line).map_err(SseError::InvalidUtf8)?;
+            self.process_line(&line, &mut events)?;
+        } else {
+            self.buffer.clear();
         }
         Ok(events)
+    }
+
+    /// The most recent event ID seen, retained across dispatches.
+    #[must_use]
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_event_id.as_deref()
+    }
+
+    fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                let data = mem::take(&mut self.data);
+                events.push(SseEvent {
+                    event: self.event.take(),
+                    id: self.id.take(),
+                    data,
+                });
+            } else {
+                self.event = None;
+                self.id = None;
+            }
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => self.event = Some(value.to_string()),
+            "id" => {
+                if !value.contains('\u{0}') {
+                    self.last_event_id = Some(value.to_string());
+                    self.id = Some(value.to_string());
+                }
+            }
+            "data" => {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                if self.data.len() > self.max_event_bytes {
+                    return Err(SseError::Overflow {
+                        limit: self.max_event_bytes,
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Returns true when no partial line or frame is buffered.
@@ -226,5 +268,44 @@ mod tests {
             .expect_err("frame exceeds bound");
 
         assert!(matches!(error, SseError::Overflow { .. }));
+    }
+
+    #[test]
+    fn last_event_id_is_retained_across_dispatch() {
+        let mut parser = SseParser::new(64 * 1024, 64 * 1024);
+        let events = parser
+            .push(b"id: evt-42\ndata: first\n\ndata: second\n\n")
+            .expect("parse events");
+        assert_eq!(events[0].id.as_deref(), Some("evt-42"));
+        assert_eq!(parser.last_event_id(), Some("evt-42"));
+    }
+
+    #[test]
+    fn a_trailing_cr_line_flushes_at_end_of_stream() {
+        let mut parser = SseParser::new(64 * 1024, 64 * 1024);
+        let events = parser.push(b"data: hello\r\r").expect("parse chunk");
+        assert!(events.is_empty(), "final CR is held for a possible LF");
+        let flushed = parser.finish().expect("flush at EOF");
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].data, "hello");
+    }
+
+    #[test]
+    fn complete_events_larger_than_the_buffer_bound_still_drain() {
+        let mut parser = SseParser::new(16, 64 * 1024);
+        let events = parser
+            .push(b"data: first complete event\n\ndata: second complete event\n\n")
+            .expect("complete events drain before the bound is applied");
+        assert_eq!(events.len(), 2);
+        assert!(parser.is_idle());
+    }
+
+    #[test]
+    fn an_unterminated_line_past_the_bound_still_overflows() {
+        let mut parser = SseParser::new(16, 64 * 1024);
+        let error = parser
+            .push(b"data: a line that never terminates within the bound")
+            .expect_err("partial line exceeds bound");
+        assert_eq!(error, SseError::Overflow { limit: 16 });
     }
 }
