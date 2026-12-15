@@ -21,8 +21,8 @@ use storage_redb::Store;
 use crate::ProfileError;
 use crate::StoredServer;
 
-/// Variable names that mark a secret are refused by
-/// crate::is_secret_variable_name. Profiles hold none.
+// Variable names that mark a secret are refused by
+// crate::is_secret_variable_name. Profiles hold none.
 
 /// Why an Amaretto profile was refused.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
