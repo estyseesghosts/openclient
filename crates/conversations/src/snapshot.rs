@@ -69,33 +69,58 @@ impl ConversationStore {
                 });
             }
         }
-        let mut retained_prefix_ids = HashSet::new();
-        if let Some(first_overlap) = self
+        // Entries absent from the snapshot are preserved when they precede
+        // the first overlap (older pages already loaded) or are newer than
+        // the ticket. Reinsert each at its original neighbors instead of
+        // appending at the end, so a newer local row keeps its place.
+        let first_overlap = self
             .entries
             .iter()
-            .position(|entry| incoming_ids.contains(entry.message.item()))
-        {
-            let prefix: Vec<MessageEntry> = self.entries[..first_overlap]
-                .iter()
-                .filter_map(|entry| {
-                    let id = entry.message.item();
-                    (!incoming_ids.contains(id)).then(|| {
-                        retained_prefix_ids.insert(id.clone());
-                        preserved_newer |= entry.content_rev > ticket.revision;
-                        entry.clone()
-                    })
-                })
-                .collect();
-            incoming.splice(0..0, prefix);
-        }
-        for entry in &self.entries {
+            .position(|entry| incoming_ids.contains(entry.message.item()));
+        let old_ids: Vec<ItemId> = self
+            .entries
+            .iter()
+            .map(|entry| entry.message.item().clone())
+            .collect();
+        let mut preserved: Vec<MessageEntry> = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
             let id = entry.message.item();
-            if !incoming_ids.contains(id)
-                && !retained_prefix_ids.contains(id)
-                && entry.content_rev > ticket.revision
-            {
-                preserved_newer = true;
-                incoming.push(entry.clone());
+            if incoming_ids.contains(id) {
+                continue;
+            }
+            let in_prefix = first_overlap.is_some_and(|first| index < first);
+            if in_prefix || entry.content_rev > ticket.revision {
+                preserved_newer |= entry.content_rev > ticket.revision;
+                preserved.push(entry.clone());
+            }
+        }
+        for entry in preserved {
+            let id = entry.message.item();
+            let old_position = old_ids.iter().position(|old| old == id).unwrap_or(0);
+            let mut insert_at = None;
+            for previous in old_ids[..old_position].iter().rev() {
+                if let Some(position) = incoming
+                    .iter()
+                    .position(|existing| existing.message.item() == previous)
+                {
+                    insert_at = Some(position + 1);
+                    break;
+                }
+            }
+            if insert_at.is_none() {
+                for following in &old_ids[old_position + 1..] {
+                    if let Some(position) = incoming
+                        .iter()
+                        .position(|existing| existing.message.item() == following)
+                    {
+                        insert_at = Some(position);
+                        break;
+                    }
+                }
+            }
+            match insert_at {
+                Some(position) => incoming.insert(position, entry),
+                None => incoming.push(entry),
             }
         }
         let changed =
@@ -105,6 +130,9 @@ impl ConversationStore {
                 });
         self.entries = incoming;
         self.rebuild_index();
+        let current_ids: HashSet<ItemId> = self.index.keys().cloned().collect();
+        self.part_ordinals
+            .retain(|(id, _), _| current_ids.contains(id));
         if changed {
             self.record_full_rebuild();
         }
@@ -233,9 +261,12 @@ impl ConversationStore {
                 return Ok(false);
             }
             self.bump_revision();
-            let entry = &mut self.entries[index];
-            entry.message = message;
-            entry.content_rev = self.revision;
+            {
+                let entry = &mut self.entries[index];
+                entry.message = message;
+                entry.content_rev = self.revision;
+            }
+            self.rebuild_part_ordinals(&id);
             self.record_updated(&id);
             return Ok(true);
         }

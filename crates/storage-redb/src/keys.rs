@@ -16,7 +16,7 @@ use identity::ServerId;
 use identity::SessionId;
 
 /// Longest identifier or location this client accepts.
-const MAX_COMPONENT_BYTES: usize = 64 * 1024;
+const MAX_COMPONENT_BYTES: usize = 65_535;
 
 fn server_prefix(server: ServerId) -> Vec<u8> {
     server.as_uuid().as_bytes().to_vec()

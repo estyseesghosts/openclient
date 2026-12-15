@@ -576,7 +576,11 @@ pub struct StorageWorker {
 
 impl StorageWorker {
     /// Opens the database and starts the writer task.
-    pub fn spawn(path: impl AsRef<Path>, config: StorageConfig) -> Result<Self, StorageError> {
+    pub fn spawn(path: impl AsRef<Path>, mut config: StorageConfig) -> Result<Self, StorageError> {
+        // tokio::time::interval_at panics on a zero period, which would kill
+        // the worker task and fail every later request. Clamp at spawn.
+        config.flush_interval = config.flush_interval.max(Duration::from_millis(1));
+        config.cache_budget_interval = config.cache_budget_interval.max(Duration::from_millis(1));
         let store = Arc::new(Store::open(path.as_ref())?);
         // The high half counts openings of this database, so every revision
         // issued now is above every revision issued by an earlier run.
@@ -881,6 +885,13 @@ struct Pending {
     sessions: BTreeMap<(ServerId, SessionId), (SessionRecord, u64)>,
     messages: BTreeMap<(ServerId, SessionId, String), (MessageRecord, u64)>,
     bytes: u64,
+    /// Hard cap on retained pending bytes. Flush failures restore the batch
+    /// and the ticker retries, so without a cap distinct keys would grow
+    /// memory without bound while the disk stays unwritable. Cache loss is
+    /// already accepted when a process dies with pending records; dropping
+    /// the oldest pending cache records under sustained failure is the same
+    /// trade. Zero means uncapped (only for explicitly built pendings).
+    cap_bytes: u64,
 }
 
 impl Pending {
@@ -890,6 +901,31 @@ impl Pending {
 
     fn len(&self) -> usize {
         self.sessions.len() + self.messages.len()
+    }
+
+    /// Drops oldest pending cache records until the byte cap holds.
+    fn enforce_cap(&mut self, metrics: &Metrics) {
+        if self.cap_bytes == 0 {
+            return;
+        }
+        while self.bytes > self.cap_bytes {
+            let dropped = if let Some((_, (_, size))) = self.sessions.pop_first() {
+                Some(size)
+            } else if let Some((_, (_, size))) = self.messages.pop_first() {
+                Some(size)
+            } else {
+                None
+            };
+            let Some(size) = dropped else { break };
+            self.bytes = self.bytes.saturating_sub(size);
+            metrics
+                .cache_evicted_bytes
+                .fetch_add(size, Ordering::Relaxed);
+        }
+        metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
+        metrics
+            .pending_records
+            .store(self.len() as u64, Ordering::Relaxed);
     }
 
     fn push_session(
@@ -915,6 +951,7 @@ impl Pending {
         metrics
             .pending_records
             .store(self.len() as u64, Ordering::Relaxed);
+        self.enforce_cap(metrics);
     }
 
     fn push_message(
@@ -940,6 +977,7 @@ impl Pending {
         metrics
             .pending_records
             .store(self.len() as u64, Ordering::Relaxed);
+        self.enforce_cap(metrics);
     }
 
     fn take_batch(&mut self, metrics: &Metrics) -> StoreBatch {
@@ -977,6 +1015,7 @@ impl Pending {
         metrics
             .pending_records
             .store(self.len() as u64, Ordering::Relaxed);
+        self.enforce_cap(metrics);
     }
 }
 
@@ -990,7 +1029,14 @@ async fn run(
     config: StorageConfig,
     metrics: Arc<Metrics>,
 ) {
-    let mut pending = Pending::default();
+    let mut pending = Pending {
+        cap_bytes: if config.batch_max_bytes == 0 {
+            1024 * 1024
+        } else {
+            config.batch_max_bytes.saturating_mul(8)
+        },
+        ..Pending::default()
+    };
     // `interval` fires its first tick immediately, which would flush the very
     // first queued record instead of letting it coalesce. Starting one full
     // interval out makes the interval mean "how long a batch may wait".
@@ -1011,7 +1057,13 @@ async fn run(
             biased;
             command = receiver.recv() => {
                 let Some(command) = command else {
-                    let _ = flush(&store, &mut pending, &metrics).await;
+                    if let Err(error) = flush(&store, &mut pending, &metrics).await {
+                        tracing::error!(
+                            error = %error,
+                            pending_records = pending.len(),
+                            "storage worker: final cache flush on channel close failed; pending cache records are lost"
+                        );
+                    }
                     break;
                 };
                 if handle(command, &store, &mut pending, &config, &metrics).await {
@@ -1340,8 +1392,21 @@ async fn handle(
             let result = flush(store, pending, metrics)
                 .await
                 .map(|_| metrics.snapshot());
-            if let Some(reply) = reply {
-                let _ = reply.send(result);
+            match reply {
+                Some(reply) => {
+                    let _ = reply.send(result);
+                }
+                None => {
+                    // Drop-driven shutdown has nobody to reply to; the error
+                    // must not vanish silently with the pending batch.
+                    if let Err(error) = &result {
+                        tracing::error!(
+                            error = %error,
+                            pending_records = pending.len(),
+                            "storage worker: cache flush during shutdown failed; pending cache records are lost"
+                        );
+                    }
+                }
             }
             return true;
         }
@@ -1512,5 +1577,42 @@ mod tests {
             .expect_err("a full queue must not be reported as enqueued");
         assert!(matches!(error, StorageError::Worker(_)));
         let _ = receiver.try_recv();
+    }
+
+    #[test]
+    fn pending_cap_drops_oldest_records() {
+        let metrics = Metrics::default();
+        let mut pending = Pending {
+            cap_bytes: 512,
+            ..Pending::default()
+        };
+        let server = ServerId::new();
+        let session = SessionId::try_new("ses_1").expect("session");
+        for index in 0..20_i64 {
+            pending.push_message(
+                server,
+                session.clone(),
+                MessageRecord {
+                    message_id: format!("msg_{index}"),
+                    session_id: "ses_1".into(),
+                    order_ms: index,
+                    payload: serde_json::json!({"blob": "x".repeat(128)}),
+                    revision: (index + 1) as u64,
+                    observed_ms: index,
+                },
+                &metrics,
+            );
+        }
+        assert!(
+            pending.bytes <= 512,
+            "pending bytes {} exceed cap",
+            pending.bytes
+        );
+        assert!(
+            pending.len() < 20,
+            "cap must drop records, kept {}",
+            pending.len()
+        );
+        assert!(metrics.cache_evicted_bytes.load(Ordering::Relaxed) > 0);
     }
 }

@@ -727,3 +727,45 @@ async fn out_of_order_cache_commands_keep_the_highest_sequence() {
 
     worker.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_flush_interval_does_not_kill_the_worker() {
+    let db = TestDb::new();
+    let mut zero = config();
+    zero.flush_interval = std::time::Duration::ZERO;
+    zero.cache_budget_interval = std::time::Duration::ZERO;
+    let worker = StorageWorker::spawn(db.path(), zero).expect("worker should open");
+    let handle = worker.handle();
+    let server = ServerId::new();
+    let session = session_id("ses_1");
+    handle
+        .try_cache_message(server, session, message(1, 10))
+        .expect("cache write should queue");
+    let stats = handle.flush().await.expect("flush should succeed");
+    assert_eq!(stats.messages_written, 1);
+    worker.shutdown().await.expect("shutdown should succeed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_surfaces_a_failed_final_flush() {
+    let db = TestDb::new();
+    let worker = StorageWorker::spawn(db.path(), config()).expect("worker should open");
+    let handle = worker.handle();
+    let server = ServerId::new();
+    let session = session_id("ses_1");
+    handle
+        .try_cache_message(server, session, message(1, 10))
+        .expect("cache write should queue");
+    handle
+        .inject_commit_failures(u32::MAX)
+        .await
+        .expect("inject");
+    let error = worker
+        .shutdown()
+        .await
+        .expect_err("shutdown must surface failure");
+    assert!(
+        error.to_string().contains("injected commit failure"),
+        "unexpected error: {error}"
+    );
+}

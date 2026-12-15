@@ -1014,3 +1014,138 @@ fn tool_over_streaming_text_still_rejects() {
     ));
     assert_eq!(assistant_text(&store), Some("visible"));
 }
+
+#[test]
+fn snapshot_merge_keeps_newer_local_entries_at_their_original_neighbors() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let b = user(&s, "b", "b");
+    let c = user(&s, "c", "c");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![b.clone(), c.clone()])
+        .unwrap();
+    let ticket = store.snapshot_ticket();
+    let anchor = item(&s, "b");
+    store
+        .insert_authoritative(store.snapshot_ticket(), user(&s, "y", "y"), Some(&anchor))
+        .unwrap();
+    assert_eq!(
+        store.apply_snapshot(ticket, vec![b, c]).unwrap(),
+        SnapshotOutcome::MergedWithNewerLocalState
+    );
+    assert_eq!(
+        store
+            .messages()
+            .map(|e| e.item().native())
+            .collect::<Vec<_>>(),
+        ["b", "y", "c"]
+    );
+}
+
+#[test]
+fn a_failed_event_is_not_marked_seen_and_redelivery_applies() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call_1".into()).unwrap();
+    let succeeded = event(
+        &s,
+        "done",
+        ConversationChange::ToolSucceeded {
+            target: target.clone(),
+            content: vec![ToolContent::Text("file".into())],
+            executed: true,
+        },
+    );
+    assert!(matches!(
+        store.apply_event(&succeeded),
+        Err(ConversationError::UnknownMessage(_))
+    ));
+    assert_eq!(store.messages().count(), 0, "no phantom entry may survive");
+    store
+        .apply_event(&event(
+            &s,
+            "start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "bash".into(),
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        store.apply_event(&succeeded),
+        Ok(EventOutcome::Changed { .. })
+    ));
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant");
+    };
+    let ContentPart::Tool(tool) = &assistant.parts[0] else {
+        panic!("tool");
+    };
+    assert!(matches!(tool.state, ToolState::Completed { .. }));
+}
+
+#[test]
+fn removing_an_unknown_entry_tombstones_it_against_stale_snapshots() {
+    // A removal may arrive before the page carrying the item. Tombstoning it
+    // is what stops that later stale page from resurrecting the row, so an
+    // absent item is not treated as "nothing happened".
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let ticket = store.snapshot_ticket();
+    store
+        .apply_event(&event(
+            &s,
+            "remove-ghost",
+            ConversationChange::EntryRemoved(item(&s, "ghost")),
+        ))
+        .unwrap();
+    store
+        .apply_snapshot(ticket, vec![user(&s, "ghost", "stale")])
+        .unwrap();
+    assert_eq!(store.messages().count(), 0);
+    // A fresh snapshot taken after the removal may carry it again.
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![user(&s, "ghost", "back")])
+        .unwrap();
+    assert_eq!(store.messages().count(), 1);
+}
+
+#[test]
+fn evicting_seen_event_history_marks_reconciliation() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let total = crate::types::SEEN_EVENT_HISTORY + 1;
+    for index in 0..total {
+        let id = NativeEventId::try_new(s.clone(), format!("evt_{index}")).unwrap();
+        assert!(store.remember_event(&id));
+    }
+    assert!(store.requires_reconciliation());
+}
+
+#[test]
+fn part_ordinals_do_not_leak_for_removed_or_replaced_items() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store.apply_event(&delta(&s, "evt", 0, "hi")).unwrap();
+    assert!(!store.part_ordinals.is_empty());
+    store
+        .apply_event(&event(
+            &s,
+            "remove",
+            ConversationChange::EntryRemoved(item(&s, "msg_1")),
+        ))
+        .unwrap();
+    assert!(store.part_ordinals.is_empty(), "removal must drop ordinals");
+
+    store.apply_event(&delta(&s, "evt2", 0, "hi")).unwrap();
+    assert!(!store.part_ordinals.is_empty());
+    store
+        .apply_snapshot(store.snapshot_ticket(), Vec::new())
+        .unwrap();
+    assert_eq!(store.messages().count(), 0);
+    assert!(
+        store.part_ordinals.is_empty(),
+        "snapshot replacement must drop ordinals of gone items"
+    );
+}

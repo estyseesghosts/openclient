@@ -857,6 +857,8 @@ fn tool_group(
         material.push(child.label.clone());
         material.push(format!("{:?}", child.status));
         material.push(child.body.clone());
+        material.push(if child.truncated { "truncated" } else { "" }.to_owned());
+        material.push(if child.has_full_content { "full" } else { "" }.to_owned());
         if let Some(diff) = &child.diff {
             material.push(diff.counts());
             for line in &diff.lines {
@@ -2247,7 +2249,7 @@ mod tests {
         assert_eq!(merged[0].id, first_id, "the first group owns the row id");
         assert_eq!(merged[0].heading, "Read 4 files");
         assert_eq!(
-            merged[0].content_rev, 2_100_644_305_721_336_773,
+            merged[0].content_rev, 17_935_666_245_601_538_285,
             "the merged row keeps the revision the old merge produced"
         );
         let labels: Vec<&str> = merged[0]
@@ -2265,6 +2267,42 @@ mod tests {
             ],
             "children concatenate in transcript order"
         );
+    }
+
+    #[test]
+    fn tool_group_revision_moves_when_child_truncation_flags_change() {
+        let session = session();
+        let message = MessageKey::new(
+            session.clone(),
+            MessageId::try_new("msg_flags").expect("message id"),
+        );
+        let child = |truncated: bool, has_full_content: bool| ToolChild {
+            id: TranscriptItemId::from_encoded("msg_flags/tool/call_1"),
+            name: "read".into(),
+            label: "Read file.rs".into(),
+            status: ItemStatus::Completed,
+            body: "body".into(),
+            diff: None,
+            has_full_content,
+            truncated,
+        };
+        let base = legacy_tool_group(
+            &session,
+            Some(message.clone()),
+            vec![child(false, true)],
+            &None,
+        );
+        let truncated = legacy_tool_group(
+            &session,
+            Some(message.clone()),
+            vec![child(true, true)],
+            &None,
+        );
+        let partial = legacy_tool_group(&session, Some(message), vec![child(false, false)], &None);
+        assert_ne!(base.content_rev, truncated.content_rev);
+        assert_ne!(base.content_rev, partial.content_rev);
+        assert!(truncated.truncated);
+        assert!(!partial.has_full_content);
     }
 
     #[test]
