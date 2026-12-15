@@ -585,10 +585,7 @@ async fn hello_catalog_sessions_and_commands() {
         "amaretto-daemon/test"
     );
     assert!(connection.supports(Feature::Models));
-    assert!(
-        !connection.supports(Feature::Commands),
-        "no core has pushed a command list yet"
-    );
+    assert!(connection.supports(Feature::Commands));
     assert!(connection.supports(Feature::Interactions));
     assert!(connection.supports(Feature::Agents));
     assert!(connection.supports(Feature::AgentSelection));

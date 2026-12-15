@@ -779,17 +779,6 @@ impl Transport {
     /// carried one for it. Directory-keyed reads bridge through
     /// a session in the directory, so they must not fall back to
     /// whichever session pushed last.
-    /// Whether any session on this connection has had a command list
-    /// pushed, the gate for advertising `Feature::Commands`.
-    pub(crate) fn has_pushed_commands(&self) -> bool {
-        self.shared.lock().is_ok_and(|state| {
-            state
-                .sessions
-                .values()
-                .any(|cache| cache.commands.is_some())
-        })
-    }
-
     pub(crate) fn commands_for_session(&self, sid: &str) -> Option<Vec<CommandInfo>> {
         let state = self.shared.lock().ok()?;
         state

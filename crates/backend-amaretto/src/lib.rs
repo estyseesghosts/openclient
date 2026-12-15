@@ -461,10 +461,7 @@ mod tests {
         let info = connection.info().await.expect("info");
         assert_eq!(info.version, "amaretto-daemon/test");
         assert!(connection.supports(Feature::Models));
-        assert!(
-            !connection.supports(Feature::Commands),
-            "no core has pushed a command list yet"
-        );
+        assert!(connection.supports(Feature::Commands));
         assert!(connection.supports(Feature::Interactions));
         assert!(connection.supports(Feature::Agents));
         assert!(connection.supports(Feature::AgentSelection));
