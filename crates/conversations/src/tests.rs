@@ -1267,3 +1267,31 @@ fn removing_an_unknown_entry_tombstones_without_an_update_record() {
         .unwrap();
     assert_eq!(store.messages().count(), 0);
 }
+
+#[test]
+fn seen_history_overflow_blocks_appends_until_reconciliation() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    for index in 0..=crate::types::SEEN_EVENT_HISTORY {
+        let id = NativeEventId::try_new(s.clone(), format!("evt_{index}")).unwrap();
+        store.remember_event(&id);
+    }
+    assert!(store.requires_reconciliation());
+    // A replayed append can no longer be recognized, so it must fail
+    // closed rather than apply twice.
+    assert_eq!(
+        store.apply_event(&delta(&s, "evt_overflow", 0, "hello")),
+        Err(ConversationError::SeenHistoryOverflow)
+    );
+    assert!(store.message(&item(&s, "msg_1")).is_none());
+    // Reconciliation lands an authoritative page; appends flow again and
+    // extend the snapshotted part.
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![assistant(&s, "msg_1", "answer")],
+        )
+        .unwrap();
+    store.apply_event(&delta(&s, "evt_overflow", 0, " continued")).unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+}

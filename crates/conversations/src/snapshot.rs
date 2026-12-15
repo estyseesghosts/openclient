@@ -144,6 +144,10 @@ impl ConversationStore {
         for id in &ordinal_items {
             self.rebuild_part_ordinals(id);
         }
+        // An authoritative page landed: dedupe risk from evicted ids is
+        // reconciled against server state, so streamed appends may flow
+        // again even when newer local rows were preserved.
+        self.seen_history_overflowed = false;
         if preserved_newer {
             self.requires_reconciliation = true;
             Ok(SnapshotOutcome::MergedWithNewerLocalState)

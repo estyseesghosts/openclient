@@ -112,6 +112,22 @@ impl ConversationStore {
                 return Ok(EventOutcome::Ignored(IgnoreReason::Duplicate));
             }
         }
+        // Once seen-history eviction may have forgotten a replayable id,
+        // appends are no longer safely dedupable: fail closed (the event
+        // stays unseen) until an authoritative snapshot reconciles. The
+        // runtime treats this error as a cue to fetch the history tail.
+        // Replacement-style changes stay available; they are idempotent
+        // by content.
+        if self.seen_history_overflowed
+            && matches!(
+                event.change(),
+                ConversationChange::TextDelta { .. }
+                    | ConversationChange::ToolInputDelta { .. }
+                    | ConversationChange::ToolOutputDelta { .. }
+            )
+        {
+            return Err(ConversationError::SeenHistoryOverflow);
+        }
         let existed_before = self.index.contains_key(id);
         let removed_before = self.removed.get(id).copied();
         // Snapshot the target entry, its ordinal slots and the pending
