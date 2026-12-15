@@ -122,8 +122,8 @@ pub fn admit_bytes(
         });
     }
 
-    let extension = extension_of(name);
-    let claimed_image = extension.and_then(image_for_extension);
+    let extension = extension_of(name).map(str::to_ascii_lowercase);
+    let claimed_image = extension.as_deref().and_then(image_for_extension);
     if let Some(actual) = sniff_image(bytes) {
         if let Some(expected) = claimed_image {
             if expected != actual {
@@ -155,7 +155,7 @@ pub fn admit_bytes(
         }
         return Ok(Admitted::File("application/pdf"));
     }
-    if extension == Some("pdf") {
+    if extension.as_deref() == Some("pdf") {
         return Err(AdmissionError::Unsupported {
             name: name.to_owned(),
             detail: "the extension says PDF but the bytes are not a complete PDF".into(),
@@ -239,10 +239,21 @@ fn sniff_image(bytes: &[u8]) -> Option<ImageKind> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(ImageKind::WebP);
     }
-    if bytes.starts_with(b"BM") && bytes.len() >= 14 {
+    if looks_like_bmp(bytes) {
         return Some(ImageKind::Bmp);
     }
     None
+}
+
+fn looks_like_bmp(bytes: &[u8]) -> bool {
+    // "BM" alone is two text bytes. A BMP file header also carries zero
+    // reserved fields and a pixel-data offset past the header, so a text
+    // file that merely starts with those letters is not claimed as BMP.
+    if bytes.len() < 14 || !bytes.starts_with(b"BM") || bytes[6..10] != [0, 0, 0, 0] {
+        return false;
+    }
+    let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    data_offset == 0 || (14..=bytes.len()).contains(&data_offset)
 }
 
 fn looks_like_pdf(bytes: &[u8]) -> bool {
@@ -362,6 +373,38 @@ mod tests {
             admit_bytes("paper.pdf", &truncated, policy()),
             Err(AdmissionError::Unsupported { .. })
         ));
+    }
+
+    #[test]
+    fn an_uppercase_pdf_extension_still_requires_a_complete_pdf() {
+        let mut truncated = pdf();
+        truncated.truncate(40);
+        assert!(matches!(
+            admit_bytes("paper.PDF", &truncated, policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
+        assert_eq!(
+            admit_bytes("paper.PDF", &pdf(), policy()),
+            Ok(Admitted::File("application/pdf"))
+        );
+    }
+
+    #[test]
+    fn text_starting_with_bm_is_text_not_a_bmp() {
+        assert_eq!(
+            admit_bytes("notes.txt", b"BM notes about bitmaps\n", policy()),
+            Ok(Admitted::File("text/plain"))
+        );
+        // A header-shaped BMP is still claimed by sniffing.
+        let mut bmp = vec![0_u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        assert_eq!(
+            admit_bytes("image.bmp", &bmp, policy()),
+            Ok(Admitted::Image(ImageKind::Bmp))
+        );
     }
 
     #[test]
