@@ -49,7 +49,6 @@ use storage_redb::Store;
 use crate::ensure::EnsureCoordinator;
 use crate::ensure::EnsureFailure;
 use crate::ensure::EnsureRunner;
-use crate::ensure::StartOutcome;
 
 /// How long one probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -194,23 +193,24 @@ pub async fn attach_local(attach: LocalAttach<'_>) -> Result<LocalAttached, Loca
                 }
             }
             AttachStep::RestartLocal => {
-                let cli = attach.cli.clone().ok_or(LocalAttachError::NoCli)?;
+                let cli = attach.cli.as_deref().ok_or(LocalAttachError::NoCli)?;
                 started = true;
-                let runner = attach.runner.clone();
-                let timeout = attach.timeout;
-                let outcome = tokio::task::spawn_blocking(move || runner.restart(&cli, timeout))
-                    .await
-                    .unwrap_or_else(|_| StartOutcome::Failed("the restart task stopped".into()));
-                match outcome {
-                    StartOutcome::Succeeded => AttachStep::ProbeLocal,
-                    StartOutcome::TimedOut => {
-                        return Err(LocalAttachError::Start(EnsureFailure::TimedOut))
-                    }
-                    StartOutcome::Failed(reason) => {
-                        return Err(LocalAttachError::Start(EnsureFailure::StartFailed {
-                            reason,
-                        }))
-                    }
+                let outcome = attach
+                    .coordinator
+                    .restart(
+                        cli,
+                        attach.source.clone(),
+                        attach.runner.clone(),
+                        attach.timeout,
+                    )
+                    .await;
+                match &*outcome {
+                    Ok(_) => AttachStep::ProbeLocal,
+                    // The restart command ran but nothing verified. Fall back
+                    // through the normal probe so the policy, not this crate,
+                    // decides that the service is still not running.
+                    Err(EnsureFailure::InvalidRegistration { .. }) => AttachStep::ProbeLocal,
+                    Err(failure) => return Err(LocalAttachError::Start(failure.clone())),
                 }
             }
             AttachStep::AttachLocal => {

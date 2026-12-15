@@ -222,7 +222,25 @@ fn executable_extensions(pathext: Option<&std::ffi::OsStr>) -> Vec<String> {
 }
 
 fn is_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    // A regular file without an execute bit cannot be run, and letting it
+    // shadow a working CLI later in the search order would report the
+    // installation as broken. Windows gates executability on the PATHEXT
+    // extension instead, which `resolve` has already applied to the name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Runs one bounded version command.
@@ -284,9 +302,22 @@ pub fn run_version(command: &Path, timeout: Duration) -> VersionOutcome {
 
 fn read_bounded_async(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
+        // Keep draining past the cap. Stopping at the cap would leave the
+        // child blocked on a full pipe while the caller waits for it to exit.
         let mut bytes = Vec::new();
-        let mut limited = (&mut stream).take(CAPTURE_LIMIT);
-        let _ = limited.read_to_end(&mut bytes);
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let remaining = CAPTURE_LIMIT.saturating_sub(bytes.len() as u64) as usize;
+                    if remaining > 0 {
+                        let kept = remaining.min(read);
+                        bytes.extend_from_slice(&chunk[..kept]);
+                    }
+                }
+            }
+        }
         String::from_utf8_lossy(&bytes).into_owned()
     })
 }
@@ -324,6 +355,20 @@ mod tests {
         }
     }
 
+    fn write_executable(path: &Path, contents: &[u8]) {
+        std::fs::write(path, contents).expect("stub cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable stub");
+        }
+    }
+
+    fn write_stub(path: &Path) {
+        write_executable(path, b"stub");
+    }
+
     fn root() -> tempfile::TempDir {
         tempfile::TempDir::new().expect("temp dir")
     }
@@ -344,7 +389,7 @@ mod tests {
         } else {
             "opencode"
         });
-        std::fs::write(&executable, b"stub").expect("stub cli");
+        write_stub(&executable);
         let detector = LocalOpenCodeCli::new(
             CliSearch {
                 path: Some(OsString::new()),
@@ -380,8 +425,8 @@ mod tests {
         } else {
             "opencode"
         };
-        std::fs::write(installer.join(name), b"stub").expect("installer stub");
-        std::fs::write(path_dir.path().join(name), b"stub").expect("path stub");
+        write_stub(&installer.join(name));
+        write_stub(&path_dir.path().join(name));
         let search = CliSearch {
             path: Some(path_dir.path().as_os_str().to_owned()),
             home: Some(home.path().to_path_buf()),
@@ -423,7 +468,7 @@ mod tests {
         } else {
             "opencode"
         });
-        std::fs::write(&executable, b"stub").expect("stub cli");
+        write_stub(&executable);
         let detector = LocalOpenCodeCli::new(
             CliSearch {
                 path: Some(OsString::new()),
@@ -455,7 +500,7 @@ mod tests {
         } else {
             "opencode"
         });
-        std::fs::write(&executable, b"stub").expect("stub cli");
+        write_stub(&executable);
         let detector = LocalOpenCodeCli::new(
             CliSearch {
                 path: Some(OsString::new()),
@@ -469,6 +514,42 @@ mod tests {
         };
 
         assert_eq!(detector.detect_with(&runner), CliStatus::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_on_path_does_not_shadow_the_installer_cli() {
+        let home = root();
+        let path_dir = root();
+        let installer = home.path().join(".opencode").join("bin");
+        std::fs::create_dir_all(&installer).expect("installer directory");
+        // A regular file with no execute bit: `resolve` must skip it rather
+        // than report the working installer CLI as broken.
+        std::fs::write(path_dir.path().join("opencode"), b"stub").expect("path stub");
+        let installed = installer.join("opencode");
+        write_stub(&installed);
+        let search = CliSearch {
+            path: Some(path_dir.path().as_os_str().to_owned()),
+            home: Some(home.path().to_path_buf()),
+            pathext: platform_pathext(),
+        };
+
+        assert_eq!(resolve(&search), Some(installed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_version_command_is_drained_past_the_capture_cap() {
+        let directory = root();
+        let script = directory.path().join("opencode");
+        write_executable(
+            &script,
+            b"#!/bin/sh\nprintf '9.9.9\n'\nhead -c 200000 /dev/zero | tr '\\0' 'x' >&2\n",
+        );
+
+        let outcome = run_version(&script, Duration::from_secs(10));
+
+        assert_eq!(outcome, VersionOutcome::Ok("9.9.9".into()));
     }
 
     #[test]
