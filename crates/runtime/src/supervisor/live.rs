@@ -81,123 +81,49 @@ impl LiveStates {
             | ServerChange::CommandOutput { turn, .. } => turn.as_deref(),
             _ => return false,
         };
-        let mut state = self.take(&session, turn);
-        match change {
-            ServerChange::LiveStreamStarted { .. } | ServerChange::LiveStreamReset { .. } => {
-                state.blocks.clear();
-            }
-            ServerChange::LiveTextDelta {
-                block_index,
-                kind,
-                delta,
-                ..
-            } => {
-                let block = text_block(&mut state, *block_index, LiveBlockKind::Text(*kind));
-                block.text.push_str(delta);
-                cap_block(&mut block.text);
-            }
-            ServerChange::LiveToolInputDelta {
-                block_index,
-                tool_name,
-                delta,
-                ..
-            } => {
-                let block = text_block(&mut state, *block_index, LiveBlockKind::ToolInput);
-                if block.tool_name.is_none() {
-                    block.tool_name.clone_from(tool_name);
-                }
-                block.text.push_str(delta);
-                cap_block(&mut block.text);
-            }
-            ServerChange::LiveToolOutput {
-                tool_call_id,
-                delta,
-                ..
-            } => {
-                let position = match state
-                    .tool_tails
-                    .iter()
-                    .position(|tool| tool.tool_call_id == *tool_call_id)
-                {
-                    Some(position) => position,
-                    None => {
-                        if state.tool_tails.len() >= MAX_TOOL_TAILS {
-                            state.tool_tails.remove(0);
-                        }
-                        state.tool_tails.push(LiveToolTail {
-                            tool_call_id: tool_call_id.clone(),
-                            tail: String::new(),
-                        });
-                        state.tool_tails.len() - 1
-                    }
-                };
-                let tool = &mut state.tool_tails[position];
-                tool.tail.push_str(delta);
-                if tool.tail.len() > MAX_TOOL_TAIL_BYTES {
-                    tool.tail = cap_tail(&tool.tail, MAX_TOOL_TAIL_BYTES).to_owned();
-                }
-            }
-            ServerChange::LiveActivity { text, .. } => state.activity.clone_from(text),
-            ServerChange::LiveTaskActivity { task, text, .. } => {
-                state.task_activities.retain(|entry| entry.task != *task);
-                if let Some(text) = text {
-                    if state.task_activities.len() >= MAX_TASK_ACTIVITIES {
-                        state.task_activities.remove(0);
-                    }
-                    state.task_activities.push(LiveTaskActivity {
-                        task: task.clone(),
-                        text: text.clone(),
-                    });
-                }
-            }
-            ServerChange::CommandOutput {
-                kind,
-                title,
-                body,
-                meta,
-                ..
-            } => {
-                if state.command_outputs.len() >= MAX_COMMAND_OUTPUTS {
-                    state.command_outputs.remove(0);
-                }
-                let mut meta = meta.clone();
-                let mut meta_budget = MAX_COMMAND_OUTPUT_META_BYTES;
-                cap_data_value(&mut meta, &mut meta_budget);
-                state.command_outputs.push(CommandOutputView {
-                    turn: turn.map(ToOwned::to_owned),
-                    kind: kind.clone(),
-                    title: cap_tail_owned(title, MAX_COMMAND_OUTPUT_TITLE_BYTES),
-                    body: cap_tail_owned(body, MAX_COMMAND_OUTPUT_BODY_BYTES),
-                    meta,
-                });
-            }
-            _ => {}
+        let mut retained = self.take_arc(&session, turn);
+        // Mutate in place when the retained Arc is uniquely owned: after
+        // the strong-count check, Arc::get_mut reuses the allocation and
+        // no deep clone of the retained blocks happens. A published
+        // snapshot holding the Arc is the shared case, where
+        // Arc::make_mut copies on write and the snapshot keeps the old
+        // state untouched.
+        let state = if Arc::strong_count(&retained) == 1 {
+            Arc::get_mut(&mut retained)
+                .expect("strong count 1 and no Weak<LiveState> is ever created")
+        } else {
+            Arc::make_mut(&mut retained)
+        };
+        if state.turn.is_none() {
+            state.turn = turn.map(ToOwned::to_owned);
         }
-        self.store(session, Arc::new(state));
+        fold(state, change, turn);
+        self.store(session, retained);
         true
     }
 
     /// Takes the session entry out for mutation, starting fresh when the
     /// incoming turn names a different turn than the retained one. A
-    /// change that names no turn joins whatever turn is retained, and a
-    /// retained entry with no turn yet adopts the incoming one.
-    fn take(&mut self, session: &SessionKey, turn: Option<&str>) -> LiveState {
+    /// change that names no turn joins whatever turn is retained.
+    fn take_arc(&mut self, session: &SessionKey, turn: Option<&str>) -> Arc<LiveState> {
         let existing = self
             .entries
             .iter()
             .position(|(key, _)| key == session)
             .and_then(|index| self.entries.remove(index))
             .map(|(_, state)| state);
-        let mut state = existing
-            .filter(|state| match (state.turn.as_deref(), turn) {
-                (Some(retained), Some(incoming)) => retained == incoming,
-                _ => true,
-            })
-            .map_or_else(LiveState::default, Arc::unwrap_or_clone);
-        if state.turn.is_none() {
-            state.turn = turn.map(ToOwned::to_owned);
+        match existing {
+            Some(state)
+                if matches!(
+                    (state.turn.as_deref(), turn),
+                    (Some(retained), Some(incoming)) if retained == incoming
+                ) || state.turn.is_none()
+                    || turn.is_none() =>
+            {
+                state
+            }
+            _ => Arc::new(LiveState::default()),
         }
-        state
     }
 
     fn store(&mut self, session: SessionKey, state: Arc<LiveState>) {
@@ -205,6 +131,101 @@ impl LiveStates {
             self.entries.pop_front();
         }
         self.entries.push_back((session, state));
+    }
+}
+
+/// Folds one owned live change into its session state.
+fn fold(state: &mut LiveState, change: &ServerChange, turn: Option<&str>) {
+    match change {
+        ServerChange::LiveStreamStarted { .. } | ServerChange::LiveStreamReset { .. } => {
+            state.blocks.clear();
+        }
+        ServerChange::LiveTextDelta {
+            block_index,
+            kind,
+            delta,
+            ..
+        } => {
+            let block = text_block(state, *block_index, LiveBlockKind::Text(*kind));
+            block.text.push_str(delta);
+            cap_block(&mut block.text);
+        }
+        ServerChange::LiveToolInputDelta {
+            block_index,
+            tool_name,
+            delta,
+            ..
+        } => {
+            let block = text_block(state, *block_index, LiveBlockKind::ToolInput);
+            if block.tool_name.is_none() {
+                block.tool_name.clone_from(tool_name);
+            }
+            block.text.push_str(delta);
+            cap_block(&mut block.text);
+        }
+        ServerChange::LiveToolOutput {
+            tool_call_id,
+            delta,
+            ..
+        } => {
+            let position = match state
+                .tool_tails
+                .iter()
+                .position(|tool| tool.tool_call_id == *tool_call_id)
+            {
+                Some(position) => position,
+                None => {
+                    if state.tool_tails.len() >= MAX_TOOL_TAILS {
+                        state.tool_tails.remove(0);
+                    }
+                    state.tool_tails.push(LiveToolTail {
+                        tool_call_id: tool_call_id.clone(),
+                        tail: String::new(),
+                    });
+                    state.tool_tails.len() - 1
+                }
+            };
+            let tool = &mut state.tool_tails[position];
+            tool.tail.push_str(delta);
+            if tool.tail.len() > MAX_TOOL_TAIL_BYTES {
+                tool.tail = cap_tail(&tool.tail, MAX_TOOL_TAIL_BYTES).to_owned();
+            }
+        }
+        ServerChange::LiveActivity { text, .. } => state.activity.clone_from(text),
+        ServerChange::LiveTaskActivity { task, text, .. } => {
+            state.task_activities.retain(|entry| entry.task != *task);
+            if let Some(text) = text {
+                if state.task_activities.len() >= MAX_TASK_ACTIVITIES {
+                    state.task_activities.remove(0);
+                }
+                state.task_activities.push(LiveTaskActivity {
+                    task: task.clone(),
+                    text: text.clone(),
+                });
+            }
+        }
+        ServerChange::CommandOutput {
+            kind,
+            title,
+            body,
+            meta,
+            ..
+        } => {
+            if state.command_outputs.len() >= MAX_COMMAND_OUTPUTS {
+                state.command_outputs.remove(0);
+            }
+            let mut meta = meta.clone();
+            let mut meta_budget = MAX_COMMAND_OUTPUT_META_BYTES;
+            cap_data_value(&mut meta, &mut meta_budget);
+            state.command_outputs.push(CommandOutputView {
+                turn: turn.map(ToOwned::to_owned),
+                kind: kind.clone(),
+                title: cap_tail_owned(title, MAX_COMMAND_OUTPUT_TITLE_BYTES),
+                body: cap_tail_owned(body, MAX_COMMAND_OUTPUT_BODY_BYTES),
+                meta,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -450,6 +471,43 @@ mod tests {
         assert!(state.task_activities.is_empty());
         states.forget(&session);
         assert!(states.get(&session).is_none());
+    }
+
+    #[test]
+    fn uniquely_owned_state_is_mutated_in_place_without_a_new_allocation() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &text_delta(0, "hel"));
+        // Drop the Arc handed out by get() so the retained state is
+        // uniquely owned again, as it is when no snapshot is published.
+        let first_ptr = {
+            let held = states.get(&session).expect("live state");
+            Arc::as_ptr(&held) as usize
+        };
+        states.apply(session.clone(), &text_delta(0, "lo"));
+        let held = states.get(&session).expect("live state");
+        assert_eq!(
+            Arc::as_ptr(&held) as usize,
+            first_ptr,
+            "a uniquely owned retained state is mutated in place"
+        );
+        assert_eq!(held.blocks[0].text, "hello");
+    }
+
+    #[test]
+    fn shared_state_is_copied_on_write_leaving_the_snapshot_untouched() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &text_delta(0, "hel"));
+        let published = states.get(&session).expect("live state");
+        states.apply(session.clone(), &text_delta(0, "lo"));
+        assert_eq!(
+            published.blocks[0].text, "hel",
+            "a published snapshot must never observe later deltas"
+        );
+        let current = states.get(&session).expect("live state");
+        assert_eq!(current.blocks[0].text, "hello");
+        assert!(!Arc::ptr_eq(&published, &current));
     }
 
     #[test]
