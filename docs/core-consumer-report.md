@@ -24,7 +24,8 @@ not counted as proof.
 
 ## Proved by automated conformance
 
-`cargo test -p core-consumer --locked` — 17 tests, one per scenario.
+`cargo test -p core-consumer --locked` runs the full suite, scenarios and
+integration tests together.
 
 | Behaviour | Evidence | Result |
 | --- | --- | --- |
@@ -106,12 +107,18 @@ reimplement admission, routing, draft ownership or request settlement.
 ## Margarita dependency set
 
 The future Margarita-rs dependency set is the shared non-renderer stack:
-`client-core`, `identity`, `interactions`, `presentation`, `protocol-v2`,
-`runtime`, `storage-redb`, `transport` and, where the client performs live
-supervision, the `fake-opencode` counterpart only in tests. It must not depend
-on `apps/desktop`, `gpui`, `silvestris`, Makepad or Ratatui from Sandcat.
-`tools/core-consumer` demonstrates that these crates build and run without any
-renderer.
+`backend-opencode`, `client-core`, `harness-api`, `identity`, `interactions`,
+`presentation`, `protocol-v2`, `runtime`, `storage-redb` and `transport`.
+`fake-opencode` is not part of it. The conformance binary links that fake
+server as a normal dependency because its scenarios live in `src/` and run
+against it, but a production client talks to a real server and never links
+it. What the consumer also shows is the boundary in the other direction:
+`backend-opencode` and `harness-api` are direct dependencies of the suite,
+because the connector wiring and the draft types come from them. It must not
+depend on `apps/desktop`, `gpui`, `silvestris`, Makepad or Ratatui from
+Sandcat. `tools/core-consumer` demonstrates that these crates build and run
+without any renderer. See `core-consumer-dependencies.txt` for the
+regenerated tree behind this list.
 
 ## Practical manual checklist
 
