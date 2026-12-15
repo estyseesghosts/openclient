@@ -1149,3 +1149,159 @@ fn part_ordinals_do_not_leak_for_removed_or_replaced_items() {
         "snapshot replacement must drop ordinals of gone items"
     );
 }
+
+#[test]
+fn authoritative_insert_indexes_parts_so_a_delta_extends_the_same_part() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .insert_authoritative(
+            store.snapshot_ticket(),
+            assistant(&s, "msg_1", "answer"),
+            None,
+        )
+        .unwrap();
+    store
+        .apply_event(&delta(&s, "evt_delta", 0, " continued"))
+        .unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant");
+    };
+    assert_eq!(
+        assistant.parts.len(),
+        1,
+        "delta must extend the indexed part"
+    );
+}
+
+#[test]
+fn replaced_and_started_new_entries_index_their_parts() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&event(
+            &s,
+            "replace-new",
+            ConversationChange::EntryReplaced(assistant(&s, "msg_1", "answer")),
+        ))
+        .unwrap();
+    store
+        .apply_event(&delta(&s, "evt_delta", 0, " continued"))
+        .unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&event(
+            &s,
+            "start-new",
+            ConversationChange::EntryStarted(assistant(&s, "msg_1", "answer")),
+        ))
+        .unwrap();
+    store
+        .apply_event(&delta(&s, "evt_delta", 0, " continued"))
+        .unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+}
+
+#[test]
+fn failed_gap_delta_rolls_back_pads_on_a_preexisting_entry() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let mut parts = vec![ContentPart::Text("hi".into())];
+    parts.resize(1020, ContentPart::Unknown(None));
+    assert_eq!(parts.len(), 1020);
+    let row = entry(
+        &s,
+        "msg_1",
+        EntryContent::Assistant(Box::new(AssistantContent {
+            agent: None,
+            model: None,
+            parts,
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        })),
+    );
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![row])
+        .unwrap();
+    // Ordinal 5 is a within-bound gap: append_part pads unknown slots and
+    // records their ordinals before failing at the parts cap. The pads
+    // must not survive the error on a pre-existing entry.
+    let gapped = delta(&s, "evt_gap", 5, "x");
+    assert_eq!(
+        store.apply_event(&gapped),
+        Err(ConversationError::OrdinalTooLarge)
+    );
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant");
+    };
+    assert_eq!(assistant.parts.len(), 1020, "gap pads must be rolled back");
+    assert_eq!(assistant_text(&store), Some("hi"));
+    // The event stays unseen, so a redelivery is retried rather than
+    // reported as a duplicate.
+    assert_eq!(
+        store.apply_event(&gapped),
+        Err(ConversationError::OrdinalTooLarge)
+    );
+}
+
+#[test]
+fn removing_an_unknown_entry_tombstones_without_an_update_record() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let ticket = store.snapshot_ticket();
+    let outcome = store
+        .apply_event(&event(
+            &s,
+            "remove-ghost",
+            ConversationChange::EntryRemoved(item(&s, "ghost")),
+        ))
+        .unwrap();
+    assert!(matches!(outcome, EventOutcome::Changed { .. }));
+    assert!(
+        store.drain_changes().is_empty(),
+        "a tombstone for an absent item is not an entry update"
+    );
+    // The tombstone still blocks the stale page that carried the item.
+    store
+        .apply_snapshot(ticket, vec![user(&s, "ghost", "stale")])
+        .unwrap();
+    assert_eq!(store.messages().count(), 0);
+}
+
+#[test]
+fn seen_history_overflow_blocks_appends_until_reconciliation() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    for index in 0..=crate::types::SEEN_EVENT_HISTORY {
+        let id = NativeEventId::try_new(s.clone(), format!("evt_{index}")).unwrap();
+        store.remember_event(&id);
+    }
+    assert!(store.requires_reconciliation());
+    // A replayed append can no longer be recognized, so it must fail
+    // closed rather than apply twice.
+    assert_eq!(
+        store.apply_event(&delta(&s, "evt_overflow", 0, "hello")),
+        Err(ConversationError::SeenHistoryOverflow)
+    );
+    assert!(store.message(&item(&s, "msg_1")).is_none());
+    // Reconciliation lands an authoritative page; appends flow again and
+    // extend the snapshotted part.
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![assistant(&s, "msg_1", "answer")],
+        )
+        .unwrap();
+    store
+        .apply_event(&delta(&s, "evt_overflow", 0, " continued"))
+        .unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+}

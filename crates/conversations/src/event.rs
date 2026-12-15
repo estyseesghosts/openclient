@@ -112,8 +112,38 @@ impl ConversationStore {
                 return Ok(EventOutcome::Ignored(IgnoreReason::Duplicate));
             }
         }
+        // Once seen-history eviction may have forgotten a replayable id,
+        // appends are no longer safely dedupable: fail closed (the event
+        // stays unseen) until an authoritative snapshot reconciles. The
+        // runtime treats this error as a cue to fetch the history tail.
+        // Replacement-style changes stay available; they are idempotent
+        // by content.
+        if self.seen_history_overflowed
+            && matches!(
+                event.change(),
+                ConversationChange::TextDelta { .. }
+                    | ConversationChange::ToolInputDelta { .. }
+                    | ConversationChange::ToolOutputDelta { .. }
+            )
+        {
+            return Err(ConversationError::SeenHistoryOverflow);
+        }
         let existed_before = self.index.contains_key(id);
         let removed_before = self.removed.get(id).copied();
+        // Snapshot the target entry, its ordinal slots and the pending
+        // change log so a failed apply can be rolled back in full, not
+        // only when the failing event created the entry.
+        let prior_entry = self
+            .index
+            .get(id)
+            .copied()
+            .and_then(|index| self.entries.get(index))
+            .cloned();
+        let prior_ordinals = [
+            self.part_ordinals.get(&(id.clone(), false)).cloned(),
+            self.part_ordinals.get(&(id.clone(), true)).cloned(),
+        ];
+        let prior_changes = self.changes.clone();
         let changed_result = {
             let mut apply_change = || -> Result<bool, ConversationError> {
                 Ok(match event.change() {
@@ -127,6 +157,7 @@ impl ConversationStore {
                                 content_rev: self.revision,
                             });
                             self.rebuild_index();
+                            self.rebuild_part_ordinals(entry.item());
                             true
                         }
                     }
@@ -146,6 +177,7 @@ impl ConversationStore {
                                 content_rev: self.revision,
                             });
                             self.rebuild_index();
+                            self.rebuild_part_ordinals(entry.item());
                             true
                         }
                     }
@@ -159,8 +191,13 @@ impl ConversationStore {
                             self.part_ordinals
                                 .retain(|(part_item, _), _| part_item != item);
                             self.record_full_rebuild();
+                            true
+                        } else {
+                            // Absent: only the tombstone is recorded (see
+                            // the caller). No entry changed, so no update
+                            // record is owed.
+                            false
                         }
-                        true
                     }
                     ConversationChange::TextStarted { target, kind } => {
                         self.ensure_part(target, *kind)?
@@ -306,22 +343,40 @@ impl ConversationStore {
         let changed = match changed_result {
             Ok(changed) => changed,
             Err(error) => {
-                // Roll back an entry pushed by a helper that then failed,
-                // so no phantom row survives, and leave the event unseen so
-                // a redelivery can be applied once its prerequisites land.
-                if !existed_before {
+                // Roll back everything the failed apply touched: a helper
+                // may have pushed gap pads or recorded ordinals on a
+                // pre-existing entry before failing at a cap, and those
+                // pads must not survive invisibly under a later retry.
+                // Leave the event unseen so a redelivery can be applied
+                // once its prerequisites land.
+                if let Some(prior) = prior_entry {
+                    if let Some(position) = self.index.get(id).copied() {
+                        self.entries[position] = prior;
+                    }
+                    for (reasoning, slots) in [false, true].into_iter().zip(prior_ordinals) {
+                        match slots {
+                            Some(slots) => {
+                                self.part_ordinals.insert((id.clone(), reasoning), slots);
+                            }
+                            None => {
+                                self.part_ordinals.remove(&(id.clone(), reasoning));
+                            }
+                        }
+                    }
+                } else if !existed_before {
                     if let Some(position) = self.index.get(id).copied() {
                         self.entries.remove(position);
                         self.rebuild_index();
                     }
                     self.part_ordinals.retain(|(item, _), _| *item != *id);
-                    match removed_before {
-                        Some(revision) => {
-                            self.removed.insert(id.clone(), revision);
-                        }
-                        None => {
-                            self.removed.remove(id);
-                        }
+                }
+                self.changes = prior_changes;
+                match removed_before {
+                    Some(revision) => {
+                        self.removed.insert(id.clone(), revision);
+                    }
+                    None => {
+                        self.removed.remove(id);
                     }
                 }
                 return Err(error);
@@ -346,6 +401,16 @@ impl ConversationStore {
             }
             self.touch(id);
             self.record_updated(id);
+            Ok(EventOutcome::Changed {
+                revision: self.revision,
+            })
+        } else if !existed_before && matches!(event.change(), ConversationChange::EntryRemoved(_)) {
+            // Tombstone-only removal of a never-seen item: advance the
+            // revision so the tombstone orders after earlier snapshot
+            // tickets, and record it, but emit no updated entry and no
+            // payload touch for a row that never existed here.
+            self.bump_revision();
+            self.record_removal(id);
             Ok(EventOutcome::Changed {
                 revision: self.revision,
             })

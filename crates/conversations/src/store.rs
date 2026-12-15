@@ -37,6 +37,11 @@ pub struct ConversationStore {
     pub(crate) index: HashMap<ItemId, usize>,
     pub(crate) seen_events: VecDeque<NativeEventId>,
     pub(crate) seen_set: HashSet<NativeEventId>,
+    /// Set when seen-history eviction may have dropped the id of an event
+    /// that could still be replayed. Cleared when an authoritative
+    /// snapshot lands; while set, streamed appends fail closed instead
+    /// of risking a duplicate application.
+    pub(crate) seen_history_overflowed: bool,
     pub(crate) diagnostics: VecDeque<Diagnostic>,
     pub(crate) removed: HashMap<ItemId, ConversationRevision>,
     pub(crate) removal_order: VecDeque<(ItemId, ConversationRevision)>,
@@ -50,7 +55,7 @@ pub struct ConversationStore {
     /// Rebuilt from the parts themselves whenever a snapshot replaces an
     /// entry wholesale.
     pub(crate) part_ordinals: HashMap<(ItemId, bool), Vec<usize>>,
-    changes: StoreChanges,
+    pub(crate) changes: StoreChanges,
     estimated_payloads: RefCell<HashMap<ItemId, usize>>,
     dirty_payload_ids: RefCell<HashSet<ItemId>>,
     estimated_payload_bytes: Cell<usize>,
@@ -68,6 +73,7 @@ impl ConversationStore {
             index: HashMap::new(),
             seen_events: VecDeque::new(),
             seen_set: HashSet::new(),
+            seen_history_overflowed: false,
             diagnostics: VecDeque::new(),
             removed: HashMap::new(),
             removal_order: VecDeque::new(),
@@ -394,8 +400,11 @@ impl ConversationStore {
                 self.seen_set.remove(&expired);
                 // An evicted id can no longer be recognized as a duplicate,
                 // so a replayed stream may apply twice. Flag reconciliation
-                // instead of pretending dedupe still covers the whole stream.
+                // and remember the overflow so streamed appends can fail
+                // closed until an authoritative snapshot lands, instead of
+                // pretending dedupe still covers the whole stream.
                 self.requires_reconciliation = true;
+                self.seen_history_overflowed = true;
             }
         }
         true

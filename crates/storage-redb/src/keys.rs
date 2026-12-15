@@ -23,8 +23,17 @@ fn server_prefix(server: ServerId) -> Vec<u8> {
 }
 
 fn push_component(buffer: &mut Vec<u8>, value: &str) {
-    debug_assert!(value.len() <= MAX_COMPONENT_BYTES);
-    let length = u16::try_from(value.len()).unwrap_or(u16::MAX);
+    // Every Store write validates components first; an over-cap value
+    // reaching here is a programming error. Fail loudly instead of
+    // clamping the prefix, which would silently corrupt key layout
+    // and break prefix scans for later callers that skip validation.
+    assert!(
+        value.len() <= MAX_COMPONENT_BYTES,
+        "key component exceeds {} bytes: {} bytes",
+        MAX_COMPONENT_BYTES,
+        value.len()
+    );
+    let length = u16::try_from(value.len()).expect("component length validated against u16 cap");
     buffer.extend_from_slice(&length.to_be_bytes());
     buffer.extend_from_slice(value.as_bytes());
 }
@@ -195,6 +204,13 @@ mod tests {
         let future = message_by_session(server, &session, 9, "msg_a");
         assert!(past < epoch);
         assert!(epoch < future);
+    }
+
+    #[test]
+    #[should_panic(expected = "key component exceeds")]
+    fn oversized_component_panics_instead_of_clamping() {
+        let mut key = Vec::new();
+        push_component(&mut key, &"x".repeat(MAX_COMPONENT_BYTES + 1));
     }
 
     #[test]

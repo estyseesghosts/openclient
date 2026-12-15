@@ -860,7 +860,10 @@ fn tool_group(
         material.push(if child.truncated { "truncated" } else { "" }.to_owned());
         material.push(if child.has_full_content { "full" } else { "" }.to_owned());
         if let Some(diff) = &child.diff {
+            material.push(diff.path.clone().unwrap_or_default());
             material.push(diff.counts());
+            material.push(diff.hidden.to_string());
+            material.push(if diff.numbered { "numbered" } else { "" }.to_owned());
             for line in &diff.lines {
                 material.push(line.text.clone());
             }
@@ -2303,6 +2306,51 @@ mod tests {
         assert_ne!(base.content_rev, partial.content_rev);
         assert!(truncated.truncated);
         assert!(!partial.has_full_content);
+    }
+
+    #[test]
+    fn tool_group_revision_moves_with_diff_preview_fields() {
+        use crate::tools::DiffLine;
+        use crate::tools::DiffPreview;
+        let session = session();
+        let message = MessageKey::new(
+            session.clone(),
+            MessageId::try_new("msg_diff").expect("message id"),
+        );
+        let make = |path: Option<&str>, hidden: usize, numbered: bool| {
+            legacy_tool_group(
+                &session,
+                Some(message.clone()),
+                vec![ToolChild {
+                    id: TranscriptItemId::from_encoded("msg_diff/tool/call_1"),
+                    name: "edit".into(),
+                    label: "Edit file.rs".into(),
+                    status: ItemStatus::Completed,
+                    body: "body".into(),
+                    diff: Some(DiffPreview {
+                        path: path.map(Into::into),
+                        lines: vec![DiffLine {
+                            kind: crate::tools::DiffLineKind::Add,
+                            text: "x".into(),
+                            old_line: None,
+                            new_line: None,
+                        }],
+                        additions: 1,
+                        deletions: 0,
+                        hidden,
+                        numbered,
+                    }),
+                    has_full_content: true,
+                    truncated: false,
+                }],
+                &None,
+            )
+            .content_rev
+        };
+        let base = make(Some("file.rs"), 0, false);
+        assert_ne!(base, make(Some("other.rs"), 0, false));
+        assert_ne!(base, make(Some("file.rs"), 3, false));
+        assert_ne!(base, make(Some("file.rs"), 0, true));
     }
 
     #[test]
