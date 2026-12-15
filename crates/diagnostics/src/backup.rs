@@ -32,20 +32,29 @@ pub struct ServerSummary {
 
 /// Builds a portable settings document.
 ///
-/// Preference keys are allowlisted by the caller as ordinary user settings;
-/// values still pass through JSON redaction, so a legacy preference that once
-/// held a token cannot leak into the file.
+/// Preference keys are allowlisted by the caller as ordinary user settings,
+/// but allowlisting is not trusted here: the whole preferences object goes
+/// through JSON redaction, so deny-listed keys (a legacy `password`
+/// preference, say) are dropped rather than exported with their values, and
+/// retained keys and values are both redacted as text. A legacy preference
+/// that once held a token therefore cannot leak into the file by name or by
+/// value.
 #[must_use]
 pub fn export_settings(
     exported_at_ms: u64,
     preferences: &BTreeMap<String, String>,
     servers: &[ServerSummary],
 ) -> Value {
-    let mut clean_preferences = serde_json::Map::new();
-    for (key, value) in preferences {
-        let cleaned = redact_json(&Value::String(value.clone()));
-        clean_preferences.insert(key.clone(), cleaned);
-    }
+    let raw_preferences = Value::Object(
+        preferences
+            .iter()
+            .map(|(key, value)| (redact_text(key), Value::String(value.clone())))
+            .collect::<serde_json::Map<String, Value>>(),
+    );
+    let clean_preferences = match redact_json(&raw_preferences) {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
 
     let exported_servers: Vec<Value> = servers
         .iter()
@@ -91,6 +100,19 @@ mod tests {
         assert!(!encoded.contains("srv_very_private"));
         assert!(encoded.contains("aqua-light"));
         assert!(encoded.contains("example.test:4096"));
+    }
+
+    #[test]
+    fn denied_name_preference_keys_are_dropped_with_their_values() {
+        let mut preferences = BTreeMap::new();
+        preferences.insert("password".to_owned(), "hunter2".to_owned());
+        preferences.insert("api_key".to_owned(), "hunter2".to_owned());
+        preferences.insert("theme".to_owned(), "aqua-light".to_owned());
+        let encoded = export_settings(1, &preferences, &[]).to_string();
+        assert!(!encoded.contains("hunter2"), "{encoded}");
+        assert!(!encoded.contains("password"), "{encoded}");
+        assert!(!encoded.contains("api_key"), "{encoded}");
+        assert!(encoded.contains("aqua-light"), "{encoded}");
     }
 
     #[test]
