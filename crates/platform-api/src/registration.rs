@@ -187,6 +187,11 @@ impl ServiceRegistrationFile {
                 path: self.path.clone(),
             });
         }
+        // Recheck the mode on the opened file, not only the pre-open
+        // metadata: a same-user swap between the two could substitute a
+        // world-readable file, as the Windows handle ACL check covers.
+        #[cfg(unix)]
+        require_private_permissions(&opened)?;
         require_private_record(&file, directory)?;
 
         let mut bytes = Vec::new();
@@ -423,7 +428,8 @@ fn require_private_permissions(metadata: &fs::Metadata) -> Result<(), Registrati
 }
 
 /// Verifies the ACL of the opened record and of its containing directory on
-/// Windows. Unix has no ACL stage; its mode is checked before the open.
+/// Windows. Unix has no ACL stage; its mode is checked before the open
+/// and rechecked on the opened file.
 #[cfg(windows)]
 fn require_private_record(file: &fs::File, directory: &Path) -> Result<(), RegistrationError> {
     acl::require_private_file(file, "file")?;
@@ -432,7 +438,7 @@ fn require_private_record(file: &fs::File, directory: &Path) -> Result<(), Regis
 
 #[cfg(unix)]
 fn require_private_record(_file: &fs::File, _directory: &Path) -> Result<(), RegistrationError> {
-    // Unix has no ACL stage; the mode was checked before the open.
+    // Unix has no ACL stage; the mode is rechecked on the opened file.
     Ok(())
 }
 
@@ -988,6 +994,27 @@ mod tests {
         assert!(matches!(
             error,
             RegistrationError::InsecurePermissions { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_post_open_mode_check_rejects_a_world_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = super::private_temp_root();
+        let path = root.path().join("record.json");
+        fs::write(&path, VALID).expect("record should be written");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .expect("permissions should be set");
+
+        let opened = fs::File::open(&path).expect("record should open");
+        let metadata = opened.metadata().expect("opened metadata");
+        let error = super::require_private_permissions(&metadata)
+            .expect_err("a world-readable opened file must be rejected");
+        assert!(matches!(
+            error,
+            RegistrationError::InsecurePermissions { mode: 0o644 }
         ));
     }
 
