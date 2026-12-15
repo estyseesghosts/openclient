@@ -399,6 +399,20 @@ fn history_events() -> Vec<Event> {
         ),
         event(
             5,
+            amaretto_proto::events::SCRIPT_CALL_STARTED,
+            ScriptCallStartedPayload {
+                parent_call_id: "call_1".to_owned(),
+                script_id: "s-1".to_owned(),
+                call_id: "sc-2".to_owned(),
+                name: "edit_file".to_owned(),
+                ui: ToolStartedUi {
+                    title: "Edit".to_owned(),
+                    summary: "src/lib.rs".to_owned(),
+                },
+            },
+        ),
+        event(
+            6,
             amaretto_proto::events::SCRIPT_CALL_RESULT,
             ScriptCallResultPayload {
                 parent_call_id: "call_1".to_owned(),
@@ -417,7 +431,26 @@ fn history_events() -> Vec<Event> {
             },
         ),
         event(
-            6,
+            7,
+            amaretto_proto::events::SCRIPT_CALL_RESULT,
+            ScriptCallResultPayload {
+                parent_call_id: "call_1".to_owned(),
+                script_id: "s-1".to_owned(),
+                call_id: "sc-2".to_owned(),
+                name: "edit_file".to_owned(),
+                is_error: false,
+                content: "edited".to_owned(),
+                synthetic: false,
+                duration_ms: 4,
+                ui: ToolResultUi {
+                    summary: "edited src/lib.rs (+1 -1)".to_owned(),
+                    body_kind: "diff".to_owned(),
+                    body: "@@ src/lib.rs\n- old line\n+ new line\n".to_owned(),
+                },
+            },
+        ),
+        event(
+            8,
             amaretto_proto::events::TOOL_RESULT,
             ToolResultPayload {
                 tool_call_id: "call_1".to_owned(),
@@ -435,7 +468,7 @@ fn history_events() -> Vec<Event> {
             },
         ),
         event(
-            7,
+            9,
             amaretto_proto::events::TURN_ENDED,
             TurnEndedPayload {
                 turn_id: "t-1".to_owned(),
@@ -662,7 +695,7 @@ async fn hello_catalog_sessions_and_commands() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_unwraps_scripts_and_prompts_flow() {
+async fn history_nests_scripts_and_prompts_flow() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
         amaretto_proto::client::SESSION_HISTORY => {
             Step::send(vec![history_reply(frame, history_events())])
@@ -690,7 +723,7 @@ async fn history_unwraps_scripts_and_prompts_flow() {
     let mut saw_user = false;
     let mut saw_idle = false;
     let mut tool_names: Vec<String> = Vec::new();
-    let mut unwrapped: Option<(String, String, String, String)> = None;
+    let mut nested: Vec<(String, String, String, String, String)> = Vec::new();
     for record in &page.records {
         if let harness_api::HistoryRecord::Entry(entry) = record {
             match &entry.content {
@@ -707,33 +740,37 @@ async fn history_unwraps_scripts_and_prompts_flow() {
                     for part in &assistant.parts {
                         if let ContentPart::Tool(tool) = part {
                             tool_names.push(tool.name.clone());
-                            if tool.id == "call_1/s-1/sc-1" {
-                                let input = match &tool.state {
+                            // Script calls nest under the execute call:
+                            // the execute part is the only top-level tool.
+                            for child in &tool.children {
+                                let (status, input, body) = match &child.state {
                                     ToolState::Completed { input, content, .. } => {
-                                        let path = match input {
-                                            harness_api::DataValue::Object(map) => {
-                                                match map.get("path") {
-                                                    Some(harness_api::DataValue::Text(text)) => {
-                                                        text.clone()
-                                                    }
-                                                    _ => String::new(),
-                                                }
-                                            }
-                                            _ => String::new(),
-                                        };
                                         let body = match content.first() {
                                             Some(harness_api::ToolContent::Text(text)) => {
                                                 text.clone()
                                             }
                                             _ => String::new(),
                                         };
-                                        (tool.id.clone(), tool.name.clone(), path, body)
+                                        ("completed", format!("{input:?}"), body)
                                     }
-                                    _ => {
-                                        (String::new(), String::new(), String::new(), String::new())
+                                    ToolState::Error { input, content, .. } => {
+                                        let body = match content.first() {
+                                            Some(harness_api::ToolContent::Text(text)) => {
+                                                text.clone()
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        ("error", format!("{input:?}"), body)
                                     }
+                                    _ => ("other", String::new(), String::new()),
                                 };
-                                unwrapped = Some(input);
+                                nested.push((
+                                    child.id.clone(),
+                                    child.name.clone(),
+                                    status.to_owned(),
+                                    input,
+                                    body,
+                                ));
                             }
                         }
                     }
@@ -743,15 +780,29 @@ async fn history_unwraps_scripts_and_prompts_flow() {
         }
     }
     assert!(saw_user && saw_idle);
-    assert_eq!(tool_names, vec!["execute", "read"]);
-    assert_eq!(
-        unwrapped,
-        Some((
-            "call_1/s-1/sc-1".to_owned(),
-            "read".to_owned(),
-            "src/main.rs".to_owned(),
-            "file body".to_owned(),
-        ))
+    assert_eq!(tool_names, vec!["execute"]);
+    assert_eq!(nested.len(), 2, "two children nested under execute");
+    assert_eq!(nested[0].0, "call_1/s-1/sc-1");
+    assert_eq!(nested[0].1, "read");
+    assert_eq!(nested[0].2, "completed");
+    assert!(
+        nested[0].3.contains("\"src/main.rs\""),
+        "read child input carries its path: {}",
+        nested[0].3
+    );
+    assert_eq!(nested[0].4, "file body");
+    assert_eq!(nested[1].0, "call_1/s-1/sc-2");
+    assert_eq!(nested[1].1, "edit");
+    assert_eq!(nested[1].2, "completed");
+    assert!(
+        nested[1].3.contains("oldString") && nested[1].3.contains("old line"),
+        "edit child input is repaired into old/new for a diff: {}",
+        nested[1].3
+    );
+    assert!(
+        nested[1].3.contains("newString") && nested[1].3.contains("new line"),
+        "edit child input is repaired into old/new for a diff: {}",
+        nested[1].3
     );
 
     // One message by its provider id.

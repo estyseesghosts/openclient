@@ -2,8 +2,8 @@
 //!
 //! Batch projection (history) folds a whole event slice at once: a
 //! tool call enters its assistant entry from the IR block, tool
-//! results settle it, and nested script calls are unwrapped as
-//! sibling tool parts keyed by the synthetic id
+//! results settle it, and nested script calls are carried as
+//! children of their parent (execute) call, keyed by the synthetic id
 //! `{parent_call_id}/{script_id}/{call_id}` (docs 01). The first
 //! script result wins, a started call whose parent ends settles as a
 //! synthetic failure, and a result without a started call synthesises
@@ -481,6 +481,133 @@ fn tool_metadata_of(tool: &ToolCall) -> DataValue {
     }
 }
 
+/// The running child a script-call-started event opens: the same
+/// shape the batch projector builds from `tool_part`, marked
+/// executed because the live `"started"` fact is what the old
+/// top-level `ToolCalled` carried.
+fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> ToolCall {
+    let metadata = tool_metadata(
+        &payload.name,
+        vec![
+            (
+                "parent_call_id",
+                DataValue::Text(payload.parent_call_id.clone()),
+            ),
+            ("script_id", DataValue::Text(payload.script_id.clone())),
+            ("origin", DataValue::Text("script-call".to_owned())),
+            ("ui_title", DataValue::Text(payload.ui.title.clone())),
+            ("ui_summary", DataValue::Text(payload.ui.summary.clone())),
+        ],
+    );
+    ToolCall {
+        id: synthetic.to_owned(),
+        name: canonical_name(&payload.name),
+        executed: true,
+        state: ToolState::Running {
+            input: synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, ""),
+            metadata,
+        },
+        time: ConversationTime::default(),
+        children: Vec::new(),
+    }
+}
+
+/// Settles the matching child in a live parent's accumulated list,
+/// synthesising it from the result alone (marked
+/// `result-without-started`, as in batch) when no started call
+/// opened it.
+fn settle_script_child(
+    children: &mut Vec<ToolCall>,
+    synthetic: &str,
+    payload: &ScriptCallResultPayload,
+) {
+    let synthesized = synthesized_input(
+        &canonical_name(&payload.name),
+        &payload.ui.summary,
+        &payload.ui.body,
+    );
+    if let Some(child) = children.iter_mut().find(|child| child.id == synthetic) {
+        apply_script_result(child, payload, synthesized);
+        return;
+    }
+    let metadata = tool_metadata(
+        &payload.name,
+        script_result_metadata(payload)
+            .into_iter()
+            .chain([(
+                "origin",
+                DataValue::Text("result-without-started".to_owned()),
+            )])
+            .collect::<Vec<_>>(),
+    );
+    let mut child = ToolCall {
+        id: synthetic.to_owned(),
+        name: canonical_name(&payload.name),
+        executed: false,
+        state: ToolState::Running {
+            input: synthesized.clone(),
+            metadata,
+        },
+        time: ConversationTime::default(),
+        children: Vec::new(),
+    };
+    apply_script_result(&mut child, payload, synthesized);
+    children.push(child);
+}
+
+/// Settles one running script-internal call in place from its result
+/// payload: the edit-diff repair into old/new input (so projection's
+/// `edit_diff` still produces the diff), the merged result metadata,
+/// then the terminal state. `synthesized` is the input synthesised
+/// from the result alone, used only when the started call carried no
+/// usable input of its own.
+fn apply_script_result(
+    child: &mut ToolCall,
+    payload: &ScriptCallResultPayload,
+    synthesized: DataValue,
+) {
+    let message = if payload.is_error {
+        if !payload.content.is_empty() {
+            payload.content.clone()
+        } else if !payload.ui.summary.is_empty() {
+            payload.ui.summary.clone()
+        } else {
+            "tool failed".to_owned()
+        }
+    } else {
+        payload.content.clone()
+    };
+    let diff_input = if canonical_name(&payload.name) == "edit" {
+        parse_edit_diff(&payload.ui.body).map(|(path, old, new)| {
+            object_data(vec![
+                ("path", DataValue::Text(path)),
+                ("oldString", DataValue::Text(old)),
+                ("newString", DataValue::Text(new)),
+            ])
+        })
+    } else {
+        None
+    };
+    // An edit result body is richer than the started summary, so let
+    // it replace the input only when the diff actually parsed. A
+    // summary-only input may be filled from the result when the start
+    // gave none.
+    let replacement = match &diff_input {
+        Some(diff) => Some(diff.clone()),
+        None => match tool_input_of(child) {
+            DataValue::Object(ref map) if map.is_empty() => Some(synthesized),
+            _ => None,
+        },
+    };
+    if let (Some(replacement), ToolState::Running { input: slot, .. }) =
+        (replacement, &mut child.state)
+    {
+        *slot = replacement;
+    }
+    let metadata = merge_metadata(&tool_metadata_of(child), script_result_metadata(payload));
+    settle_tool(child, payload.is_error, &message, metadata);
+}
+
 fn settle_tool(tool: &mut ToolCall, is_error: bool, content_text: &str, metadata: DataValue) {
     let input = tool_input_of(tool);
     tool.executed = true;
@@ -585,8 +712,14 @@ struct Projector<'a> {
     records: Vec<DecodedRecord>,
     /// Native tool id to record index of its assistant entry.
     tools: HashMap<String, usize>,
-    /// Synthetic script id to record index.
-    scripts: HashMap<String, usize>,
+    /// Synthetic script id to (record index, parent native tool id).
+    /// The child hangs off the parent's `ToolCall` in that record, so
+    /// the parent id travels with the index rather than being parsed
+    /// back out of the synthetic id (native ids may contain `/`). The
+    /// synthetic id keeps the `{parent}/{script}/{call}` shape: it
+    /// only needs uniqueness inside the parent's entry, and that
+    /// shape already distinguishes script and call within it.
+    scripts: HashMap<String, (usize, String)>,
     /// Script ids already settled (first result wins).
     script_settled: HashSet<String>,
     /// Open script ids by parent tool call id.
@@ -631,6 +764,40 @@ impl<'a> Projector<'a> {
         false
     }
 
+    /// Runs `f` on the script-internal child with this synthetic id
+    /// under the parent tool part in record `index`.
+    fn with_child_tool(
+        &mut self,
+        index: usize,
+        parent_call_id: &str,
+        child_id: &str,
+        f: impl FnOnce(&mut ToolCall),
+    ) -> bool {
+        let Some(DecodedRecord {
+            record: HistoryRecord::Entry(entry),
+            ..
+        }) = self.records.get_mut(index)
+        else {
+            return false;
+        };
+        let EntryContent::Assistant(assistant) = &mut entry.content else {
+            return false;
+        };
+        for part in &mut assistant.parts {
+            if let ContentPart::Tool(tool) = part {
+                if tool.id == parent_call_id {
+                    for child in &mut tool.children {
+                        if child.id == child_id {
+                            f(child);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn settle_open_scripts(&mut self, parent_call_id: &str) {
         let Some(open) = self.script_open_by_parent.remove(parent_call_id) else {
             return;
@@ -640,8 +807,8 @@ impl<'a> Projector<'a> {
                 continue;
             }
             self.script_settled.insert(synthetic.clone());
-            if let Some(index) = self.scripts.get(&synthetic).copied() {
-                self.with_tool(index, &synthetic, |tool| {
+            if let Some((index, parent)) = self.scripts.get(&synthetic).cloned() {
+                self.with_child_tool(index, &parent, &synthetic, |tool| {
                     let metadata = merge_metadata(
                         &tool_metadata_of(tool),
                         vec![
@@ -667,6 +834,11 @@ impl<'a> Projector<'a> {
             self.diagnostic(event, "duplicate-script-call-result", &synthetic);
             return;
         }
+        let input = synthesized_input(
+            &canonical_name(&payload.name),
+            &payload.ui.summary,
+            &payload.ui.body,
+        );
         let message = if payload.is_error {
             if !payload.content.is_empty() {
                 payload.content.clone()
@@ -678,44 +850,10 @@ impl<'a> Projector<'a> {
         } else {
             payload.content.clone()
         };
-        let pairs = script_result_metadata(payload);
-        let input = synthesized_input(
-            &canonical_name(&payload.name),
-            &payload.ui.summary,
-            &payload.ui.body,
-        );
-        let diff_input = if canonical_name(&payload.name) == "edit" {
-            parse_edit_diff(&payload.ui.body).map(|(path, old, new)| {
-                object_data(vec![
-                    ("path", DataValue::Text(path)),
-                    ("oldString", DataValue::Text(old)),
-                    ("newString", DataValue::Text(new)),
-                ])
-            })
-        } else {
-            None
-        };
-        if let Some(index) = self.scripts.get(&synthetic).copied() {
+        if let Some((index, parent)) = self.scripts.get(&synthetic).cloned() {
             self.script_settled.insert(synthetic.clone());
-            let settled = self.with_tool(index, &synthetic, |tool| {
-                // An edit result body is richer than the started
-                // summary, so let it replace the input only when the
-                // diff actually parsed. A summary-only input may be
-                // filled from the result when the start gave none.
-                let replacement = match &diff_input {
-                    Some(diff) => Some(diff.clone()),
-                    None => match tool_input_of(tool) {
-                        DataValue::Object(ref map) if map.is_empty() => Some(input.clone()),
-                        _ => None,
-                    },
-                };
-                if let (Some(replacement), ToolState::Running { input: slot, .. }) =
-                    (replacement, &mut tool.state)
-                {
-                    *slot = replacement;
-                }
-                let metadata = merge_metadata(&tool_metadata_of(tool), pairs);
-                settle_tool(tool, payload.is_error, &message, metadata);
+            let settled = self.with_child_tool(index, &parent, &synthetic, |tool| {
+                apply_script_result(tool, payload, input.clone());
             });
             if !settled {
                 self.script_settled.remove(&synthetic);
@@ -749,15 +887,25 @@ impl<'a> Projector<'a> {
         };
         let metadata = tool_metadata_of(&tool);
         settle_tool(&mut tool, payload.is_error, &message, metadata);
-        let appended = self.append_tool(parent_index, &synthetic, tool);
+        let appended = self.append_child_tool(parent_index, &payload.parent_call_id, tool);
         if !appended {
             self.diagnostic(event, "script-call-result-without-parent", &synthetic);
             return;
         }
-        self.scripts.insert(synthetic, parent_index);
+        self.scripts
+            .insert(synthetic, (parent_index, payload.parent_call_id.clone()));
     }
 
-    fn append_tool(&mut self, index: usize, tool_id: &str, new_tool: ToolCall) -> bool {
+    /// Appends a script-internal call to its parent's children, in
+    /// the order events arrive (seq order at this layer). Returns
+    /// false when the record, the assistant entry, or the parent part
+    /// is missing, or when a child with this id is already nested.
+    fn append_child_tool(
+        &mut self,
+        index: usize,
+        parent_call_id: &str,
+        new_tool: ToolCall,
+    ) -> bool {
         let Some(DecodedRecord {
             record: HistoryRecord::Entry(entry),
             ..
@@ -768,15 +916,18 @@ impl<'a> Projector<'a> {
         let EntryContent::Assistant(assistant) = &mut entry.content else {
             return false;
         };
-        if assistant
-            .parts
-            .iter()
-            .any(|part| matches!(part, ContentPart::Tool(tool) if tool.id == tool_id))
-        {
-            return false;
+        for part in &mut assistant.parts {
+            if let ContentPart::Tool(tool) = part {
+                if tool.id == parent_call_id {
+                    if tool.children.iter().any(|child| child.id == new_tool.id) {
+                        return false;
+                    }
+                    tool.children.push(new_tool);
+                    return true;
+                }
+            }
         }
-        assistant.parts.push(ContentPart::Tool(Box::new(new_tool)));
-        true
+        false
     }
 
     fn project(&mut self, event: &Event) {
@@ -908,8 +1059,11 @@ impl<'a> Projector<'a> {
                 let ContentPart::Tool(tool) = part else {
                     return;
                 };
-                if self.append_tool(parent_index, &synthetic, *tool) {
-                    self.scripts.insert(synthetic.clone(), parent_index);
+                if self.append_child_tool(parent_index, &payload.parent_call_id, *tool) {
+                    self.scripts.insert(
+                        synthetic.clone(),
+                        (parent_index, payload.parent_call_id.clone()),
+                    );
                     self.script_open_by_parent
                         .entry(payload.parent_call_id.clone())
                         .or_default()
@@ -1239,7 +1393,6 @@ pub(crate) fn decode_events(session: &SessionKey, events: &[Event]) -> Vec<Decod
 /// Where a live tool id lives, learned from assistant messages.
 #[derive(Clone)]
 struct ToolLoc {
-    session: SessionId,
     item: ItemId,
     message: MessageId,
     input: DataValue,
@@ -1285,6 +1438,12 @@ pub(crate) struct LiveTranslator {
     /// Settled synthetic script ids, keyed like `tools` so one
     /// session's turn end cannot clear another session's set.
     script_settled: HashSet<(String, String)>,
+    /// Accumulated script-internal calls keyed by (session native
+    /// id, parent native tool id), in arrival order. Every
+    /// script-call event re-emits the parent's whole list as
+    /// `ToolChildrenReplaced`; nested calls are never addressed as
+    /// top-level tool targets.
+    script_children: HashMap<(String, String), Vec<ToolCall>>,
     prompts: HashMap<String, (String, amaretto_proto::client::PromptKind)>,
 }
 
@@ -1522,7 +1681,6 @@ impl LiveTranslator {
                     self.tools.insert(
                         (session.session().as_str().to_owned(), tool.id.clone()),
                         ToolLoc {
-                            session: session.session().clone(),
                             item: item.clone(),
                             message: message.clone(),
                             input: tool_input_of(tool),
@@ -1533,16 +1691,19 @@ impl LiveTranslator {
         }
     }
 
-    fn register_script(&mut self, synthetic: &str, parent: &ToolLoc, input: DataValue) {
-        self.tools.insert(
-            (parent.session.as_str().to_owned(), synthetic.to_owned()),
-            ToolLoc {
-                session: parent.session.clone(),
-                item: parent.item.clone(),
-                message: parent.message.clone(),
-                input,
-            },
-        );
+    /// The `ToolChildrenReplaced` change carrying the parent's whole
+    /// accumulated child list, addressed to the parent call itself.
+    fn children_change(
+        parent: &ToolLoc,
+        parent_call_id: &str,
+        children: &[ToolCall],
+    ) -> Result<ConversationChange, String> {
+        Self::tool_target(parent, parent_call_id).map(|target| {
+            ConversationChange::ToolChildrenReplaced {
+                target,
+                children: children.to_vec(),
+            }
+        })
     }
 
     /// Translates one committed event for one session.
@@ -1653,18 +1814,13 @@ impl LiveTranslator {
                 let Some(parent) = self.tools.get(&parent_key).cloned() else {
                     return plain(ServerChange::Other);
                 };
-                let input =
-                    synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, "");
-                self.register_script(&synthetic, &parent, input.clone());
                 let message = parent.message.clone();
-                let change = Self::tool_target(&parent, &synthetic).map(|target| {
-                    ConversationChange::ToolCalled {
-                        target,
-                        input,
-                        executed: true,
-                    }
-                });
-                match change {
+                let key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
+                let children = self.script_children.entry(key).or_default();
+                if !children.iter().any(|child| child.id == synthetic) {
+                    children.push(script_started_child(&payload, &synthetic));
+                }
+                match Self::children_change(&parent, &payload.parent_call_id, children) {
                     Ok(change) => ServerEvent {
                         created,
                         change: ServerChange::Other,
@@ -1685,59 +1841,16 @@ impl LiveTranslator {
                 if self.script_settled.contains(&settled_key) {
                     return plain(ServerChange::Other);
                 }
-                let loc = match self.tools.get(&settled_key).cloned() {
-                    Some(loc) => loc,
-                    None => {
-                        let parent_key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
-                        let Some(parent) = self.tools.get(&parent_key).cloned() else {
-                            return plain(ServerChange::Other);
-                        };
-                        let input = synthesized_input(
-                            &canonical_name(&payload.name),
-                            &payload.ui.summary,
-                            &payload.ui.body,
-                        );
-                        self.register_script(&synthetic, &parent, input);
-                        self.tools.get(&settled_key).cloned().unwrap_or(parent)
-                    }
+                let parent_key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
+                let Some(parent) = self.tools.get(&parent_key).cloned() else {
+                    return plain(ServerChange::Other);
                 };
-                self.script_settled.insert(settled_key.clone());
-                self.tools.remove(&settled_key);
-                let text = payload.content.clone();
-                let content = if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![ToolContent::Text(text)]
-                };
-                let message = loc.message.clone();
-                let change = Self::tool_target(&loc, &synthetic).map(|target| {
-                    if payload.is_error {
-                        let msg = if payload.content.is_empty() {
-                            payload.ui.summary.clone()
-                        } else {
-                            payload.content.clone()
-                        };
-                        ConversationChange::ToolFailed {
-                            target,
-                            error: ContentError {
-                                kind: "tool_error".to_owned(),
-                                message: msg,
-                                status: None,
-                                response_body: None,
-                                retry_after_ms: None,
-                            },
-                            content,
-                            executed: true,
-                        }
-                    } else {
-                        ConversationChange::ToolSucceeded {
-                            target,
-                            content,
-                            executed: true,
-                        }
-                    }
-                });
-                match change {
+                self.script_settled.insert(settled_key);
+                let message = parent.message.clone();
+                let key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
+                let children = self.script_children.entry(key).or_default();
+                settle_script_child(children, &synthetic, &payload);
+                match Self::children_change(&parent, &payload.parent_call_id, children) {
                     Ok(change) => ServerEvent {
                         created,
                         change: self
@@ -1766,6 +1879,8 @@ impl LiveTranslator {
                 };
                 let ended_sid = sid.as_str().to_owned();
                 self.script_settled.retain(|(owner, _)| owner != &ended_sid);
+                self.script_children
+                    .retain(|(owner, _), _| owner != &ended_sid);
                 self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
@@ -1960,8 +2075,12 @@ impl LiveTranslator {
         };
         // A result settles the call: drop its location so a
         // duplicate or late result cannot settle it twice and the
-        // map does not grow for the life of the connection.
+        // map does not grow for the life of the connection. Its
+        // accumulated script children go with it: the parent has
+        // ended, so a late script result finds no parent to nest
+        // under and stays unemitted, as in batch.
         self.tools.remove(&tool_key);
+        self.script_children.remove(&tool_key);
         let text = payload.content.text();
         let content = if text.is_empty() {
             Vec::new()
@@ -2167,7 +2286,7 @@ mod tests {
     }
 
     #[test]
-    fn script_calls_unwrap_with_first_result_and_synthetic_failure() {
+    fn script_calls_nest_with_first_result_and_synthetic_failure() {
         let key = session();
         let events = vec![
             assistant_with_execute(),
@@ -2179,24 +2298,26 @@ mod tests {
         ];
         let records = decode_events(&key, &events);
         let tools = assistant_parts(&records);
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 1, "only the execute part is top-level");
         assert_eq!(tools[0].name, "execute");
-        // Unwrapped sibling carries the synthetic id and canonical name.
-        assert_eq!(tools[1].id, "call_1/s-1/sc-1");
-        assert_eq!(tools[1].name, "read");
+        // Nested children carry the synthetic ids and canonical names.
+        let children = &tools[0].children;
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].id, "call_1/s-1/sc-1");
+        assert_eq!(children[0].name, "read");
         assert_eq!(
-            tool_input_of(&tools[1]),
+            tool_input_of(&children[0]),
             object_data(vec![("path", DataValue::Text("src/main.rs".to_owned()))])
         );
         assert!(
-            matches!(&tools[1].state, ToolState::Completed { content, .. }
+            matches!(&children[0].state, ToolState::Completed { content, .. }
                 if content == &[ToolContent::Text("file body".to_owned())]),
             "first result wins"
         );
         // Started without a result settles synthetic-failed at parent end.
-        assert_eq!(tools[2].id, "call_1/s-1/sc-2");
-        assert_eq!(tools[2].name, "shell");
-        assert!(matches!(&tools[2].state, ToolState::Error { error, .. }
+        assert_eq!(children[1].id, "call_1/s-1/sc-2");
+        assert_eq!(children[1].name, "shell");
+        assert!(matches!(&children[1].state, ToolState::Error { error, .. }
                 if error.message == INTERRUPTED_SCRIPT_MESSAGE));
         assert_eq!(diagnostics(&records), vec!["duplicate-script-call-result"]);
     }
@@ -2219,10 +2340,12 @@ mod tests {
         ];
         let records = decode_events(&key, &events);
         let tools = assistant_parts(&records);
-        let edit = tools
+        assert_eq!(tools.len(), 1, "only the execute part is top-level");
+        let edit = tools[0]
+            .children
             .iter()
             .find(|tool| tool.id == "call_1/s-1/sc-9")
-            .expect("synthesised row");
+            .expect("synthesised child");
         assert_eq!(edit.name, "edit");
         assert_eq!(
             tool_input_of(edit),
@@ -2522,7 +2645,6 @@ mod tests {
             .tools
             .get(&("ses_test".to_owned(), "call_1".to_owned()))
             .expect("session A loc");
-        assert_eq!(loc_a.session.as_str(), "ses_test");
         assert!(format!("{:?}", loc_a.input).contains("a.rs"));
         let loc_b = translator
             .tools

@@ -340,18 +340,25 @@ async fn duplicate_and_out_of_order_script_results_settle_first_wins() {
             if let EntryContent::Assistant(assistant) = &entry.content {
                 for part in &assistant.parts {
                     if let ContentPart::Tool(tool) = part {
-                        let content = match &tool.state {
-                            ToolState::Completed { content, .. } => content
-                                .iter()
-                                .map(|piece| match piece {
-                                    harness_api::ToolContent::Text(text) => text.clone(),
-                                    other => format!("{other:?}"),
-                                })
-                                .collect::<Vec<_>>()
-                                .join("|"),
-                            other => format!("{other:?}"),
-                        };
-                        tools.push((tool.id.clone(), content));
+                        // The execute part carries its script calls as
+                        // children; flatten one level so the settled
+                        // contents below can be checked by child id.
+                        let mut all: Vec<&harness_api::ToolCall> = vec![tool];
+                        all.extend(tool.children.iter());
+                        for tool in all {
+                            let content = match &tool.state {
+                                ToolState::Completed { content, .. } => content
+                                    .iter()
+                                    .map(|piece| match piece {
+                                        harness_api::ToolContent::Text(text) => text.clone(),
+                                        other => format!("{other:?}"),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("|"),
+                                other => format!("{other:?}"),
+                            };
+                            tools.push((tool.id.clone(), content));
+                        }
                     }
                 }
             }
