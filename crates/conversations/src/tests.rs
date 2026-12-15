@@ -1117,7 +1117,7 @@ fn evicting_seen_event_history_marks_reconciliation() {
     let mut store = ConversationStore::new(s.clone());
     let total = crate::types::SEEN_EVENT_HISTORY + 1;
     for index in 0..total {
-        let id = NativeEventId::try_new(s.clone(), &format!("evt_{index}")).unwrap();
+        let id = NativeEventId::try_new(s.clone(), format!("evt_{index}")).unwrap();
         assert!(store.remember_event(&id));
     }
     assert!(store.requires_reconciliation());

@@ -112,8 +112,8 @@ impl ConversationStore {
                 return Ok(EventOutcome::Ignored(IgnoreReason::Duplicate));
             }
         }
-        let existed_before = self.index.contains_key(&id);
-        let removed_before = self.removed.get(&id).copied();
+        let existed_before = self.index.contains_key(id);
+        let removed_before = self.removed.get(id).copied();
         let changed_result = {
             let mut apply_change = || -> Result<bool, ConversationError> {
                 Ok(match event.change() {
@@ -292,7 +292,7 @@ impl ConversationStore {
                 // so no phantom row survives, and leave the event unseen so
                 // a redelivery can be applied once its prerequisites land.
                 if !existed_before {
-                    if let Some(position) = self.index.get(&id).copied() {
+                    if let Some(position) = self.index.get(id).copied() {
                         self.entries.remove(position);
                         self.rebuild_index();
                     }
@@ -302,7 +302,7 @@ impl ConversationStore {
                             self.removed.insert(id.clone(), revision);
                         }
                         None => {
-                            self.removed.remove(&id);
+                            self.removed.remove(id);
                         }
                     }
                 }

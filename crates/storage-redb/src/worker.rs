@@ -1029,11 +1029,13 @@ async fn run(
     config: StorageConfig,
     metrics: Arc<Metrics>,
 ) {
-    let mut pending = Pending::default();
-    pending.cap_bytes = if config.batch_max_bytes == 0 {
-        1024 * 1024
-    } else {
-        config.batch_max_bytes.saturating_mul(8)
+    let mut pending = Pending {
+        cap_bytes: if config.batch_max_bytes == 0 {
+            1024 * 1024
+        } else {
+            config.batch_max_bytes.saturating_mul(8)
+        },
+        ..Pending::default()
     };
     // `interval` fires its first tick immediately, which would flush the very
     // first queued record instead of letting it coalesce. Starting one full
