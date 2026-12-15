@@ -69,6 +69,11 @@ impl ServerEventTranslator {
         self.tracking.seed(session, message, tool, name);
     }
 
+    /// Whether this stream has already heard the target tool name.
+    pub(crate) fn knows_tool_name(&self, session: &str, message: &str, tool: &str) -> bool {
+        self.tracking.knows(session, message, tool)
+    }
+
     /// Translates one envelope, learning tool names as they arrive.
     #[must_use]
     pub fn server_event(&mut self, server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEvent> {

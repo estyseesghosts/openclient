@@ -855,6 +855,11 @@ impl ToolTracking {
     /// Seeds a running target name from a history tail refetch, for
     /// streams that attached or reconnected after the target input-started
     /// event named it.
+    pub(crate) fn knows(&self, session: &str, message: &str, tool: &str) -> bool {
+        self.names
+            .contains_key(&(session.to_owned(), message.to_owned(), tool.to_owned()))
+    }
+
     pub(crate) fn seed(&mut self, session: &str, message: &str, tool: &str, name: &str) {
         self.names.insert(
             (session.to_owned(), message.to_owned(), tool.to_owned()),

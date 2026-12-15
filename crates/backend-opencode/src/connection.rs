@@ -296,13 +296,34 @@ impl domain::EventSource for Events {
             let next = self.stream.next().await?;
             if let Ok(envelope) = &next {
                 record::record_envelope(envelope);
-                if let Some(session_id) = envelope
-                    .data
-                    .get("sessionID")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    let session_id = session_id.to_owned();
-                    self.seed_session(&session_id).await;
+                // Only a metadata-bearing tool event whose name this
+                // stream never learned triggers the refetch; other
+                // events flow straight through (a gated history read
+                // must never stall the pump behind unrelated events).
+                if matches!(
+                    envelope.kind.as_str(),
+                    "session.tool.progress" | "session.tool.success" | "session.tool.failed"
+                ) {
+                    let session_id = envelope
+                        .data
+                        .get("sessionID")
+                        .and_then(serde_json::Value::as_str);
+                    let message_id = envelope
+                        .data
+                        .get("assistantMessageID")
+                        .and_then(serde_json::Value::as_str);
+                    let tool_id = envelope.data.get("id").and_then(serde_json::Value::as_str);
+                    if let (Some(session_id), Some(message_id), Some(tool_id)) =
+                        (session_id, message_id, tool_id)
+                    {
+                        if !self
+                            .translator
+                            .knows_tool_name(session_id, message_id, tool_id)
+                        {
+                            let session_id = session_id.to_owned();
+                            self.seed_session(&session_id).await;
+                        }
+                    }
                 }
             }
             match next.map(|envelope| self.translator.server_event(self.server, &envelope)) {
