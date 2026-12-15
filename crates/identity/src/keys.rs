@@ -61,6 +61,12 @@ impl ProjectKey {
 ///
 /// A session's project/location association is deliberately **not** part of
 /// this value; it can change without changing session identity.
+///
+/// The `Display` form (`server:session`) is presentation only (audit
+/// #179). Upstream ids may contain `:`, so the display string is not a
+/// reversible encoding and must never be parsed back, used as a storage
+/// key, or compared as identity. Use the typed fields, equality, or
+/// serde for identity.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct SessionKey {
     server: ServerId,
@@ -94,6 +100,9 @@ impl fmt::Display for SessionKey {
 }
 
 /// A message identity qualified through its owning session.
+///
+/// Like [`SessionKey`], its `Display` form is presentation only and is
+/// not a reversible encoding (audit #179).
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct MessageKey {
     session: SessionKey,
@@ -127,6 +136,9 @@ impl fmt::Display for MessageKey {
 }
 
 /// A transcript part identity qualified through its owning message.
+///
+/// Like [`SessionKey`], its `Display` form is presentation only and is
+/// not a reversible encoding (audit #179).
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct PartKey {
     message: MessageKey,
@@ -215,6 +227,24 @@ mod tests {
 
         assert_eq!(key, session(server, "ses_1"));
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn qualified_key_display_is_presentation_only_not_an_encoding() {
+        // Audit #179 pin: upstream ids may contain ':', so two different
+        // keys can share one display string. Identity is the typed value;
+        // the display form must not be parsed or keyed on.
+        let server = ServerId::new();
+        let first = MessageKey::new(
+            session(server, "a"),
+            MessageId::try_new("b:c").expect("message id"),
+        );
+        let second = MessageKey::new(
+            session(server, "a:b"),
+            MessageId::try_new("c").expect("message id"),
+        );
+        assert_ne!(first, second);
+        assert_eq!(first.to_string(), second.to_string());
     }
 
     #[test]
