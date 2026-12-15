@@ -71,6 +71,11 @@ pub(crate) fn active_fields<'a>(
                     .get(key)
                     .is_some_and(|value| condition_matches(value, expected) == equal);
         }
+        if declared.contains(field.key.as_str()) {
+            return Err(InteractionError::DuplicateField {
+                key: field.key.clone(),
+            });
+        }
         declared.insert(field.key.as_str());
         if matches {
             active.insert(field.key.as_str());

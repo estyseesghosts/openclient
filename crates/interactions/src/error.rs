@@ -73,6 +73,15 @@ pub enum InteractionError {
         /// Server-declared kind.
         kind: String,
     },
+    /// A form declared the same field key twice.
+    #[error("form field {key} is declared more than once")]
+    DuplicateField {
+        /// Field key declared more than once.
+        key: String,
+    },
+    /// The form payload does not match the key it was opened under.
+    #[error("form does not match its key")]
+    WrongForm,
     /// The server rejected the answer. Carries the runtime's safe diagnostic
     /// text; presentation only displays it, it never classifies by matching it.
     #[error("{reason}")]

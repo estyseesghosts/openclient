@@ -435,7 +435,10 @@ impl InteractionStore {
         epoch: ConnectionEpoch,
         binding: BindingRevision,
         request: PermissionRequest,
-    ) -> PermissionKey {
+    ) -> Result<PermissionKey, InteractionError> {
+        if request.session_id != *session.session() {
+            return Err(InteractionError::WrongSession);
+        }
         let key = PermissionKey::new(session, request.id.clone());
         let same_instance = self.permissions.get(&key).is_some_and(|existing| {
             existing.request == request
@@ -449,6 +452,10 @@ impl InteractionStore {
         } else {
             (self.next_generation(), false)
         };
+        if !same_instance {
+            self.dismissed_permissions
+                .retain(|(dismissed_key, _)| dismissed_key != &key);
+        }
         self.permissions.insert(
             key.clone(),
             PendingPermission {
@@ -461,7 +468,7 @@ impl InteractionStore {
             },
         );
         self.touch();
-        key
+        Ok(key)
     }
 
     /// Records or refreshes a form.
@@ -473,7 +480,10 @@ impl InteractionStore {
         epoch: ConnectionEpoch,
         binding: BindingRevision,
         form: FormInfo,
-    ) -> FormKey {
+    ) -> Result<FormKey, InteractionError> {
+        if form.session_id != *session.session() {
+            return Err(InteractionError::WrongSession);
+        }
         let key = FormKey::new(session, form.id.clone());
         let same_instance = self.forms.get(&key).is_some_and(|existing| {
             existing.form == form
@@ -487,6 +497,10 @@ impl InteractionStore {
         } else {
             (self.next_generation(), false)
         };
+        if !same_instance {
+            self.dismissed_forms
+                .retain(|(dismissed_key, _)| dismissed_key != &key);
+        }
         self.forms.insert(
             key.clone(),
             PendingForm {
@@ -499,7 +513,7 @@ impl InteractionStore {
             },
         );
         self.touch();
-        key
+        Ok(key)
     }
 
     /// Removes a permission after an authoritative reply/cancellation.
@@ -568,8 +582,11 @@ impl InteractionStore {
             .retain(|key, _| key.session() != session || keep.contains(key.id()));
         if self.permissions.len() != before {
             let current = &self.permissions;
-            self.dismissed_permissions
-                .retain(|(key, _)| current.contains_key(key));
+            self.dismissed_permissions.retain(|(key, generation)| {
+                current
+                    .get(key)
+                    .is_some_and(|pending| pending.generation == *generation)
+            });
             self.touch();
         }
     }
@@ -582,8 +599,11 @@ impl InteractionStore {
             .retain(|key, _| key.session() != session || keep.contains(key.id()));
         if self.forms.len() != before {
             let current = &self.forms;
-            self.dismissed_forms
-                .retain(|(key, _)| current.contains_key(key));
+            self.dismissed_forms.retain(|(key, generation)| {
+                current
+                    .get(key)
+                    .is_some_and(|pending| pending.generation == *generation)
+            });
             self.touch();
         }
     }
@@ -608,6 +628,10 @@ impl InteractionStore {
         } else {
             (self.next_generation(), false)
         };
+        if !same_instance {
+            self.dismissed_location_forms
+                .retain(|(dismissed_key, _)| dismissed_key != &key);
+        }
         self.location_forms.insert(
             key.clone(),
             PendingLocationForm {
@@ -636,8 +660,11 @@ impl InteractionStore {
         });
         if self.location_forms.len() != before {
             let current = &self.location_forms;
-            self.dismissed_location_forms
-                .retain(|(key, _)| current.contains_key(key));
+            self.dismissed_location_forms.retain(|(key, generation)| {
+                current
+                    .get(key)
+                    .is_some_and(|pending| pending.generation == *generation)
+            });
             self.touch();
         }
     }
@@ -1006,4 +1033,70 @@ fn validate_location_target(
         return Err(InteractionError::StaleTarget);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod generation_prune_tests {
+    use super::InteractionStore;
+    use harness_api::PermissionReply;
+    use harness_api::PermissionRequest;
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::LocationKey;
+    use identity::PermissionId;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    fn permission() -> PermissionRequest {
+        PermissionRequest {
+            id: PermissionId::try_new("per_1").expect("permission id"),
+            session_id: SessionId::try_new("ses_1").expect("session id"),
+            action: "bash".into(),
+            resources: Vec::new(),
+            save: Vec::new(),
+            message: None,
+            decisions: vec![PermissionReply::Once],
+            remember_scope: None,
+        }
+    }
+
+    #[test]
+    fn a_superseding_upsert_prunes_the_old_generation_dismissal() {
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_1").expect("session id"));
+        let epoch = ConnectionEpoch::new(1);
+        let binding = BindingRevision::new(1);
+        let mut store = InteractionStore::new();
+        let pending = store
+            .upsert_permission(key.clone(), epoch, binding, permission())
+            .expect("upsert");
+        assert!(store.dismiss_permission(&pending));
+        assert_eq!(store.dismissed_permissions.len(), 1);
+
+        let mut replacement = permission();
+        replacement.action = "edit".into();
+        store
+            .upsert_permission(key, epoch, binding, replacement)
+            .expect("replacement upsert");
+        assert!(
+            store.dismissed_permissions.is_empty(),
+            "the superseded generation dismissal must be pruned, not leaked"
+        );
+
+        // Location forms prune the same way on replacement.
+        let directory = LocationKey::try_new("/srv/repo").expect("location");
+        let form = harness_api::FormInfo {
+            id: identity::FormId::try_new("frm_1").expect("form id"),
+            session_id: SessionId::try_new("global").expect("session id"),
+            title: "One".into(),
+            fields: Vec::new(),
+        };
+        let location = store.upsert_location_form(server, directory.clone(), epoch, form.clone());
+        assert!(store.dismiss_location_form(&location));
+        let mut changed = form;
+        changed.title = "Two".into();
+        store.upsert_location_form(server, directory, epoch, changed);
+        assert!(store.dismissed_location_forms.is_empty());
+    }
 }

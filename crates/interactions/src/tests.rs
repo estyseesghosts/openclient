@@ -52,8 +52,12 @@ fn identical_request_ids_on_two_servers_stay_distinct() {
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
 
-    let first_permission = store.upsert_permission(first_key.clone(), epoch, binding, request());
-    let second_permission = store.upsert_permission(second_key.clone(), epoch, binding, request());
+    let first_permission = store
+        .upsert_permission(first_key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
+    let second_permission = store
+        .upsert_permission(second_key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
 
     assert_eq!(store.len(), 2);
     assert_ne!(first_permission, second_permission);
@@ -81,8 +85,12 @@ fn reconciliation_removes_only_missing_requests_for_the_same_session() {
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
 
-    store.upsert_permission(first_key.clone(), epoch, binding, request());
-    let keep = store.upsert_permission(second_key.clone(), epoch, binding, request());
+    store
+        .upsert_permission(first_key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
+    let keep = store
+        .upsert_permission(second_key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
     let keep_id = keep.id().clone();
 
     // The first session reports no remaining permissions; the second is
@@ -105,12 +113,14 @@ fn stale_epoch_cannot_answer() {
     let server = ServerId::new();
     let key = session(server);
     let mut store = InteractionStore::new();
-    let permission = store.upsert_permission(
-        key.clone(),
-        ConnectionEpoch::new(1),
-        BindingRevision::new(1),
-        request(),
-    );
+    let permission = store
+        .upsert_permission(
+            key.clone(),
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            request(),
+        )
+        .expect("upsert accepts the matching payload");
 
     let error = store
         .begin_permission_answer(
@@ -129,7 +139,9 @@ fn marking_an_epoch_stale_blocks_answers() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let permission = store.upsert_permission(key.clone(), epoch, binding, request());
+    let permission = store
+        .upsert_permission(key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
 
     store.mark_epoch_stale(epoch);
     let error = store
@@ -149,7 +161,9 @@ fn double_tap_cannot_submit_two_answers() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let permission = store.upsert_permission(key.clone(), epoch, binding, request());
+    let permission = store
+        .upsert_permission(key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
     let target = target(&key, epoch, binding);
 
     store
@@ -224,7 +238,9 @@ fn dismissal_is_presentation_only_and_reopen_restores_visibility() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let permission = store.upsert_permission(key.clone(), epoch, binding, request());
+    let permission = store
+        .upsert_permission(key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
 
     assert_eq!(store.attention_count(), 1);
     assert!(store.dismiss_permission(&permission));
@@ -251,12 +267,16 @@ fn a_replaced_instance_does_not_inherit_an_old_dismissal() {
     let key = session(server);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let first = store.upsert_permission(key.clone(), ConnectionEpoch::new(1), binding, request());
+    let first = store
+        .upsert_permission(key.clone(), ConnectionEpoch::new(1), binding, request())
+        .expect("upsert accepts the matching payload");
     assert!(store.dismiss_permission(&first));
 
     let mut replacement = request();
     replacement.action = "edit".into();
-    let second = store.upsert_permission(key, ConnectionEpoch::new(2), binding, replacement);
+    let second = store
+        .upsert_permission(key, ConnectionEpoch::new(2), binding, replacement)
+        .expect("upsert accepts the matching payload");
     assert_eq!(first, second, "the qualified key is the same request id");
     assert!(
         !store.permission_dismissed(&second),
@@ -270,12 +290,14 @@ fn form_dismissal_is_presentation_only() {
     let server = ServerId::new();
     let key = session(server);
     let mut store = InteractionStore::new();
-    let pending = store.upsert_form(
-        key,
-        ConnectionEpoch::new(1),
-        BindingRevision::new(1),
-        form("Continue?"),
-    );
+    let pending = store
+        .upsert_form(
+            key,
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+            form("Continue?"),
+        )
+        .expect("upsert accepts the matching payload");
 
     assert!(store.dismiss_form(&pending));
     assert!(store.form_dismissed(&pending));
@@ -522,7 +544,9 @@ fn a_select_question_reaches_dispatch_through_the_store() {
         }];
         select
     }];
-    let pending = store.upsert_form(key.clone(), epoch, binding, question);
+    let pending = store
+        .upsert_form(key.clone(), epoch, binding, question)
+        .expect("upsert accepts the matching payload");
     let target = target(&key, epoch, binding);
 
     let offered = FormAnswer::from([("answer".into(), AnswerValue::Text("approve".into()))]);
@@ -531,23 +555,25 @@ fn a_select_question_reaches_dispatch_through_the_store() {
         .expect("an offered choice should validate and reserve dispatch");
 
     let mut store = InteractionStore::new();
-    let pending = store.upsert_form(
-        key.clone(),
-        epoch,
-        binding,
-        FormInfo {
-            fields: vec![{
-                let mut select = field("answer", "select", true);
-                select.options = vec![harness_api::FormOption {
-                    value: "approve".into(),
-                    label: "Approve".into(),
-                    description: None,
-                }];
-                select
-            }],
-            ..form("Continue?")
-        },
-    );
+    let pending = store
+        .upsert_form(
+            key.clone(),
+            epoch,
+            binding,
+            FormInfo {
+                fields: vec![{
+                    let mut select = field("answer", "select", true);
+                    select.options = vec![harness_api::FormOption {
+                        value: "approve".into(),
+                        label: "Approve".into(),
+                        description: None,
+                    }];
+                    select
+                }],
+                ..form("Continue?")
+            },
+        )
+        .expect("upsert accepts the matching payload");
     let unoffered = FormAnswer::from([("answer".into(), AnswerValue::Text("maybe".into()))]);
     assert_eq!(
         store.begin_form_answer(&pending, &target, unoffered),
@@ -564,10 +590,14 @@ fn two_forms_in_one_session_are_answered_independently() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let first = store.upsert_form(key.clone(), epoch, binding, form("First"));
+    let first = store
+        .upsert_form(key.clone(), epoch, binding, form("First"))
+        .expect("upsert accepts the matching payload");
     let mut other = form("Second");
     other.id = FormId::try_new("form_other").expect("form id");
-    let second = store.upsert_form(key, epoch, binding, other);
+    let second = store
+        .upsert_form(key, epoch, binding, other)
+        .expect("upsert accepts the matching payload");
     assert_ne!(first, second);
 
     store
@@ -601,7 +631,9 @@ fn a_prepared_answer_is_not_stored_with_the_pending_request() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let form_key = store.upsert_form(key.clone(), epoch, binding, form("Question"));
+    let form_key = store
+        .upsert_form(key.clone(), epoch, binding, form("Question"))
+        .expect("upsert accepts the matching payload");
     let secret = "sk-live-very-secret";
     let ticket = store
         .begin_form_answer(&form_key, &target(&key, epoch, binding), answer(secret))
@@ -639,14 +671,18 @@ fn an_identical_refresh_keeps_the_generation_and_in_flight_marker() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let form_key = store.upsert_form(key.clone(), epoch, binding, form("Question"));
+    let form_key = store
+        .upsert_form(key.clone(), epoch, binding, form("Question"))
+        .expect("upsert accepts the matching payload");
     let ticket = store
         .begin_form_answer(&form_key, &target(&key, epoch, binding), answer("yes"))
         .expect("answer");
 
     // A periodic authoritative refresh with identical content is not a
     // replacement: it must not invalidate the in-flight reply.
-    store.upsert_form(key.clone(), epoch, binding, form("Question"));
+    store
+        .upsert_form(key.clone(), epoch, binding, form("Question"))
+        .expect("upsert accepts the matching payload");
     assert_eq!(
         store.form(&form_key).map(|pending| pending.generation),
         Some(ticket.generation),
@@ -666,7 +702,9 @@ fn a_replaced_form_ignores_a_stale_reply_and_keeps_the_new_instance() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let form_key = store.upsert_form(key.clone(), epoch, binding, form("First"));
+    let form_key = store
+        .upsert_form(key.clone(), epoch, binding, form("First"))
+        .expect("upsert accepts the matching payload");
     let ticket = store
         .begin_form_answer(&form_key, &target(&key, epoch, binding), answer("yes"))
         .expect("answer");
@@ -674,7 +712,9 @@ fn a_replaced_form_ignores_a_stale_reply_and_keeps_the_new_instance() {
 
     // The server replaces the form with a different question under the same
     // upstream id while the reply is still in flight.
-    store.upsert_form(key.clone(), epoch, binding, form("Second"));
+    store
+        .upsert_form(key.clone(), epoch, binding, form("Second"))
+        .expect("upsert accepts the matching payload");
     let new_generation = store
         .form(&form_key)
         .expect("replacement present")
@@ -700,7 +740,9 @@ fn permission_generation_guards_replacement_and_late_failure() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let permission = store.upsert_permission(key.clone(), epoch, binding, request());
+    let permission = store
+        .upsert_permission(key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
     let ticket = store
         .begin_permission_answer(
             &permission,
@@ -714,7 +756,9 @@ fn permission_generation_guards_replacement_and_late_failure() {
     // instance.
     let mut changed = request();
     changed.action = "edit".into();
-    store.upsert_permission(key.clone(), epoch, binding, changed);
+    store
+        .upsert_permission(key.clone(), epoch, binding, changed)
+        .expect("upsert accepts the matching payload");
     let new_generation = store
         .permission(&permission)
         .expect("replacement present")
@@ -749,8 +793,16 @@ fn a_session_move_invalidates_only_that_sessions_interactions() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let moved_permission = store.upsert_permission(moved.clone(), epoch, binding, request());
-    let sibling_permission = store.upsert_permission(sibling.clone(), epoch, binding, request());
+    let mut moved_request = request();
+    moved_request.session_id = SessionId::try_new("ses_moved").expect("session id");
+    let mut sibling_request = request();
+    sibling_request.session_id = SessionId::try_new("ses_sibling").expect("session id");
+    let moved_permission = store
+        .upsert_permission(moved.clone(), epoch, binding, moved_request)
+        .expect("upsert accepts the matching payload");
+    let sibling_permission = store
+        .upsert_permission(sibling.clone(), epoch, binding, sibling_request)
+        .expect("upsert accepts the matching payload");
 
     store.mark_session_stale(&moved);
 
@@ -781,8 +833,12 @@ fn a_session_move_cannot_invalidate_identical_ids_on_another_server() {
     let epoch = ConnectionEpoch::new(1);
     let binding = BindingRevision::new(1);
     let mut store = InteractionStore::new();
-    let first_permission = store.upsert_permission(first_key.clone(), epoch, binding, request());
-    let second_permission = store.upsert_permission(second_key.clone(), epoch, binding, request());
+    let first_permission = store
+        .upsert_permission(first_key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
+    let second_permission = store
+        .upsert_permission(second_key.clone(), epoch, binding, request())
+        .expect("upsert accepts the matching payload");
 
     store.mark_session_stale(&first_key);
 
@@ -868,7 +924,9 @@ fn a_reply_the_request_does_not_accept_is_refused() {
     let mut limited = request();
     limited.decisions = vec![PermissionReply::Once, PermissionReply::Reject];
     let mut store = InteractionStore::new();
-    let permission = store.upsert_permission(key.clone(), epoch, binding, limited);
+    let permission = store
+        .upsert_permission(key.clone(), epoch, binding, limited)
+        .expect("upsert accepts the matching payload");
 
     let refused = store.begin_permission_answer(
         &permission,
@@ -880,4 +938,45 @@ fn a_reply_the_request_does_not_accept_is_refused() {
     assert!(store
         .permission(&permission)
         .is_some_and(|pending| !pending.answering));
+}
+
+#[test]
+fn upserts_reject_a_payload_that_names_another_session() {
+    let server = ServerId::new();
+    let key = session(server);
+    let epoch = ConnectionEpoch::new(1);
+    let binding = BindingRevision::new(1);
+    let mut store = InteractionStore::new();
+
+    let mut foreign_request = request();
+    foreign_request.session_id = SessionId::try_new("ses_other").expect("session id");
+    assert_eq!(
+        store.upsert_permission(key.clone(), epoch, binding, foreign_request),
+        Err(InteractionError::WrongSession)
+    );
+
+    let mut foreign_form = form("Foreign?");
+    foreign_form.session_id = SessionId::try_new("ses_other").expect("session id");
+    assert_eq!(
+        store.upsert_form(key, epoch, binding, foreign_form),
+        Err(InteractionError::WrongSession)
+    );
+    assert!(store.is_empty(), "a rejected payload must not be stored");
+}
+
+#[test]
+fn duplicate_form_field_keys_are_rejected() {
+    let mut duplicated = form("Duplicate?");
+    duplicated.fields = vec![
+        field("answer", "string", true),
+        field("answer", "string", false),
+    ];
+    let error = crate::validate_form_answer(&duplicated.fields, &answer("yes"))
+        .expect_err("duplicate keys must not validate a merged view");
+    assert_eq!(
+        error,
+        InteractionError::DuplicateField {
+            key: "answer".to_owned()
+        }
+    );
 }
