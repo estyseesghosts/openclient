@@ -1,5 +1,6 @@
 //! Validates the pinned OpenAPI snapshot and regenerates `operations.json`.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -34,6 +35,8 @@ enum InventoryError {
     UnexpectedArgument(String),
     #[error("operation {method} {path} has no operationId")]
     MissingOperationId { method: String, path: String },
+    #[error("duplicate operationId {0:?}")]
+    DuplicateOperationId(String),
     #[error("path {path} is not an object of operations")]
     InvalidPathItem { path: String },
     #[error("spec declares webhooks, which this inventory does not cover; update openapi-inventory before relying on the operation count")]
@@ -67,11 +70,14 @@ fn parse_args(arguments: &[String]) -> Result<Cli, InventoryError> {
 }
 
 /// A fixture name must name a file inside the fixtures directory, never a
-/// path that escapes it.
+/// path that escapes it, and never `operations.json`: that is the inventory
+/// this tool writes, so accepting it as the fixture would let write mode
+/// overwrite the fixture with its own output.
 fn validate_fixture_name(name: &str) -> Result<(), InventoryError> {
     let invalid = name.is_empty()
         || name == "."
         || name == ".."
+        || name == "operations.json"
         || name.contains('/')
         || name.contains('\\')
         || Path::new(name).is_absolute();
@@ -94,7 +100,8 @@ fn assert_no_webhooks(openapi: &serde_json::Value) -> Result<(), InventoryError>
 
 /// Collects one inventory row per operation. An operation without a usable
 /// `operationId` fails the run instead of being skipped, so `--check` can
-/// never bless an undercount.
+/// never bless an undercount, and a repeated `operationId` fails loudly too,
+/// so `--check` can never bless duplicates.
 fn collect_operations(
     paths: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<serde_json::Value>, InventoryError> {
@@ -102,6 +109,7 @@ fn collect_operations(
     const NON_OPERATION_KEYS: [&str; 5] =
         ["parameters", "summary", "description", "servers", "$ref"];
     let mut operations = Vec::new();
+    let mut seen_ids = HashSet::new();
     for (path, methods) in paths {
         let Some(methods) = methods.as_object() else {
             return Err(InventoryError::InvalidPathItem { path: path.clone() });
@@ -118,6 +126,9 @@ fn collect_operations(
                     method: method.to_uppercase(),
                     path: path.clone(),
                 })?;
+            if !seen_ids.insert(id.to_owned()) {
+                return Err(InventoryError::DuplicateOperationId(id.to_owned()));
+            }
             operations.push(serde_json::json!({
                 "operationId": id,
                 "method": method.to_uppercase(),
@@ -255,6 +266,32 @@ mod tests {
         assert!(matches!(
             result,
             Err(super::InventoryError::MissingOperationId { .. })
+        ));
+    }
+
+    #[test]
+    fn duplicate_operation_ids_fail_loudly() {
+        let result = collect_operations(&paths(serde_json::json!({
+            "/a": { "get": { "operationId": "thing.get" } },
+            "/b": { "post": { "operationId": "thing.get" } }
+        })));
+        assert!(
+            matches!(result, Err(super::InventoryError::DuplicateOperationId(_))),
+            "duplicate ids must not be blessed: {result:?}"
+        );
+    }
+
+    #[test]
+    fn the_inventory_file_cannot_be_the_fixture() {
+        let arguments = vec!["operations.json".to_owned()];
+        assert!(matches!(
+            parse_args(&arguments),
+            Err(super::InventoryError::InvalidFixtureName(_))
+        ));
+        let arguments = vec!["--check".to_owned(), "operations.json".to_owned()];
+        assert!(matches!(
+            parse_args(&arguments),
+            Err(super::InventoryError::InvalidFixtureName(_))
         ));
     }
 
