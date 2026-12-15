@@ -387,6 +387,9 @@ impl Server {
                 json!({ "data": data, "nextCursor": null })
             }
             "turn/start" => {
+                // run writes its own reply, so an unknown thread must be
+                // refused here; a silent Null would leave the client waiting.
+                self.thread(&thread_id).ok_or_else(missing)?;
                 if self
                     .thread(&thread_id)
                     .and_then(|thread| thread.turns.last())

@@ -1,0 +1,115 @@
+//! Wire-level tests that drive the fake `codex app-server` child directly.
+//!
+//! These assert on the exact lines the fake writes, because several fidelity
+//! bugs live below the backend adapter: a missing reply, an error code nobody
+//! upstream ever sees, or a completion that lands before the answer it
+//! belongs to.
+
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Write;
+use std::process::Child;
+use std::process::ChildStdin;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// One fake child process and the lines it writes, oldest first.
+struct Fake {
+    child: Child,
+    stdin: ChildStdin,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Fake {
+    fn spawn(environment: &[(&str, &str)]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fake-codex"))
+            .arg("app-server")
+            // Pin the middle of generated ids so they are predictable.
+            .env("FAKE_CODEX_RUN", "run1")
+            .envs(environment.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the fake starts");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").expect("the fake takes the line");
+        self.stdin.flush().expect("the line is flushed");
+    }
+
+    fn next(&self) -> String {
+        self.lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake answers in time")
+    }
+
+    /// Reads until a line contains `marker` and returns every line read,
+    /// the matching one last.
+    fn until(&self, marker: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let line = self.next();
+            let matched = line.contains(marker);
+            seen.push(line);
+            if matched {
+                return seen;
+            }
+        }
+    }
+
+    /// Starts a thread and returns its generated id.
+    #[allow(dead_code)]
+    fn thread(&mut self) -> String {
+        self.send(r#"{"id":1,"method":"thread/start","params":{"cwd":"/work"}}"#);
+        let reply = self.until("\"thread\":").pop().expect("the start reply");
+        extract_id(&reply)
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The first quoted `id` value in a line.
+#[allow(dead_code)]
+fn extract_id(line: &str) -> String {
+    let start = line.find("\"id\":\"").expect("a quoted id in the line") + "\"id\":\"".len();
+    let end = line[start..].find('"').expect("the id closes") + start;
+    line[start..end].to_owned()
+}
+
+#[test]
+fn turn_start_on_an_unknown_thread_replies_with_thread_not_found() {
+    let mut fake = Fake::spawn(&[]);
+    fake.send(
+        r#"{"id":7,"method":"turn/start","params":{"threadId":"missing","input":[{"type":"text","text":"hi"}]}}"#,
+    );
+    let reply = fake.until("\"id\":7").pop().expect("the start reply");
+    assert!(
+        reply.contains("\"code\":-32600") && reply.contains("thread not found"),
+        "an unknown thread is refused like every sibling method: {reply}"
+    );
+}
