@@ -260,21 +260,30 @@ pub(crate) fn a_history_boundary_is_exact() {
 
     let first = MessageId::try_new("msg_1").expect("message id");
     let boundary = MessageId::try_new("msg_2").expect("message id");
+    let session = identity::SessionKey::new(
+        identity::ServerId::new(),
+        identity::SessionId::try_new("ses_history").expect("session id"),
+    );
     let candidates = vec![
         CandidateBoundary {
+            session: session.clone(),
             message: first.clone(),
             text: "first".into(),
             synthetic: false,
         },
         CandidateBoundary {
+            session: session.clone(),
             message: boundary.clone(),
             text: "second".into(),
             synthetic: false,
         },
     ];
-    assert_eq!(select_boundary(&candidates, 1), Some(boundary.clone()));
     assert_eq!(
-        fork_choice(ForkMode::Before, select_boundary(&candidates, 1)),
+        select_boundary(&candidates, &session, 1),
+        Some(boundary.clone())
+    );
+    assert_eq!(
+        fork_choice(ForkMode::Before, select_boundary(&candidates, &session, 1)),
         Some(client_core::ForkChoice {
             before: Some(boundary.clone())
         })

@@ -772,6 +772,7 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
     let mut review = RewindReview::new(
         key.clone(),
         vec![Boundary {
+            session: key.clone(),
             message: boundary.clone(),
             text: "first".into(),
             created_ms: 0,

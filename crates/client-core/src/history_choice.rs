@@ -7,10 +7,14 @@
 
 use harness_api::RewindModel;
 use identity::MessageId;
+use identity::SessionKey;
 
 /// A candidate boundary from canonical history.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateBoundary {
+    /// Session that owns the candidate. A selection made for another
+    /// session must reject it, however plausible the message looks.
+    pub session: SessionKey,
     /// Canonical message identity.
     pub message: MessageId,
     /// Recoverable text from the canonical message.
@@ -52,12 +56,16 @@ pub fn fork_choice(mode: ForkMode, boundary: Option<MessageId>) -> Option<ForkCh
 
 /// Validates a selected boundary and returns its canonical message identity.
 ///
-/// Synthetic, empty and out-of-range selections are rejected. The caller must
-/// pass boundaries from the captured session only.
+/// Synthetic, empty, out-of-range and foreign-session selections are
+/// rejected: the candidate must belong to the captured session.
 #[must_use]
-pub fn select_boundary(candidates: &[CandidateBoundary], index: usize) -> Option<MessageId> {
+pub fn select_boundary(
+    candidates: &[CandidateBoundary],
+    session: &SessionKey,
+    index: usize,
+) -> Option<MessageId> {
     let candidate = candidates.get(index)?;
-    if candidate.synthetic || candidate.text.trim().is_empty() {
+    if candidate.session != *session || candidate.synthetic || candidate.text.trim().is_empty() {
         return None;
     }
     Some(candidate.message.clone())
@@ -150,8 +158,16 @@ mod tests {
         MessageId::try_new(value).expect("message id")
     }
 
-    fn boundary(value: &str, text: &str, synthetic: bool) -> CandidateBoundary {
+    fn owner_session() -> SessionKey {
+        SessionKey::new(
+            identity::ServerId::new(),
+            identity::SessionId::try_new("ses_owner").expect("session id"),
+        )
+    }
+
+    fn boundary(owner: &SessionKey, value: &str, text: &str, synthetic: bool) -> CandidateBoundary {
         CandidateBoundary {
+            session: owner.clone(),
             message: message(value),
             text: text.into(),
             synthetic,
@@ -177,17 +193,29 @@ mod tests {
 
     #[test]
     fn boundary_selection_rejects_synthetic_empty_and_out_of_range() {
+        let owner = owner_session();
         let candidates = vec![
-            boundary("msg_1", "first", false),
-            boundary("msg_2", "", false),
-            boundary("msg_3", "typed", true),
-            boundary("msg_4", "fourth", false),
+            boundary(&owner, "msg_1", "first", false),
+            boundary(&owner, "msg_2", "", false),
+            boundary(&owner, "msg_3", "typed", true),
+            boundary(&owner, "msg_4", "fourth", false),
         ];
-        assert_eq!(select_boundary(&candidates, 0), Some(message("msg_1")));
-        assert_eq!(select_boundary(&candidates, 3), Some(message("msg_4")));
-        assert_eq!(select_boundary(&candidates, 1), None);
-        assert_eq!(select_boundary(&candidates, 2), None);
-        assert_eq!(select_boundary(&candidates, 4), None);
+        assert_eq!(
+            select_boundary(&candidates, &owner, 0),
+            Some(message("msg_1"))
+        );
+        assert_eq!(
+            select_boundary(&candidates, &owner, 3),
+            Some(message("msg_4"))
+        );
+        assert_eq!(select_boundary(&candidates, &owner, 1), None);
+        assert_eq!(select_boundary(&candidates, &owner, 2), None);
+        assert_eq!(select_boundary(&candidates, &owner, 4), None);
+        let foreign = SessionKey::new(
+            owner.server(),
+            identity::SessionId::try_new("ses_other").expect("session id"),
+        );
+        assert_eq!(select_boundary(&candidates, &foreign, 0), None);
     }
 
     #[test]

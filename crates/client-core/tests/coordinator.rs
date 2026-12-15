@@ -415,6 +415,7 @@ async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
     let mut review = client_core::RewindReview::new(
         a.clone(),
         vec![client_core::Boundary {
+            session: a.clone(),
             message: boundary.clone(),
             text: "first".into(),
             created_ms: 0,
@@ -871,6 +872,7 @@ async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
     let mut review = client_core::RewindReview::new(
         a.clone(),
         vec![client_core::Boundary {
+            session: a.clone(),
             message: boundary.clone(),
             text: "first".into(),
             created_ms: 0,
