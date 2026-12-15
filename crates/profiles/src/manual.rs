@@ -122,8 +122,11 @@ pub fn pair_manual_at(
         codex: None,
         amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
+        // Audit #173: re-pairing preserves the existing alias and pairing
+        // time when the caller supplies neither, like the pairing path.
         alias: alias
             .filter(|value| !value.trim().is_empty())
+            .or_else(|| previous.and_then(|profile| profile.alias.clone()))
             .or_else(|| Some(default_alias(&endpoint))),
         endpoint: endpoint.base().to_string().trim_end_matches('/').to_owned(),
         local: false,
@@ -131,7 +134,7 @@ pub fn pair_manual_at(
         local_source: None,
         auth_ref,
         allow_plaintext: security == TransportSecurity::AllowPlaintext,
-        paired_at_ms: now_ms(),
+        paired_at_ms: previous.map_or_else(now_ms, |profile| profile.paired_at_ms),
     };
     crate::journal_credentials(store, &reference, previous)?;
     crate::pairing::commit(secrets, &reference, password.as_ref(), || {
@@ -477,6 +480,43 @@ mod tests {
             "original"
         );
         assert_eq!(store.profile(server).expect("read"), Some(profile));
+    }
+
+    #[test]
+    fn re_pairing_preserves_alias_and_pairing_time_when_caller_supplies_neither() {
+        // Regression for audit #173.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let seeded = ServerProfile {
+            codex: None,
+            amaretto: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: Some("Keep me".into()),
+            endpoint: "https://old.example.test".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: None,
+            allow_plaintext: false,
+            paired_at_ms: 42,
+        };
+        store.put_profile(server, &seeded).expect("seed");
+        pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://new.example.test",
+            TransportSecurity::TlsOnly,
+            None,
+            None,
+        )
+        .expect("re-pair");
+        let stored = store.profile(server).expect("read").expect("profile");
+        assert_eq!(stored.alias.as_deref(), Some("Keep me"));
+        assert_eq!(stored.paired_at_ms, 42);
+        assert_eq!(stored.endpoint, "https://new.example.test");
     }
 
     #[test]
