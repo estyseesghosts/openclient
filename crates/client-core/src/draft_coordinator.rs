@@ -138,15 +138,22 @@ impl<D> DraftCoordinator<D> {
     }
 
     /// Removes the submissions whose dispatch was dropped, with their drafts.
+    ///
+    /// A report whose submission is no longer pending (settled another
+    /// way, or from before a clear) is put back in the ledger rather than
+    /// silently consumed, so its classification is not lost unnoticed.
     pub(crate) fn take_dropped(&mut self) -> Vec<(PendingSubmission<D>, Admission)> {
         let dropped = self.retirements.drain();
-        dropped
-            .into_iter()
-            .filter_map(|(operation, admission)| {
-                let finished = self.admission.finish_stopped(operation.get())?;
-                Some((finished.pending, admission))
-            })
-            .collect()
+        let mut retired = Vec::new();
+        let mut orphans = Vec::new();
+        for (operation, admission) in dropped {
+            match self.admission.finish_stopped(operation.get()) {
+                Some(finished) => retired.push((finished.pending, admission)),
+                None => orphans.push((operation, admission)),
+            }
+        }
+        self.retirements.restore(orphans);
+        retired
     }
 
     /// Removes every outstanding submission; those not proven unsent may be
@@ -217,9 +224,15 @@ impl<D> DraftCoordinator<D> {
     }
 
     /// Drops remembered drafts and admission state.
+    ///
+    /// The retirement ledger is reset with them: reports queued before
+    /// the clear belong to the discarded lifecycle, and guards still
+    /// outstanding report into the discarded ledger when they drop, so
+    /// they cannot surface as orphans in the next lifecycle.
     pub fn clear(&mut self) {
         self.remembered.clear();
         self.admission = AdmissionState::new();
+        self.retirements = RetirementLedger::default();
     }
 }
 
@@ -286,6 +299,37 @@ mod tests {
             .expect("first submission");
         assert_eq!(finished.pending.draft, "first");
         assert_eq!(drafts.pending_len(), 0);
+    }
+
+    #[test]
+    fn clear_resets_the_retirement_ledger_and_orphans_are_not_consumed() {
+        use crate::dispatch_guard::Admission;
+
+        let a = session(ServerId::new(), "ses_a");
+        let mut drafts = DraftCoordinator::new();
+        drafts.begin_submission(OperationId::new(1), a.clone(), "first".to_owned());
+        let stale_guard = drafts.guard(OperationId::new(1));
+        drafts.clear();
+        // The pre-clear guard now reports into the discarded ledger, and
+        // the report queued before the clear is gone with that lifecycle.
+        drop(stale_guard);
+        assert!(drafts.retirements.drain().is_empty());
+
+        // A report whose submission already settled is an orphan: it is
+        // put back, not silently consumed by take_dropped.
+        drafts.begin_submission(OperationId::new(2), a.clone(), "second".to_owned());
+        let guard = drafts.guard(OperationId::new(2));
+        drop(guard);
+        let finished = drafts
+            .finish(OperationId::new(2), &outcome(), Some(&a), true)
+            .expect("settled by its outcome");
+        assert_eq!(finished.pending.draft, "second");
+        assert!(drafts.take_dropped().is_empty());
+        assert_eq!(
+            drafts.retirements.drain(),
+            vec![(OperationId::new(2), Admission::NotSent)],
+            "the orphan report must be retained for its owner"
+        );
     }
 
     #[test]

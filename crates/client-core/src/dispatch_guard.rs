@@ -47,6 +47,17 @@ impl RetirementLedger {
         std::mem::take(&mut *self.lock())
     }
 
+    /// Puts reports back, ahead of later ones, for callers that could not
+    /// classify them yet. A report is never silently consumed.
+    pub(crate) fn restore(&self, mut reports: Vec<(OperationId, Admission)>) {
+        if reports.is_empty() {
+            return;
+        }
+        let mut held = self.lock();
+        reports.extend(std::mem::take(&mut *held));
+        *held = reports;
+    }
+
     // Every update is a single push or take, so a poisoned list is still whole.
     fn lock(&self) -> MutexGuard<'_, Vec<(OperationId, Admission)>> {
         self.dropped.lock().unwrap_or_else(PoisonError::into_inner)
