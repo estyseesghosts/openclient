@@ -201,6 +201,11 @@ impl ConversationStore {
                     .saturating_mul(size_of::<Diagnostic>()),
             )
             .saturating_add(
+                self.part_ordinals
+                    .capacity()
+                    .saturating_mul(size_of::<((ItemId, bool), Vec<usize>)>() + 1),
+            )
+            .saturating_add(
                 self.dirty_payload_ids
                     .borrow()
                     .capacity()
@@ -242,6 +247,12 @@ impl ConversationStore {
             bytes = bytes
                 .saturating_add(diagnostic.kind().len())
                 .saturating_add(diagnostic.excerpt().len());
+        }
+        for ((id, _), slots) in &self.part_ordinals {
+            bytes = bytes
+                .saturating_add(item_heap_bytes(id))
+                .saturating_add(slots.capacity().saturating_mul(size_of::<usize>()))
+                .saturating_add(size_of::<usize>());
         }
         bytes
     }
@@ -381,6 +392,10 @@ impl ConversationStore {
         while self.seen_events.len() > SEEN_EVENT_HISTORY {
             if let Some(expired) = self.seen_events.pop_front() {
                 self.seen_set.remove(&expired);
+                // An evicted id can no longer be recognized as a duplicate,
+                // so a replayed stream may apply twice. Flag reconciliation
+                // instead of pretending dedupe still covers the whole stream.
+                self.requires_reconciliation = true;
             }
         }
         true

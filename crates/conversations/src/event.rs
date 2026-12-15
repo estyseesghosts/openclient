@@ -106,164 +106,212 @@ impl ConversationStore {
             | ConversationChange::ToolChildrenReplaced { target, .. } => target.item(),
         };
         self.ensure_session(id.session())?;
-        if let Some(event_id) = event.native_event() {
-            if !self.remember_event(event_id) {
+        let pending_event_id = event.native_event().cloned();
+        if let Some(event_id) = &pending_event_id {
+            if self.seen_set.contains(event_id) {
                 return Ok(EventOutcome::Ignored(IgnoreReason::Duplicate));
             }
         }
-        let changed = match event.change() {
-            ConversationChange::EntryStarted(entry) => {
-                if self.index.contains_key(entry.item()) {
-                    false
-                } else {
-                    self.removed.remove(entry.item());
-                    self.entries.push(MessageEntry {
-                        message: entry.clone(),
-                        content_rev: self.revision,
-                    });
-                    self.rebuild_index();
-                    true
-                }
-            }
-            ConversationChange::EntryReplaced(entry) => {
-                if let Some(index) = self.index.get(entry.item()).copied() {
-                    if self.entries[index].message == *entry {
-                        false
-                    } else {
-                        self.entries[index].message = entry.clone();
+        let existed_before = self.index.contains_key(&id);
+        let removed_before = self.removed.get(&id).copied();
+        let changed_result = {
+            let mut apply_change = || -> Result<bool, ConversationError> {
+                Ok(match event.change() {
+                    ConversationChange::EntryStarted(entry) => {
+                        if self.index.contains_key(entry.item()) {
+                            false
+                        } else {
+                            self.removed.remove(entry.item());
+                            self.entries.push(MessageEntry {
+                                message: entry.clone(),
+                                content_rev: self.revision,
+                            });
+                            self.rebuild_index();
+                            true
+                        }
+                    }
+                    ConversationChange::EntryReplaced(entry) => {
+                        if let Some(index) = self.index.get(entry.item()).copied() {
+                            if self.entries[index].message == *entry {
+                                false
+                            } else {
+                                self.entries[index].message = entry.clone();
+                                self.rebuild_part_ordinals(entry.item());
+                                true
+                            }
+                        } else {
+                            self.removed.remove(entry.item());
+                            self.entries.push(MessageEntry {
+                                message: entry.clone(),
+                                content_rev: self.revision,
+                            });
+                            self.rebuild_index();
+                            true
+                        }
+                    }
+                    ConversationChange::EntryRemoved(item) => {
+                        // An unknown item still tombstones: a removal can legitimately
+                        // arrive before the snapshot page that carried the item, and
+                        // forgetting it would let that stale page resurrect it.
+                        if let Some(index) = self.index.get(item).copied() {
+                            self.entries.remove(index);
+                            self.rebuild_index();
+                            self.part_ordinals
+                                .retain(|(part_item, _), _| part_item != item);
+                            self.record_full_rebuild();
+                        }
                         true
                     }
-                } else {
-                    self.removed.remove(entry.item());
-                    self.entries.push(MessageEntry {
-                        message: entry.clone(),
-                        content_rev: self.revision,
-                    });
-                    self.rebuild_index();
-                    true
-                }
-            }
-            ConversationChange::EntryRemoved(item) => {
-                if let Some(index) = self.index.get(item).copied() {
-                    self.entries.remove(index);
-                    self.rebuild_index();
-                    self.record_full_rebuild();
-                }
-                true
-            }
-            ConversationChange::TextStarted { target, kind } => self.ensure_part(target, *kind)?,
-            ConversationChange::TextDelta {
-                target,
-                kind,
-                delta,
-            } => self.update_text(target, *kind, delta, false)?,
-            ConversationChange::TextFinalized { target, kind, text } => {
-                self.update_text(target, *kind, text, true)?
-            }
-            ConversationChange::ToolInputStarted { target, name } => {
-                self.ensure_tool(target, name)?
-            }
-            ConversationChange::ToolInputDelta { target, delta } => {
-                self.update_tool_input(target, delta, false)?
-            }
-            ConversationChange::ToolInputFinalized { target, text } => {
-                self.update_tool_input(target, text, true)?
-            }
-            ConversationChange::ToolCalled {
-                target,
-                input,
-                executed,
-            } => {
-                let tool = self.tool_mut(target)?;
-                tool.executed = *executed;
-                tool.state = ToolState::Running {
-                    input: input.clone(),
-                    metadata: DataValue::Null,
-                };
-                true
-            }
-            ConversationChange::ToolProgress { target, metadata } => {
-                let tool = self.tool_mut(target)?;
-                if let ToolState::Running {
-                    metadata: current, ..
-                } = &mut tool.state
-                {
-                    if current == metadata {
-                        false
-                    } else {
-                        *current = metadata.clone();
+                    ConversationChange::TextStarted { target, kind } => {
+                        self.ensure_part(target, *kind)?
+                    }
+                    ConversationChange::TextDelta {
+                        target,
+                        kind,
+                        delta,
+                    } => self.update_text(target, *kind, delta, false)?,
+                    ConversationChange::TextFinalized { target, kind, text } => {
+                        self.update_text(target, *kind, text, true)?
+                    }
+                    ConversationChange::ToolInputStarted { target, name } => {
+                        self.ensure_tool(target, name)?
+                    }
+                    ConversationChange::ToolInputDelta { target, delta } => {
+                        self.update_tool_input(target, delta, false)?
+                    }
+                    ConversationChange::ToolInputFinalized { target, text } => {
+                        self.update_tool_input(target, text, true)?
+                    }
+                    ConversationChange::ToolCalled {
+                        target,
+                        input,
+                        executed,
+                    } => {
+                        let tool = self.tool_mut(target)?;
+                        tool.executed = *executed;
+                        tool.state = ToolState::Running {
+                            input: input.clone(),
+                            metadata: DataValue::Null,
+                        };
                         true
                     }
-                } else {
-                    false
-                }
-            }
-            ConversationChange::ToolOutputDelta { target, delta } => match self.tool_mut(target) {
-                Ok(tool) => match &mut tool.state {
-                    ToolState::Running { metadata, .. } => append_running_output(metadata, delta),
-                    _ => false,
-                },
-                Err(
-                    ConversationError::UnknownMessage(_) | ConversationError::UnknownToolCall(_),
-                ) => false,
-                Err(error) => return Err(error),
-            },
-            ConversationChange::ToolSucceeded {
-                target,
-                content,
-                executed,
-            } => {
-                let tool = self.tool_mut(target)?;
-                let input = match &tool.state {
-                    ToolState::Running { input, .. } | ToolState::Completed { input, .. } => {
-                        input.clone()
+                    ConversationChange::ToolProgress { target, metadata } => {
+                        let tool = self.tool_mut(target)?;
+                        if let ToolState::Running {
+                            metadata: current, ..
+                        } = &mut tool.state
+                        {
+                            if current == metadata {
+                                false
+                            } else {
+                                *current = metadata.clone();
+                                true
+                            }
+                        } else {
+                            false
+                        }
                     }
-                    _ => DataValue::Null,
-                };
-                tool.executed = *executed;
-                tool.state = ToolState::Completed {
-                    input,
-                    content: content.clone(),
-                    metadata: DataValue::Null,
-                };
-                true
-            }
-            ConversationChange::ToolFailed {
-                target,
-                error,
-                content,
-                executed,
-            } => {
-                let tool = self.tool_mut(target)?;
-                let input = match &tool.state {
-                    ToolState::Running { input, .. } | ToolState::Completed { input, .. } => {
-                        input.clone()
+                    ConversationChange::ToolOutputDelta { target, delta } => {
+                        match self.tool_mut(target) {
+                            Ok(tool) => match &mut tool.state {
+                                ToolState::Running { metadata, .. } => {
+                                    append_running_output(metadata, delta)
+                                }
+                                _ => false,
+                            },
+                            Err(
+                                ConversationError::UnknownMessage(_)
+                                | ConversationError::UnknownToolCall(_),
+                            ) => false,
+                            Err(error) => return Err(error),
+                        }
                     }
-                    _ => DataValue::Null,
-                };
-                tool.executed = *executed;
-                tool.state = ToolState::Error {
-                    input,
-                    error: error.clone(),
-                    content: content.clone(),
-                    metadata: DataValue::Null,
-                };
-                true
-            }
-            ConversationChange::ToolReplaced { target, tool } => self.replace_tool(target, tool)?,
-            ConversationChange::ToolChildrenReplaced { target, children } => {
-                let tool = self.tool_mut(target)?;
-                if tool.children == *children {
-                    false
-                } else {
-                    tool.children = children.clone();
-                    true
+                    ConversationChange::ToolSucceeded {
+                        target,
+                        content,
+                        executed,
+                    } => {
+                        let tool = self.tool_mut(target)?;
+                        let input = match &tool.state {
+                            ToolState::Running { input, .. }
+                            | ToolState::Completed { input, .. } => input.clone(),
+                            _ => DataValue::Null,
+                        };
+                        tool.executed = *executed;
+                        tool.state = ToolState::Completed {
+                            input,
+                            content: content.clone(),
+                            metadata: DataValue::Null,
+                        };
+                        true
+                    }
+                    ConversationChange::ToolFailed {
+                        target,
+                        error,
+                        content,
+                        executed,
+                    } => {
+                        let tool = self.tool_mut(target)?;
+                        let input = match &tool.state {
+                            ToolState::Running { input, .. }
+                            | ToolState::Completed { input, .. } => input.clone(),
+                            _ => DataValue::Null,
+                        };
+                        tool.executed = *executed;
+                        tool.state = ToolState::Error {
+                            input,
+                            error: error.clone(),
+                            content: content.clone(),
+                            metadata: DataValue::Null,
+                        };
+                        true
+                    }
+                    ConversationChange::ToolReplaced { target, tool } => {
+                        self.replace_tool(target, tool)?
+                    }
+                    ConversationChange::ToolChildrenReplaced { target, children } => {
+                        let tool = self.tool_mut(target)?;
+                        if tool.children == *children {
+                            false
+                        } else {
+                            tool.children = children.clone();
+                            true
+                        }
+                    }
+                    ConversationChange::TurnStarted(_) | ConversationChange::Diagnostic(_) => {
+                        unreachable!("non-content events returned above")
+                    }
+                })
+            };
+            apply_change()
+        };
+        let changed = match changed_result {
+            Ok(changed) => changed,
+            Err(error) => {
+                // Roll back an entry pushed by a helper that then failed,
+                // so no phantom row survives, and leave the event unseen so
+                // a redelivery can be applied once its prerequisites land.
+                if !existed_before {
+                    if let Some(position) = self.index.get(&id).copied() {
+                        self.entries.remove(position);
+                        self.rebuild_index();
+                    }
+                    self.part_ordinals.retain(|(item, _), _| *item != *id);
+                    match removed_before {
+                        Some(revision) => {
+                            self.removed.insert(id.clone(), revision);
+                        }
+                        None => {
+                            self.removed.remove(&id);
+                        }
+                    }
                 }
-            }
-            ConversationChange::TurnStarted(_) | ConversationChange::Diagnostic(_) => {
-                unreachable!("non-content events returned above")
+                return Err(error);
             }
         };
+        if let Some(event_id) = &pending_event_id {
+            self.remember_event(event_id);
+        }
         if changed {
             match event.change() {
                 ConversationChange::TextStarted { .. }
