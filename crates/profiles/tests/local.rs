@@ -628,6 +628,52 @@ fn migration_preserves_cached_sessions_and_drafts() {
 }
 
 #[test]
+fn migrated_profile_is_rebuilt_under_the_given_state_root() {
+    // Regression for audit #180: the explicit root must not be ignored
+    // for a migrated (local_source) profile. The channel is preserved;
+    // the absolute path is rebuilt under the given root.
+    let fixture = Fixture::new();
+    fixture.write_record(FIRST);
+    let server = ServerId::new();
+    fixture
+        .store
+        .put_profile(
+            server,
+            &ServerProfile {
+                codex: None,
+                amaretto: None,
+                harness: storage_redb::HarnessKind::OpenCode,
+                alias: Some("Local OpenCode".into()),
+                endpoint: "http://127.0.0.1:4096/".into(),
+                local: true,
+                local_installation: Some("svc_1".into()),
+                local_source: Some(storage_redb::LocalSourceRecord::new(
+                    "local".to_owned(),
+                    "/nonexistent-old-home/opencode/service-local.json".to_owned(),
+                )),
+                auth_ref: None,
+                allow_plaintext: true,
+                paired_at_ms: 11,
+            },
+        )
+        .expect("migrated profile");
+
+    let resolved = profiles::resolve_stored_local_at(
+        &fixture.store,
+        &fixture.secrets,
+        server,
+        Some(fixture.directory.path()),
+    )
+    .expect("resolve under the given root")
+    .expect("the service exists under the given root");
+    assert_eq!(resolved.server(), server);
+    let stored = fixture.store.profile(server).expect("read").expect("profile");
+    let source = stored.local_source.expect("source persists");
+    assert_eq!(source.channel, "local");
+    assert_eq!(source.path, fixture.registration().path().display().to_string());
+}
+
+#[test]
 fn repair_rebinds_a_missing_credential_under_the_same_server_id() {
     let fixture = Fixture::new();
     fixture.write_record(FIRST);
