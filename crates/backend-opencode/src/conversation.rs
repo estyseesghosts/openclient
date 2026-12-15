@@ -624,18 +624,28 @@ pub fn decode_history_entry(
     let message: wire::Message = serde::Deserialize::deserialize(raw)?;
     let (id, timestamp, content) = match message {
         wire::Message::Unknown => return Ok(HistoryEntry::Diagnostic(diagnostic("message", raw))),
-        wire::Message::User(m) => (
-            m.id,
-            m.time,
-            domain::EntryContent::User {
-                text: m.text,
-                attachments: m
-                    .files
-                    .into_iter()
-                    .map(owned_data)
-                    .collect::<Result<_, _>>()?,
-            },
-        ),
+        wire::Message::User(m) => {
+            // A background-result notice is harness input delivered
+            // in a user message, not user prose: mark it synthetic
+            // (text verbatim) so renderers can tell it apart from
+            // what the person actually typed.
+            let content = if m.text.trim_start().starts_with("<background-result") {
+                domain::EntryContent::Synthetic {
+                    text: m.text,
+                    description: Some("background result".to_owned()),
+                }
+            } else {
+                domain::EntryContent::User {
+                    text: m.text,
+                    attachments: m
+                        .files
+                        .into_iter()
+                        .map(owned_data)
+                        .collect::<Result<_, _>>()?,
+                }
+            };
+            (m.id, m.time, content)
+        }
         wire::Message::Synthetic(m) => (
             m.id,
             m.time,
@@ -1710,6 +1720,39 @@ mod tests {
         assert!(derived.applicable);
         assert!(derived.children.is_empty(), "an empty patch is no patch");
         assert!(derived.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn background_result_user_messages_become_synthetic() {
+        let text = "<background-result id=\"b1\">agent answer</background-result>";
+        let raw = json!({"type": "user", "id": "msg_1", "time": {"created": 1}, "text": text});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, domain::EntryContent::Synthetic { text: kept, description }
+            if kept == text && description.as_deref() == Some("background result"))
+        );
+
+        // Leading whitespace does not disguise a notice, and the
+        // text is preserved verbatim either way.
+        let padded = format!("  {text}");
+        let raw = json!({"type": "user", "id": "msg_1", "time": {"created": 1}, "text": padded});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, domain::EntryContent::Synthetic { text: kept, .. }
+            if kept == &padded)
+        );
+
+        let raw = json!({"type": "user", "id": "msg_1", "time": {"created": 1}, "text": "hello"});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, domain::EntryContent::User { text, .. } if text == "hello")
+        );
     }
 
     #[test]

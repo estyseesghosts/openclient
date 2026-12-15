@@ -142,7 +142,8 @@ pub fn classify(name: &str) -> ToolCategory {
         "bash" | "shell" => ToolCategory::Shell,
         "execute" => ToolCategory::Code,
         "webfetch" | "websearch" | "fetch" => ToolCategory::Web,
-        "task" | "agent" | "subagent" => ToolCategory::Delegate,
+        "task" | "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
+        | "agent_integrate" | "subagent" => ToolCategory::Delegate,
         _ => ToolCategory::Other,
     }
 }
@@ -313,7 +314,10 @@ pub fn label(tool: &ToolCall, path: Option<&str>, diff: Option<&DiffPreview>) ->
         ToolCategory::Shell => string_arg(input, &["command", "description"]),
         ToolCategory::Code => string_arg(input, &["description", "language", "code"]),
         ToolCategory::Web => string_arg(input, &["url", "query", "description"]),
-        ToolCategory::Delegate => string_arg(input, &["description", "prompt", "task"]),
+        ToolCategory::Delegate => string_arg(
+            input,
+            &["description", "prompt", "task", "agent", "name", "id"],
+        ),
         ToolCategory::Other => string_arg(input, &["description", "path", "command", "query"]),
     };
     let prefix = match category {
@@ -927,6 +931,39 @@ mod tests {
             "Ran 1 other tool",
             "an unknown prefix is never attributed to a server"
         );
+    }
+
+    #[test]
+    fn agent_family_classifies_and_summarises_as_delegate() {
+        for name in [
+            "task",
+            "agent",
+            "agent_result",
+            "agent_send",
+            "agent_status",
+            "agent_stop",
+            "agent_integrate",
+            "subagent",
+        ] {
+            assert_eq!(classify(name), ToolCategory::Delegate, "{name}");
+        }
+        assert_eq!(classify("wait"), ToolCategory::Other);
+        let children: Vec<ToolChild> = ["agent", "agent_result", "agent_send"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                build_child(
+                    &edit(name, serde_json::json!({ "agent": "scout" })),
+                    TranscriptItemId::from_encoded(format!("agent-{index}")),
+                )
+            })
+            .collect();
+        assert!(
+            children[0].label.starts_with("Delegate scout"),
+            "{}",
+            children[0].label
+        );
+        assert_eq!(summarize(&children), "Delegated 3 tasks");
     }
 
     #[test]

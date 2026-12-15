@@ -340,7 +340,13 @@ fn turn_note_events() -> Vec<Event> {
             "context",
             "<context-file path=\"/a\">rules</context-file>",
         ),
-        user_event(4, "hi"),
+        turn_note_event(
+            4,
+            "subagent",
+            "Background agent scout (child-1) finished (done). \
+             Read its answer with agent_result id child-1.",
+        ),
+        user_event(5, "hi"),
     ]
 }
 
@@ -903,7 +909,7 @@ async fn history_nests_scripts_and_prompts_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn turn_notes_stay_out_of_the_transcript() {
+async fn completion_notes_become_synthetic_and_other_notes_stay_out() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
         amaretto_proto::client::SESSION_HISTORY => {
             Step::send(vec![history_reply(frame, turn_note_events())])
@@ -920,10 +926,22 @@ async fn turn_notes_stay_out_of_the_transcript() {
         .history(&key, &HistoryQuery::default())
         .await
         .expect("history");
-    // Turn notes are harness-to-agent system messages: only the user
-    // message itself reaches the transcript.
-    assert_eq!(page.records.len(), 1);
+    // The subagent completion note is harness input retained as a
+    // synthetic entry, verbatim; the other turn notes (instructions,
+    // permission and context changes) stay out of the transcript,
+    // and the user message remains ordinary user text.
+    assert_eq!(page.records.len(), 2);
     let harness_api::HistoryRecord::Entry(entry) = &page.records[0] else {
+        return;
+    };
+    assert!(matches!(
+        &entry.content,
+        EntryContent::Synthetic { text, description }
+            if text == "Background agent scout (child-1) finished (done). \
+                          Read its answer with agent_result id child-1."
+            && description.as_deref() == Some("background result")
+    ));
+    let harness_api::HistoryRecord::Entry(entry) = &page.records[1] else {
         return;
     };
     assert!(matches!(

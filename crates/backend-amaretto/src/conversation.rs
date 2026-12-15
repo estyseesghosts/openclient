@@ -1194,11 +1194,28 @@ impl<'a> Projector<'a> {
             }
             amaretto_proto::events::TURN_NOTE => {
                 // Turn notes are system messages from the harness to
-                // the agent, not transcript content: user bubbles are
-                // for user messages only, and the notes would just be
-                // noise. A malformed note is still worth flagging.
-                if payload_of::<TurnNotePayload>(event).is_none() {
-                    self.diagnostic(event, "turn-note", "");
+                // the agent, not user prose. A subagent completion
+                // note (a background agent finished; read its answer
+                // with agent_result) is retained as a synthetic
+                // entry so renderers can mark it as harness input;
+                // other notes (instructions, context, permission
+                // changes) stay out of the transcript. A malformed
+                // note is still worth flagging.
+                match payload_of::<TurnNotePayload>(event) {
+                    Some(payload) if payload.source == "subagent" => {
+                        let entry = entry(
+                            self.session,
+                            format!("turn-note-{}", event.seq),
+                            event,
+                            EntryContent::Synthetic {
+                                text: payload.text,
+                                description: Some("background result".to_owned()),
+                            },
+                        );
+                        self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+                    }
+                    Some(_) => {}
+                    None => self.diagnostic(event, "turn-note", ""),
                 }
             }
             amaretto_proto::events::NOTICE => {
@@ -2135,12 +2152,34 @@ impl LiveTranslator {
                 }
             }
             amaretto_proto::events::TURN_NOTE => match payload_of::<TurnNotePayload>(event) {
-                Some(payload) => plain(ServerChange::TurnNote {
-                    session: sid,
-                    source: payload.source,
-                    reference: payload.reference,
-                    text: payload.text,
-                }),
+                Some(payload) => {
+                    // A subagent completion note also lands in the
+                    // store as a synthetic entry (as in batch); the
+                    // TurnNote change stays as the live hint. Other
+                    // notes remain ephemeral only.
+                    let content = (payload.source == "subagent").then(|| {
+                        let entry = entry(
+                            session,
+                            format!("turn-note-{}", event.seq),
+                            event,
+                            EntryContent::Synthetic {
+                                text: payload.text.clone(),
+                                description: Some("background result".to_owned()),
+                            },
+                        );
+                        self.entry_update(session, event, entry)
+                    });
+                    ServerEvent {
+                        created,
+                        change: ServerChange::TurnNote {
+                            session: sid,
+                            source: payload.source,
+                            reference: payload.reference,
+                            text: payload.text,
+                        },
+                        content,
+                    }
+                }
                 None => plain(ServerChange::Undecodable(event.kind.clone())),
             },
             amaretto_proto::events::PLAN_PROPOSED => {
@@ -3072,6 +3111,59 @@ mod tests {
             !children.iter().any(|child| child.id == "call_1/s-1/sc-new"),
             "the past-cap result was not synthesised into the list"
         );
+    }
+
+    #[test]
+    fn subagent_wake_notes_become_synthetic_entries_in_batch_and_live() {
+        let key = session();
+        let wake_text = "Background agent scout (child-1) finished (done). \
+                         Read its answer with agent_result id child-1.\n\nfinal answer";
+        let wake = event(
+            1,
+            amaretto_proto::events::TURN_NOTE,
+            TurnNotePayload {
+                source: "subagent".to_owned(),
+                reference: Some("child-1".to_owned()),
+                text: wake_text.to_owned(),
+            },
+        );
+        let user = event(
+            2,
+            amaretto_proto::events::USER_MESSAGE,
+            UserMessagePayload {
+                content: vec![IrBlock::Text {
+                    text: "hi".to_owned(),
+                }],
+                steer: false,
+            },
+        );
+        let records = decode_events(&key, &[wake.clone(), user.clone()]);
+        assert_eq!(records.len(), 2);
+        let HistoryRecord::Entry(entry) = &records[0].record else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, EntryContent::Synthetic { text, description }
+            if text == wake_text && description.as_deref() == Some("background result"))
+        );
+        let HistoryRecord::Entry(entry) = &records[1].record else {
+            panic!("expected entry")
+        };
+        assert!(matches!(&entry.content, EntryContent::User { text, .. } if text == "hi"));
+
+        // Live, the same note carries a synthetic entry update
+        // alongside its TurnNote hint; ordinary user text stays User.
+        let mut translator = LiveTranslator::default();
+        let live_wake = translator.translate(&key, &wake);
+        assert!(matches!(
+            content_change(&live_wake),
+            ConversationChange::EntryStarted(entry) if matches!(&entry.content, EntryContent::Synthetic { text, .. } if text == wake_text)
+        ));
+        let live_user = translator.translate(&key, &user);
+        assert!(matches!(
+            content_change(&live_user),
+            ConversationChange::EntryStarted(entry) if matches!(&entry.content, EntryContent::User { text, .. } if text == "hi")
+        ));
     }
 
     #[test]
