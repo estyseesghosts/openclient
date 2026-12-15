@@ -14,6 +14,8 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::io::Write;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::json;
 use serde_json::Value;
@@ -54,6 +56,10 @@ struct Server {
     next: u32,
     /// The server request awaiting an answer: its id, thread and purpose.
     waiting: Option<(Value, String, &'static str)>,
+    /// Thread whose review turn has been started and replied to but not yet
+    /// completed. Completion is deferred to a later loop turn so a message
+    /// queued on stdin (an interrupt, say) is handled first.
+    pending_review: Option<String>,
 }
 
 fn send(message: Value) {
@@ -128,6 +134,9 @@ impl Server {
     }
 
     fn finish(&mut self, thread: &str, status: &'static str) {
+        if self.pending_review.as_deref() == Some(thread) {
+            self.pending_review.take();
+        }
         let Some(turn) = self.thread(thread).and_then(|t| t.turns.last_mut()) else {
             return;
         };
@@ -141,6 +150,21 @@ impl Server {
             "thread/status/changed",
             json!({ "threadId": thread, "status": { "type": "idle" } }),
         );
+    }
+
+    /// Completes a deferred review turn, unless a later message (an
+    /// interrupt) already finished it.
+    fn complete_pending_review(&mut self) {
+        let Some(thread_id) = self.pending_review.take() else {
+            return;
+        };
+        let active = self
+            .thread(&thread_id)
+            .and_then(|thread| thread.turns.last())
+            .is_some_and(|turn| turn.status == "inProgress");
+        if active {
+            self.finish(&thread_id, "completed");
+        }
     }
 
     fn run(&mut self, thread: &str, params: &Value) -> Value {
@@ -308,7 +332,7 @@ impl Server {
                 let data: Vec<_> = self
                     .threads
                     .iter()
-                    .filter(|t| t.archived == archived && !t.turns.is_empty())
+                    .filter(|t| t.archived == archived)
                     .map(Thread::value)
                     .collect();
                 json!({ "data": data, "nextCursor": null })
@@ -372,6 +396,17 @@ impl Server {
             "thread/delete" => {
                 self.thread(&thread_id).ok_or_else(missing)?;
                 self.threads.retain(|t| t.id != thread_id);
+                self.goals.remove(&thread_id);
+                if self
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|(_, waiting_thread, _)| waiting_thread == &thread_id)
+                {
+                    self.waiting.take();
+                }
+                if self.pending_review.as_deref() == Some(thread_id.as_str()) {
+                    self.pending_review.take();
+                }
                 json!({})
             }
             "thread/turns/list" => {
@@ -448,6 +483,9 @@ impl Server {
                     "resetsAt": 1_700_000_000 },
                 "secondary": null } }),
             "review/start" => {
+                // Thread existence comes first: a missing thread with a bad
+                // target is thread-not-found, not invalid-target.
+                self.thread(&thread_id).ok_or_else(missing)?;
                 let target = &params["target"];
                 if text(&params, "delivery") != "inline" || text(target, "branch") == "missing" {
                     return Err(json!({ "code": -32602, "message": "invalid review target" }));
@@ -463,18 +501,19 @@ impl Server {
                     });
                 let started = json!({ "id": turn, "status": "inProgress" });
                 // A real review runs asynchronously. Answer with the started
-                // turn first, then report its start, and complete it only
-                // after the answer has had time to land. Completing inline
-                // would put turn/completed ahead of the reply on the wire,
-                // and the backend would never mark the review turn active.
+                // turn first, then report its start, and complete it on a
+                // later loop turn. Completing inline would put
+                // turn/completed ahead of the reply on the wire, and
+                // sleeping here would block the stdin loop and delay an
+                // interrupt queued in that window; deferring lets the next
+                // queued message land before completion.
                 send(json!({ "id": id, "result":
                     { "reviewThreadId": thread_id, "turn": started } }));
                 notify(
                     "turn/started",
                     json!({ "threadId": thread_id, "turn": started }),
                 );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                self.finish(&thread_id, "completed");
+                self.pending_review = Some(thread_id.clone());
                 Value::Null
             }
             "turn/interrupt" => {
@@ -495,6 +534,17 @@ impl Server {
     }
 }
 
+/// Parses one stdin line. Invalid UTF-8 and non-JSON lines return `None`
+/// so the caller can skip them and keep serving instead of exiting.
+fn parse_line(bytes: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() != Some("app-server") {
         std::process::exit(2);
@@ -513,10 +563,46 @@ fn main() {
             }],
         });
     }
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            break;
+    // A reader thread owns the blocking stdin read so the main loop can
+    // time out while a review completion is pending: queued input is then
+    // handled before the deferred completion, instead of the old sleep on
+    // the stdin thread delaying it.
+    let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        loop {
+            let mut buffer = Vec::new();
+            match lock.read_until(b'\n', &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if sender.send(buffer).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    loop {
+        let bytes = if server.pending_review.is_some() {
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(bytes) => bytes,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    server.complete_pending_review();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match receiver.recv() {
+                Ok(bytes) => bytes,
+                Err(_) => break,
+            }
+        };
+        // One malformed line must not kill the fake: skip it and keep
+        // serving the next request.
+        let Some(message) = parse_line(&bytes) else {
+            continue;
         };
         let id = message.get("id").cloned();
         match (message.get("method").and_then(Value::as_str), id) {
@@ -531,5 +617,114 @@ fn main() {
             (None, Some(id)) => server.answered(&id, &message),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_line, Server};
+    use serde_json::json;
+
+    fn started_thread(server: &mut Server) -> String {
+        let result = server
+            .handle("thread/start", json!({ "cwd": "/tmp" }), &json!(1))
+            .expect("start");
+        result["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned()
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped_not_fatal() {
+        assert!(parse_line(b"\xff\xfe not utf8").is_none());
+        assert!(parse_line(b"not json").is_none());
+        assert!(parse_line(b"").is_none());
+        assert!(parse_line(b"{\"id\":1}\n").is_some());
+    }
+
+    #[test]
+    fn empty_threads_appear_in_thread_list() {
+        let mut server = Server::default();
+        let thread = started_thread(&mut server);
+        let listed = server
+            .handle("thread/list", json!({}), &json!(2))
+            .expect("list");
+        assert_eq!(listed["data"][0]["id"], thread);
+    }
+
+    #[test]
+    fn deleting_a_thread_drops_its_goal_and_waiting_state() {
+        let mut server = Server::default();
+        let thread = started_thread(&mut server);
+        server
+            .handle(
+                "thread/goal/set",
+                json!({ "threadId": thread, "origin": "user", "objective": "ship" }),
+                &json!(2),
+            )
+            .expect("goal set");
+        server.waiting = Some((json!(9), thread.clone(), "approval"));
+        server
+            .handle("thread/delete", json!({ "threadId": thread }), &json!(3))
+            .expect("delete");
+        assert!(server.goals.is_empty());
+        assert!(server.waiting.is_none());
+        assert!(server.pending_review.is_none());
+    }
+
+    #[test]
+    fn review_checks_thread_before_target_and_defers_completion() {
+        let mut server = Server::default();
+        // Missing thread plus bad target: thread-not-found wins.
+        let refused = server.handle(
+            "review/start",
+            json!({ "threadId": "missing", "delivery": "bogus", "target": { "branch": "missing" } }),
+            &json!(1),
+        );
+        let error = refused.expect_err("missing thread is refused");
+        assert_eq!(error["code"], -32600, "{error}");
+
+        let thread = started_thread(&mut server);
+        // Existing thread plus bad target: invalid target.
+        let refused = server.handle(
+            "review/start",
+            json!({ "threadId": thread, "delivery": "bogus", "target": {} }),
+            &json!(2),
+        );
+        let error = refused.expect_err("bad target is refused");
+        assert_eq!(error["code"], -32602, "{error}");
+        assert!(server.pending_review.is_none());
+
+        // Valid review: replied by handle itself, completion deferred.
+        let reply = server
+            .handle(
+                "review/start",
+                json!({ "threadId": thread, "delivery": "inline", "target": { "type": "uncommittedChanges" } }),
+                &json!(3),
+            )
+            .expect("review starts");
+        assert!(reply.is_null());
+        assert_eq!(server.pending_review.as_deref(), Some(thread.as_str()));
+        let turn_id = server.threads[0]
+            .turns
+            .last()
+            .expect("review turn")
+            .id
+            .clone();
+        // An interrupt handled before the deferred completion wins.
+        server
+            .handle(
+                "turn/interrupt",
+                json!({ "threadId": thread, "turnId": turn_id }),
+                &json!(4),
+            )
+            .expect("interrupt");
+        server.complete_pending_review();
+        assert_eq!(
+            server.threads[0].turns.last().expect("turn").status,
+            "interrupted"
+        );
+        assert!(server.pending_review.is_none());
     }
 }
