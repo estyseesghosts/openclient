@@ -157,6 +157,7 @@ pub(super) fn measure_burst(iterations: Iterations) -> Stats {
     });
 
     let mut iteration = 0_usize;
+    let mut previous_revision = updates.borrow().transcript_revision;
     let stats = crate::measure("supervisor_sse_burst_100", iterations, || {
         executor.block_on(async {
             // OC-08#16: a fresh assistant message per iteration keeps
@@ -164,6 +165,10 @@ pub(super) fn measure_burst(iterations: Iterations) -> Stats {
             // instead of growing the same body without bound.
             iteration += 1;
             let message_id = format!("msg_assistant_{iteration}");
+            // A distinct delta body per iteration: the wait below can
+            // then only match this iteration's message, never a prior
+            // iteration's identical 100-x body (OC-08#16 review).
+            let delta = format!("{iteration:04}");
             let mut emitted = 0_usize;
             for _ in 0..100 {
                 emitted += 1;
@@ -176,23 +181,22 @@ pub(super) fn measure_burst(iterations: Iterations) -> Stats {
                             "sessionID": "ses_bench",
                             "assistantMessageID": message_id,
                             "ordinal": 0,
-                            "delta": "x"
+                            "delta": delta
                         }
                     }))
                     .await
                     .expect("emit benchmark delta");
             }
-            let expected = "x".repeat(emitted);
-            // The body match is the synchronization: a delta-created
-            // message publishes in items without moving either
-            // revision counter, so there is no revision to assert on.
-            let _snapshot = wait_for(&mut updates, |snapshot| {
+            let expected = delta.repeat(emitted);
+            let snapshot = wait_for(&mut updates, |snapshot| {
                 snapshot
                     .active
                     .as_ref()
                     .is_some_and(|active| active.items.iter().any(|item| item.body == expected))
             })
             .await;
+            assert!(snapshot.transcript_revision > previous_revision);
+            previous_revision = snapshot.transcript_revision;
         });
     });
     executor.block_on(async {

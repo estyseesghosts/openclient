@@ -3816,4 +3816,91 @@ mod tests {
         }
         panic!("server still accepts connections after drop");
     }
+
+    #[tokio::test]
+    async fn revert_stage_unknown_session_is_not_found() {
+        // Regression (OC-08#7): revert_step used to record the step
+        // and answer success for a session that does not exist.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let state = server.state();
+        let missing = super::revert_stage(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_missing".to_owned()),
+            axum::Json(serde_json::json!({"messageID": "m1"})),
+        )
+        .await;
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(body_text(missing).await.contains("SessionNotFoundError"));
+        assert!(state.lock().await.config.revert_steps.is_empty());
+        let known = super::revert_stage(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_a".to_owned()),
+            axum::Json(serde_json::json!({"messageID": "m1"})),
+        )
+        .await;
+        assert_eq!(known.status(), axum::http::StatusCode::OK);
+        let _ = body_text(known).await;
+        assert_eq!(state.lock().await.config.revert_steps, ["stage"]);
+    }
+
+    #[tokio::test]
+    async fn run_shell_unknown_session_is_not_found() {
+        // Regression (OC-08#7): run_shell never extracted the session
+        // path, so a mistyped session still answered success.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let state = server.state();
+        let missing = super::run_shell(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_missing".to_owned()),
+            axum::Json(serde_json::json!({"command": "ls"})),
+        )
+        .await;
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(body_text(missing).await.contains("SessionNotFoundError"));
+        assert!(state.lock().await.config.shell_commands.is_empty());
+        let known = super::run_shell(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_a".to_owned()),
+            axum::Json(serde_json::json!({"command": "ls"})),
+        )
+        .await;
+        assert_eq!(known.status(), axum::http::StatusCode::NO_CONTENT);
+        assert_eq!(state.lock().await.config.shell_commands, ["ls"]);
+    }
+
+    #[tokio::test]
+    async fn list_inbox_unknown_session_is_not_found() {
+        // Regression (OC-08#7): list_inbox returned an empty list for
+        // a session that does not exist instead of a 404.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let state = server.state();
+        let missing = super::list_inbox(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_missing".to_owned()),
+        )
+        .await;
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(body_text(missing).await.contains("SessionNotFoundError"));
+        assert!(state.lock().await.inbox_reads.is_empty());
+        let known = super::list_inbox(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_a".to_owned()),
+        )
+        .await;
+        assert_eq!(known.status(), axum::http::StatusCode::OK);
+        let _ = body_text(known).await;
+        assert_eq!(state.lock().await.inbox_reads, ["ses_a"]);
+    }
 }
