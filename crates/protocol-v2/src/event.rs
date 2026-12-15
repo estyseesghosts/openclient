@@ -474,6 +474,35 @@ impl EventEnvelope {
                     goal: data.goal,
                 })
             }
+            // Pinned session-scoped changes with no field-by-field
+            // interpretation here. Decoding the session id (instead of
+            // falling through to Unknown) lets the translator reload
+            // that session, so a fork made elsewhere, a synthetic
+            // message, or a permission-rule change does not sit stale
+            // until an unrelated reload.
+            "session.forked"
+            | "session.metadata.updated"
+            | "session.permissions"
+            | "session.synthetic"
+            | "session.skill.activated"
+            | "session.usage.recorded"
+            | "session.instructions.updated"
+            | "session.viewed"
+            | "session.message.content.updated" => Ok(DecodedEvent::SessionChanged {
+                session_id: self.session_only()?,
+                kind: self.kind.clone(),
+            }),
+            // Post-pin: shape unpinned, so a payload without a session
+            // id stays Unknown rather than becoming a decode error.
+            "session.tool.durable" => match self.session_only() {
+                Ok(session_id) => Ok(DecodedEvent::SessionChanged {
+                    session_id,
+                    kind: self.kind.clone(),
+                }),
+                Err(_) => Ok(DecodedEvent::Unknown {
+                    kind: self.kind.clone(),
+                }),
+            },
             "location.shutdown" => Ok(DecodedEvent::LocationShutdown),
             "filesystem.changed" => Ok(DecodedEvent::FilesystemChanged),
             _ => Ok(DecodedEvent::Unknown {
@@ -952,6 +981,17 @@ pub enum DecodedEvent {
         cost: f64,
         /// Lifetime tokens.
         tokens: TokenUsage,
+    },
+    /// A pinned session-scoped change this client does not apply
+    /// field-by-field (fork, metadata, permissions, synthetic
+    /// message, skill activation, recorded usage, instructions,
+    /// viewed, or message-content update). The owning session is
+    /// carried so the translator can reload it authoritatively.
+    SessionChanged {
+        /// Owning session.
+        session_id: SessionId,
+        /// Server event kind, retained for diagnostics.
+        kind: String,
     },
     /// The native goal changed.
     GoalChanged {
@@ -1501,6 +1541,51 @@ mod tests {
                 "{kind} accepted an incomplete payload"
             );
         }
+    }
+
+    #[test]
+    fn pinned_session_scoped_events_decode_to_session_changed() {
+        for kind in [
+            "session.forked",
+            "session.metadata.updated",
+            "session.permissions",
+            "session.synthetic",
+            "session.skill.activated",
+            "session.usage.recorded",
+            "session.instructions.updated",
+            "session.viewed",
+            "session.message.content.updated",
+            "session.tool.durable",
+        ] {
+            let decoded = envelope(kind, serde_json::json!({"sessionID": "ses_1"}))
+                .decode()
+                .expect("pinned session-scoped event decodes");
+            assert_eq!(
+                decoded,
+                DecodedEvent::SessionChanged {
+                    session_id: SessionId::try_new("ses_1").expect("session id"),
+                    kind: kind.into(),
+                },
+                "{kind} keeps its session id instead of decoding to Unknown"
+            );
+        }
+
+        // A pinned payload without a session id is a decode error, never
+        // a silent Unknown that loses the refresh signal entirely.
+        assert!(matches!(
+            envelope("session.forked", serde_json::json!({})).decode(),
+            Err(DecodeError::Field { .. })
+        ));
+        // The post-pin kind has no pinned shape to violate, so a
+        // session-less payload stays Unknown.
+        assert_eq!(
+            envelope("session.tool.durable", serde_json::json!({}))
+                .decode()
+                .expect("post-pin event without session id"),
+            DecodedEvent::Unknown {
+                kind: "session.tool.durable".into()
+            }
+        );
     }
 
     fn envelope(kind: &str, data: serde_json::Value) -> EventEnvelope {

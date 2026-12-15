@@ -1276,7 +1276,7 @@ async fn prompt_client_id_reuse_across_sessions_conflicts() {
 }
 
 #[tokio::test]
-async fn session_diff_miss_is_empty_and_context_trims_around_changes() {
+async fn session_diff_unknown_boundary_is_not_found_and_context_trims_around_changes() {
     let mut settings = config();
     settings.diffs.insert(
         "ses_shared".into(),
@@ -1317,11 +1317,120 @@ async fn session_diff_miss_is_empty_and_context_trims_around_changes() {
     let wrong = client
         .session_diff(&key, Some(&a), Some(&miss), None)
         .await
-        .expect("unknown boundary");
-    assert!(
-        wrong.is_empty(),
-        "a wrong boundary never returns the session-wide diff"
+        .expect_err("unknown boundary must be rejected, not an empty 200");
+    assert_eq!(wrong.kind, ApiErrorKind::NotFound);
+    assert_eq!(wrong.status, Some(404));
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn fake_goal_transitions_require_the_valid_source_status() {
+    let mut settings = config();
+    settings.goal_commands = true;
+    settings.goals.insert(
+        "ses_shared".into(),
+        json!({"id": "goal_1", "objective": "ship", "status": "paused", "rounds": 0, "maxRounds": 12}),
     );
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let client = client_for(&server, server_id, epoch);
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let target = target(server_id, epoch);
+
+    // Pause on an already-paused goal is a no-op on the real plugin.
+    client
+        .run_command(&target, "goal", "pause", &[], &[], None)
+        .await
+        .expect("pause admitted");
+    let goal = client
+        .get_goal(&key, "/srv/repo")
+        .await
+        .expect("goal read")
+        .expect("goal present");
+    assert_eq!(goal.status, protocol_v2::GoalStatus::Paused);
+
+    client
+        .run_command(&target, "goal", "resume", &[], &[], None)
+        .await
+        .expect("resume admitted");
+    let goal = client
+        .get_goal(&key, "/srv/repo")
+        .await
+        .expect("goal read")
+        .expect("goal present");
+    assert_eq!(goal.status, protocol_v2::GoalStatus::Active);
+
+    // Complete the goal out of band; resume must not resurrect it.
+    server
+        .state()
+        .lock()
+        .await
+        .config
+        .goals
+        .get_mut("ses_shared")
+        .expect("goal stored")["status"] = json!("complete");
+    client
+        .run_command(&target, "goal", "resume", &[], &[], None)
+        .await
+        .expect("resume admitted");
+    let goal = client
+        .get_goal(&key, "/srv/repo")
+        .await
+        .expect("goal read")
+        .expect("goal present");
+    assert_eq!(goal.status, protocol_v2::GoalStatus::Complete);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn fake_shell_limit_zero_returns_an_empty_page() {
+    let mut settings = config();
+    settings
+        .shell_outputs
+        .insert("sh_zero".into(), "hello".into());
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let page = client
+        .shell_output(&key, None, "sh_zero", Some(0), Some(0))
+        .await
+        .expect("zero limit page");
+    assert!(
+        page.output.is_empty(),
+        "limit=0 returns empty, not one byte"
+    );
+    assert_eq!(page.cursor, 0);
+    assert_eq!(page.size, 5);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn fake_session_listing_defaults_to_fifty() {
+    let mut settings = config();
+    settings.sessions = (0..60)
+        .map(|index| {
+            let mut session = session_payload();
+            session["id"] = json!(format!("ses_{index}"));
+            session
+        })
+        .collect();
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let page = client
+        .list_sessions(&SessionQuery::default())
+        .await
+        .expect("session page");
+    assert_eq!(page.data.len(), 50, "the real listing default is 50");
+    assert!(page.cursor.next.is_some(), "a next page remains");
     server.shutdown();
 }
 

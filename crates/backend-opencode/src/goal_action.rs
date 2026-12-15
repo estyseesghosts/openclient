@@ -60,11 +60,17 @@ fn confirms(
         (NativeGoalAction::Set { objective, .. }, Some(goal)) => {
             goal.objective == objective.trim() && previous.is_none_or(|old| old.id != goal.id)
         }
+        // Only a real transition confirms: pausing an already-paused
+        // goal (or resuming a complete one) is a no-op the plugin
+        // refuses, so readback in the target state alone must not
+        // report success for an action that did nothing.
         (NativeGoalAction::Pause, Some(goal)) => {
-            goal.status == GoalStatus::Paused && previous.is_some_and(|old| old.id == goal.id)
+            goal.status == GoalStatus::Paused
+                && previous.is_some_and(|old| old.id == goal.id && old.status == GoalStatus::Active)
         }
         (NativeGoalAction::Resume, Some(goal)) => {
-            goal.status == GoalStatus::Active && previous.is_some_and(|old| old.id == goal.id)
+            goal.status == GoalStatus::Active
+                && previous.is_some_and(|old| old.id == goal.id && old.status == GoalStatus::Paused)
         }
         (NativeGoalAction::Clear, None) => true,
         _ => false,
@@ -118,4 +124,57 @@ pub(crate) async fn change(
         .as_ref()
         .map(session_values::goal_state)
         .map(NativeGoal::Rounds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirms;
+    use harness_api::NativeGoalAction;
+    use protocol_v2::GoalState;
+    use protocol_v2::GoalStatus;
+
+    fn goal(status: GoalStatus) -> GoalState {
+        GoalState {
+            id: "goal_1".into(),
+            objective: "ship it".into(),
+            status,
+            reason: None,
+            rounds: 0,
+            max_rounds: 12,
+        }
+    }
+
+    #[test]
+    fn pause_and_resume_require_a_real_transition() {
+        let active = goal(GoalStatus::Active);
+        let paused = goal(GoalStatus::Paused);
+        let complete = goal(GoalStatus::Complete);
+
+        assert!(confirms(
+            &NativeGoalAction::Pause,
+            Some(&active),
+            Some(&paused)
+        ));
+        assert!(confirms(
+            &NativeGoalAction::Resume,
+            Some(&paused),
+            Some(&active)
+        ));
+        assert!(
+            !confirms(&NativeGoalAction::Pause, Some(&paused), Some(&paused)),
+            "pausing an already-paused goal is a no-op, not a confirmation"
+        );
+        assert!(
+            !confirms(&NativeGoalAction::Resume, Some(&active), Some(&active)),
+            "resuming an already-active goal is a no-op, not a confirmation"
+        );
+        assert!(
+            !confirms(&NativeGoalAction::Resume, Some(&complete), Some(&active)),
+            "resuming a complete goal must not confirm"
+        );
+        assert!(
+            !confirms(&NativeGoalAction::Pause, None, Some(&paused)),
+            "a goal that appeared during pause is not this action's transition"
+        );
+    }
 }

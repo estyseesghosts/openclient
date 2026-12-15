@@ -26,12 +26,23 @@ pub const RECORD_SESSION_ENV: &str = "OPENCLIENT_RECORD_SESSION";
 /// the operator's data from an earlier run: recording refuses it
 /// outright instead of truncating it once per process.
 fn open_recorder(path: &std::path::Path) -> Option<File> {
-    if let Ok(metadata) = std::fs::metadata(path) {
-        if metadata.len() > 0 {
-            return None;
-        }
+    // Claim a brand-new capture atomically: create_new succeeds only
+    // when this call created the file, so it is empty by construction
+    // and no concurrent writer can slip operator data in between a
+    // separate existence check and the open.
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => return Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
     }
-    OpenOptions::new().create(true).append(true).open(path).ok()
+    // A pre-existing file (an operator-touched empty capture) is
+    // checked through the open handle, not a path lookup that a
+    // concurrent writer can race, before anything is appended.
+    let file = OpenOptions::new().append(true).open(path).ok()?;
+    if file.metadata().ok()?.len() > 0 {
+        return None;
+    }
+    Some(file)
 }
 
 fn recorder() -> Option<&'static Mutex<File>> {
