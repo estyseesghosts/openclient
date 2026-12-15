@@ -1055,10 +1055,6 @@ fn cursor_offset(cursor: Option<&str>) -> Result<u64, BackendError> {
     }
 }
 
-/// Whether a session page reaches past the window one `session.list`
-/// read can return. When the window is full and the page needs more
-/// than it holds, the rows beyond it are unknown: the page must fail
-/// rather than report the catalog as ended.
 /// The fetch size for one list read: cursor offset plus page
 /// limit, never past the window. Saturating, because the offset
 /// arrives parsed from a caller-held cursor string.
@@ -1066,8 +1062,26 @@ fn list_fetch(offset: u64, limit: u64) -> u64 {
     offset.saturating_add(limit).min(MAX_LIST_FETCH)
 }
 
+/// Whether a session page reaches the window one session.list
+/// read can return. When the window is full and the page ends at
+/// or past its edge, the rows beyond it are unknown: the page must
+/// fail rather than report the catalog as ended.
 fn list_window_exceeded(total: u64, offset: u64, limit: u64) -> bool {
-    total >= MAX_LIST_FETCH && offset.saturating_add(limit) > MAX_LIST_FETCH
+    total >= MAX_LIST_FETCH && offset.saturating_add(limit) >= MAX_LIST_FETCH
+}
+
+/// The error a full listing window reports instead of an end: a
+/// page that reaches the clamp cannot tell an exactly-full catalog
+/// from a larger one the daemon cut, so ending silently there
+/// would hide every session past the window.
+fn list_window_error() -> BackendError {
+    BackendError::new(
+        ErrorKind::Unknown,
+        format!(
+            "amaretto reads session lists in windows of {MAX_LIST_FETCH}; \
+             this page lies past the window"
+        ),
+    )
 }
 
 /// One draft file attachment decoded and validated for upload.
@@ -1614,6 +1628,14 @@ impl EventSource for LiveEvents {
 /// to its own maximum, so this only shapes the common case.
 const HISTORY_PAGE_LIMIT: u32 = 200;
 
+/// Whether a next cursor is new to this paging loop. The
+/// first sighting records it and advances; a repeat means the
+/// daemon handed back an edge this loop already followed, so
+/// continuing would refetch the same page forever.
+fn paging_progresses(seen: &mut std::collections::HashSet<String>, next: &str) -> bool {
+    seen.insert(next.to_owned())
+}
+
 /// Whether a history page edge moves past the cursor the page
 /// was asked from: upward for a newer read, downward for an
 /// older one. No cursor yet always advances.
@@ -1723,13 +1745,7 @@ impl SessionBackend for AmarettoConnection {
                 .await?;
             let total = reply.sessions.len() as u64;
             if list_window_exceeded(total, offset, limit) {
-                return Err(BackendError::new(
-                    ErrorKind::Unknown,
-                    format!(
-                        "amaretto reads session lists in windows of {MAX_LIST_FETCH}; \
-                         this page lies past the window"
-                    ),
-                ));
+                return Err(list_window_error());
             }
             let mut page: Vec<SessionRecord> = reply
                 .sessions
@@ -1801,6 +1817,13 @@ impl SessionBackend for AmarettoConnection {
                         .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
                         .await?;
                     let Some(meta) = reply.sessions.iter().find(|meta| meta.id == sid) else {
+                        // A full window that does not name this
+                        // session may simply have cut it: that is
+                        // the window error, not the attach refusal
+                        // this fallback started from.
+                        if (reply.sessions.len() as u64) >= MAX_LIST_FETCH {
+                            return Err(list_window_error());
+                        }
                         return Err(error);
                     };
                     let mut record = catalog::session_record(meta, None, None)?;
@@ -1993,13 +2016,27 @@ impl SessionBackend for AmarettoConnection {
                 _ => false,
             };
             let mut query = HistoryQuery::default();
+            // Every cursor handed back so far: a daemon repeating
+            // an edge (or cycling back to an earlier one) would
+            // otherwise refetch the same pages forever, because
+            // the guard inside history only fires on the
+            // zero-record fold it skips itself.
+            let mut seen_cursors: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             loop {
                 let page = self.history(message.session(), &query).await?;
                 if let Some(record) = page.records.into_iter().find(|record| is_wanted(record)) {
                     return Ok(record);
                 }
                 match page.next {
-                    Some(next) => query.cursor = Some(next),
+                    Some(next) => {
+                        if !paging_progresses(&mut seen_cursors, &next) {
+                            return Err(BackendError::decode(
+                                "amaretto message paging stopped advancing",
+                            ));
+                        }
+                        query.cursor = Some(next);
+                    }
                     None => break,
                 }
             }
@@ -3864,8 +3901,10 @@ mod tests {
             50
         ));
         assert!(
-            !list_window_exceeded(MAX_LIST_FETCH, MAX_LIST_FETCH - 50, 50),
-            "a page that ends exactly at the window is answered"
+            list_window_exceeded(MAX_LIST_FETCH, MAX_LIST_FETCH - 50, 50),
+            "a page ending exactly at a full window is indistinguishable \
+             from a clamped larger catalog, so it must fail rather \
+             than report the catalog as ended"
         );
         assert!(
             !list_window_exceeded(3, 0, 50),
@@ -3886,6 +3925,24 @@ mod tests {
         assert!(decoded_size_upper_bound(&over).expect("estimate") > MAX_ATTACHMENT_BYTES);
         let under = "A".repeat(1_000);
         assert!(decoded_size_upper_bound(&under).expect("estimate") <= MAX_ATTACHMENT_BYTES);
+    }
+
+    #[test]
+    fn message_paging_cursors_must_not_repeat() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            paging_progresses(&mut seen, "10"),
+            "first sighting advances"
+        );
+        assert!(paging_progresses(&mut seen, "20"));
+        assert!(
+            !paging_progresses(&mut seen, "20"),
+            "a daemon repeating its edge stops the loop"
+        );
+        assert!(
+            !paging_progresses(&mut seen, "10"),
+            "a daemon cycling back to an earlier edge stops the loop"
+        );
     }
 
     #[test]
