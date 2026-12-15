@@ -57,6 +57,7 @@ use crate::action_coordinator::PreparedSideQuestion;
 use crate::admission::FinishedSubmission;
 use crate::admission::PendingSubmission;
 use crate::ancestry::request_ownership;
+use crate::ancestry::RequestOwnership;
 use crate::composer_action::ComposerAction;
 use crate::dispatch_guard::Admission;
 use crate::draft_coordinator::DraftCoordinator;
@@ -235,6 +236,45 @@ mod tests {
         };
         client.record_ancestry(&current);
         assert!(!client.verified_ancestry.contains_key(&key));
+    }
+
+    #[test]
+    fn an_unresolved_check_does_not_evict_a_verified_proof() {
+        use identity::ConnectionEpoch;
+
+        use super::AncestryCheck;
+        use runtime::ancestry::AncestryVerdict;
+
+        let server = ServerId::new();
+        let displayed =
+            SessionKey::new(server, SessionId::try_new("ses_shown").expect("session id"));
+        let request = SessionKey::new(server, SessionId::try_new("ses_child").expect("session id"));
+        let key = (displayed.clone(), request.clone());
+        let mut client = ClientCoordinator::<String>::new();
+        client.supervisor_tokens.insert(server, 7);
+        client.verified_ancestry.insert(
+            key.clone(),
+            super::AncestryProof {
+                epoch: ConnectionEpoch::new(2),
+                supervisor_token: 7,
+            },
+        );
+
+        // A concurrent second check on the same epoch and token that
+        // times out must not destroy the proof the first one verified.
+        let unresolved = AncestryCheck {
+            displayed,
+            request,
+            epoch: ConnectionEpoch::new(2),
+            supervisor_token: 7,
+            verdict: AncestryVerdict::Unresolved(runtime::ancestry::UnresolvedReason::Saturated),
+        };
+        client.record_ancestry(&unresolved);
+        assert_eq!(
+            client.verified_ancestry.get(&key).map(|proof| proof.epoch),
+            Some(ConnectionEpoch::new(2)),
+            "an unresolved check must keep a verified proof"
+        );
     }
 
     #[test]
@@ -448,10 +488,17 @@ impl<D> ClientCoordinator<D> {
         };
         if check.verdict.is_owned() && same_supervisor && current == Some(check.epoch) {
             self.verified_ancestry.insert(key, proof);
-        } else if self.verified_ancestry.get(&key) == Some(&proof) {
-            // Only the check's own epoch and supervisor may evict its
-            // proof. Two checks finishing out of order must not let the
-            // older one delete a newer proof recorded in between.
+        } else if matches!(
+            check.verdict,
+            runtime::ancestry::AncestryVerdict::Unrelated(_)
+        ) && self.verified_ancestry.get(&key) == Some(&proof)
+        {
+            // Only a definitive refutation on the check's own epoch and
+            // supervisor may evict its proof. An unresolved check proves
+            // nothing either way, so it keeps a proof an earlier check
+            // already verified; epoch, token and supervisor replacement
+            // still invalidate that proof. Two checks finishing out of
+            // order must not let the older one delete a newer proof.
             self.verified_ancestry.remove(&key);
         }
     }
@@ -1104,7 +1151,20 @@ impl<D> ClientCoordinator<D> {
         }
         Err(ActionBlocked::NotOwned {
             session: displayed.clone(),
-            reason: format!("{ownership:?}"),
+            reason: match ownership {
+                RequestOwnership::Direct | RequestOwnership::Descendant { .. } => {
+                    "the request belongs to the displayed session".to_owned()
+                }
+                RequestOwnership::ForeignServer => {
+                    "the request belongs to another server".to_owned()
+                }
+                RequestOwnership::ForeignSession => {
+                    "the request is not a descendant of the displayed session".to_owned()
+                }
+                RequestOwnership::Unknown { .. } => {
+                    "the request's ancestry could not be established".to_owned()
+                }
+            },
         })
     }
 
@@ -1131,21 +1191,46 @@ impl<D> ClientCoordinator<D> {
     }
 }
 
-/// Result of one [`ClientCoordinator::verify_request_ancestry`] call.
+/// Result of one ClientCoordinator::verify_request_ancestry call.
+///
+/// The fields are private so a check cannot be forged or rewritten by a
+/// caller: the only way to obtain one is
+/// ClientCoordinator::verify_request_ancestry, which stamps it with the
+/// supervisor-instance token captured at call time. Read the parts
+/// through the accessors.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AncestryCheck {
-    /// Displayed session.
-    pub displayed: SessionKey,
-    /// Request owner.
-    pub request: SessionKey,
-    /// Connection the verification started on.
-    pub epoch: identity::ConnectionEpoch,
-    /// Supervisor-instance token captured at call time. Private so a
-    /// check cannot be forged for a supervisor it did not run on;
-    /// obtained only from [`ClientCoordinator::verify_request_ancestry`].
+    displayed: SessionKey,
+    request: SessionKey,
+    epoch: identity::ConnectionEpoch,
     supervisor_token: u64,
+    verdict: runtime::ancestry::AncestryVerdict,
+}
+
+impl AncestryCheck {
+    /// Displayed session.
+    #[must_use]
+    pub fn displayed(&self) -> &SessionKey {
+        &self.displayed
+    }
+
+    /// Request owner.
+    #[must_use]
+    pub fn request(&self) -> &SessionKey {
+        &self.request
+    }
+
+    /// Connection the verification started on.
+    #[must_use]
+    pub fn epoch(&self) -> identity::ConnectionEpoch {
+        self.epoch
+    }
+
     /// The verifier's answer.
-    pub verdict: runtime::ancestry::AncestryVerdict,
+    #[must_use]
+    pub fn verdict(&self) -> &runtime::ancestry::AncestryVerdict {
+        &self.verdict
+    }
 }
 
 /// A recorded ancestry proof: the epoch it was proven on and the

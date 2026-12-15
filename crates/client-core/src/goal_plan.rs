@@ -22,6 +22,7 @@ pub const fn native_goal_available(model: GoalModel) -> bool {
 }
 
 /// Progress of one task, set only by the user.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskStatus {
@@ -91,6 +92,7 @@ pub struct GoalPlan {
 }
 
 /// One explicit user change.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlanEdit {
     /// Replace the criteria.
@@ -110,6 +112,7 @@ pub enum PlanEdit {
 }
 
 /// Why a stored document or an edit was refused.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanError {
     /// Written by a newer build; leave it alone.

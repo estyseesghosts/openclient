@@ -73,10 +73,14 @@ pub fn server_file_uri_with_dialect(
 /// `server_file_uri_with_dialect`, which fails closed for them.
 #[must_use]
 fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
+    if relative.trim_matches(['/', '\\']).is_empty() {
+        return None;
+    }
     if relative.split(['/', '\\']).any(|part| part == "..") {
         return None;
     }
     let windows = directory.as_bytes().get(1) == Some(&b':') || directory.starts_with("\\\\");
+    let unc = directory.starts_with("\\\\");
     let (directory, relative) = if windows {
         (directory.replace('\\', "/"), relative.replace('\\', "/"))
     } else {
@@ -87,16 +91,21 @@ fn server_file_uri(directory: &str, relative: &str) -> Option<String> {
         directory.trim_end_matches('/'),
         relative.trim_start_matches('/').trim_end_matches('/')
     );
-    let mut uri = String::from(if joined.starts_with("//") {
-        "file:"
+    // Only a Windows UNC path keeps its double slash as a host
+    // (file://server/share). A POSIX directory spelled with a
+    // leading double slash is still a local path, so its slashes
+    // collapse into the triple-slash local form.
+    let (prefix, body): (&str, &str) = if unc && joined.starts_with("//") {
+        ("file:", &joined)
     } else if joined.starts_with('/') {
-        "file://"
+        ("file:///", joined.trim_start_matches('/'))
     } else if windows {
-        "file:///"
+        ("file:///", &joined)
     } else {
         return None;
-    });
-    for byte in joined.bytes() {
+    };
+    let mut uri = String::from(prefix);
+    for byte in body.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
             uri.push(char::from(byte));
         } else {
@@ -150,6 +159,13 @@ mod tests {
             Some("file:///srv/app/dir")
         );
         assert_eq!(server_file_uri("/srv/app", "../etc/passwd"), None);
+        assert_eq!(
+            server_file_uri("//srv/app", "a.rs").as_deref(),
+            Some("file:///srv/app/a.rs"),
+            "a POSIX double slash is a path, not a host"
+        );
+        assert_eq!(server_file_uri("/srv/app", ""), None);
+        assert_eq!(server_file_uri("/srv/app", "///"), None);
         assert_eq!(server_file_uri("relative", "a"), None);
         assert_eq!(
             server_file_uri_with_dialect(

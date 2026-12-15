@@ -39,12 +39,17 @@ pub enum ViewBlocked {
 }
 
 /// Resolves the exact idle value a receipt is allowed to name.
+///
+/// Only a finite, non-negative idle transition is authoritative. A
+/// missing, negative or non-finite value is refused as no transition:
+/// a receipt must never name a transition the server did not report.
 pub fn view_eligibility(candidate: &ViewCandidate) -> Result<f64, ViewBlocked> {
     if candidate.viewed {
         return Err(ViewBlocked::AlreadyViewed(candidate.session.clone()));
     }
     candidate
         .idle_ms
+        .filter(|idle| idle.is_finite() && *idle >= 0.0)
         .ok_or_else(|| ViewBlocked::NoIdleTransition(candidate.session.clone()))
 }
 
@@ -133,5 +138,27 @@ mod tests {
             view_eligibility(&never_idle),
             Err(ViewBlocked::NoIdleTransition(never_idle.session))
         );
+    }
+
+    #[test]
+    fn a_non_finite_or_negative_idle_transition_is_refused() {
+        for idle in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let candidate = ViewCandidate {
+                session: session(),
+                idle_ms: Some(idle),
+                viewed: false,
+            };
+            assert_eq!(
+                view_eligibility(&candidate),
+                Err(ViewBlocked::NoIdleTransition(candidate.session.clone())),
+                "{idle}"
+            );
+        }
+        let zero = ViewCandidate {
+            session: session(),
+            idle_ms: Some(0.0),
+            viewed: false,
+        };
+        assert_eq!(view_eligibility(&zero), Ok(0.0));
     }
 }

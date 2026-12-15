@@ -40,14 +40,20 @@ impl<'a> SessionIndex<'a> {
         sessions: &'a [SessionSummary],
         waiting: impl IntoIterator<Item = SessionKey>,
     ) -> Self {
+        // First occurrence wins: a duplicated key in untrusted wire
+        // data is skipped in every collection, so lookup, roots and
+        // children stay consistent with each other.
         let mut by_key = HashMap::with_capacity(sessions.len());
         for (index, summary) in sessions.iter().enumerate() {
-            by_key.insert(summary.key.clone(), index);
+            by_key.entry(summary.key.clone()).or_insert(index);
         }
 
         let mut children: HashMap<SessionKey, Vec<usize>> = HashMap::new();
         let mut roots = Vec::new();
         for (index, summary) in sessions.iter().enumerate() {
+            if by_key.get(&summary.key) != Some(&index) {
+                continue;
+            }
             let parent_key = summary.parent.as_ref().and_then(|parent| {
                 let parent_key = SessionKey::new(summary.key.server(), parent.clone());
                 by_key.contains_key(&parent_key).then_some(parent_key)
@@ -257,6 +263,32 @@ mod tests {
         let root = SessionKey::new(server, SessionId::try_new("ses_root").unwrap());
         assert_eq!(index.child_count(&root), 1);
         assert!(index.children_of(&root).all(|summary| summary.archived));
+    }
+
+    #[test]
+    fn a_duplicate_session_key_is_indexed_once_first_occurrence_wins() {
+        let server = ServerId::new();
+        let mut duplicate = session(server, "ses_root", None);
+        duplicate.title = "second copy".into();
+        let sessions = vec![
+            session(server, "ses_root", None),
+            session(server, "ses_child", Some("ses_root")),
+            duplicate,
+        ];
+        let index = SessionIndex::build(&sessions, []);
+        let root = SessionKey::new(server, SessionId::try_new("ses_root").unwrap());
+        assert_eq!(
+            index.get(&root).expect("root").title,
+            "ses_root",
+            "the first occurrence wins for lookup"
+        );
+        assert_eq!(
+            index.roots().count(),
+            1,
+            "the duplicate is not a second root"
+        );
+        assert_eq!(index.child_count(&root), 1);
+        assert_eq!(index.children_of(&root).count(), 1);
     }
 
     #[test]

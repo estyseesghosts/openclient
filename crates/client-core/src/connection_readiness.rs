@@ -6,6 +6,7 @@ use runtime::ConnectionStatus;
 ///
 /// It carries no account, provider or credential detail: the harness owns
 /// those and reports only whether it needs setup of its own.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionReadiness {
     /// The registered executable is not there any more.

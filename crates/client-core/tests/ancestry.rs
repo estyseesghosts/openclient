@@ -169,7 +169,7 @@ async fn a_verified_grandchild_answers_while_the_parent_stays_displayed() {
         .expect("attached")
         .await;
     assert_eq!(
-        check.verdict,
+        *check.verdict(),
         runtime::ancestry::AncestryVerdict::Verified { depth: 2 }
     );
     client.record_ancestry(&check);
@@ -178,7 +178,7 @@ async fn a_verified_grandchild_answers_while_the_parent_stays_displayed() {
         .verify_request_ancestry(&parent, &orphan_key)
         .expect("attached")
         .await;
-    assert!(!check.verdict.is_owned(), "{check:?}");
+    assert!(!check.verdict().is_owned(), "{check:?}");
     client.record_ancestry(&check);
     assert!(matches!(
         client.prepare_permission_reply(&parent, &orphan_request, PermissionReply::Once),

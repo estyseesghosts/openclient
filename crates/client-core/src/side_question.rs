@@ -1,5 +1,12 @@
 //! Portable `/btw` parsing for transient side questions.
 //!
+//! Unlike composer command classification (see crate::composer_intent),
+//! which only recognises a command as the very first character, this
+//! parser trims leading whitespace first, so a draft submitted with
+//! leading spaces still reaches the local side-question interceptor.
+//! The difference is intentional: the two classifiers run at different
+//! points, and each keeps the rule its caller relies on.
+//!
 //! The composer must keep `/btw` local: it is never forwarded to the server as
 //! a literal prompt and never queued as an ordinary turn. This module only
 //! classifies text; a frontend supplies its own prompt when the question is

@@ -220,6 +220,43 @@ fn recents_are_bounded_deduplicated_and_filtered_by_catalog() {
 }
 
 #[test]
+fn an_equal_revision_merge_converges_in_either_order() {
+    let first = PinRecord {
+        revision: 3,
+        value: pin("a"),
+    };
+    let second = PinRecord {
+        revision: 3,
+        value: pin("b"),
+    };
+    assert_eq!(
+        first.clone().merge(second.clone()),
+        second.merge(first),
+        "equal-revision pins must converge whichever copy merges second"
+    );
+}
+
+#[test]
+fn a_decoded_recent_list_is_sorted_and_bounded() {
+    let server = ServerId::new();
+    // More than the limit, deliberately out of order.
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for index in 0..RECENT_MODEL_LIMIT + 5 {
+        entries.push(serde_json::json!({
+            "model": model(&format!("m{index}"), None),
+            "used_at": index as u64,
+        }));
+    }
+    entries.reverse();
+    let stored = serde_json::json!({ server.to_string(): entries }).to_string();
+    let decoded = RecentModels::decode(&stored).expect("decode");
+    let ids: Vec<_> = decoded.for_server(server).map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), RECENT_MODEL_LIMIT);
+    assert_eq!(ids[0], format!("m{}", RECENT_MODEL_LIMIT + 4));
+    assert_eq!(ids[ids.len() - 1], "m5");
+}
+
+#[test]
 fn stored_recents_from_earlier_releases_keep_their_order() {
     let server = ServerId::new();
     let legacy = serde_json::json!({

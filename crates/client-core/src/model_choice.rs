@@ -100,14 +100,25 @@ impl PinRecord {
     }
 
     /// The newer of two copies. On equal revisions a tombstone wins, so a
-    /// clear is never undone by a copy that did not see it.
+    /// clear is never undone by a copy that did not see it. Two different
+    /// values at the same revision are broken deterministically by their
+    /// encoded form, so both merge orders converge on the same winner.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
         match self.revision.cmp(&other.revision) {
             std::cmp::Ordering::Less => other,
             std::cmp::Ordering::Greater => self,
             std::cmp::Ordering::Equal if other.value.is_none() => other,
-            std::cmp::Ordering::Equal => self,
+            std::cmp::Ordering::Equal if self.value.is_none() => self,
+            std::cmp::Ordering::Equal => {
+                let mine = serde_json::to_string(&self.value).unwrap_or_default();
+                let theirs = serde_json::to_string(&other.value).unwrap_or_default();
+                if theirs > mine {
+                    other
+                } else {
+                    self
+                }
+            }
         }
     }
 }
@@ -215,7 +226,7 @@ impl RecentModels {
                 continue;
             };
             let count = entries.len() as u64;
-            let entries = entries
+            let mut entries: Vec<RecentModel> = entries
                 .into_iter()
                 .zip((0..count).rev())
                 .map(|(entry, order)| match entry {
@@ -226,6 +237,13 @@ impl RecentModels {
                     },
                 })
                 .collect();
+            // Stored lists are untrusted: order timed entries newest
+            // first and bound every server to the same limit the
+            // writers keep, so a corrupt or hand-edited document
+            // cannot load an unbounded scan into every chooser call.
+            // The sort is stable, so legacy entries keep their order.
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.used_at));
+            entries.truncate(RECENT_MODEL_LIMIT);
             recents.by_server.insert(server, entries);
         }
         Some(recents)

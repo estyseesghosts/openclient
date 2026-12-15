@@ -40,6 +40,7 @@ impl ImageKind {
 }
 
 /// A byte payload that passed admission.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admitted {
     /// A raster image that can also be rendered as a thumbnail.
@@ -49,6 +50,7 @@ pub enum Admitted {
 }
 
 /// Why a chosen file was not admitted.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
     /// The file has no bytes.
@@ -98,6 +100,8 @@ impl fmt::Display for AdmissionError {
         }
     }
 }
+
+impl std::error::Error for AdmissionError {}
 
 /// Sniffs and validates one attachment payload against a harness' policy.
 ///
@@ -267,8 +271,24 @@ fn looks_like_png(bytes: &[u8]) -> bool {
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     width != 0
         && height != 0
-        && matches!(bytes[24], 1 | 2 | 4 | 8 | 16)
-        && matches!(bytes[25], 0 | 2 | 3 | 4 | 6)
+        && matches!(
+            (bytes[24], bytes[25]),
+            (1, 0)
+                | (2, 0)
+                | (4, 0)
+                | (8, 0)
+                | (16, 0)
+                | (8, 2)
+                | (16, 2)
+                | (1, 3)
+                | (2, 3)
+                | (4, 3)
+                | (8, 3)
+                | (8, 4)
+                | (16, 4)
+                | (8, 6)
+                | (16, 6)
+        )
 }
 
 fn looks_like_jpeg(bytes: &[u8]) -> bool {
@@ -310,7 +330,13 @@ fn looks_like_webp(bytes: &[u8]) -> bool {
         return false;
     }
     let chunk_span = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    20 + chunk_span <= bytes.len()
+    // The chunk must fit inside the RIFF span, not merely inside the
+    // buffer: a large buffer cannot rescue a header whose chunk
+    // overruns the RIFF size it declared. An odd chunk is followed
+    // by a pad byte inside the RIFF span, which this still allows.
+    20usize
+        .checked_add(chunk_span)
+        .is_some_and(|chunk_end| chunk_end <= riff_span)
 }
 
 fn looks_like_bmp(bytes: &[u8]) -> bool {
@@ -423,6 +449,29 @@ mod tests {
         zero_width[16..20].copy_from_slice(&0_u32.to_be_bytes());
         assert!(matches!(
             admit_bytes("zero.png", &zero_width, policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn an_illegal_png_depth_and_colour_pair_is_rejected() {
+        let mut illegal = PNG.to_vec();
+        // Palette colour (3) with 16-bit depth is not a legal pair.
+        illegal[24] = 16;
+        illegal[25] = 3;
+        assert!(matches!(
+            admit_bytes("illegal.png", &illegal, policy()),
+            Err(AdmissionError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn a_webp_chunk_overrunning_its_riff_size_is_rejected() {
+        // RIFF span is 20 bytes, but the chunk claims 100 more.
+        let mut webp = b"RIFF\x0c\x00\x00\x00WEBPVP8 \x64\x00\x00\x00".to_vec();
+        webp.extend_from_slice(&[0_u8; 100]);
+        assert!(matches!(
+            admit_bytes("overrun.webp", &webp, policy()),
             Err(AdmissionError::Unsupported { .. })
         ));
     }

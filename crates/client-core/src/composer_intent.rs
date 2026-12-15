@@ -1,7 +1,11 @@
 //! Classifying submitted composer text, and the commands offered while typing.
 //!
 //! A command is recognised only when `/` or `!` is the very first character,
-//! so slashes in prose and pasted code stay prose. Local commands win over
+//! so slashes in prose and pasted code stay prose. This differs on
+//! purpose from crate::side_question, which trims leading whitespace
+//! before looking for /btw: the composer classifier protects pasted
+//! prose, the side-question interceptor runs on an already-trimmed
+//! draft, and each keeps the rule its caller relies on. Local commands win over
 //! server commands of the same name; `/server <name>` reaches the server one.
 //! `//` sends a literal leading slash. Text that looks like a command but
 //! cannot run is [`ComposerIntent::Invalid`], never a model prompt.
@@ -54,6 +58,7 @@ impl IntentContext<'_> {
 }
 
 /// What submitting the composer would do.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ComposerIntent {
     /// A message to the model.
@@ -74,6 +79,7 @@ pub enum ComposerIntent {
 }
 
 /// Why command text cannot run.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandError {
     /// `/` with no name.
@@ -286,11 +292,12 @@ pub fn supported_commands(
     let lacks = |feature| capabilities.state(feature) == Capability::Unsupported;
     commands(catalog)
         .into_iter()
-        .filter(|suggestion| {
-            suggestion.source != CommandSource::Local
-                || LocalCommand::from_name(&suggestion.name)
-                    .and_then(LocalCommand::feature)
-                    .is_none_or(|feature| !lacks(feature))
+        .filter(|suggestion| match suggestion.source {
+            CommandSource::Server => !lacks(Feature::Commands),
+            CommandSource::Local => LocalCommand::from_name(&suggestion.name)
+                .and_then(LocalCommand::feature)
+                .is_none_or(|feature| !lacks(feature)),
+            CommandSource::Agent | CommandSource::File => true,
         })
         .collect()
 }
@@ -559,6 +566,19 @@ mod tests {
         for hidden in ["rewind", "revert", "queue", "effort"] {
             assert!(!offered.iter().any(|name| name == hidden), "{hidden}");
         }
+        // Server commands are hidden too when the harness lacks them.
+        let server_catalog = catalog();
+        let offered_with_server: Vec<String> = super::supported_commands(
+            CommandCatalog::Current(&server_catalog),
+            runtime::Capabilities::default(),
+        )
+        .into_iter()
+        .map(|suggestion| suggestion.name)
+        .collect();
+        assert!(
+            !offered_with_server.iter().any(|name| name == "review"),
+            "a server command must not be offered without the commands feature"
+        );
         assert!(offered.iter().any(|name| name == "steer"));
         assert_eq!(
             classify("//revert", context),
