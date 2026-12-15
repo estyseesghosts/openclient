@@ -1,6 +1,6 @@
 //! Connection lifecycle: connect, reconnect scheduling and the event pump.
 
-use super::{fetch_sessions, AbortScope, Actor, Input, ACTOR_NETWORK_TIMEOUT};
+use super::{fetch_sessions, AbortScope, Actor, Input, ACTOR_CONNECT_TIMEOUT};
 use crate::snapshot::ConnectionStatus;
 use harness_api::BackendError;
 use harness_api::Connection;
@@ -10,6 +10,7 @@ use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 impl Actor {
@@ -56,7 +57,13 @@ impl Actor {
             .invalidate_epoch(self.connection.epoch);
         self.publish_inbox();
 
-        let client = match self.build_client() {
+        // The whole inline sequence shares one deadline: a slow server may
+        // spend its per-call bound once, not once per step.
+        let deadline = Instant::now() + ACTOR_CONNECT_TIMEOUT;
+        let connector = self.connection.spec.connector.clone();
+        let server = self.config.server;
+        let epoch = self.connection.epoch;
+        let client = match Self::dial(connector, server, epoch, deadline).await {
             Ok(client) => client,
             Err(error) => {
                 // Surface the connector's real failure (for an
@@ -70,7 +77,12 @@ impl Actor {
             }
         };
 
-        let info = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.info()).await {
+        let info = match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            client.info(),
+        )
+        .await
+        {
             Ok(Ok(info)) => info,
             Ok(Err(error)) => {
                 self.handle_connect_failure(&error);
@@ -99,7 +111,7 @@ impl Actor {
                 .declare(feature, client.supports(feature));
         }
 
-        match fetch_sessions(client.as_ref(), self.config.server).await {
+        match fetch_sessions(client.as_ref(), self.config.server, deadline).await {
             Ok(mut sessions) => {
                 for summary in &mut sessions {
                     summary.binding = self
@@ -118,7 +130,12 @@ impl Actor {
         }
         self.persist_sessions().await;
 
-        let events = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.events()).await {
+        let events = match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            client.events(),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(BackendError::new(
                 ErrorKind::Timeout,
@@ -168,11 +185,29 @@ impl Actor {
         self.publish();
     }
 
-    fn build_client(&self) -> Result<Arc<dyn Connection>, BackendError> {
-        self.connection
-            .spec
-            .connector
-            .connect(self.config.server, self.connection.epoch)
+    /// Dials off the actor. The connector contract says no network
+    /// request, but a Unix-socket dial can still block on a full listen
+    /// backlog and cannot be aborted mid-call, so it runs on a blocking
+    /// thread under the connect deadline instead of freezing the actor.
+    async fn dial(
+        connector: Arc<dyn harness_api::Connector>,
+        server: identity::ServerId,
+        epoch: identity::ConnectionEpoch,
+        deadline: Instant,
+    ) -> Result<Arc<dyn Connection>, BackendError> {
+        let dial = tokio::task::spawn_blocking(move || connector.connect(server, epoch));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, dial).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(join_error)) => Err(BackendError::new(
+                ErrorKind::Transport,
+                format!("connector task failed: {join_error}"),
+            )),
+            Err(_) => Err(BackendError::new(
+                ErrorKind::Timeout,
+                "connecting timed out while dialing the server",
+            )),
+        }
     }
 
     fn handle_connect_failure(&mut self, error: &BackendError) {

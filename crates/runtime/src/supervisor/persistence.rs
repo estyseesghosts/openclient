@@ -15,6 +15,9 @@ impl Actor {
         let Some(storage) = self.storage.clone() else {
             return;
         };
+        // One deadline for the whole batch: a wedged storage worker costs
+        // the actor one storage bound total, not one per session.
+        let deadline = std::time::Instant::now() + ACTOR_STORAGE_TIMEOUT;
         for summary in &self.sessions.all {
             let record = SessionRecord {
                 session_id: summary.key.session().as_str().to_owned(),
@@ -29,8 +32,13 @@ impl Actor {
                 archived: summary.archived,
                 revision: u64::try_from(summary.updated_ms.max(0)).unwrap_or(0),
             };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                self.connection.last_error = Some("queueing the session cache timed out".into());
+                break;
+            }
             let cached = tokio::time::timeout(
-                ACTOR_STORAGE_TIMEOUT,
+                remaining,
                 storage.cache_session(summary.key.server(), record),
             )
             .await;

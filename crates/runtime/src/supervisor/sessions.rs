@@ -2,7 +2,7 @@
 
 use super::{
     fetch_children, fetch_sessions, Actor, CallerSettlement, CatalogField, Completion,
-    SessionMutationKind,
+    SessionMutationKind, ACTOR_NETWORK_TIMEOUT,
 };
 use crate::commands::ChildrenOutcome;
 use crate::commands::CreateSessionOutcome;
@@ -496,8 +496,10 @@ impl Actor {
         let epoch = self.connection.epoch;
         let started_generation = self.next_catalog_generation();
         let id = self.next_request();
+        self.sessions.refresh_request = Some(id);
         self.spawn_bulk_request(id, async move {
-            let result = fetch_sessions(client.as_ref(), server).await;
+            let deadline = std::time::Instant::now() + ACTOR_NETWORK_TIMEOUT;
+            let result = fetch_sessions(client.as_ref(), server, deadline).await;
             Completion::Sessions {
                 epoch,
                 started_generation,
@@ -509,7 +511,15 @@ impl Actor {
     /// Clears a pending catalog request after an abort or reconnect.
     pub(super) fn reset_catalog_refresh(&mut self) {
         self.sessions.refresh_pending = false;
+        self.sessions.refresh_request = None;
         self.sessions.refresh_again = false;
+    }
+
+    /// Clears the pending flag when the list task named by the given id died
+    /// without completing. Returns whether the dead task owned the pending
+    /// refresh.
+    pub(super) fn reap_dead_refresh(&mut self, id: super::RequestId) -> bool {
+        self.sessions.reap_refresh(id)
     }
 
     fn next_catalog_generation(&mut self) -> u64 {
@@ -683,6 +693,7 @@ impl Actor {
                     return;
                 }
                 self.sessions.refresh_pending = false;
+                self.sessions.refresh_request = None;
                 let refresh_again = std::mem::take(&mut self.sessions.refresh_again);
                 match result {
                     Ok(sessions) => {
@@ -1156,5 +1167,36 @@ mod tests {
         let pending = summary.pending_model.expect("pending model in summary");
         assert_eq!(pending.provider_id, "fake");
         assert_eq!(pending.variant.as_deref(), Some("cheap"));
+    }
+
+    #[test]
+    fn a_dead_refresh_task_clears_the_pending_flag_by_identity() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use super::super::requests::RequestId;
+        use super::super::SessionCatalog;
+        use identity::BindingRevision;
+
+        let mut catalog = SessionCatalog {
+            all: Vec::new(),
+            shared: Arc::from(Vec::new()),
+            active_key: None,
+            binding: BindingRevision::INITIAL,
+            bindings: HashMap::new(),
+            generation: 0,
+            observations: HashMap::new(),
+            refresh_pending: true,
+            refresh_request: Some(RequestId(7)),
+            refresh_again: true,
+        };
+        assert!(
+            !catalog.reap_refresh(RequestId(8)),
+            "a sibling id owns nothing"
+        );
+        assert!(catalog.refresh_pending, "a sibling id must not clear it");
+        assert!(catalog.reap_refresh(RequestId(7)), "the owning id reaps it");
+        assert!(!catalog.refresh_pending);
+        assert_eq!(catalog.refresh_request, None);
     }
 }

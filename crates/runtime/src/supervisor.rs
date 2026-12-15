@@ -428,6 +428,7 @@ enum Completion {
         result: Result<compaction::CompactionEvidence, BackendError>,
     },
     Revert {
+        request: RequestId,
         epoch: ConnectionEpoch,
         session: SessionKey,
         action: crate::commands::RevertAction,
@@ -767,7 +768,25 @@ struct SessionCatalog {
     /// One session-list request is allowed at a time. A request made while one
     /// is pending is coalesced into a single follow-up.
     refresh_pending: bool,
+    /// Identity of the in-flight list task, when one is pending. A task that
+    /// dies without completing is reaped by this id, so its pending flag is
+    /// cleared instead of wedging every later refresh.
+    refresh_request: Option<RequestId>,
     refresh_again: bool,
+}
+
+impl SessionCatalog {
+    /// Clears the pending flag when the list task named by the given id
+    /// died without completing. Returns whether that task owned the
+    /// pending refresh.
+    fn reap_refresh(&mut self, id: RequestId) -> bool {
+        if self.refresh_request != Some(id) {
+            return false;
+        }
+        self.refresh_pending = false;
+        self.refresh_request = None;
+        true
+    }
 }
 
 /// One independently versioned catalog field.
@@ -1100,6 +1119,12 @@ pub(super) const ACTOR_NETWORK_TIMEOUT: std::time::Duration = std::time::Duratio
 /// worker must surface as an error, not freeze the actor.
 pub(super) const ACTOR_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Deadline for the whole inline connect sequence (dial, info, session
+/// listing and event-stream open). Each step keeps its own per-call bound,
+/// but a slow server must not be able to spend one full bound per step and
+/// freeze the actor for minutes: the sequence as a whole is bounded.
+pub(super) const ACTOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Reliable completion queue. Every operation acknowledgement has a reserved
 /// path here; bounded capacity applies backpressure instead of dropping.
 const COMPLETION_QUEUE: usize = 256;
@@ -1130,6 +1155,7 @@ const MAX_SESSION_PAGES: usize = 10;
 async fn fetch_sessions(
     client: &dyn Connection,
     server: ServerId,
+    deadline: std::time::Instant,
 ) -> Result<Vec<SessionSummary>, BackendError> {
     let mut sessions = Vec::new();
     let mut cursor = None;
@@ -1139,16 +1165,22 @@ async fn fetch_sessions(
             cursor: cursor.clone(),
             parent: None,
         };
-        let page =
-            match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query)).await {
-                Ok(page) => page?,
-                Err(_) => {
-                    return Err(harness_api::BackendError::new(
-                        harness_api::ErrorKind::Timeout,
-                        "listing sessions timed out",
-                    ));
-                }
-            };
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(harness_api::BackendError::new(
+                harness_api::ErrorKind::Timeout,
+                "listing sessions timed out",
+            ));
+        }
+        let page = match tokio::time::timeout(remaining, client.list_sessions(&query)).await {
+            Ok(page) => page?,
+            Err(_) => {
+                return Err(harness_api::BackendError::new(
+                    harness_api::ErrorKind::Timeout,
+                    "listing sessions timed out",
+                ));
+            }
+        };
         sessions.extend(
             page.sessions
                 .into_iter()
