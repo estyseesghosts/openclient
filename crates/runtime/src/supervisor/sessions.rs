@@ -192,6 +192,7 @@ impl Actor {
             let result = fetch_children(client.as_ref(), server, &parent).await;
             Completion::Children {
                 target,
+                parent,
                 epoch,
                 started_generation,
                 completion,
@@ -531,6 +532,48 @@ impl Actor {
         generation
     }
 
+    /// Forgets the known children of a deleted session, at any depth.
+    ///
+    /// The server cascades a delete to descendants, so a child whose parent
+    /// is gone is a deletion, not an omission. Children are removed here
+    /// instead of waiting for a refresh, which a root refresh cannot use to
+    /// prove absence.
+    pub(super) fn forget_deleted_children(&mut self, deleted: &SessionKey) {
+        // A deleted child is itself a deletion. A deleted root keeps the
+        // existing refresh path, so root reconcile is unchanged.
+        let deleted_is_child = self
+            .sessions
+            .all
+            .iter()
+            .any(|summary| &summary.key == deleted && summary.parent.is_some());
+        if deleted_is_child {
+            self.mark_session(deleted, CatalogField::Deletion);
+            self.sessions.bindings.remove(deleted);
+            self.sessions.all.retain(|summary| &summary.key != deleted);
+        }
+        let mut pending = vec![deleted.session().clone()];
+        while let Some(parent) = pending.pop() {
+            let children: Vec<SessionKey> = self
+                .sessions
+                .all
+                .iter()
+                .filter(|summary| summary.parent.as_ref() == Some(&parent))
+                .map(|summary| summary.key.clone())
+                .collect();
+            if children.is_empty() {
+                continue;
+            }
+            for child in &children {
+                self.mark_session(child, CatalogField::Deletion);
+                self.sessions.bindings.remove(child);
+                pending.push(child.session().clone());
+            }
+            self.sessions
+                .all
+                .retain(|summary| !children.contains(&summary.key));
+        }
+    }
+
     /// Merges a fetched catalog with newer local observations.
     ///
     /// A list response is authoritative only for fields that have not changed
@@ -602,6 +645,18 @@ impl Actor {
                 && observation.deletion <= started_generation
             {
                 merged.insert(0, old.clone());
+            } else if old.parent.is_some() && observation.deletion == 0 {
+                // A root refresh cannot list children on every backend, so
+                // its absence proves nothing. Only a deletion or a complete
+                // child listing of the parent removes a child.
+                let mut kept = old.clone();
+                kept.binding = self
+                    .sessions
+                    .bindings
+                    .get(&old.key)
+                    .copied()
+                    .unwrap_or(BindingRevision::INITIAL);
+                merged.push(kept);
             }
         }
 
@@ -767,6 +822,7 @@ impl Actor {
                                     self.publish_inbox();
                                     self.clear_background_intent();
                                 }
+                                self.forget_deleted_children(&session);
                                 self.abort_history(&session);
                                 self.clear_shell_session_state(&session);
                                 self.conversation.remove(&session);
@@ -838,6 +894,7 @@ impl Actor {
             }
             Completion::Children {
                 target,
+                parent,
                 epoch,
                 started_generation,
                 completion,
@@ -854,7 +911,7 @@ impl Actor {
                     return;
                 }
                 let _ = completion.send(match result {
-                    Ok(children) => match self.admit_listed_children(children, started_generation) {
+                    Ok(listing) => match self.admit_listed_children(&parent, listing, started_generation) {
                         Some(children) => ChildrenOutcome::Loaded { children },
                         None => ChildrenOutcome::Unavailable {
                             reason: "the session catalog changed while loading children; refresh the list".into(),
@@ -893,11 +950,21 @@ impl Actor {
         }
     }
 
+    /// Admits a child listing of `parent` and returns the children it names.
+    ///
+    /// A complete listing that omits a known child of `parent` removes that
+    /// child, but only when the catalog did not change while the listing was
+    /// in flight. A truncated listing proves nothing about absence.
     fn admit_listed_children(
         &mut self,
-        mut children: Vec<SessionSummary>,
+        parent: &SessionKey,
+        listing: super::ChildListing,
         started_generation: u64,
     ) -> Option<Vec<SessionSummary>> {
+        let super::ChildListing {
+            sessions: mut children,
+            complete,
+        } = listing;
         let known: std::collections::HashMap<_, _> = self
             .sessions
             .all
@@ -920,13 +987,25 @@ impl Actor {
                 additions.push(child.clone());
             }
         }
-        if !additions.is_empty() {
-            // Keep the known catalog bounded even when repeatedly listing
-            // children that are outside the top-level page window.
-            let max_sessions = super::MAX_SESSION_PAGES * super::SESSION_PAGE_LIMIT as usize * 2;
-            if additions.len() > max_sessions.saturating_sub(self.sessions.all.len()) {
-                return None;
-            }
+        // Keep the known catalog bounded even when repeatedly listing
+        // children that are outside the top-level page window.
+        let max_sessions = super::MAX_SESSION_PAGES * super::SESSION_PAGE_LIMIT as usize * 2;
+        if !additions.is_empty()
+            && additions.len() > max_sessions.saturating_sub(self.sessions.all.len())
+        {
+            return None;
+        }
+        let listed: std::collections::HashSet<&SessionKey> =
+            children.iter().map(|child| &child.key).collect();
+        let mut removed = false;
+        if complete && self.sessions.generation == started_generation {
+            let before = self.sessions.all.len();
+            self.sessions.all.retain(|summary| {
+                summary.parent.as_ref() != Some(parent.session()) || listed.contains(&summary.key)
+            });
+            removed = self.sessions.all.len() != before;
+        }
+        if !additions.is_empty() || removed {
             self.sessions.all.extend(additions);
             self.publish();
         }

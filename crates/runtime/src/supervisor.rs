@@ -544,10 +544,11 @@ enum Completion {
     },
     Children {
         target: Option<identity::OperationTarget>,
+        parent: SessionKey,
         epoch: ConnectionEpoch,
         started_generation: u64,
         completion: oneshot::Sender<ChildrenOutcome>,
-        result: Result<Vec<SessionSummary>, BackendError>,
+        result: Result<ChildListing, BackendError>,
     },
     ParentLookup {
         epoch: ConnectionEpoch,
@@ -1102,11 +1103,18 @@ async fn fetch_sessions(
 }
 
 /// Lists direct children of one session, following server cursors.
+/// Children of one parent. `complete` is false when the page cap stopped the
+/// walk, so a child missing from `sessions` proves nothing.
+pub(super) struct ChildListing {
+    pub(super) sessions: Vec<SessionSummary>,
+    pub(super) complete: bool,
+}
+
 async fn fetch_children(
     client: &dyn Connection,
     server: ServerId,
     parent: &SessionKey,
-) -> Result<Vec<SessionSummary>, BackendError> {
+) -> Result<ChildListing, BackendError> {
     let mut sessions = Vec::new();
     let mut cursor = None;
     for _ in 0..MAX_SESSION_PAGES {
@@ -1126,5 +1134,8 @@ async fn fetch_children(
             break;
         }
     }
-    Ok(sessions)
+    Ok(ChildListing {
+        sessions,
+        complete: cursor.is_none(),
+    })
 }

@@ -437,6 +437,7 @@ impl Actor {
                 self.mark_session(&deleted, CatalogField::Deletion);
                 self.sessions.all.retain(|summary| summary.key != deleted);
                 self.sessions.bindings.remove(&deleted);
+                self.forget_deleted_children(&deleted);
                 self.interactions.store.mark_session_stale(&deleted);
                 self.ledger.forget(&deleted);
                 self.retire_inbox(&deleted);

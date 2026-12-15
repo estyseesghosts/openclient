@@ -10,6 +10,7 @@ use std::time::Duration;
 use fake_opencode::server::FakeConfig;
 use fake_opencode::server::MessageGate;
 use fake_opencode::FakeServer;
+use identity::OperationTarget;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
@@ -1014,4 +1015,186 @@ fn soak_fifty_child_jobs_leave_no_subscription_behind() {
             .expect("shutdown");
         fake.shutdown();
     });
+}
+
+#[tokio::test]
+async fn children_admitted_from_a_child_listing_survive_a_root_refresh() {
+    // The catalog pages the top-level list at most 10 x 200 sessions, and the
+    // fake lists newest-first from the end of its vector. Fillers push the two
+    // children past that window, so the root refresh omits them while the
+    // child listing still returns them.
+    let mut sessions = vec![
+        child("ses_c1", "ses_b", "explore"),
+        child("ses_c2", "ses_b", "explore"),
+    ];
+    sessions.extend(
+        (0..2000).map(|index| session(&format!("ses_f{index:04}"), "prj", "/srv/repo", "filler")),
+    );
+    sessions.push(session("ses_a", "prj", "/srv/repo", "A"));
+    sessions.push(session("ses_b", "prj", "/srv/repo", "B"));
+    let fake = FakeServer::start(config_for(sessions, "children"))
+        .await
+        .expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let (c1, c2) = (key(server, "ses_c1"), key(server, "ses_c2"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+
+    let runtime::ChildrenOutcome::Loaded { .. } =
+        handle.list_children(b.clone()).await.expect("children")
+    else {
+        panic!("children were not listed");
+    };
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| snapshot.children_of(&b).len() == 2).await;
+
+    handle
+        .send(ServerCommand::Refresh)
+        .await
+        .expect("refresh requested");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let snapshot = updates.borrow().clone();
+    let mut children: Vec<SessionKey> = snapshot
+        .children_of(&b)
+        .into_iter()
+        .map(|thread| thread.key)
+        .collect();
+    children.sort_by(|left, right| left.session().as_str().cmp(right.session().as_str()));
+    assert_eq!(
+        children,
+        vec![c1, c2],
+        "children listed before a root refresh must survive it"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn a_complete_child_listing_that_omits_a_child_removes_it() {
+    let sessions = vec![
+        child("ses_c1", "ses_b", "explore"),
+        child("ses_c2", "ses_b", "explore"),
+        session("ses_a", "prj", "/srv/repo", "A"),
+        session("ses_b", "prj", "/srv/repo", "B"),
+    ];
+    let fake = FakeServer::start(config_for(sessions, "children"))
+        .await
+        .expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let (c1, c2) = (key(server, "ses_c1"), key(server, "ses_c2"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+
+    let runtime::ChildrenOutcome::Loaded { .. } =
+        handle.list_children(b.clone()).await.expect("children")
+    else {
+        panic!("children were not listed");
+    };
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| snapshot.children_of(&b).len() == 2).await;
+
+    // The server drops C1 without a deletion event reaching this client.
+    fake.state()
+        .lock()
+        .await
+        .config
+        .sessions
+        .retain(|session| session["id"] != "ses_c1");
+    let runtime::ChildrenOutcome::Loaded { children } =
+        handle.list_children(b.clone()).await.expect("children")
+    else {
+        panic!("children were not listed");
+    };
+    assert_eq!(
+        children
+            .iter()
+            .map(|child| child.key.clone())
+            .collect::<Vec<_>>(),
+        vec![c2.clone()],
+        "the listing names only the surviving child"
+    );
+    wait_for(&mut updates, |snapshot| {
+        snapshot.children_of(&b).len() == 1 && snapshot.children_of(&b)[0].key == c2
+    })
+    .await;
+    assert!(
+        handle
+            .snapshot()
+            .sessions
+            .iter()
+            .all(|summary| summary.key != c1),
+        "a complete child listing removes the child it omits"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn a_deleted_child_stays_gone_after_a_root_refresh() {
+    let sessions = vec![
+        child("ses_c1", "ses_b", "explore"),
+        child("ses_c2", "ses_b", "explore"),
+        session("ses_a", "prj", "/srv/repo", "A"),
+        session("ses_b", "prj", "/srv/repo", "B"),
+    ];
+    let fake = FakeServer::start(config_for(sessions, "children"))
+        .await
+        .expect("fake");
+    let server = ServerId::new();
+    let (a, b) = (key(server, "ses_a"), key(server, "ses_b"));
+    let (c1, c2) = (key(server, "ses_c1"), key(server, "ses_c2"));
+    let handle = runtime::spawn(config(&fake, server, &a));
+    ready(&handle).await;
+
+    let runtime::ChildrenOutcome::Loaded { .. } =
+        handle.list_children(b.clone()).await.expect("children")
+    else {
+        panic!("children were not listed");
+    };
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| snapshot.children_of(&b).len() == 2).await;
+
+    let target = OperationTarget::new(
+        c1.clone(),
+        handle
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|summary| summary.key == c1)
+            .expect("child summary")
+            .binding,
+        handle.snapshot().epoch,
+    );
+    let outcome = handle.delete_session(target).await.expect("delete");
+    assert_eq!(outcome, runtime::SessionMutationOutcome::Succeeded);
+    wait_for(&mut updates, |snapshot| snapshot.children_of(&b).len() == 1).await;
+
+    handle
+        .send(ServerCommand::Refresh)
+        .await
+        .expect("refresh requested");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let snapshot = updates.borrow().clone();
+    let keys: Vec<SessionKey> = snapshot
+        .children_of(&b)
+        .into_iter()
+        .map(|thread| thread.key)
+        .collect();
+    assert_eq!(keys, vec![c2], "a deleted child must not return");
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
 }
