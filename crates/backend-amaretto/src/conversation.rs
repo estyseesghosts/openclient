@@ -96,6 +96,13 @@ pub(crate) struct DecodedRecord {
 /// interrupt, so the adapter and the core agree.
 const INTERRUPTED_SCRIPT_MESSAGE: &str = "Interrupted before this call completed.";
 
+/// Most script-internal calls one parent may carry. Real scripts stay
+/// far below this; the cap bounds the live list that is re-emitted
+/// wholesale on every script-call event (and the batch entry built
+/// from it), so a hostile or buggy daemon cannot make either grow
+/// without bound. Calls past it are dropped with one diagnostic.
+const MAX_SCRIPT_CHILDREN_PER_PARENT: usize = 64;
+
 /// Parses an RFC 3339 timestamp to milliseconds since the Unix epoch.
 ///
 /// Accepts the daemon's `YYYY-MM-DDTHH:MM:SS.mmmZ` spelling and an
@@ -481,6 +488,33 @@ fn tool_metadata_of(tool: &ToolCall) -> DataValue {
     }
 }
 
+/// Settles every still-open child in place as a synthetic failure
+/// (the batch projector's `settle_open_scripts` behaviour), returning
+/// whether anything changed.
+fn settle_open_children(children: &mut [ToolCall]) -> bool {
+    let mut changed = false;
+    for child in children {
+        if matches!(
+            child.state,
+            ToolState::Running { .. } | ToolState::Streaming { .. }
+        ) {
+            let metadata = merge_metadata(
+                &tool_metadata_of(child),
+                vec![
+                    ("synthetic", DataValue::Boolean(true)),
+                    (
+                        "origin",
+                        DataValue::Text("started-without-result".to_owned()),
+                    ),
+                ],
+            );
+            settle_tool(child, true, INTERRUPTED_SCRIPT_MESSAGE, metadata);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The running child a script-call-started event opens: the same
 /// shape the batch projector builds from `tool_part`, marked
 /// executed because the live `"started"` fact is what the old
@@ -528,6 +562,11 @@ fn settle_script_child(
     );
     if let Some(child) = children.iter_mut().find(|child| child.id == synthetic) {
         apply_script_result(child, payload, synthesized);
+        return;
+    }
+    if children.len() >= MAX_SCRIPT_CHILDREN_PER_PARENT {
+        // Past the cap the call is dropped, as in batch; the parent
+        // replacement emitted for this event simply omits it.
         return;
     }
     let metadata = tool_metadata(
@@ -798,6 +837,16 @@ impl<'a> Projector<'a> {
         false
     }
 
+    /// How many children the parent tool part in record `index`
+    /// already carries (0 when it is missing).
+    fn parent_children_len(&mut self, index: usize, parent_call_id: &str) -> usize {
+        let mut len = 0;
+        self.with_tool(index, parent_call_id, |tool| {
+            len = tool.children.len();
+        });
+        len
+    }
+
     fn settle_open_scripts(&mut self, parent_call_id: &str) {
         let Some(open) = self.script_open_by_parent.remove(parent_call_id) else {
             return;
@@ -887,6 +936,12 @@ impl<'a> Projector<'a> {
         };
         let metadata = tool_metadata_of(&tool);
         settle_tool(&mut tool, payload.is_error, &message, metadata);
+        if self.parent_children_len(parent_index, &payload.parent_call_id)
+            >= MAX_SCRIPT_CHILDREN_PER_PARENT
+        {
+            self.diagnostic(event, "script-children-overflow", &synthetic);
+            return;
+        }
         let appended = self.append_child_tool(parent_index, &payload.parent_call_id, tool);
         if !appended {
             self.diagnostic(event, "script-call-result-without-parent", &synthetic);
@@ -1040,6 +1095,12 @@ impl<'a> Projector<'a> {
                     self.diagnostic(event, "script-call-started", &synthetic);
                     return;
                 };
+                if self.parent_children_len(parent_index, &payload.parent_call_id)
+                    >= MAX_SCRIPT_CHILDREN_PER_PARENT
+                {
+                    self.diagnostic(event, "script-children-overflow", &synthetic);
+                    return;
+                }
                 let input =
                     synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, "");
                 let metadata = tool_metadata(
@@ -1438,6 +1499,12 @@ pub(crate) struct LiveTranslator {
     /// Settled synthetic script ids, keyed like `tools` so one
     /// session's turn end cannot clear another session's set.
     script_settled: HashSet<(String, String)>,
+    /// Server events queued behind the event currently being
+    /// translated (a parent's synthetic child failures ride behind
+    /// the children replacement that carries them, ahead of the
+    /// parent's own settle). The connection drains these after each
+    /// `translate` call.
+    pending: std::collections::VecDeque<ServerEvent>,
     /// Accumulated script-internal calls keyed by (session native
     /// id, parent native tool id), in arrival order. Every
     /// script-call event re-emits the parent's whole list as
@@ -1817,7 +1884,9 @@ impl LiveTranslator {
                 let message = parent.message.clone();
                 let key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
                 let children = self.script_children.entry(key).or_default();
-                if !children.iter().any(|child| child.id == synthetic) {
+                if !children.iter().any(|child| child.id == synthetic)
+                    && children.len() < MAX_SCRIPT_CHILDREN_PER_PARENT
+                {
                     children.push(script_started_child(&payload, &synthetic));
                 }
                 match Self::children_change(&parent, &payload.parent_call_id, children) {
@@ -1879,8 +1948,35 @@ impl LiveTranslator {
                 };
                 let ended_sid = sid.as_str().to_owned();
                 self.script_settled.retain(|(owner, _)| owner != &ended_sid);
-                self.script_children
-                    .retain(|(owner, _), _| owner != &ended_sid);
+                // Open script children synthetic-fail as in batch
+                // when their parent's turn ends; the replacements
+                // queue behind this event for the connection to
+                // drain. A parent whose location is already gone
+                // cannot be addressed, so its list is dropped and
+                // history (which settles them in batch) reconciles.
+                let parents: Vec<String> = self
+                    .script_children
+                    .keys()
+                    .filter(|(owner, _)| owner == &ended_sid)
+                    .map(|(_, parent)| parent.clone())
+                    .collect();
+                for parent_call_id in parents {
+                    let key = (ended_sid.clone(), parent_call_id.clone());
+                    let Some(loc) = self.tools.get(&key).cloned() else {
+                        self.script_children.remove(&key);
+                        continue;
+                    };
+                    if let Some(children_event) = self.close_script_children(
+                        session,
+                        event,
+                        created,
+                        &key,
+                        &loc,
+                        &parent_call_id,
+                    ) {
+                        self.pending.push_back(children_event);
+                    }
+                }
                 self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
@@ -2049,6 +2145,42 @@ impl LiveTranslator {
         }
     }
 
+    /// Events queued behind the one `translate` just returned, for
+    /// the connection to hand out next.
+    pub(crate) fn take_pending(&mut self) -> std::collections::VecDeque<ServerEvent> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Takes one parent's accumulated children out of the map,
+    /// synthetic-fails any still open, and returns the
+    /// `ToolChildrenReplaced` event carrying them when anything was
+    /// open. `None` when the parent had no open children.
+    fn close_script_children(
+        &mut self,
+        session: &SessionKey,
+        event: &Event,
+        created: Option<f64>,
+        parent_key: &(String, String),
+        parent: &ToolLoc,
+        parent_call_id: &str,
+    ) -> Option<ServerEvent> {
+        let mut children = self.script_children.remove(parent_key)?;
+        if !settle_open_children(&mut children) {
+            return None;
+        }
+        let change = Self::children_change(parent, parent_call_id, &children).ok()?;
+        Some(ServerEvent {
+            created,
+            change: ServerChange::Other,
+            content: Some(Self::content_update(
+                session,
+                event,
+                parent.message.clone(),
+                change,
+            )),
+        })
+    }
+
     fn tool_result(
         &mut self,
         session: &SessionKey,
@@ -2075,12 +2207,21 @@ impl LiveTranslator {
         };
         // A result settles the call: drop its location so a
         // duplicate or late result cannot settle it twice and the
-        // map does not grow for the life of the connection. Its
-        // accumulated script children go with it: the parent has
-        // ended, so a late script result finds no parent to nest
-        // under and stays unemitted, as in batch.
+        // map does not grow for the life of the connection. Script
+        // children still open are synthetic-failed first (as in
+        // batch) and their replacement goes out ahead of the
+        // parent's own settle, which queues behind it. The parent
+        // has ended either way, so a late script result finds no
+        // parent to nest under and stays unemitted, as in batch.
+        let children_event = self.close_script_children(
+            session,
+            event,
+            created,
+            &tool_key,
+            &loc,
+            &payload.tool_call_id,
+        );
         self.tools.remove(&tool_key);
-        self.script_children.remove(&tool_key);
         let text = payload.content.text();
         let content = if text.is_empty() {
             Vec::new()
@@ -2114,7 +2255,7 @@ impl LiveTranslator {
                 }
             }
         });
-        match change {
+        let host_event = match change {
             Ok(change) => ServerEvent {
                 created,
                 change: self
@@ -2127,6 +2268,13 @@ impl LiveTranslator {
                 change: ServerChange::Other,
                 content: None,
             },
+        };
+        match children_event {
+            Some(children_event) => {
+                self.pending.push_back(host_event);
+                children_event
+            }
+            None => host_event,
         }
     }
 }
@@ -2690,6 +2838,122 @@ mod tests {
             "session B result still settles"
         );
         assert!(translator.tools.is_empty(), "both locs evicted");
+    }
+
+    fn content_change(event: &ServerEvent) -> &ConversationChange {
+        let update = event.content.as_ref().expect("content update");
+        match &update.event {
+            Ok(Some(translated)) => translated.change(),
+            other => panic!("expected a translated event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_open_script_children_synthetic_fail_when_parent_result_ends_them() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        translator.translate(&key, &script_started(4, "sc-1", "read_file", "src/main.rs"));
+        translator.translate(&key, &script_started(5, "sc-2", "shell", "cargo test"));
+        translator.translate(
+            &key,
+            &script_result(6, "sc-1", "read_file", false, "file body", "1 lines", ""),
+        );
+        // The parent result returns the children replacement first:
+        // the settled child keeps its result, the open one is
+        // synthetic-failed exactly as batch settles it.
+        let first = translator.translate(&key, &tool_result(7, false, "script done"));
+        match content_change(&first) {
+            ConversationChange::ToolChildrenReplaced { children, .. } => {
+                assert_eq!(children.len(), 2);
+                assert!(
+                    matches!(&children[0].state, ToolState::Completed { content, .. }
+                    if content == &[ToolContent::Text("file body".to_owned())])
+                );
+                assert!(matches!(&children[1].state, ToolState::Error { error, .. }
+                    if error.message == INTERRUPTED_SCRIPT_MESSAGE));
+            }
+            other => panic!("expected children replacement, got {other:?}"),
+        }
+        // The parent's own settle queues behind it.
+        let host = translator
+            .take_pending()
+            .pop_front()
+            .expect("queued host settle");
+        assert!(matches!(
+            content_change(&host),
+            ConversationChange::ToolSucceeded { .. }
+        ));
+        assert!(
+            translator.script_children.is_empty(),
+            "accumulated children are dropped at parent end"
+        );
+    }
+
+    #[test]
+    fn live_open_script_children_synthetic_fail_on_turn_end() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        translator.translate(&key, &script_started(4, "sc-1", "read_file", "src/main.rs"));
+        let ended = translator.translate(
+            &key,
+            &event(
+                5,
+                amaretto_proto::events::TURN_ENDED,
+                TurnEndedPayload {
+                    turn_id: "t-1".to_owned(),
+                    reason: "interrupted".to_owned(),
+                    detail: None,
+                    wait: None,
+                },
+            ),
+        );
+        assert!(matches!(ended.change, ServerChange::SessionIdle { .. }));
+        let queued = translator
+            .take_pending()
+            .pop_front()
+            .expect("queued children replacement");
+        match content_change(&queued) {
+            ConversationChange::ToolChildrenReplaced { children, .. } => {
+                assert_eq!(children.len(), 1);
+                assert!(matches!(&children[0].state, ToolState::Error { error, .. }
+                    if error.message == INTERRUPTED_SCRIPT_MESSAGE));
+            }
+            other => panic!("expected children replacement, got {other:?}"),
+        }
+        assert!(translator.script_children.is_empty());
+    }
+
+    #[test]
+    fn script_children_past_the_cap_are_dropped_with_a_diagnostic() {
+        let key = session();
+        let overflow = MAX_SCRIPT_CHILDREN_PER_PARENT as i64;
+        let mut events = vec![assistant_with_execute()];
+        for index in 0..(overflow + 3) {
+            events.push(script_started(
+                4 + index,
+                &format!("sc-{index}"),
+                "read_file",
+                "src/main.rs",
+            ));
+        }
+        events.push(tool_result(4 + overflow + 3, false, "done"));
+        let records = decode_events(&key, &events);
+        let tools = assistant_parts(&records);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0].children.len(),
+            MAX_SCRIPT_CHILDREN_PER_PARENT,
+            "children stop at the cap"
+        );
+        assert!(
+            diagnostics(&records)
+                .iter()
+                .any(|kind| kind == "script-children-overflow"),
+            "overflow is diagnosed, not silent: {:?}",
+            diagnostics(&records)
+        );
     }
 
     #[test]

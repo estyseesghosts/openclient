@@ -1124,6 +1124,10 @@ struct LiveEvents {
     server: ServerId,
     receiver: broadcast::Receiver<RawNotif>,
     translator: LiveTranslator,
+    /// Translator events queued behind the one just returned (a
+    /// parent settle queued behind its script children's synthetic
+    /// failures), handed out before the next frame is read.
+    pending: std::collections::VecDeque<harness_api::ServerEvent>,
     /// Last reported (steer, deferred) queue counts per amaretto
     /// session id. A change here is what tells the runtime its
     /// cached inbox is stale.
@@ -1360,8 +1364,19 @@ impl LiveEvents {
 impl EventSource for LiveEvents {
     fn next(&mut self) -> harness_api::NextEvent<'_> {
         Box::pin(async move {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(Ok(event));
+            }
             match self.receiver.recv().await {
-                Ok(raw) => Some(Ok(self.translate(raw))),
+                Ok(raw) => {
+                    let event = self.translate(raw);
+                    self.pending.push_back(event);
+                    self.pending.extend(self.translator.take_pending());
+                    Some(Ok(self
+                        .pending
+                        .pop_front()
+                        .expect("pending was just extended")))
+                }
                 Err(broadcast::error::RecvError::Lagged(lagged)) => Some(Err(BackendError::new(
                     ErrorKind::Transport,
                     format!("amaretto event stream lagged by {lagged} frames; re-read history"),
@@ -1434,6 +1449,7 @@ impl SessionBackend for AmarettoConnection {
                 server,
                 receiver: transport.subscribe(),
                 translator: LiveTranslator::default(),
+                pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
             }) as Box<dyn EventSource>)
         })
@@ -2510,6 +2526,7 @@ mod tests {
             server: identity::ServerId::new(),
             receiver,
             translator: LiveTranslator::default(),
+            pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
         }
     }

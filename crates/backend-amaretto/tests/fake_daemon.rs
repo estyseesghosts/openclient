@@ -723,7 +723,7 @@ async fn history_nests_scripts_and_prompts_flow() {
     let mut saw_user = false;
     let mut saw_idle = false;
     let mut tool_names: Vec<String> = Vec::new();
-    let mut nested: Vec<(String, String, String, String, String)> = Vec::new();
+    let mut nested: Vec<(String, String, String, harness_api::DataValue, String)> = Vec::new();
     for record in &page.records {
         if let harness_api::HistoryRecord::Entry(entry) = record {
             match &entry.content {
@@ -751,7 +751,7 @@ async fn history_nests_scripts_and_prompts_flow() {
                                             }
                                             _ => String::new(),
                                         };
-                                        ("completed", format!("{input:?}"), body)
+                                        ("completed", input.clone(), body)
                                     }
                                     ToolState::Error { input, content, .. } => {
                                         let body = match content.first() {
@@ -760,9 +760,9 @@ async fn history_nests_scripts_and_prompts_flow() {
                                             }
                                             _ => String::new(),
                                         };
-                                        ("error", format!("{input:?}"), body)
+                                        ("error", input.clone(), body)
                                     }
-                                    _ => ("other", String::new(), String::new()),
+                                    _ => ("other", harness_api::DataValue::Null, String::new()),
                                 };
                                 nested.push((
                                     child.id.clone(),
@@ -785,24 +785,42 @@ async fn history_nests_scripts_and_prompts_flow() {
     assert_eq!(nested[0].0, "call_1/s-1/sc-1");
     assert_eq!(nested[0].1, "read");
     assert_eq!(nested[0].2, "completed");
-    assert!(
-        nested[0].3.contains("\"src/main.rs\""),
-        "read child input carries its path: {}",
-        nested[0].3
+    assert_eq!(
+        nested[0].3,
+        harness_api::DataValue::Object(
+            [(
+                "path".to_owned(),
+                harness_api::DataValue::Text("src/main.rs".to_owned())
+            )]
+            .into_iter()
+            .collect()
+        )
     );
     assert_eq!(nested[0].4, "file body");
     assert_eq!(nested[1].0, "call_1/s-1/sc-2");
     assert_eq!(nested[1].1, "edit");
     assert_eq!(nested[1].2, "completed");
-    assert!(
-        nested[1].3.contains("oldString") && nested[1].3.contains("old line"),
-        "edit child input is repaired into old/new for a diff: {}",
-        nested[1].3
-    );
-    assert!(
-        nested[1].3.contains("newString") && nested[1].3.contains("new line"),
-        "edit child input is repaired into old/new for a diff: {}",
-        nested[1].3
+    assert_eq!(
+        nested[1].3,
+        harness_api::DataValue::Object(
+            [
+                (
+                    "path".to_owned(),
+                    harness_api::DataValue::Text("src/lib.rs".to_owned())
+                ),
+                (
+                    "oldString".to_owned(),
+                    harness_api::DataValue::Text("old line".to_owned())
+                ),
+                (
+                    "newString".to_owned(),
+                    harness_api::DataValue::Text("new line".to_owned())
+                ),
+            ]
+            .into_iter()
+            .collect()
+        ),
+        "edit child input is repaired into old/new for a diff"
     );
 
     // One message by its provider id.
