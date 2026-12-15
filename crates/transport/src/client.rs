@@ -833,7 +833,7 @@ impl OpenCodeClient {
             segments.push("api");
             segments.push("fs");
             segments.push("read");
-            for part in remote_path.split('/') {
+            for part in remote_path.split(['/', '\\']) {
                 if !part.is_empty() {
                     segments.push(part);
                 }
@@ -1518,12 +1518,16 @@ impl OpenCodeClient {
         Ok(envelope.data)
     }
 
-    /// Stages a revert to a user message. This restores files on the server
-    /// at once; it is not a preview.
+    /// Stages a revert to a user message. When `restore_files` is set this
+    /// restores files on the server at once and is not a preview; when it is
+    /// clear the stage is conversation-only. The choice is explicit at this
+    /// boundary and is threaded into the body rather than defaulted here, so
+    /// a conversation-only stage can never be silently sent as `files: true`.
     pub async fn revert_stage(
         &self,
         target: &OperationTarget,
         boundary: &MessageId,
+        restore_files: bool,
     ) -> Result<RevertState, TransportError> {
         self.ensure_target(target)?;
         let request = self.request(
@@ -1532,7 +1536,7 @@ impl OpenCodeClient {
             &[],
         )?;
         let envelope: DataEnvelope<RevertState> = self
-            .send_json(request.json(&json!({"messageID": boundary.as_str(), "files": true})))
+            .send_json(request.json(&revert_stage_body(boundary, restore_files)))
             .await?;
         Ok(envelope.data)
     }
@@ -1674,6 +1678,19 @@ impl OpenCodeClient {
     /// Events arriving during disconnection are lost. The caller reconciles
     /// after every reconnect or overflow.
     pub async fn event_stream(&self) -> Result<EventStream, TransportError> {
+        self.event_stream_after(None).await
+    }
+
+    /// Subscribes to `/api/event`, resuming after `last_event_id` when one
+    /// is supplied: it is sent as the `Last-Event-ID` header so a server
+    /// that honours resume can replay from that point. [`EventStream::last_event_id`]
+    /// supplies the value from a previous stream. A server that ignores the
+    /// header simply starts live, as with [`Self::event_stream`], and the
+    /// caller still reconciles after reconnecting.
+    pub async fn event_stream_after(
+        &self,
+        last_event_id: Option<&str>,
+    ) -> Result<EventStream, TransportError> {
         let operation = Operation::find("event.subscribe").ok_or_else(|| {
             TransportError::decode("event.subscribe is missing from the operation inventory")
         })?;
@@ -1682,6 +1699,14 @@ impl OpenCodeClient {
             .request_url(operation.path, &[], &[])
             .map_err(|error| TransportError::decode(error.to_string()))?;
         let mut request = self.http.get(url);
+        if let Some(last_event_id) = last_event_id.filter(|id| !id.is_empty()) {
+            let value = reqwest::header::HeaderValue::from_str(last_event_id)
+                .map_err(|_| TransportError::decode("last event id is not a valid header value"))?;
+            request = request.header(
+                reqwest::header::HeaderName::from_static("last-event-id"),
+                value,
+            );
+        }
         if let Some(credential) = &self.credential {
             request = credential.apply(request);
         }
@@ -1863,6 +1888,15 @@ impl EventStream {
         self.epoch
     }
 
+    /// The most recent SSE `id:` seen on this stream, retained across
+    /// dispatches. A caller reconnecting through
+    /// [`OpenCodeClient::event_stream_after`] can pass it back as the
+    /// `Last-Event-ID` resume point.
+    #[must_use]
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.parser.last_event_id()
+    }
+
     /// Produces the next decoded event.
     ///
     /// Returns `None` at clean end-of-stream, and also when no chunk
@@ -1870,15 +1904,18 @@ impl EventStream {
     /// end, not an error, so the caller's reconnect path takes over
     /// exactly as it does for a clean close. A payload decode error is
     /// returned for that event only and the stream remains usable. A parser
-    /// failure is terminal: the parser state is unrecoverable, so the same
-    /// error is returned by every later call and the caller must reconnect.
+    /// failure and a transport chunk failure are both terminal: the parser
+    /// state is unrecoverable and a broken body cannot be re-polled with
+    /// defined results, so the same error is returned by every later call
+    /// once any already-drained pending events have been delivered, and
+    /// the caller must reconnect.
     pub async fn next(&mut self) -> Option<Result<EventEnvelope, TransportError>> {
         loop {
-            if let Some(error) = &self.terminal_error {
-                return Some(Err(error.clone()));
-            }
             if let Some(event) = self.pending.pop_front() {
                 return Some(decode_envelope(&event));
+            }
+            if let Some(error) = &self.terminal_error {
+                return Some(Err(error.clone()));
             }
             if self.ended {
                 return None;
@@ -1890,24 +1927,33 @@ impl EventStream {
                 }
                 Ok(Ok(Some(chunk))) => match self.parser.push(&chunk) {
                     Ok(events) => self.pending.extend(events),
-                    Err(error) => {
-                        let error =
-                            TransportError::decode(format!("event stream parse failure: {error}"));
-                        self.terminal_error = Some(error.clone());
-                        return Some(Err(error));
+                    Err(failure) => {
+                        // Deliver events completed earlier in this chunk
+                        // first: they sit in `pending` ahead of the
+                        // terminal error and are drained by the loophead.
+                        self.pending.extend(failure.events);
+                        let error = TransportError::decode(format!(
+                            "event stream parse failure: {}",
+                            failure.error
+                        ));
+                        self.terminal_error = Some(error);
                     }
                 },
                 Ok(Ok(None)) => match self.parser.finish() {
                     Ok(events) if !events.is_empty() => self.pending.extend(events),
                     Ok(_) => return None,
-                    Err(error) => {
-                        let error =
-                            TransportError::decode(format!("event stream parse failure: {error}"));
-                        self.terminal_error = Some(error.clone());
-                        return Some(Err(error));
+                    Err(failure) => {
+                        self.pending.extend(failure.events);
+                        let error = TransportError::decode(format!(
+                            "event stream parse failure: {}",
+                            failure.error
+                        ));
+                        self.terminal_error = Some(error);
                     }
                 },
-                Ok(Err(error)) => return Some(Err(TransportError::from_reqwest(&error))),
+                Ok(Err(error)) => {
+                    self.terminal_error = Some(TransportError::from_reqwest(&error));
+                }
             }
         }
     }
@@ -2044,6 +2090,13 @@ fn is_valid_remote_path(remote_path: &str) -> bool {
     if remote_path.is_empty() || remote_path.starts_with('/') || remote_path.starts_with('\\') {
         return false;
     }
+    // Drive-absolute (`C:/...`, `C:\...`) and drive-relative (`C:file`)
+    // shapes are absolute on a Windows server even without a leading
+    // separator, so a letter followed by ':' at the start is rejected.
+    let bytes = remote_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
     remote_path
         .split(['/', '\\'])
         .all(|segment| !matches!(segment, "." | ".."))
@@ -2088,6 +2141,13 @@ fn encode_component(value: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The `session.revert.stage` body. `restore_files` is threaded verbatim:
+/// the pinned schema accepts a boolean `files`, and omitting or forcing it
+/// here would silently change a conversation-only stage into a restore.
+fn revert_stage_body(boundary: &MessageId, restore_files: bool) -> Value {
+    json!({"messageID": boundary.as_str(), "files": restore_files})
 }
 
 fn new_session_body(new: &NewSession) -> Value {
@@ -2194,6 +2254,9 @@ mod tests {
         assert!(!is_valid_remote_path("dir/./file"));
         assert!(!is_valid_remote_path("/absolute/file"));
         assert!(!is_valid_remote_path("\\absolute\\file"));
+        assert!(!is_valid_remote_path("C:/absolute/file"));
+        assert!(!is_valid_remote_path("C:\\absolute\\file"));
+        assert!(!is_valid_remote_path("c:relative.txt"));
         assert!(!is_valid_remote_path(""));
     }
 
@@ -2327,6 +2390,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_drained_before_a_parser_failure_are_delivered_first() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                let payload =
+                    "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
+                let mut body = payload.as_bytes().to_vec();
+                body.extend_from_slice(&[0xff, b'\n']);
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                response.extend_from_slice(&body);
+                response.extend_from_slice(b"\r\n");
+                let _ = socket.write_all(&response).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        // A 64-byte event bound admits the valid envelope below but the
+        // terminal failure after it is what this test is about.
+        let limits = ClientLimits {
+            sse_event_bytes: 64,
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            limits,
+        )
+        .expect("client");
+        let mut stream = client.event_stream().await.expect("subscription opens");
+        let envelope = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("drained event must not be lost")
+            .expect("event result")
+            .expect("drained event decodes");
+        assert_eq!(envelope.kind, "server.connected");
+        let failure = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("terminal failure follows the drained event")
+            .expect("terminal result present")
+            .expect_err("invalid UTF-8 line after the event");
+        let repeated = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("terminal error returns without waiting")
+            .expect("terminal result present")
+            .expect_err("same terminal failure kept");
+        assert_eq!(repeated.message, failure.message);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_error_is_terminal_for_the_event_stream() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = socket.read(&mut buffer).await;
+                // An invalid chunk size is a transport-level body error.
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            ClientLimits::default(),
+        )
+        .expect("client");
+        let mut stream = client.event_stream().await.expect("subscription opens");
+        let failure = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("chunk error must surface")
+            .expect("chunk result present")
+            .expect_err("broken chunked body");
+        let repeated = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("terminal error returns without re-polling the body")
+            .expect("terminal result present")
+            .expect_err("same terminal failure kept");
+        assert_eq!(repeated.message, failure.message);
+    }
+
+    #[tokio::test]
+    async fn last_event_id_is_exposed_and_sent_on_resume() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        // A resume id that is not a header value fails before any network.
+        let client = client(ServerId::new(), ConnectionEpoch::INITIAL);
+        let error = match client.event_stream_after(Some("evt\r\nInjected: 1")).await {
+            Ok(_) => panic!("newline in a resume id must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ApiErrorKind::Decode);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let _ = request_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let payload =
+                    "id: evt-42\ndata: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            ClientLimits::default(),
+        )
+        .expect("client");
+        let mut stream = client
+            .event_stream_after(Some("evt-41"))
+            .await
+            .expect("subscription opens");
+        let request = request_rx.await.expect("request captured");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("last-event-id: evt-41"),
+            "resume header missing from request: {request}"
+        );
+        let envelope = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("event arrives")
+            .expect("event result")
+            .expect("event decodes");
+        assert_eq!(envelope.kind, "server.connected");
+        assert_eq!(stream.last_event_id(), Some("evt-42"));
+    }
+
+    #[tokio::test]
     async fn a_silent_event_stream_expires_as_clean_end() {
         use tokio::io::AsyncReadExt;
         use tokio::io::AsyncWriteExt;
@@ -2436,6 +2681,20 @@ mod tests {
             .expect("event result")
             .expect("event decodes");
         assert_eq!(envelope.kind, "server.connected");
+    }
+
+    #[test]
+    fn a_revert_stage_body_threads_the_files_choice() {
+        let boundary = MessageId::try_new("msg_1").expect("boundary");
+        assert_eq!(
+            revert_stage_body(&boundary, true),
+            json!({"messageID": "msg_1", "files": true})
+        );
+        assert_eq!(
+            revert_stage_body(&boundary, false),
+            json!({"messageID": "msg_1", "files": false}),
+            "a conversation-only stage must never be expressed as files: true"
+        );
     }
 
     #[test]

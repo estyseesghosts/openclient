@@ -1,3 +1,4 @@
+use std::fmt;
 use std::mem;
 use std::string::FromUtf8Error;
 
@@ -27,6 +28,7 @@ pub struct SseParser {
     id: Option<String>,
     last_event_id: Option<String>,
     data: String,
+    has_data: bool,
     max_buffer_bytes: usize,
     max_event_bytes: usize,
 }
@@ -41,6 +43,7 @@ impl SseParser {
             id: None,
             last_event_id: None,
             data: String::new(),
+            has_data: false,
             max_buffer_bytes,
             max_event_bytes,
         }
@@ -50,10 +53,13 @@ impl SseParser {
     ///
     /// # Errors
     ///
-    /// Returns [`SseError`] when a line is not valid UTF-8 or a configured
-    /// buffer bound is exceeded. After an error the parser state is not
-    /// recoverable; the caller should drop the stream and reconnect.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
+    /// Returns a [`SseFailure`] when a line is not valid UTF-8 or a configured
+    /// buffer bound is exceeded. Events completed earlier in the same chunk
+    /// travel with the failure in [`SseFailure::events`] so the caller can
+    /// deliver them before treating the stream as terminal. After an error
+    /// the parser state is not recoverable; the caller should drop the
+    /// stream and reconnect.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseFailure> {
         self.buffer.extend_from_slice(chunk);
 
         // Drain complete lines before applying the buffer bound, so one
@@ -61,12 +67,22 @@ impl SseParser {
         // alone. The bound then applies to what actually remains buffered:
         // a partial line that can never complete within the limit.
         let mut events = Vec::new();
-        while let Some(line) = self.take_line()? {
-            self.process_line(&line, &mut events)?;
+        loop {
+            let line = match self.take_line() {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => return Err(SseFailure { events, error }),
+            };
+            if let Err(error) = self.process_line(&line, &mut events) {
+                return Err(SseFailure { events, error });
+            }
         }
         if self.buffer.len() > self.max_buffer_bytes {
-            return Err(SseError::Overflow {
-                limit: self.max_buffer_bytes,
+            return Err(SseFailure {
+                events,
+                error: SseError::Overflow {
+                    limit: self.max_buffer_bytes,
+                },
             });
         }
         Ok(events)
@@ -81,15 +97,26 @@ impl SseParser {
     ///
     /// # Errors
     ///
-    /// Returns [`SseError`] when the flushed line is not valid UTF-8 or the
-    /// flushed event exceeds the configured event bound.
-    pub fn finish(&mut self) -> Result<Vec<SseEvent>, SseError> {
+    /// Returns a [`SseFailure`] when the flushed line is not valid UTF-8 or
+    /// the flushed event exceeds the configured event bound. Events completed
+    /// before the failure travel with it, as in [`Self::push`].
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, SseFailure> {
         let mut events = Vec::new();
         if self.buffer.last() == Some(&b'\r') {
             let mut line = mem::take(&mut self.buffer);
             line.pop();
-            let line = String::from_utf8(line).map_err(SseError::InvalidUtf8)?;
-            self.process_line(&line, &mut events)?;
+            let line = match String::from_utf8(line) {
+                Ok(line) => line,
+                Err(error) => {
+                    return Err(SseFailure {
+                        events,
+                        error: SseError::InvalidUtf8(error),
+                    });
+                }
+            };
+            if let Err(error) = self.process_line(&line, &mut events) {
+                return Err(SseFailure { events, error });
+            }
         } else {
             self.buffer.clear();
         }
@@ -104,8 +131,14 @@ impl SseParser {
 
     fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
         if line.is_empty() {
-            if !self.data.is_empty() {
-                let data = mem::take(&mut self.data);
+            // Frame completion dispatches when the frame carried a data
+            // field (even an empty one) or an event/id field. A comment-only
+            // frame (a heartbeat) carries neither and never dispatches.
+            if self.has_data || self.event.is_some() || self.id.is_some() {
+                let mut data = mem::take(&mut self.data);
+                if data.ends_with('\n') {
+                    data.pop();
+                }
                 events.push(SseEvent {
                     event: self.event.take(),
                     id: self.id.take(),
@@ -115,6 +148,7 @@ impl SseParser {
                 self.event = None;
                 self.id = None;
             }
+            self.has_data = false;
             return Ok(());
         }
         if line.starts_with(':') {
@@ -133,6 +167,7 @@ impl SseParser {
                 }
             }
             "data" => {
+                self.has_data = true;
                 if !self.data.is_empty() {
                     self.data.push('\n');
                 }
@@ -151,7 +186,11 @@ impl SseParser {
     /// Returns true when no partial line or frame is buffered.
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        self.buffer.is_empty() && self.data.is_empty() && self.event.is_none() && self.id.is_none()
+        self.buffer.is_empty()
+            && self.data.is_empty()
+            && !self.has_data
+            && self.event.is_none()
+            && self.id.is_none()
     }
 
     fn take_line(&mut self) -> Result<Option<String>, SseError> {
@@ -197,6 +236,30 @@ impl SseParser {
 
 fn buffer_ended_with_crlf(line: &[u8]) -> bool {
     line.len() >= 2 && line[line.len() - 2] == b'\r' && line[line.len() - 1] == b'\n'
+}
+
+/// An SSE parse failure plus the events completed before it in the same
+/// chunk. Those events are valid and must be delivered before the failure
+/// is treated as terminal; dropping them would silently lose the head of
+/// the chunk that failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SseFailure {
+    /// Events completed earlier in the chunk being parsed.
+    pub events: Vec<SseEvent>,
+    /// The parse failure itself.
+    pub error: SseError,
+}
+
+impl fmt::Display for SseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for SseFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// SSE parse failure.
@@ -254,10 +317,36 @@ mod tests {
     }
 
     #[test]
-    fn empty_data_frames_do_not_dispatch() {
+    fn empty_data_frames_dispatch_with_an_empty_payload() {
         let events = parse_all(&[b"event: ping\n\n"]);
 
-        assert!(events.is_empty());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("ping"));
+        assert_eq!(events[0].data, "");
+        // An explicit empty data field dispatches the same way, and a
+        // comment-only heartbeat frame still dispatches nothing.
+        let events = parse_all(&[b"data:\n\n", b": heartbeat\n\n"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "");
+    }
+
+    #[test]
+    fn events_completed_before_a_bad_line_travel_with_the_failure() {
+        let mut parser = SseParser::new(64 * 1024, 64 * 1024);
+        let mut chunk = b"data: first\n\n".to_vec();
+        chunk.extend_from_slice(&[0xff, b'\n']);
+        let failure = parser.push(&chunk).expect_err("invalid UTF-8 line");
+        assert!(matches!(failure.error, SseError::InvalidUtf8(_)));
+        assert_eq!(failure.events.len(), 1);
+        assert_eq!(failure.events[0].data, "first");
+
+        let mut parser = SseParser::new(64 * 1024, 8);
+        let failure = parser
+            .push(b"data: ok\n\ndata: far too long for the bound\n\n")
+            .expect_err("later line overflows");
+        assert!(matches!(failure.error, SseError::Overflow { .. }));
+        assert_eq!(failure.events.len(), 1);
+        assert_eq!(failure.events[0].data, "ok");
     }
 
     #[test]
@@ -267,7 +356,8 @@ mod tests {
             .push(b"data: 0123456789abcdef\n\n")
             .expect_err("frame exceeds bound");
 
-        assert!(matches!(error, SseError::Overflow { .. }));
+        assert!(matches!(error.error, SseError::Overflow { .. }));
+        assert!(error.events.is_empty());
     }
 
     #[test]
@@ -306,6 +396,7 @@ mod tests {
         let error = parser
             .push(b"data: a line that never terminates within the bound")
             .expect_err("partial line exceeds bound");
-        assert_eq!(error, SseError::Overflow { limit: 16 });
+        assert_eq!(error.error, SseError::Overflow { limit: 16 });
+        assert!(error.events.is_empty());
     }
 }
