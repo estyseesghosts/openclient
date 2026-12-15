@@ -208,6 +208,62 @@ fn a_hung_secret_tool_times_out_as_unavailable() {
         "expected Unavailable, got {error:?}"
     );
 }
+#[test]
+fn a_put_times_out_when_the_child_never_reads_stdin() {
+    let _scripts = exclusive_scripts();
+    let directory = TempDir::new().expect("temporary directory");
+    let tool = script(
+        directory.path(),
+        r#"case "$1" in lookup) exit 1 ;; store) sleep 5 ;; esac"#,
+    );
+    let store = SecretServiceStore {
+        program: tool,
+        timeout: std::time::Duration::from_millis(200),
+    };
+    let reference = SecretRef::for_server(identity::ServerId::new(), CredentialSlot::AuthToken);
+    // Larger than any pipe buffer, so the write itself blocks until the
+    // deadline kills the child instead of completing into the kernel buffer.
+    let secret = SecretString::new("x".repeat(1 << 20));
+    let started = std::time::Instant::now();
+    let error = store
+        .put(&reference, &secret)
+        .expect_err("a blocked write must fail");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the write was not bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error, SecretStoreError::Unavailable { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_lookup_times_out_when_a_grandchild_holds_the_pipes() {
+    let _scripts = exclusive_scripts();
+    let directory = TempDir::new().expect("temporary directory");
+    // The child exits at once, but the background grandchild inherits its
+    // stdout/stderr pipes, so draining them would block past the deadline.
+    let tool = script(directory.path(), "sleep 2 & exit 0");
+    let store = SecretServiceStore {
+        program: tool,
+        timeout: std::time::Duration::from_millis(200),
+    };
+    let reference = SecretRef::for_server(identity::ServerId::new(), CredentialSlot::AuthToken);
+    let started = std::time::Instant::now();
+    let error = store.get(&reference).expect_err("held pipes must fail");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the drain was not bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error, SecretStoreError::Unavailable { .. }),
+        "{error:?}"
+    );
+}
+
 /// Talks to the real session keyring. Opt-in, because it writes (and then
 /// removes) one item in the user's default collection:
 /// `SANDCAT_SECRET_SERVICE_TEST=1 cargo test -p platform-api secret_service`.

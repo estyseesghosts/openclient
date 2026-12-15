@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -79,6 +80,12 @@ impl SecretServiceStore {
         args: &[&OsStr],
         stdin: Option<&[u8]>,
     ) -> Result<Output, SecretStoreError> {
+        // The deadline is computed before any pipe work: writing stdin and
+        // draining stdout/stderr run on threads governed by the same
+        // deadline as the wait for exit, so a child that never reads, or a
+        // grandchild holding a pipe after the child exits, cannot block
+        // the caller past the timeout.
+        let deadline = Instant::now() + self.timeout;
         let mut child = Command::new(&self.program)
             .args(args)
             .stdin(if stdin.is_some() {
@@ -92,61 +99,107 @@ impl SecretServiceStore {
             .map_err(|error| SecretStoreError::Unavailable {
                 reason: format!("could not run {}: {error}", self.program.display()),
             })?;
-        if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(bytes)
-                .map_err(|error| SecretStoreError::Backend {
-                    operation,
-                    message: error.to_string(),
-                })?;
+        enum PipeOutcome {
+            Stdin(Result<(), String>),
+            Stdout(Result<Vec<u8>, String>),
+            Stderr(Result<Vec<u8>, String>),
         }
-        // A locked collection or a hung session bus must not block pairing
-        // or startup forever. Poll for exit and kill the child at the
-        // deadline; a timeout is Unavailable, never a silent miss.
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(SecretStoreError::Unavailable {
-                            reason: format!(
-                                "{} did not answer within {:?}",
-                                self.program.display(),
-                                self.timeout
-                            ),
-                        });
-                    }
-                    std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
-                }
-                Err(error) => {
-                    return Err(SecretStoreError::Backend {
-                        operation,
-                        message: error.to_string(),
-                    });
+        let (sender, receiver) = mpsc::channel();
+        let mut stdin_outcome = Some(Ok(()));
+        if let Some(bytes) = stdin {
+            if let Some(mut pipe) = child.stdin.take() {
+                let sender = sender.clone();
+                let bytes = bytes.to_vec();
+                std::thread::spawn(move || {
+                    let outcome = pipe
+                        .write_all(&bytes)
+                        .and_then(|()| pipe.flush())
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(PipeOutcome::Stdin(outcome));
+                });
+                stdin_outcome = None;
+            }
+        }
+        let mut stdout_outcome = None;
+        if let Some(mut pipe) = child.stdout.take() {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let outcome = pipe
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(PipeOutcome::Stdout(outcome));
+            });
+        } else {
+            stdout_outcome = Some(Ok(Vec::new()));
+        }
+        let mut stderr_outcome = None;
+        if let Some(mut pipe) = child.stderr.take() {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let outcome = pipe
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(PipeOutcome::Stderr(outcome));
+            });
+        } else {
+            stderr_outcome = Some(Ok(Vec::new()));
+        }
+        drop(sender);
+        let mut status = None;
+        while status.is_none()
+            || stdin_outcome.is_none()
+            || stdout_outcome.is_none()
+            || stderr_outcome.is_none()
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SecretStoreError::Unavailable {
+                    reason: format!(
+                        "{} did not answer within {:?}",
+                        self.program.display(),
+                        self.timeout
+                    ),
+                });
+            }
+            match receiver.recv_timeout((deadline - now).min(Duration::from_millis(10))) {
+                Ok(PipeOutcome::Stdin(outcome)) => stdin_outcome = Some(outcome),
+                Ok(PipeOutcome::Stdout(outcome)) => stdout_outcome = Some(outcome),
+                Ok(PipeOutcome::Stderr(outcome)) => stderr_outcome = Some(outcome),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
-        };
-        let mut stdout = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            pipe.read_to_end(&mut stdout)
-                .map_err(|error| SecretStoreError::Backend {
-                    operation,
-                    message: error.to_string(),
-                })?;
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(exited)) => status = Some(exited),
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(SecretStoreError::Backend {
+                            operation,
+                            message: error.to_string(),
+                        });
+                    }
+                }
+            }
         }
-        let mut stderr = Vec::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            pipe.read_to_end(&mut stderr)
-                .map_err(|error| SecretStoreError::Backend {
-                    operation,
-                    message: error.to_string(),
-                })?;
-        }
+        stdin_outcome
+            .expect("the loop ends only with every pipe outcome recorded")
+            .map_err(|message| SecretStoreError::Backend { operation, message })?;
+        let stdout = stdout_outcome
+            .expect("the loop ends only with every pipe outcome recorded")
+            .map_err(|message| SecretStoreError::Backend { operation, message })?;
+        let stderr = stderr_outcome
+            .expect("the loop ends only with every pipe outcome recorded")
+            .map_err(|message| SecretStoreError::Backend { operation, message })?;
         Ok(Output {
-            status,
+            status: status.expect("the loop ends only after exit is observed"),
             stdout,
             stderr,
         })
