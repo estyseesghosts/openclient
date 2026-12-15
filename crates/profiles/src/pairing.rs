@@ -360,6 +360,9 @@ pub(crate) fn unique_alias(
     server: ServerId,
     wanted: String,
 ) -> Result<String, ProfileError> {
+    // Audit #172: every alias stored through here is validated, so a
+    // newline or oversized label cannot reach the database raw.
+    let wanted = crate::validated_alias(&wanted)?;
     let taken: Vec<String> = store
         .profiles()?
         .into_iter()
@@ -369,10 +372,21 @@ pub(crate) fn unique_alias(
     if !taken.contains(&wanted) {
         return Ok(wanted);
     }
-    Ok((2..)
-        .map(|n| format!("{wanted} ({n})"))
-        .find(|candidate| !taken.contains(candidate))
-        .unwrap_or(wanted))
+    let mut n = 2_usize;
+    loop {
+        let suffix = format!(" ({n})");
+        n += 1;
+        // Keep the suffixed candidate inside the ServerAlias bound by
+        // trimming whole characters off the base when it would overflow.
+        let mut base = wanted.clone();
+        while base.len() + suffix.len() > 256 {
+            base.pop();
+        }
+        let candidate = format!("{base}{suffix}");
+        if !taken.contains(&candidate) {
+            return crate::validated_alias(&candidate);
+        }
+    }
 }
 
 fn default_alias(endpoint: &ServerEndpoint) -> String {

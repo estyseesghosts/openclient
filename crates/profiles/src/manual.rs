@@ -118,14 +118,18 @@ pub fn pair_manual_at(
     let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
     let password = password.filter(|secret| !secret.is_empty());
     let auth_ref = password.as_ref().map(|_| reference.as_str().to_owned());
+    // Audit #172: a supplied alias is validated through ServerAlias.
+    let supplied_alias = match alias {
+        Some(value) if !value.trim().is_empty() => Some(crate::validated_alias(&value)?),
+        _ => None,
+    };
     let profile = ServerProfile {
         codex: None,
         amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
         // Audit #173: re-pairing preserves the existing alias and pairing
         // time when the caller supplies neither, like the pairing path.
-        alias: alias
-            .filter(|value| !value.trim().is_empty())
+        alias: supplied_alias
             .or_else(|| previous.and_then(|profile| profile.alias.clone()))
             .or_else(|| Some(default_alias(&endpoint))),
         endpoint: endpoint.base().to_string().trim_end_matches('/').to_owned(),
@@ -480,6 +484,36 @@ mod tests {
             "original"
         );
         assert_eq!(store.profile(server).expect("read"), Some(profile));
+    }
+
+    #[test]
+    fn invalid_alias_is_refused_and_nothing_is_stored() {
+        // Regression for audit #172.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let result = pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://example.test",
+            TransportSecurity::TlsOnly,
+            None,
+            Some("bad\nalias".into()),
+        );
+        assert!(matches!(result, Err(crate::ProfileError::InvalidAlias { .. })));
+        assert!(store.profile(server).expect("read").is_none());
+        let oversized = pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://example.test",
+            TransportSecurity::TlsOnly,
+            None,
+            Some("x".repeat(257)),
+        );
+        assert!(matches!(oversized, Err(crate::ProfileError::InvalidAlias { .. })));
     }
 
     #[test]

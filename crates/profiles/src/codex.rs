@@ -230,6 +230,23 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_alias_is_refused() {
+        // Regression for audit #172: codex creation goes through the same
+        // validated unique_alias path as pairing.
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("profiles.redb")).unwrap();
+        let request = CodexRequest {
+            alias: Some("bad\nalias".into()),
+            ..CodexRequest::default()
+        };
+        assert!(matches!(
+            add_codex_profile(&store, &request),
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
+        assert!(codex_profiles(&store).unwrap().is_empty());
+    }
+
+    #[test]
     fn secrets_are_refused() {
         let mut request = CodexRequest::default();
         request

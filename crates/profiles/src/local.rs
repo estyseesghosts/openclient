@@ -270,6 +270,12 @@ pub enum ProfileError {
         /// Profile that needs an explicit binding.
         server: ServerId,
     },
+    /// A supplied server alias failed validation.
+    #[error("the server alias is invalid: {reason}")]
+    InvalidAlias {
+        /// Safe explanation.
+        reason: String,
+    },
     /// The stored preference is not a `ServerId`.
     #[error("the stored local server identifier is invalid: {value}")]
     InvalidServerId {
