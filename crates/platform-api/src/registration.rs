@@ -267,7 +267,7 @@ impl ServiceRegistration {
         let password = match wire.password {
             Some(value) if value.is_empty() => None,
             Some(value) => {
-                validate_token("password", &value, MAX_PASSWORD_BYTES)?;
+                validate_password(&value)?;
                 Some(SecretString::new(value))
             }
             None => None,
@@ -496,6 +496,19 @@ fn validate_token(
 ) -> Result<String, RegistrationError> {
     if value.is_empty() || value.len() > limit || !value.chars().all(|c| c.is_ascii_graphic()) {
         return Err(RegistrationError::InvalidField { field });
+    }
+    Ok(value.to_owned())
+}
+
+/// Passwords are printable ASCII including the space character, which
+/// `is_ascii_graphic` excludes. Control characters and non-ASCII remain
+/// rejected, matching the documented printable-ASCII bound.
+fn validate_password(value: &str) -> Result<String, RegistrationError> {
+    if value.is_empty()
+        || value.len() > MAX_PASSWORD_BYTES
+        || !value.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+    {
+        return Err(RegistrationError::InvalidField { field: "password" });
     }
     Ok(value.to_owned())
 }
@@ -756,6 +769,31 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_password_containing_spaces_is_accepted() {
+        let registration =
+            parse(r#"{"url":"http://localhost:4096","pid":1,"password":"a correct horse"}"#);
+
+        assert_eq!(
+            registration
+                .password()
+                .expect("password should be present")
+                .expose(),
+            "a correct horse"
+        );
+    }
+
+    #[test]
+    fn a_space_in_an_identifier_is_still_rejected() {
+        let error =
+            ServiceRegistration::parse(r#"{"id":"svc 1","url":"http://localhost:4096","pid":1}"#)
+                .expect_err("record should be rejected");
+
+        assert!(matches!(
+            error,
+            RegistrationError::InvalidField { field: "id" }
+        ));
+    }
     #[test]
     fn an_empty_password_is_treated_as_no_authentication() {
         let registration = parse(r#"{"url":"http://localhost:4096","pid":1,"password":""}"#);
