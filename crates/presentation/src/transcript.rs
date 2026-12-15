@@ -792,8 +792,10 @@ impl TranscriptState {
             let mut item = earliest_item;
             for row in &self.rows[cut_row..=burst_row.min(self.rows.len() - 1)] {
                 for source in &row.sources {
-                    if let Some(index) =
-                        self.item_cache.iter().position(|(cached, _)| cached == source)
+                    if let Some(index) = self
+                        .item_cache
+                        .iter()
+                        .position(|(cached, _)| cached == source)
                     {
                         item = item.min(index);
                     }
@@ -1562,6 +1564,8 @@ fn push_child_material(material: &mut Vec<String>, child: &ToolChild) {
     material.push(child.label.clone());
     material.push(format!("{:?}", child.status));
     material.push(child.body.clone());
+    material.push(if child.truncated { "truncated" } else { "" }.to_owned());
+    material.push(if child.has_full_content { "full" } else { "" }.to_owned());
     if let Some(diff) = &child.diff {
         material.push(diff.counts());
         for line in &diff.lines {
@@ -1998,7 +2002,11 @@ mod tests {
         fresh.apply(Some(&conversation(key, sequence(true))), true, &[]);
         assert_eq!(state.ids(), fresh.ids());
         let unique: HashSet<&PresentationId> = state.ids().iter().collect();
-        assert_eq!(unique.len(), state.ids().len(), "duplicate presentation ids");
+        assert_eq!(
+            unique.len(),
+            state.ids().len(),
+            "duplicate presentation ids"
+        );
     }
 
     #[test]
