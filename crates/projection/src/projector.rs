@@ -25,6 +25,7 @@ use harness_api::ItemId;
 use harness_api::MessageId as DomainMessageId;
 use harness_api::ObservedModel;
 use harness_api::ShellStatus;
+use harness_api::ToolCall;
 use identity::MessageId;
 use identity::MessageKey;
 use identity::PartId;
@@ -732,19 +733,19 @@ fn project_assistant(
                 items.push(row);
             }
             ContentPart::Tool(tool) => {
-                let id = tool_row_id(entry, &tool.id, ordinal);
-                let child = build_child(tool, id);
-                if child.failed() {
-                    flush_tools(session, entry, &mut pending, &model, items);
-                    items.push(tool_group(
-                        session,
-                        item.clone(),
-                        message.cloned(),
-                        vec![child],
-                        &model,
-                    ));
-                } else {
-                    pending.push(child);
+                for child in expanded_tool_children(entry, tool, ordinal) {
+                    if child.failed() {
+                        flush_tools(session, entry, &mut pending, &model, items);
+                        items.push(tool_group(
+                            session,
+                            item.clone(),
+                            message.cloned(),
+                            vec![child],
+                            &model,
+                        ));
+                    } else {
+                        pending.push(child);
+                    }
                 }
             }
             ContentPart::Unknown(_) => {
@@ -880,12 +881,81 @@ pub(crate) fn tool_row_id(
     native: &str,
     ordinal: usize,
 ) -> TranscriptItemId {
-    // Existing OpenCode behavior derives a local fallback for a malformed tool
-    // id. This is scoped to the item, and does not invent a message identity.
+    let native = tool_native_segment(entry, native, ordinal);
+    TranscriptItemId::entry_tool(entry.item(), entry.message(), &native)
+}
+
+/// The native segment of a tool row identity: the server's own id when it is a
+/// usable tool id, else a local fallback scoped to the item and part ordinal.
+/// This is the existing OpenCode behavior; it does not invent a message
+/// identity.
+pub(crate) fn tool_native_segment(
+    entry: &ConversationEntry,
+    native: &str,
+    ordinal: usize,
+) -> String {
+    ToolCallId::try_new(native)
+        .map(|id| id.as_str().to_owned())
+        .unwrap_or_else(|_| format!("{}:local-tool-{ordinal}", entry.item().native()))
+}
+
+/// How far below a host call the projection expands nested calls. The host is
+/// depth 0; calls at the cap render as ordinary tool rows and their own
+/// children are not emitted, so a hostile or buggy server cannot make the
+/// projection recurse (or emit rows) without bound.
+pub(crate) const MAX_TOOL_CHILD_DEPTH: usize = 3;
+
+/// The native segment for one script-internal call below its parent.
+///
+/// A child's native id is only meaningful inside its own script, so siblings,
+/// nested calls, and calls from two scripts may all spell the same id. The
+/// parent segment plus the child's index keep every row distinct even then.
+pub(crate) fn tool_child_segment(parent: &str, index: usize, native: &str) -> String {
     let native = ToolCallId::try_new(native)
         .map(|id| id.as_str().to_owned())
-        .unwrap_or_else(|_| format!("{}:local-tool-{ordinal}", entry.item().native()));
-    TranscriptItemId::entry_tool(entry.item(), entry.message(), &native)
+        .unwrap_or_else(|_| "local".to_owned());
+    format!("{parent}:child-{index}-{native}")
+}
+
+/// The rows one tool part contributes, in execution order.
+///
+/// A call with children (a code-mode script) contributes its children instead
+/// of itself; a failed call still contributes its own row after its children,
+/// so the script's own error is never hidden behind theirs. A call without
+/// children, or at the depth cap, contributes just itself.
+fn expanded_tool_children(
+    entry: &ConversationEntry,
+    tool: &ToolCall,
+    ordinal: usize,
+) -> Vec<ToolChild> {
+    let segment = tool_native_segment(entry, &tool.id, ordinal);
+    let id = tool_row_id(entry, &tool.id, ordinal);
+    let mut rows = Vec::new();
+    expand_tool(entry, tool, id, &segment, 0, &mut rows);
+    rows
+}
+
+fn expand_tool(
+    entry: &ConversationEntry,
+    tool: &ToolCall,
+    id: TranscriptItemId,
+    segment: &str,
+    depth: usize,
+    rows: &mut Vec<ToolChild>,
+) {
+    if tool.children.is_empty() || depth >= MAX_TOOL_CHILD_DEPTH {
+        rows.push(build_child(tool, id));
+        return;
+    }
+    for (index, child) in tool.children.iter().enumerate() {
+        let child_segment = tool_child_segment(segment, index, &child.id);
+        let child_id = TranscriptItemId::entry_tool(entry.item(), entry.message(), &child_segment);
+        expand_tool(entry, child, child_id, &child_segment, depth + 1, rows);
+    }
+    let host = build_child(tool, id);
+    if host.failed() {
+        rows.push(host);
+    }
 }
 
 /// Returns the server shell identifier for one shell row identity.
@@ -1788,6 +1858,252 @@ mod tests {
 
         let running = project(shell("running", serde_json::Value::Null));
         assert_eq!(running.shell_end, None);
+    }
+
+    fn domain_tool(
+        id: &str,
+        name: &str,
+        state: harness_api::ToolState,
+        children: Vec<harness_api::ToolCall>,
+    ) -> harness_api::ToolCall {
+        harness_api::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            executed: true,
+            state,
+            time: ConversationTime::default(),
+            children,
+        }
+    }
+
+    fn completed_state() -> harness_api::ToolState {
+        harness_api::ToolState::Completed {
+            input: DataValue::Null,
+            content: Vec::new(),
+            metadata: DataValue::Null,
+        }
+    }
+
+    fn data_object(fields: &[(&str, &str)]) -> DataValue {
+        DataValue::Object(
+            fields
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), DataValue::Text((*value).to_owned())))
+                .collect(),
+        )
+    }
+
+    fn project_single_tool(tool: harness_api::ToolCall) -> Vec<TranscriptItem> {
+        let session = session();
+        let item = ItemId::try_new(session.clone(), None, "msg_children").expect("item");
+        let message = DomainMessageId::try_new(session.clone(), "msg_children").expect("message");
+        let entry = ConversationEntry::new(
+            item,
+            Some(message),
+            ConversationTime::default(),
+            EntryContent::Assistant(Box::new(AssistantContent {
+                agent: None,
+                model: None,
+                parts: vec![ContentPart::Tool(Box::new(tool))],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                usage: None,
+            })),
+        )
+        .expect("entry");
+        let mut items = Vec::new();
+        project_message(&session, &entry, &mut items);
+        items
+    }
+
+    fn projected_children(items: &[TranscriptItem]) -> Vec<&ToolChild> {
+        items.iter().flat_map(|item| item.children.iter()).collect()
+    }
+
+    #[test]
+    fn execute_children_project_as_the_real_operations_in_order() {
+        let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let shell = domain_tool(
+            "call_shell",
+            "bash",
+            harness_api::ToolState::Completed {
+                input: data_object(&[("command", "cargo test")]),
+                content: vec![harness_api::ToolContent::Text("ok".into())],
+                metadata: DataValue::Null,
+            },
+            Vec::new(),
+        );
+        let edit = domain_tool(
+            "call_edit",
+            "edit",
+            harness_api::ToolState::Completed {
+                input: data_object(&[("filePath", "src/lib.rs")]),
+                content: Vec::new(),
+                metadata: DataValue::Object(
+                    [("diff".to_owned(), DataValue::Text(patch.into()))]
+                        .into_iter()
+                        .collect(),
+                ),
+            },
+            Vec::new(),
+        );
+        let read = domain_tool(
+            "call_read",
+            "read",
+            harness_api::ToolState::Completed {
+                input: data_object(&[("path", "src/lib.rs")]),
+                content: vec![harness_api::ToolContent::Text("contents".into())],
+                metadata: DataValue::Null,
+            },
+            Vec::new(),
+        );
+        let failed = domain_tool(
+            "call_grep",
+            "grep",
+            harness_api::ToolState::Error {
+                input: data_object(&[("pattern", "needle")]),
+                error: harness_api::ContentError {
+                    kind: "tool".into(),
+                    message: "exit 1".into(),
+                    status: None,
+                    response_body: None,
+                    retry_after_ms: None,
+                },
+                content: vec![harness_api::ToolContent::Text("boom".into())],
+                metadata: DataValue::Null,
+            },
+            Vec::new(),
+        );
+        let host = domain_tool(
+            "call_execute",
+            "execute",
+            harness_api::ToolState::Completed {
+                input: data_object(&[("code", "script")]),
+                content: vec![harness_api::ToolContent::Text("script result".into())],
+                metadata: DataValue::Null,
+            },
+            vec![shell, edit, read, failed],
+        );
+        let items = project_single_tool(host);
+        let children = projected_children(&items);
+        let names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+        assert_eq!(names, ["bash", "edit", "read", "grep"]);
+        let label_prefixes: Vec<&str> = children
+            .iter()
+            .map(|child| child.label.split_whitespace().next().unwrap_or(""))
+            .collect();
+        assert_eq!(label_prefixes, ["Shell", "Edit", "Read", "Search"]);
+        assert!(
+            children[1].diff.is_some(),
+            "the edit child keeps its metadata patch as a diff"
+        );
+        assert_eq!(children[3].status, ItemStatus::Failed);
+        assert!(
+            items.iter().any(|item| item.status == ItemStatus::Failed),
+            "the failed child still surfaces as a failure row"
+        );
+        let ids: std::collections::HashSet<&str> =
+            children.iter().map(|child| child.id.as_str()).collect();
+        assert_eq!(ids.len(), children.len(), "child row ids are unique");
+    }
+
+    #[test]
+    fn a_childless_execute_still_projects_as_one_code_row() {
+        let host = domain_tool(
+            "call_execute",
+            "execute",
+            harness_api::ToolState::Completed {
+                input: data_object(&[("code", "script")]),
+                content: vec![harness_api::ToolContent::Text("script result".into())],
+                metadata: DataValue::Null,
+            },
+            Vec::new(),
+        );
+        let items = project_single_tool(host);
+        assert_eq!(items.len(), 1);
+        let children = projected_children(&items);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "execute");
+        assert!(children[0].label.starts_with("Code"));
+    }
+
+    #[test]
+    fn a_failed_execute_emits_its_children_then_itself() {
+        let read = domain_tool(
+            "call_read",
+            "read",
+            harness_api::ToolState::Completed {
+                input: data_object(&[("path", "src/lib.rs")]),
+                content: Vec::new(),
+                metadata: DataValue::Null,
+            },
+            Vec::new(),
+        );
+        let host = domain_tool(
+            "call_execute",
+            "execute",
+            harness_api::ToolState::Error {
+                input: data_object(&[("code", "script")]),
+                error: harness_api::ContentError {
+                    kind: "tool".into(),
+                    message: "script blew up".into(),
+                    status: None,
+                    response_body: None,
+                    retry_after_ms: None,
+                },
+                content: Vec::new(),
+                metadata: DataValue::Null,
+            },
+            vec![read],
+        );
+        let items = project_single_tool(host);
+        let children = projected_children(&items);
+        let names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+        assert_eq!(names, ["read", "execute"]);
+        assert_eq!(children[1].status, ItemStatus::Failed);
+        assert!(children[1].body.contains("script blew up"));
+    }
+
+    #[test]
+    fn nesting_deeper_than_the_cap_stops_expanding() {
+        // Each level carries a leaf sibling beside the next level down, so the
+        // rows show exactly where expansion stops: leaves above the cap, then
+        // the cap node itself as an ordinary row.
+        let total = MAX_TOOL_CHILD_DEPTH + 3;
+        let mut tool = domain_tool(
+            &format!("level-{total}"),
+            &format!("node-{total}"),
+            completed_state(),
+            Vec::new(),
+        );
+        for level in (1..total).rev() {
+            let leaf = domain_tool(
+                &format!("leaf-{level}"),
+                &format!("leaf-{level}"),
+                completed_state(),
+                Vec::new(),
+            );
+            tool = domain_tool(
+                &format!("level-{level}"),
+                &format!("node-{level}"),
+                completed_state(),
+                vec![leaf, tool],
+            );
+        }
+        let host = domain_tool("call_execute", "execute", completed_state(), vec![tool]);
+        let items = project_single_tool(host);
+        let children = projected_children(&items);
+        let names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+        let mut expected: Vec<String> = (1..MAX_TOOL_CHILD_DEPTH)
+            .map(|level| format!("leaf-{level}"))
+            .collect();
+        expected.push(format!("node-{MAX_TOOL_CHILD_DEPTH}"));
+        assert_eq!(
+            names,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 
     #[test]

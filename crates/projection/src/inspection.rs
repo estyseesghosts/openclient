@@ -6,12 +6,16 @@
 
 use conversations::ConversationStore;
 use harness_api::ContentPart;
+use harness_api::ConversationEntry;
 use harness_api::EntryContent;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
 use harness_api::ToolState;
 use identity::SessionKey;
 
+use crate::projector::tool_child_segment;
+use crate::projector::tool_native_segment;
+use crate::tools::build_child;
 use crate::TranscriptItemId;
 
 /// Returns the unbounded text for one tool or shell row.
@@ -35,8 +39,9 @@ pub fn inspect_item(
                     let ContentPart::Tool(tool) = part else {
                         continue;
                     };
-                    if &crate::projector::tool_row_id(entry, &tool.id, ordinal) == id {
-                        return Some(full_tool_text(tool));
+                    let segment = tool_native_segment(entry, &tool.id, ordinal);
+                    if let Some(text) = inspect_expanded(entry, tool, &segment, 0, id) {
+                        return Some(text);
                     }
                 }
             }
@@ -49,6 +54,29 @@ pub fn inspect_item(
         }
     }
     None
+}
+
+/// The full text for the expanded row with this identity, if the call
+/// contributes one: itself when childless or at the depth cap, itself after
+/// its children when it failed, else the matching descendant.
+fn inspect_expanded(
+    entry: &ConversationEntry,
+    tool: &ToolCall,
+    segment: &str,
+    depth: usize,
+    id: &TranscriptItemId,
+) -> Option<String> {
+    let row_id = TranscriptItemId::entry_tool(entry.item(), entry.message(), segment);
+    if tool.children.is_empty() || depth >= crate::projector::MAX_TOOL_CHILD_DEPTH {
+        return (&row_id == id).then(|| full_tool_text(tool));
+    }
+    for (index, child) in tool.children.iter().enumerate() {
+        let child_segment = tool_child_segment(segment, index, &child.id);
+        if let Some(text) = inspect_expanded(entry, child, &child_segment, depth + 1, id) {
+            return Some(text);
+        }
+    }
+    (&row_id == id && build_child(tool, row_id).failed()).then(|| full_tool_text(tool))
 }
 
 fn full_tool_text(tool: &ToolCall) -> String {
