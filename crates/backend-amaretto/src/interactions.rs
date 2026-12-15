@@ -27,8 +27,9 @@ use identity::SessionKey;
 pub(crate) const ANSWER_KEY: &str = "answer";
 /// Choice id carrying a free-text answer in `session.respond`.
 pub(crate) const TEXT_CHOICE: &str = "__text";
-/// Choice id cancelling a question prompt.
-pub(crate) const CANCELLED_CHOICE: &str = "__cancelled";
+/// Largest free-text answer the daemon accepts, in bytes (DX-03).
+/// The daemon refuses an empty text and one past this bound.
+pub(crate) const MAX_TEXT_ANSWER_BYTES: usize = 8_192;
 
 fn invalid_id(what: &str) -> BackendError {
     BackendError::new(
@@ -208,12 +209,42 @@ pub(crate) fn resolve_answer(
         return Ok((submitted.to_owned(), None));
     }
     if prompt.allow_text {
+        // The daemon accepts 1..=8192 bytes of free text and
+        // refuses anything else (DX-03), which a round trip would
+        // surface as a misleading "already answered" conflict.
+        // Refuse here instead, before anything is sent.
+        if submitted.is_empty() || submitted.len() > MAX_TEXT_ANSWER_BYTES {
+            return Err(BackendError::new(
+                ErrorKind::InvalidRequest,
+                format!("a free-text answer must be between 1 and {MAX_TEXT_ANSWER_BYTES} bytes"),
+            ));
+        }
         return Ok((TEXT_CHOICE.to_owned(), Some(submitted.to_owned())));
     }
     Err(BackendError::new(
         ErrorKind::InvalidRequest,
         "the answer is not one of the choices the prompt offered",
     ))
+}
+
+/// The cancel-like choice a question prompt itself offers, when it
+/// offers one. This mirrors the real client's own rule: a choice
+/// whose id names cancel, or whose label is a cancel action. The
+/// daemon accepts such a listed choice like any other; it refuses
+/// the reserved cancelled id from clients outright, so a cancel
+/// with no listed choice cannot be sent as a response.
+pub(crate) fn cancel_choice(prompt: &Prompt) -> Option<String> {
+    prompt
+        .choices
+        .iter()
+        .find(|choice| {
+            let label = choice.label.trim().to_ascii_lowercase();
+            choice.id.to_ascii_lowercase().contains("cancel")
+                || label == "cancel"
+                || label.starts_with("cancel ")
+                || label.starts_with("cancel(")
+        })
+        .map(|choice| choice.id.clone())
 }
 
 /// Whether a prompt is an approval rather than a question.
@@ -231,9 +262,11 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
+    use super::cancel_choice;
     use super::choice_for_reply;
     use super::form_info;
     use super::permission_request;
+    use super::resolve_answer;
 
     fn session() -> SessionKey {
         SessionKey::new(
@@ -411,6 +444,39 @@ mod tests {
         let field = &form(&prompt).fields[0];
         assert_eq!(field.kind, "string");
         assert!(field.custom);
+    }
+
+    #[test]
+    fn free_text_answers_are_bounded_before_the_wire() {
+        let prompt = question(&[("c1", "Yes")], true);
+        let empty =
+            resolve_answer(&prompt, "").expect_err("the daemon refuses an empty free-text answer");
+        assert_eq!(empty.kind, harness_api::ErrorKind::InvalidRequest);
+        let too_long = resolve_answer(&prompt, &"x".repeat(8_193))
+            .expect_err("the daemon refuses free text past 8192 bytes");
+        assert_eq!(too_long.kind, harness_api::ErrorKind::InvalidRequest);
+        let (choice, text) = resolve_answer(&prompt, &"x".repeat(8_192))
+            .expect("8192 bytes is the daemon bound and passes");
+        assert_eq!(choice, "__text");
+        assert_eq!(text.as_deref().map(str::len), Some(8_192));
+    }
+
+    #[test]
+    fn a_listed_choice_is_not_subject_to_the_text_bound() {
+        let prompt = question(&[("c1", "Yes")], true);
+        let (choice, text) = resolve_answer(&prompt, "c1").expect("listed choice resolves");
+        assert_eq!(choice, "c1");
+        assert_eq!(text, None);
+    }
+
+    #[test]
+    fn only_a_prompts_own_cancel_choice_counts_as_cancel() {
+        let by_label = question(&[("c1", "Yes"), ("c2", "Cancel")], false);
+        assert_eq!(cancel_choice(&by_label).as_deref(), Some("c2"));
+        let by_id = question(&[("cancel_plan", "Scrap it")], false);
+        assert_eq!(cancel_choice(&by_id).as_deref(), Some("cancel_plan"));
+        let none = question(&[("c1", "Yes")], true);
+        assert_eq!(cancel_choice(&none), None);
     }
 
     #[test]
