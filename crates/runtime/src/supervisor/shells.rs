@@ -467,6 +467,10 @@ impl Actor {
                 tracked.handle.abort();
                 self.requests
                     .counters
+                    .in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                self.requests
+                    .counters
                     .retired
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

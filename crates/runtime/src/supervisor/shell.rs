@@ -95,7 +95,9 @@ impl Actor {
         let epoch = self.connection.epoch;
         let session = session.clone();
         let id = self.next_request();
-        self.spawn_bulk_request(id, async move {
+        // The delay is not network work, so it must not hold a bulk permit
+        // while sleeping; internal requests own no network pool.
+        self.spawn_internal_request(id, async move {
             tokio::time::sleep(DEFERRED_PROBE).await;
             Completion::JobsProbe { epoch, session }
         });

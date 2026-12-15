@@ -55,6 +55,23 @@ pub enum Capability {
     Ready,
 }
 
+/// The capability masks hold one bit per [`Feature`] in a `u32`. Adding a
+/// variant past the thirty-second would shift by thirty-two or more, which
+/// panics in debug builds and aliases silently in release ones, so the count
+/// is a compile-time obligation here rather than a runtime surprise.
+const _: () = assert!(
+    harness_api::FEATURES.len() < u32::BITS as usize,
+    "capability bitmask overflow: Feature variants must fit in a u32 mask"
+);
+
+/// The bit for one feature, or zero when the discriminant no longer fits.
+const fn feature_bit(feature: Feature) -> u32 {
+    match 1_u32.checked_shl(feature as u32) {
+        Some(bit) => bit,
+        None => 0,
+    }
+}
+
 impl Capability {
     /// Why the feature cannot be used, when it cannot.
     #[must_use]
@@ -82,7 +99,7 @@ impl Capabilities {
     /// The state of one feature.
     #[must_use]
     pub const fn state(self, feature: Feature) -> Capability {
-        let bit = 1 << feature as u32;
+        let bit = feature_bit(feature);
         if self.supported & bit == 0 {
             Capability::Unsupported
         } else if !self.online {
@@ -109,10 +126,11 @@ impl Capabilities {
 }
 
 fn set_bit(mask: &mut u32, feature: Feature, value: bool) {
+    let bit = feature_bit(feature);
     if value {
-        *mask |= 1 << feature as u32;
+        *mask |= bit;
     } else {
-        *mask &= !(1 << feature as u32);
+        *mask &= !bit;
     }
 }
 

@@ -446,6 +446,7 @@ impl Actor {
                 self.jobs.forget(&deleted);
                 self.reverts.forget(&deleted);
                 self.queues.forget(&deleted);
+                self.interactions.pending_reads.remove(&deleted);
                 self.turn_work.forget(&deleted);
                 self.live.forget(&deleted);
                 if self.sessions.active_key.as_ref() == Some(&deleted) {
