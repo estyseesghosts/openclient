@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use harness_api as domain;
 use harness_api::DecodedHistory;
@@ -145,8 +146,20 @@ fn contents(
         .collect()
 }
 
-/// Children derived from one execute call's metadata, plus the first
-/// diagnostic for anything in it that could not be represented.
+/// Most children one execute call may carry. OpenCode itself lists
+/// at most 50 changed files per execute part; this cap is the same
+/// order, and bounds the wholesale child lists live events re-emit
+/// on every metadata update. Rows past it are dropped with a
+/// diagnostic.
+const MAX_EXECUTE_CHILDREN: usize = 64;
+
+/// Most diagnostics one derivation records. Every skipped row is
+/// noted up to this bound, so a metadata value of thousands of bad
+/// rows cannot produce thousands of diagnostic records.
+const MAX_EXECUTE_CHILD_DIAGNOSTICS: usize = 16;
+
+/// Children derived from one execute call's metadata, plus a bounded
+/// diagnostic for every row in it that could not be represented.
 ///
 /// `applicable` is false when the metadata is not an execute-shaped
 /// object at all (no `toolCalls`/`files`, or `toolCalls` is not an
@@ -155,7 +168,7 @@ fn contents(
 struct DerivedChildren {
     applicable: bool,
     children: Vec<domain::ToolCall>,
-    diagnostic: Option<domain::Diagnostic>,
+    diagnostics: Vec<domain::Diagnostic>,
 }
 
 /// Derives nested calls from execute metadata
@@ -166,27 +179,27 @@ struct DerivedChildren {
 /// synthetic `edit` child carrying `{filePath, patchText}`, so a
 /// patch is never dropped silently.
 fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
-    let not_applicable = |diagnostic: Option<domain::Diagnostic>| DerivedChildren {
+    let not_applicable = |diagnostics: Vec<domain::Diagnostic>| DerivedChildren {
         applicable: false,
         children: Vec::new(),
-        diagnostic,
+        diagnostics,
     };
     let Some(object) = metadata.as_object() else {
-        return not_applicable(None);
+        return not_applicable(Vec::new());
     };
     let calls_raw = object.get("toolCalls");
     let files_raw = object.get("files");
     if calls_raw.is_none() && files_raw.is_none() {
-        return not_applicable(None);
+        return not_applicable(Vec::new());
     }
     if let Some(calls) = calls_raw {
         if !calls.is_array() {
-            return not_applicable(Some(diagnostic("execute-tool-calls", calls)));
+            return not_applicable(vec![diagnostic("execute-tool-calls", calls)]);
         }
     }
     let mut diagnostics: Vec<domain::Diagnostic> = Vec::new();
     let mut note = |kind: &str, raw: &Value| {
-        if diagnostics.is_empty() {
+        if diagnostics.len() < MAX_EXECUTE_CHILD_DIAGNOSTICS {
             diagnostics.push(diagnostic(kind, raw));
         }
     };
@@ -254,6 +267,10 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
                     continue;
                 }
             };
+            if children.len() >= MAX_EXECUTE_CHILDREN {
+                note("execute-tool-calls", row);
+                break;
+            }
             children.push(domain::ToolCall {
                 id: format!("{parent_id}/call-{index}"),
                 name: tool_name.to_owned(),
@@ -271,9 +288,10 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
             return DerivedChildren {
                 applicable: true,
                 children,
-                diagnostic: diagnostics.into_iter().next(),
+                diagnostics,
             };
         };
+        let mut synthetic_index = 0usize;
         for entry in entries {
             let Some(entry_object) = entry.as_object() else {
                 note("execute-files", entry);
@@ -287,9 +305,14 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
                 note("execute-files", entry);
                 continue;
             };
-            // An entry without a patch is counts-only evidence; there
-            // is nothing to attach or synthesise from it.
-            let Some(patch) = entry_object.get("patch").and_then(Value::as_str) else {
+            // An entry without a patch (or with an empty one) is
+            // counts-only evidence; there is nothing to attach or
+            // synthesise from it.
+            let Some(patch) = entry_object
+                .get("patch")
+                .and_then(Value::as_str)
+                .filter(|patch| !patch.is_empty())
+            else {
                 continue;
             };
             let matches: Vec<usize> = (0..derived_count)
@@ -301,14 +324,22 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
             if matches.len() == 1 && attach_patch(&mut children[matches[0]], patch) {
                 continue;
             }
+            if children.len() >= MAX_EXECUTE_CHILDREN {
+                note("execute-files", entry);
+                continue;
+            }
             // No unambiguous owner: synthesise an edit child for the
             // file, after the derived calls, carrying the patch as
             // input `patchText` (the derivation projection's
             // `edit_diff` reads). Its metadata origin marks it as
             // synthesised from execute file metadata, not reported
-            // as a call row.
+            // as a call row. Its id uses a `file-` namespace with its
+            // own counter: derived rows keep raw toolCalls indexes
+            // (skipped malformed rows leave gaps), so a
+            // `children.len()`-based `call-` id could collide with a
+            // surviving derived row.
             children.push(domain::ToolCall {
-                id: format!("{parent_id}/call-{}", children.len()),
+                id: format!("{parent_id}/file-{synthetic_index}"),
                 name: "edit".to_owned(),
                 executed: true,
                 state: domain::ToolState::Completed {
@@ -339,12 +370,13 @@ fn execute_children(parent_id: &str, metadata: &Value) -> DerivedChildren {
                 time: domain::ConversationTime::default(),
                 children: Vec::new(),
             });
+            synthetic_index += 1;
         }
     }
     DerivedChildren {
         applicable: true,
         children,
-        diagnostic: diagnostics.into_iter().next(),
+        diagnostics,
     }
 }
 
@@ -453,7 +485,7 @@ fn attach_patch(child: &mut domain::ToolCall, patch: &str) -> bool {
 fn tool(
     value: wire::ToolPart,
     raw: Option<&Value>,
-) -> Result<(domain::ToolCall, Option<domain::Diagnostic>), TranslationError> {
+) -> Result<(domain::ToolCall, Vec<domain::Diagnostic>), TranslationError> {
     // An execute part carries its nested calls in state metadata; keep
     // the raw value for derivation before the state is translated.
     let execute_metadata = (value.name == "execute").then(|| match &value.state {
@@ -490,12 +522,12 @@ fn tool(
             domain::ToolState::Unknown(raw_state.map(|raw| diagnostic("tool-state", raw)))
         }
     };
-    let (children, children_diagnostic) = match &execute_metadata {
+    let (children, children_diagnostics) = match &execute_metadata {
         Some(metadata) => {
             let derived = execute_children(&value.id, metadata);
-            (derived.children, derived.diagnostic)
+            (derived.children, derived.diagnostics)
         }
-        None => (Vec::new(), None),
+        None => (Vec::new(), Vec::new()),
     };
     Ok((
         domain::ToolCall {
@@ -506,7 +538,7 @@ fn tool(
             time: time(value.time),
             children,
         },
-        children_diagnostic,
+        children_diagnostics,
     ))
 }
 
@@ -527,12 +559,13 @@ fn assistant(
                 });
             }
             wire::AssistantPart::Tool(value) => {
-                let (tool, children_diagnostic) = tool(value, raw)?;
+                let (tool, children_diagnostics) = tool(value, raw)?;
                 parts.push(domain::ContentPart::Tool(Box::new(tool)));
-                // A malformed part of an execute call's nested-call
-                // metadata is retained as an unknown part carrying the
-                // bounded diagnostic, right after the call it came from.
-                if let Some(detail) = children_diagnostic {
+                // Malformed parts of an execute call's nested-call
+                // metadata are retained as unknown parts carrying the
+                // bounded diagnostics, right after the call they came
+                // from.
+                for detail in children_diagnostics {
                     parts.push(domain::ContentPart::Unknown(Some(detail)));
                 }
             }
@@ -754,6 +787,21 @@ fn tool_target(
         .map_err(|error| TranslationError::Identity(error.to_string()))
 }
 
+/// tool_call_id) triple, spelled in native ids.
+pub(crate) type ToolNameKey = (String, String, String);
+
+fn tool_name_key(
+    session: &SessionId,
+    message: &identity::MessageId,
+    tool: &ToolCallId,
+) -> ToolNameKey {
+    (
+        session.as_str().to_owned(),
+        message.as_str().to_owned(),
+        tool.as_str().to_owned(),
+    )
+}
+
 /// The changes an execute target's metadata-bearing event adds
 /// besides its own: the wholesale child replacement derived from
 /// that metadata, and a bounded diagnostic when part of the metadata
@@ -765,9 +813,20 @@ fn children_changes(
     message: &identity::MessageId,
     tool: &ToolCallId,
     metadata: &Value,
+    known_name: Option<&str>,
 ) -> Result<Vec<domain::ConversationChange>, TranslationError> {
+    // Live derivation is gated on the target being an execute call,
+    // learned from its input-started event. Any other tool whose
+    // metadata happens to carry `toolCalls`/`files` keys keeps its
+    // own single change and can never vanish behind derived
+    // children in projection. An unknown name (a stream attached
+    // mid-turn) gates off the same way; history re-reads carry the
+    // children for those.
+    if known_name != Some("execute") {
+        return Ok(Vec::new());
+    }
     let derived = execute_children(tool.as_str(), metadata);
-    if !derived.applicable && derived.diagnostic.is_none() {
+    if !derived.applicable && derived.diagnostics.is_empty() {
         return Ok(Vec::new());
     }
     let mut changes = Vec::new();
@@ -777,9 +836,12 @@ fn children_changes(
             children: derived.children,
         });
     }
-    if let Some(detail) = derived.diagnostic {
-        changes.push(domain::ConversationChange::Diagnostic(detail));
-    }
+    changes.extend(
+        derived
+            .diagnostics
+            .into_iter()
+            .map(domain::ConversationChange::Diagnostic),
+    );
     Ok(changes)
 }
 
@@ -788,22 +850,26 @@ fn children_changes(
 /// unknown events become bounded diagnostics. Malformed known events
 /// return an error for repair. One wire event can yield more than
 /// one change (an execute call's own settle plus its derived
-/// children); the first change carries the envelope's native event
-/// identity and any companions carry none, since their wholesale
-/// replacement is idempotent and the store's duplicate suppression
-/// would otherwise drop the host's own change.
+/// children): the envelope's own change comes first and carries its
+/// native event identity, companions carry none, since their
+/// wholesale replacement is idempotent and the store's duplicate
+/// suppression would otherwise drop a companion. This stateless
+/// entry point learns no tool names, so live child derivation stays
+/// gated off here; the stateful server-event translator is the live
+/// path.
 pub fn translate_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,
 ) -> Result<Vec<domain::ConversationEvent>, TranslationError> {
     let event = envelope.decode()?;
-    translate_decoded_event(server, envelope, &event)
+    translate_decoded_event(server, envelope, &event, &mut HashMap::new())
 }
 
 pub(crate) fn translate_decoded_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,
     event: &DecodedEvent,
+    tool_names: &mut HashMap<ToolNameKey, String>,
 ) -> Result<Vec<domain::ConversationEvent>, TranslationError> {
     let mut extras: Vec<domain::ConversationChange> = Vec::new();
     let (session, change) = match event {
@@ -886,13 +952,22 @@ pub(crate) fn translate_decoded_event(
             message_id,
             tool_call_id,
             name,
-        } => (
-            session_id,
-            domain::ConversationChange::ToolInputStarted {
-                target: tool_target(server, session_id, message_id, tool_call_id)?,
-                name: name.clone(),
-            },
-        ),
+        } => {
+            // The only lifecycle event that names the tool (the
+            // decoded called event carries no name); remember it so
+            // later metadata events for this target can be gated.
+            tool_names.insert(
+                tool_name_key(session_id, message_id, tool_call_id),
+                name.clone(),
+            );
+            (
+                session_id,
+                domain::ConversationChange::ToolInputStarted {
+                    target: tool_target(server, session_id, message_id, tool_call_id)?,
+                    name: name.clone(),
+                },
+            )
+        }
         DecodedEvent::ToolInputDelta {
             session_id,
             message_id,
@@ -937,7 +1012,17 @@ pub(crate) fn translate_decoded_event(
             tool_call_id,
             metadata,
         } => {
-            extras = children_changes(server, session_id, message_id, tool_call_id, metadata)?;
+            let known = tool_names
+                .get(&tool_name_key(session_id, message_id, tool_call_id))
+                .map(String::as_str);
+            extras = children_changes(
+                server,
+                session_id,
+                message_id,
+                tool_call_id,
+                metadata,
+                known,
+            )?;
             (
                 session_id,
                 domain::ConversationChange::ToolProgress {
@@ -957,13 +1042,17 @@ pub(crate) fn translate_decoded_event(
             // final metadata rides in the raw envelope data. Derive
             // from it here, before the store application of the
             // success below resets the host's metadata to null.
+            let key = tool_name_key(session_id, message_id, tool_call_id);
+            let known = tool_names.get(&key).cloned();
             extras = children_changes(
                 server,
                 session_id,
                 message_id,
                 tool_call_id,
                 envelope.data.get("metadata").unwrap_or(&Value::Null),
+                known.as_deref(),
             )?;
+            tool_names.remove(&key);
             (
                 session_id,
                 domain::ConversationChange::ToolSucceeded {
@@ -981,13 +1070,17 @@ pub(crate) fn translate_decoded_event(
             content,
             executed,
         } => {
+            let key = tool_name_key(session_id, message_id, tool_call_id);
+            let known = tool_names.get(&key).cloned();
             extras = children_changes(
                 server,
                 session_id,
                 message_id,
                 tool_call_id,
                 envelope.data.get("metadata").unwrap_or(&Value::Null),
+                known.as_deref(),
             )?;
+            tool_names.remove(&key);
             (
                 session_id,
                 domain::ConversationChange::ToolFailed {
@@ -1012,11 +1105,15 @@ pub(crate) fn translate_decoded_event(
         .map_err(|error| TranslationError::Identity(error.to_string()))?;
     let identity_error =
         |error: domain::ForeignEvent| TranslationError::Identity(error.to_string());
+    // The envelope's own change first, derived companions after:
+    // applying a settle preserves the children field, so installing
+    // children after it is safe, and the envelope's ServerChange
+    // then rides the event that carries its native identity.
     let mut events = Vec::with_capacity(extras.len() + 1);
+    events.push(domain::ConversationEvent::new(Some(id), change).map_err(identity_error)?);
     for extra in extras {
         events.push(domain::ConversationEvent::new(None, extra).map_err(identity_error)?);
     }
-    events.push(domain::ConversationEvent::new(Some(id), change).map_err(identity_error)?);
     Ok(events)
 }
 
@@ -1267,7 +1364,7 @@ mod tests {
                 "call_1/call-0",
                 "call_1/call-1",
                 "call_1/call-2",
-                "call_1/call-3"
+                "call_1/file-0"
             ]
         );
         assert!(matches!(
@@ -1327,7 +1424,7 @@ mod tests {
         let wrong_type = execute_children("call_1", &json!({"toolCalls": {"tool": "bash"}}));
         assert!(!wrong_type.applicable);
         assert!(wrong_type.children.is_empty());
-        assert!(wrong_type.diagnostic.is_some());
+        assert_eq!(wrong_type.diagnostics.len(), 1);
 
         let mixed = execute_children(
             "call_1",
@@ -1337,7 +1434,7 @@ mod tests {
         assert_eq!(mixed.children.len(), 1, "the nameless row is skipped");
         assert_eq!(mixed.children[0].name, "bash");
         assert_eq!(mixed.children[0].id, "call_1/call-1");
-        assert!(mixed.diagnostic.is_some());
+        assert_eq!(mixed.diagnostics.len(), 1);
 
         // Through history, the skipped row's diagnostic rides as an
         // unknown part right after the execute part.
@@ -1394,11 +1491,25 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let translate = |id: &str, kind: &str, data: Value| {
+        let mut tool_names: HashMap<ToolNameKey, String> = HashMap::new();
+        let mut translate = |id: &str, kind: &str, data: Value| {
             let envelope: protocol_v2::EventEnvelope =
                 serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
-            translate_event(server, &envelope).unwrap()
+            let decoded = envelope.decode().unwrap();
+            translate_decoded_event(server, &envelope, &decoded, &mut tool_names).unwrap()
         };
+        // The input-started event names the target execute; without
+        // it live derivation stays gated off.
+        let started = translate(
+            "evt_started",
+            "session.tool.input.started",
+            json!({
+                "sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"
+            }),
+        );
+        for event in &started {
+            store.apply_event(event).unwrap();
+        }
 
         // Progress: children are replaced alongside the host metadata update.
         let progress = translate(
@@ -1428,9 +1539,11 @@ mod tests {
             if matches!(metadata, domain::DataValue::Object(fields) if fields.contains_key("toolCalls")))
         );
 
-        // Success: the final children are derived from the envelope's
-        // final metadata and installed before the success change
-        // settles the host (and clears its metadata).
+        // Success: the envelope's own settle comes first (carrying
+        // its ServerChange), then the final children derived from
+        // the envelope's final metadata; applying the settle
+        // preserves the children field, so installing them after
+        // it is safe.
         let success = translate(
             "evt_success",
             "session.tool.success",
@@ -1445,11 +1558,11 @@ mod tests {
         );
         assert!(matches!(
             success.first().map(|event| event.change()),
-            Some(domain::ConversationChange::ToolChildrenReplaced { children, .. }) if children.len() == 2
+            Some(domain::ConversationChange::ToolSucceeded { .. })
         ));
         assert!(matches!(
             success.last().map(|event| event.change()),
-            Some(domain::ConversationChange::ToolSucceeded { .. })
+            Some(domain::ConversationChange::ToolChildrenReplaced { children, .. }) if children.len() == 2
         ));
         for event in &success {
             store.apply_event(event).unwrap();
@@ -1469,6 +1582,64 @@ mod tests {
             .children
             .iter()
             .all(|child| matches!(child.state, domain::ToolState::Completed { .. })));
+    }
+
+    #[test]
+    fn synthetic_patch_children_cannot_collide_with_derived_ids() {
+        // The nameless first row is skipped, so the surviving bash
+        // row keeps its raw index (call-1). The synthetic patch
+        // child lives in the file- namespace and cannot reuse it.
+        let derived = execute_children(
+            "call_1",
+            &json!({
+                "toolCalls": [
+                    {"status": "completed"},
+                    {"tool": "bash", "status": "completed", "input": {"command": "x"}}
+                ],
+                "files": [{"file": "src/other.rs", "status": "added", "patch": "patch"}]
+            }),
+        );
+        assert!(derived.applicable);
+        let ids: std::collections::HashSet<&str> = derived
+            .children
+            .iter()
+            .map(|child| child.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), derived.children.len(), "child ids are unique");
+        assert!(ids.contains("call_1/call-1"));
+        assert!(ids.contains("call_1/file-0"));
+        assert_eq!(derived.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn execute_derivation_caps_children_and_diagnostics() {
+        let calls: Vec<Value> = (0..MAX_EXECUTE_CHILDREN + 5)
+            .map(
+                |index| json!({"tool": "bash", "status": "completed", "input": {"command": index}}),
+            )
+            .collect();
+        let derived = execute_children("call_1", &json!({"toolCalls": calls}));
+        assert_eq!(derived.children.len(), MAX_EXECUTE_CHILDREN);
+        assert_eq!(derived.diagnostics.len(), 1, "overflow is noted once");
+
+        let bad: Vec<Value> = (0..MAX_EXECUTE_CHILD_DIAGNOSTICS + 4)
+            .map(|_| json!({"status": "completed"}))
+            .collect();
+        let derived = execute_children("call_1", &json!({"toolCalls": bad}));
+        assert!(derived.children.is_empty());
+        assert_eq!(
+            derived.diagnostics.len(),
+            MAX_EXECUTE_CHILD_DIAGNOSTICS,
+            "every skipped row is noted up to the bound"
+        );
+
+        let derived = execute_children(
+            "call_1",
+            &json!({"toolCalls": [], "files": [{"file": "src/x.rs", "status": "modified", "patch": ""}]}),
+        );
+        assert!(derived.applicable);
+        assert!(derived.children.is_empty(), "an empty patch is no patch");
+        assert!(derived.diagnostics.is_empty());
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub use rewind::can_stage;
 pub use rewind::StagedConfirmation;
 pub use server_events::server_event;
 pub use server_events::session_status;
+pub use server_events::ServerEventTranslator;
 pub use session_values::delivery;
 pub use session_values::file_diff;
 pub use session_values::goal_state;

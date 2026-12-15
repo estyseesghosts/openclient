@@ -216,6 +216,9 @@ fn wire_order(order: domain::PageOrder) -> transport::SessionOrder {
 struct Events {
     server: ServerId,
     stream: transport::EventStream,
+    /// Stateful translator remembering tool names so only execute
+    /// targets derive children live.
+    translator: server_events::ServerEventTranslator,
     /// Server events translated from one envelope but not yet
     /// handed out: one envelope can carry more than one change.
     pending: std::collections::VecDeque<domain::ServerEvent>,
@@ -231,7 +234,7 @@ impl domain::EventSource for Events {
             if let Ok(envelope) = &next {
                 record::record_envelope(envelope);
             }
-            match next.map(|envelope| server_events::server_event(self.server, &envelope)) {
+            match next.map(|envelope| self.translator.server_event(self.server, &envelope)) {
                 Ok(events) => {
                     self.pending.extend(events);
                     Some(Ok(self
@@ -260,6 +263,7 @@ impl domain::SessionBackend for OpenCodeConnection {
             Ok(Box::new(Events {
                 server,
                 stream,
+                translator: server_events::ServerEventTranslator::new(),
                 pending: std::collections::VecDeque::new(),
             }) as Box<dyn domain::EventSource>)
         })

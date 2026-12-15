@@ -12,7 +12,10 @@ use identity::SessionId;
 use protocol_v2::DecodedEvent;
 use protocol_v2::EventEnvelope;
 
+use std::collections::HashMap;
+
 use crate::conversation::translate_decoded_event;
+use crate::conversation::ToolNameKey;
 use crate::interactions::form_info;
 use crate::interactions::permission_request;
 use crate::session_values::goal_state;
@@ -31,76 +34,100 @@ const LOCATION_OWNER: &str = "global";
 /// rest are plain content updates.
 #[must_use]
 pub fn server_event(server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEvent> {
-    let created = envelope.created;
-    let decoded = match envelope.decode() {
-        Ok(decoded) => decoded,
-        Err(error) => {
+    ServerEventTranslator::new().server_event(server, envelope)
+}
+
+/// Stateful translator for one event stream. It remembers each tool
+/// target's name from its input-started event so metadata-bearing
+/// events are only expanded into children for execute targets; the
+/// stateless free function above learns nothing and so never
+/// derives children.
+#[derive(Default)]
+pub struct ServerEventTranslator {
+    tool_names: HashMap<ToolNameKey, String>,
+}
+
+impl ServerEventTranslator {
+    /// A translator that has learned no tool names yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Translates one envelope, learning tool names as they arrive.
+    #[must_use]
+    pub fn server_event(&mut self, server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEvent> {
+        let created = envelope.created;
+        let decoded = match envelope.decode() {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return vec![ServerEvent {
+                    created,
+                    change: ServerChange::Undecodable(error.to_string()),
+                    content: None,
+                }];
+            }
+        };
+        let streamed = matches!(
+            decoded,
+            DecodedEvent::TextDelta { .. }
+                | DecodedEvent::ReasoningDelta { .. }
+                | DecodedEvent::ToolInputDelta { .. }
+        );
+        let target =
+            content_target(&decoded).map(|(session, message)| (session.clone(), message.clone()));
+        let translated = translate_decoded_event(server, envelope, &decoded, &mut self.tool_names)
+            .map_err(|error| error.to_string());
+        let server_change = change(decoded);
+        let Some((session, message)) = target else {
             return vec![ServerEvent {
                 created,
-                change: ServerChange::Undecodable(error.to_string()),
+                change: server_change,
                 content: None,
             }];
-        }
-    };
-    let streamed = matches!(
-        decoded,
-        DecodedEvent::TextDelta { .. }
-            | DecodedEvent::ReasoningDelta { .. }
-            | DecodedEvent::ToolInputDelta { .. }
-    );
-    let target =
-        content_target(&decoded).map(|(session, message)| (session.clone(), message.clone()));
-    let translated =
-        translate_decoded_event(server, envelope, &decoded).map_err(|error| error.to_string());
-    let server_change = change(decoded);
-    let Some((session, message)) = target else {
-        return vec![ServerEvent {
-            created,
-            change: server_change,
-            content: None,
-        }];
-    };
-    match translated {
-        Err(error) => vec![ServerEvent {
-            created,
-            change: server_change,
-            content: Some(ContentUpdate {
-                session,
-                message,
-                streamed,
-                event: Err(error),
-            }),
-        }],
-        Ok(events) if events.is_empty() => vec![ServerEvent {
-            created,
-            change: server_change,
-            content: Some(ContentUpdate {
-                session,
-                message,
-                streamed,
-                event: Ok(None),
-            }),
-        }],
-        Ok(events) => events
-            .into_iter()
-            .enumerate()
-            .map(|(index, event)| ServerEvent {
+        };
+        match translated {
+            Err(error) => vec![ServerEvent {
                 created,
-                change: if index == 0 {
-                    server_change.clone()
-                } else {
-                    ServerChange::Other
-                },
+                change: server_change,
                 content: Some(ContentUpdate {
-                    session: session.clone(),
-                    message: message.clone(),
+                    session,
+                    message,
                     streamed,
-                    event: Ok(Some(event)),
+                    event: Err(error),
                 }),
-            })
-            .collect(),
+            }],
+            Ok(events) if events.is_empty() => vec![ServerEvent {
+                created,
+                change: server_change,
+                content: Some(ContentUpdate {
+                    session,
+                    message,
+                    streamed,
+                    event: Ok(None),
+                }),
+            }],
+            Ok(events) => events
+                .into_iter()
+                .enumerate()
+                .map(|(index, event)| ServerEvent {
+                    created,
+                    change: if index == 0 {
+                        server_change.clone()
+                    } else {
+                        ServerChange::Other
+                    },
+                    content: Some(ContentUpdate {
+                        session: session.clone(),
+                        message: message.clone(),
+                        streamed,
+                        event: Ok(Some(event)),
+                    }),
+                })
+                .collect(),
+        }
     }
-}
+} // impl ServerEventTranslator
 
 fn content_target(event: &DecodedEvent) -> Option<(&SessionId, &MessageId)> {
     match event {
@@ -365,6 +392,68 @@ const fn execution_phase(phase: protocol_v2::ExecutionPhase) -> ExecutionPhase {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn execute_shaped_metadata_only_derives_children_for_execute_targets() {
+        let server = ServerId::new();
+        let mut translator = ServerEventTranslator::new();
+        let feed = |translator: &mut ServerEventTranslator,
+                    id: &str,
+                    kind: &str,
+                    data: serde_json::Value| {
+            let envelope: EventEnvelope =
+                serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
+            translator.server_event(server, &envelope)
+        };
+        let has_children = |events: &[ServerEvent]| {
+            events.iter().any(|event| {
+                matches!(
+                    event
+                        .content
+                        .as_ref()
+                        .and_then(|content| content.event.as_ref().ok())
+                        .and_then(|maybe| maybe.as_ref())
+                        .map(|translated| translated.change()),
+                    Some(harness_api::ConversationChange::ToolChildrenReplaced { .. })
+                )
+            })
+        };
+        let shaped = json!({"toolCalls": [{"tool": "bash", "status": "completed", "input": {"command": "x"}}]});
+
+        // A bash target with execute-shaped metadata keeps only its
+        // own progress change; no children are installed for it.
+        feed(
+            &mut translator,
+            "evt_bash_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "name": "bash"}),
+        );
+        let bash_events = feed(
+            &mut translator,
+            "evt_bash_progress",
+            "session.tool.progress",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "metadata": shaped.clone()}),
+        );
+        assert!(!has_children(&bash_events), "non-execute target untouched");
+
+        // The same metadata on an execute target derives children.
+        feed(
+            &mut translator,
+            "evt_exec_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+        );
+        let exec_events = feed(
+            &mut translator,
+            "evt_exec_progress",
+            "session.tool.progress",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped}),
+        );
+        assert!(
+            has_children(&exec_events),
+            "execute target derives children"
+        );
+    }
 
     #[test]
     fn unknown_event_has_no_fabricated_content_or_payload_in_diagnostic() {
