@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use harness_api::BackendError;
 use harness_api::ContentUpdate;
+use harness_api::ContentUpdateError;
 use harness_api::ConversationChange;
 use harness_api::ConversationEvent;
 use harness_api::DataValue;
@@ -117,7 +118,7 @@ fn content(
             streamed,
             event: ConversationEvent::new(None, update)
                 .map(Some)
-                .map_err(|error| error.to_string()),
+                .map_err(|error| ContentUpdateError::new(error.to_string())),
         }),
     })
 }

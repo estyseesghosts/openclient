@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 use identity::ServerId;
 pub use secrets::SecretString;
@@ -94,10 +94,14 @@ impl SecretRef {
             return false;
         };
         let slot = CredentialSlot::AuthToken.as_str();
+        // OC-13#12: a binding suffix must be a whole ServerId (the
+        // spelling for_binding generates), not arbitrary garbage
+        // after "auth-".
         rest == slot
-            || rest
-                .strip_prefix(slot)
-                .is_some_and(|tail| tail.starts_with('-'))
+            || rest.strip_prefix(slot).is_some_and(|tail| {
+                tail.strip_prefix('-')
+                    .is_some_and(|suffix| suffix.parse::<ServerId>().is_ok())
+            })
     }
     /// The reference as stored.
     #[must_use]
@@ -198,23 +202,32 @@ impl MemorySecretStore {
         Self::default()
     }
 
-    fn entries(&self) -> MutexGuard<'_, BTreeMap<SecretRef, SecretString>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn entries(
+        &self,
+    ) -> Result<MutexGuard<'_, BTreeMap<SecretRef, SecretString>>, SecretStoreError> {
+        // OC-13#14: never reach inside a poisoned mutex. A panicked
+        // holder may have left the map inconsistent, so surface the
+        // poison as an unavailable store instead of serving it.
+        self.entries
+            .lock()
+            .map_err(|_| SecretStoreError::Unavailable {
+                reason: "the in-memory secret store lock was poisoned".to_owned(),
+            })
     }
 }
 
 impl SecretStore for MemorySecretStore {
     fn put(&self, reference: &SecretRef, secret: &SecretString) -> Result<(), SecretStoreError> {
-        self.entries().insert(reference.clone(), secret.clone());
+        self.entries()?.insert(reference.clone(), secret.clone());
         Ok(())
     }
 
     fn get(&self, reference: &SecretRef) -> Result<Option<SecretString>, SecretStoreError> {
-        Ok(self.entries().get(reference).cloned())
+        Ok(self.entries()?.get(reference).cloned())
     }
 
     fn delete(&self, reference: &SecretRef) -> Result<bool, SecretStoreError> {
-        Ok(self.entries().remove(reference).is_some())
+        Ok(self.entries()?.remove(reference).is_some())
     }
 }
 
@@ -256,6 +269,17 @@ mod tests {
         assert!(!SecretRef::for_binding(server, CredentialSlot::AuthToken).names_server(other));
         let arbitrary = SecretRef::new("server-one-auth").expect("reference is valid");
         assert!(!arbitrary.names_server(server));
+        // OC-13#12: garbage or empty binding suffixes are not this
+        // server's reference, however they are spelled.
+        for tampered in [
+            format!("server-{server}-auth-"),
+            format!("server-{server}-auth-x"),
+            format!("server-{server}-auth-not-a-server-id"),
+            format!("server-{server}-auth-{server}-extra"),
+        ] {
+            let reference = SecretRef::new(tampered.as_str()).expect("reference is valid");
+            assert!(!reference.names_server(server), "{tampered}");
+        }
     }
     #[test]
     fn empty_references_are_rejected() {
@@ -352,6 +376,25 @@ mod tests {
                 .expose(),
             "two"
         );
+    }
+
+    #[test]
+    fn poisoned_store_surfaces_an_error_instead_of_serving_the_map() {
+        // Regression for OC-13#14.
+        let store = std::sync::Arc::new(MemorySecretStore::new());
+        let reference = SecretRef::new("server-one-auth").expect("reference is valid");
+        store
+            .put(&reference, &SecretString::new("value"))
+            .expect("put should succeed");
+        let held = std::sync::Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let _guard = held.entries.lock().expect("lock");
+            panic!("holder panics while holding the store lock");
+        });
+        assert!(handle.join().is_err());
+        assert!(store.get(&reference).is_err());
+        assert!(store.put(&reference, &SecretString::new("other")).is_err());
+        assert!(store.delete(&reference).is_err());
     }
 
     #[test]

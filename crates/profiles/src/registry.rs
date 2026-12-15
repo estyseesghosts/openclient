@@ -256,6 +256,17 @@ fn recover_unpairs_locked(store: &Store, secrets: &dyn SecretStore) -> Result<()
                 }
             }
             storage_redb::UnpairPhase::BackupReady => {
+                // OC-13#3: a legacy journal can sit at BackupReady
+                // after finish_unpair already removed the profile.
+                // Never resurrect its credential as an orphan.
+                let profile_gone = matches!(store.profile(server), Ok(None));
+                if profile_gone {
+                    if let Some(backup) = &backup {
+                        secrets.delete(backup)?;
+                    }
+                    store.replace_pending_unpair(server, &pending, None)?;
+                    continue;
+                }
                 if let Some(backup) = &backup {
                     let original = checked_reference(
                         pending
@@ -342,11 +353,19 @@ pub fn unpair_server(
             secrets.delete(original)?;
         }
         store.finish_unpair(server, &pending)?;
+        // The profile is gone and the journal is Detached (stored
+        // atomically by finish_unpair). A backup-delete failure from
+        // here is cleanup pending, not an unpair failure: recovery
+        // deletes the backup, and reporting failure would resurrect
+        // nothing while lying about the profile (OC-13#3).
         pending.phase = storage_redb::UnpairPhase::Detached;
-        if let Some(backup) = backup {
-            secrets.delete(&backup)?;
+        let backup_deleted = match &backup {
+            Some(backup) => secrets.delete(backup).is_ok(),
+            None => true,
+        };
+        if backup_deleted {
+            store.replace_pending_unpair(server, &pending, None)?;
         }
-        store.replace_pending_unpair(server, &pending, None)?;
         Ok(())
     })();
     if let Err(error) = operation {
@@ -457,6 +476,66 @@ mod tests {
         );
         assert!(store.pending_unpairs().expect("journal").is_empty());
         assert!(unpair_server(&store, &secrets, server).expect("retry"));
+    }
+
+    #[test]
+    fn failed_backup_delete_after_detach_does_not_resurrect_the_credential() {
+        // Regression for OC-13#3: the delete of the backup secret is
+        // the SECOND delete in unpair (the original goes first). If
+        // it fails after finish_unpair, recovery must delete the
+        // backup, not put the secret back for the deleted profile.
+        struct FailBackupDelete {
+            inner: MemorySecretStore,
+            deletes: std::sync::atomic::AtomicUsize,
+        }
+        impl SecretStore for FailBackupDelete {
+            fn put(
+                &self,
+                key: &SecretRef,
+                value: &SecretString,
+            ) -> Result<(), platform_api::SecretStoreError> {
+                self.inner.put(key, value)
+            }
+            fn get(
+                &self,
+                key: &SecretRef,
+            ) -> Result<Option<SecretString>, platform_api::SecretStoreError> {
+                self.inner.get(key)
+            }
+            fn delete(&self, key: &SecretRef) -> Result<bool, platform_api::SecretStoreError> {
+                let count = self.deletes.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 2 {
+                    return Err(platform_api::SecretStoreError::Unavailable {
+                        reason: "injected backup-delete failure".into(),
+                    });
+                }
+                self.inner.delete(key)
+            }
+        }
+        let directory = TempDir::new().expect("directory");
+        let store = Store::open(&directory.path().join("profiles.redb")).expect("open");
+        let server = ServerId::new();
+        let reference = SecretRef::for_server(server, CredentialSlot::AuthToken);
+        let secrets = FailBackupDelete {
+            inner: MemorySecretStore::new(),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        secrets
+            .put(&reference, &SecretString::new("original"))
+            .expect("secret");
+        let mut stored = profile("https://example.test", 1);
+        stored.auth_ref = Some(reference.as_str().into());
+        store.put_profile(server, &stored).expect("profile");
+        assert!(unpair_server(&store, &secrets, server).expect("unpair succeeds post-detach"));
+        let pending = store.pending_unpairs().expect("journal");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.phase, storage_redb::UnpairPhase::Detached);
+        // The failure left a Detached journal; recovery finishes it
+        // without resurrecting the credential at the original ref.
+        recover_unpairs(&store, &secrets).expect("recovery");
+        assert_eq!(store.profile(server).expect("read"), None);
+        assert!(secrets.get(&reference).expect("read").is_none());
+        assert!(store.pending_unpairs().expect("journal").is_empty());
     }
 
     #[test]

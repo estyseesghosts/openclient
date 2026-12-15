@@ -146,10 +146,11 @@ pub fn pair_manual_at(
             .compare_and_put_profile(server, &snapshot, &profile)
             .map_err(ProfileError::from)
     })?;
-    crate::delete_displaced_secret(secrets, server, previous, &profile)?;
-    crate::registry::settle_credentials_locked(store, secrets)?;
+    // Post-commit cleanup is best-effort (OC-13#4, see pairing.rs).
+    let _ = crate::delete_displaced_secret(secrets, server, previous, &profile);
+    let _ = crate::registry::settle_credentials_locked(store, secrets);
     drop(lock);
-    store.put_preference(crate::SELECTED_SERVER_PREFERENCE, &server.to_string())?;
+    let _ = store.put_preference(crate::SELECTED_SERVER_PREFERENCE, &server.to_string());
 
     let committed = store.profile_snapshot(server)?;
     let credential = stored_credential(&profile, server, secrets);
@@ -523,6 +524,75 @@ mod tests {
             oversized,
             Err(crate::ProfileError::InvalidAlias { .. })
         ));
+    }
+
+    #[test]
+    fn a_failed_displaced_secret_delete_after_commit_still_pairs() {
+        // Regression for OC-13#4: post-commit cleanup failure must not
+        // report pairing failure for a profile that is stored.
+        struct FailDelete {
+            inner: MemorySecretStore,
+        }
+        impl platform_api::SecretStore for FailDelete {
+            fn put(
+                &self,
+                reference: &SecretRef,
+                secret: &SecretString,
+            ) -> Result<(), platform_api::SecretStoreError> {
+                self.inner.put(reference, secret)
+            }
+            fn get(
+                &self,
+                reference: &SecretRef,
+            ) -> Result<Option<SecretString>, platform_api::SecretStoreError> {
+                self.inner.get(reference)
+            }
+            fn delete(
+                &self,
+                _reference: &SecretRef,
+            ) -> Result<bool, platform_api::SecretStoreError> {
+                Err(platform_api::SecretStoreError::Unavailable {
+                    reason: "injected delete failure".into(),
+                })
+            }
+        }
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = FailDelete {
+            inner: MemorySecretStore::new(),
+        };
+        let server = ServerId::new();
+        let original = SecretRef::for_server(server, CredentialSlot::AuthToken);
+        secrets
+            .put(&original, &SecretString::new("original"))
+            .expect("seed secret");
+        let seeded = ServerProfile {
+            codex: None,
+            amaretto: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: None,
+            endpoint: "https://old.example.test".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: Some(original.as_str().into()),
+            allow_plaintext: false,
+            paired_at_ms: 1,
+        };
+        store.put_profile(server, &seeded).expect("seed");
+        let resolved = pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://new.example.test",
+            TransportSecurity::TlsOnly,
+            Some(SecretString::new("replacement")),
+            None,
+        )
+        .expect("pairing succeeds despite the cleanup failure");
+        assert_eq!(resolved.server(), server);
+        let stored = store.profile(server).expect("read").expect("profile");
+        assert_eq!(stored.endpoint, "https://new.example.test");
     }
 
     #[test]

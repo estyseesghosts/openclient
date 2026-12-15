@@ -164,7 +164,14 @@ impl std::fmt::Display for ItemIdError {
     }
 }
 
-impl std::error::Error for ItemIdError {}
+impl std::error::Error for ItemIdError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidNative(error) => Some(error),
+            Self::ForeignTurn => None,
+        }
+    }
+}
 
 impl ItemId {
     /// Creates an item identity, rejecting a turn from another session.
@@ -328,6 +335,16 @@ mod tests {
             assert_eq!(turn.session().server(), connection.server());
             assert_eq!(turn.native(), "native-turn");
         }
+    }
+
+    #[test]
+    fn item_id_error_preserves_its_cause() {
+        // Regression for OC-13#15.
+        use std::error::Error as _;
+        let session = SessionKey::new(ServerId::new(), SessionId::try_new("same").unwrap());
+        let error = ItemId::try_new(session, None, "").expect_err("empty native id");
+        assert!(error.source().is_some());
+        assert!(matches!(error, super::ItemIdError::InvalidNative(_)));
     }
 
     #[test]

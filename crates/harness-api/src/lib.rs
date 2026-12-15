@@ -4,6 +4,16 @@
 //! identity. Changing harness requires a new `ServerId`; persistence must
 //! enforce this invariant when migrating profiles. These types do not migrate
 //! existing profiles or change the encoding of `identity::SessionKey`.
+//!
+//! Exhaustiveness policy (OC-13#17): most public enums here are
+//! deliberately exhaustive. They are the versioned wire and domain
+//! vocabulary of the pinned protocols (the 26-entry FEATURES list,
+//! delivery and file states, tool states), and frontends matching
+//! them exhaustively is the point: a new variant should be a compile
+//! error in every consumer until it is handled. The exceptions are
+//! marked non_exhaustive where the variant set is open-ended by
+//! design: approval and sandbox policies, native-goal reporting, and
+//! notice severity.
 
 mod backend;
 mod catalog;
@@ -25,7 +35,8 @@ pub use conversation::{
     ContentPart, ConversationChange, ConversationEntry, ConversationEvent, ConversationTime,
     DataValue, Diagnostic, DiagnosticTooLarge, EntryContent, FinishReason, ForeignEvent,
     ForeignMessage, ObservedModel, PartTarget, ShellOutput, ShellStatus, TextKind, ToolCall,
-    ToolContent, ToolState, ToolTarget, TurnOutcome, Usage, BACKGROUND_RESULT_DESCRIPTION,
+    ToolContent, ToolState, ToolTarget, ToolTargetError, TurnOutcome, Usage,
+    BACKGROUND_RESULT_DESCRIPTION,
 };
 
 pub use backend::AttachmentKind;
@@ -63,6 +74,8 @@ pub use backend::SessionPage;
 pub use backend::SessionRecord;
 pub use backend::Unsupported;
 pub use backend::FEATURES;
+pub use backend::MAX_BACKEND_ERROR_CONFLICTS;
+pub use backend::MAX_BACKEND_ERROR_MESSAGE_BYTES;
 pub use identity::{
     ConnectionIdentity, HarnessKind, ItemId, ItemIdError, MessageId, NativeEventId, TurnId,
 };
@@ -74,6 +87,7 @@ pub use interactions::FormInfo;
 pub use interactions::FormOption;
 pub use interactions::PermissionReply;
 pub use interactions::PermissionRequest;
+pub use interactions::PermissionRequestError;
 pub use interactions::PermissionScope;
 pub use models::check_model;
 pub use models::AgentInfo;
@@ -91,6 +105,8 @@ pub use policy::PermissionPolicy;
 pub use policy::SandboxPolicy;
 pub use server_events::CommandOutputKind;
 pub use server_events::ContentUpdate;
+pub use server_events::ContentUpdateError;
+pub use server_events::EventMismatch;
 pub use server_events::ExecutionPhase;
 pub use server_events::NoticeSeverity;
 pub use server_events::PlanStep;

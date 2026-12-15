@@ -31,6 +31,138 @@ pub struct PermissionRequest {
     pub remember_scope: Option<PermissionScope>,
 }
 
+/// Why a [`PermissionRequest`] could not be built.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PermissionRequestError {
+    /// No reply was offered, so nobody can answer this request.
+    NoDecisions,
+    /// The same reply was offered twice.
+    DuplicateDecision(PermissionReply),
+    /// An Always reply was offered without the scope a remembered
+    /// decision is kept at, or without any pattern to remember.
+    AlwaysWithoutScope,
+}
+
+impl std::fmt::Display for PermissionRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDecisions => f.write_str("permission request offers no decisions"),
+            Self::DuplicateDecision(reply) => {
+                write!(f, "permission request offers {reply:?} twice")
+            }
+            Self::AlwaysWithoutScope => {
+                f.write_str("an Always reply requires a remember scope and a save pattern")
+            }
+        }
+    }
+}
+impl std::error::Error for PermissionRequestError {}
+
+impl PermissionRequest {
+    /// Builds a request, rejecting empty or duplicated decision lists
+    /// and an Always reply with no remember scope or save pattern
+    /// (OC-13#13). The public fields remain for adapters that decode
+    /// a harness payload verbatim; supervisors re-check with
+    /// [`Self::validate`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: PermissionId,
+        session_id: SessionId,
+        action: String,
+        resources: Vec<String>,
+        save: Vec<String>,
+        message: Option<String>,
+        decisions: Vec<PermissionReply>,
+        remember_scope: Option<PermissionScope>,
+    ) -> Result<Self, PermissionRequestError> {
+        let request = Self {
+            id,
+            session_id,
+            action,
+            resources,
+            save,
+            message,
+            decisions,
+            remember_scope,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    /// Rejects a request no valid reply can satisfy.
+    pub fn validate(&self) -> Result<(), PermissionRequestError> {
+        if self.decisions.is_empty() {
+            return Err(PermissionRequestError::NoDecisions);
+        }
+        for (index, decision) in self.decisions.iter().enumerate() {
+            if self.decisions[..index].contains(decision) {
+                return Err(PermissionRequestError::DuplicateDecision(*decision));
+            }
+        }
+        if self.decisions.contains(&PermissionReply::Always)
+            && (self.remember_scope.is_none() || self.save.is_empty())
+        {
+            return Err(PermissionRequestError::AlwaysWithoutScope);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use identity::ServerId;
+
+    #[test]
+    fn permission_request_validation_rejects_unanswerable_requests() {
+        // Regression for OC-13#13.
+        let build =
+            |decisions: Vec<PermissionReply>, save: Vec<String>, scope: Option<PermissionScope>| {
+                PermissionRequest::new(
+                    PermissionId::try_new("perm_1").expect("id"),
+                    SessionId::try_new("ses_1").expect("session"),
+                    "shell".into(),
+                    vec!["/tmp".into()],
+                    save,
+                    None,
+                    decisions,
+                    scope,
+                )
+            };
+        let _ = ServerId::new();
+        assert!(matches!(
+            build(vec![], vec![], None),
+            Err(PermissionRequestError::NoDecisions)
+        ));
+        assert!(matches!(
+            build(
+                vec![PermissionReply::Once, PermissionReply::Once],
+                vec![],
+                None
+            ),
+            Err(PermissionRequestError::DuplicateDecision(
+                PermissionReply::Once
+            ))
+        ));
+        assert!(matches!(
+            build(vec![PermissionReply::Always], vec!["/tmp/**".into()], None),
+            Err(PermissionRequestError::AlwaysWithoutScope)
+        ));
+        assert!(build(
+            vec![PermissionReply::Always, PermissionReply::Reject],
+            vec!["/tmp/**".into()],
+            Some(PermissionScope::Session),
+        )
+        .is_ok());
+        assert!(build(
+            vec![PermissionReply::Once, PermissionReply::Reject],
+            vec![],
+            None,
+        )
+        .is_ok());
+    }
+}
+
 /// How long a remembered permission lasts, in the harness's terms.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PermissionScope {

@@ -52,6 +52,7 @@ use harness_api::CompactionStatus;
 use harness_api::ContentError;
 use harness_api::ContentPart;
 use harness_api::ContentUpdate;
+use harness_api::ContentUpdateError;
 use harness_api::ConversationChange;
 use harness_api::ConversationEntry;
 use harness_api::ConversationEvent;
@@ -1768,11 +1769,11 @@ impl LiveTranslator {
             identity::MessageId::try_new("event").expect("fallback id is valid")
         });
         let outcome = NativeEventId::try_new(session.clone(), format!("event-{}", event.seq))
-            .map_err(|error| error.to_string())
+            .map_err(|error| ContentUpdateError::new(error.to_string()))
             .and_then(|native| {
                 ConversationEvent::new(Some(native), change)
                     .map(Some)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| ContentUpdateError::new(error.to_string()))
             });
         ContentUpdate {
             session: session.session().clone(),
@@ -1908,7 +1909,9 @@ impl LiveTranslator {
                                         .expect("fallback id is valid")
                                 }),
                             streamed: false,
-                            event: Err("tool-started without assistant context".to_owned()),
+                            event: Err(ContentUpdateError::new(
+                                "tool-started without assistant context",
+                            )),
                         }),
                     };
                 };
@@ -2338,7 +2341,9 @@ impl LiveTranslator {
                             identity::MessageId::try_new("event").expect("fallback id is valid")
                         }),
                     streamed: false,
-                    event: Err("tool-result without assistant context".to_owned()),
+                    event: Err(ContentUpdateError::new(
+                        "tool-result without assistant context",
+                    )),
                 }),
             };
         };
@@ -2873,7 +2878,9 @@ mod tests {
         match diff_event.content {
             Some(update) => assert_eq!(
                 update.event,
-                Err("tool-result without assistant context".to_owned()),
+                Err(ContentUpdateError::new(
+                    "tool-result without assistant context"
+                )),
                 "the no-context error drives a history re-read"
             ),
             None => panic!("late duplicate must surface the no-context error"),

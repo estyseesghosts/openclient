@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -32,6 +31,9 @@ pub enum CodexProfileError {
     /// The working directory is relative or absent.
     #[error("the working directory must be an existing full path")]
     WorkingDirectory,
+    /// A working directory was supplied for an attach-only profile.
+    #[error("Codex profiles attach to the running daemon and start nothing, so a working directory would never be used")]
+    WorkingDirectoryUnused,
     /// A path cannot be stored as text.
     #[error("the path is not valid Unicode")]
     NotUnicode,
@@ -54,16 +56,13 @@ pub struct CodexRequest {
     pub environment: BTreeMap<String, String>,
 }
 
-fn text(path: &Path) -> Result<String, CodexProfileError> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or(CodexProfileError::NotUnicode)
-}
-
 fn validate(request: &CodexRequest) -> Result<CodexLaunchRecord, CodexProfileError> {
+    // OC-13#9: profiles attach to the person's running daemon and
+    // start nothing, so a working directory would be validated,
+    // stored and then ignored. Refuse it instead of carrying dead
+    // configuration; legacy stored values are simply not read.
     let working_directory = match &request.working_directory {
-        Some(path) if path.is_absolute() && path.is_dir() => Some(text(path)?),
-        Some(_) => return Err(CodexProfileError::WorkingDirectory),
+        Some(_) => return Err(CodexProfileError::WorkingDirectoryUnused),
         None => None,
     };
     for (name, value) in &request.environment {
@@ -148,9 +147,23 @@ pub fn codex_autoconnect(store: &Store, server: ServerId) -> Result<bool, Profil
 
 /// The control socket under a Codex home directory.
 fn socket_in(codex_home: Option<OsString>, user_home: Option<OsString>) -> Option<PathBuf> {
+    // OC-13#5: a relative CODEX_HOME or HOME would resolve the socket
+    // under the process working directory, not the person's home.
     let home = match codex_home.filter(|value| !value.is_empty()) {
-        Some(home) => PathBuf::from(home),
-        None => PathBuf::from(user_home?).join(".codex"),
+        Some(home) => {
+            let path = PathBuf::from(home);
+            if !path.is_absolute() {
+                return None;
+            }
+            path
+        }
+        None => {
+            let home = PathBuf::from(user_home?);
+            if !home.is_absolute() {
+                return None;
+            }
+            home.join(".codex")
+        }
     };
     let directory = home.join("app-server-control");
     Some(directory.join("app-server-control.sock"))
@@ -192,20 +205,42 @@ pub fn codex_connector(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
     fn codex_home_decides_where_the_socket_is() {
         let tail = Path::new("app-server-control").join("app-server-control.sock");
         assert_eq!(
-            socket_in(Some("elsewhere".into()), Some("me".into())),
-            Some(Path::new("elsewhere").join(&tail))
+            socket_in(Some("/elsewhere".into()), Some("/me".into())),
+            Some(Path::new("/elsewhere").join(&tail))
         );
         assert_eq!(
-            socket_in(None, Some("me".into())),
-            Some(Path::new("me").join(".codex").join(&tail))
+            socket_in(None, Some("/me".into())),
+            Some(Path::new("/me").join(".codex").join(&tail))
         );
         assert_eq!(socket_in(None, None), None);
+        // OC-13#5: relative homes resolve under the working directory.
+        assert_eq!(
+            socket_in(Some("elsewhere".into()), Some("/me".into())),
+            None
+        );
+        assert_eq!(socket_in(None, Some("me".into())), None);
+    }
+
+    #[test]
+    fn a_working_directory_is_refused_for_attach_only_profiles() {
+        // Regression for OC-13#9.
+        let directory = tempfile::tempdir().unwrap();
+        let request = CodexRequest {
+            working_directory: Some(directory.path().to_path_buf()),
+            ..CodexRequest::default()
+        };
+        assert!(matches!(
+            validate(&request),
+            Err(CodexProfileError::WorkingDirectoryUnused)
+        ));
     }
 
     #[test]

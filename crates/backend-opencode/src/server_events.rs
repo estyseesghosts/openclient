@@ -1,6 +1,7 @@
 //! Translation of one OpenCode SSE envelope into the neutral event stream.
 
 use harness_api::ContentUpdate;
+use harness_api::ContentUpdateError;
 use harness_api::Delivery;
 use harness_api::ExecutionPhase;
 use harness_api::ServerChange;
@@ -114,7 +115,7 @@ impl ServerEventTranslator {
                     session,
                     message,
                     streamed,
-                    event: Err(error),
+                    event: Err(ContentUpdateError::new(error)),
                 }),
             }],
             Ok(events) if events.is_empty() => vec![ServerEvent {

@@ -515,6 +515,12 @@ pub fn repair_local(
     let Some(profile) = snapshot.profile.as_ref() else {
         return Ok(None);
     };
+    // OC-13#6: repair rebinds a LOCAL profile. A manual remote profile
+    // (no local flag, source or installation) must never be silently
+    // retargeted at the discovered loopback daemon.
+    if !profile.local && profile.local_source.is_none() && profile.local_installation.is_none() {
+        return Err(ProfileError::NotBound { server });
+    }
     let source = match profile.local_source.as_ref().and_then(source_from_record) {
         Some(source) => source,
         None => {
@@ -734,7 +740,9 @@ pub fn source_from_record(record: &LocalSourceRecord) -> Option<LocalRegistratio
         _ => return None,
     };
     let path = PathBuf::from(&record.path);
-    if path.as_os_str().is_empty() {
+    // OC-13#5: a relative stored path would resolve under the
+    // process working directory, which is not a trust anchor.
+    if !path.is_absolute() {
         return None;
     }
     Some(LocalRegistrationSource::new(channel, path))
