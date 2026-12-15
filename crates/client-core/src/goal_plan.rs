@@ -190,10 +190,10 @@ pub fn parse_steps(source: &str) -> Vec<String> {
 
 /// Builds tasks, keeping the identity and progress of unchanged titles. A new
 /// task never reuses an identity, so dependencies cannot move to another task.
-fn rewrite(old: &[PlanTask], steps: &[String]) -> Vec<PlanTask> {
+fn rewrite(old: &[PlanTask], steps: &[String]) -> Result<Vec<PlanTask>, PlanError> {
     let mut unused: Vec<&PlanTask> = old.iter().collect();
     let mut next = 1usize;
-    let mut tasks: Vec<PlanTask> = steps
+    let tasks: Vec<PlanTask> = steps
         .iter()
         .map(|title| {
             if let Some(index) = unused.iter().position(|task| &task.title == title) {
@@ -214,10 +214,16 @@ fn rewrite(old: &[PlanTask], steps: &[String]) -> Vec<PlanTask> {
         })
         .collect();
     let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
-    for task in &mut tasks {
-        task.depends_on.retain(|id| ids.contains(id));
+    // A kept task whose dependency was renamed away must not silently
+    // become unblocked: the rewrite is refused and the plan is untouched.
+    if tasks
+        .iter()
+        .flat_map(|task| &task.depends_on)
+        .any(|id| !ids.contains(id))
+    {
+        return Err(PlanError::MissingDependency);
     }
-    tasks
+    Ok(tasks)
 }
 
 /// Rejects duplicate identities, dangling dependencies and cycles.
@@ -309,13 +315,13 @@ impl GoalPlan {
                 if steps.is_empty() {
                     return Err(PlanError::NoSteps);
                 }
-                self.tasks = rewrite(&self.tasks, steps);
+                self.tasks = rewrite(&self.tasks, steps)?;
             }
             PlanEdit::Propose(steps) => {
                 if steps.is_empty() {
                     return Err(PlanError::NoSteps);
                 }
-                self.proposal = Some(rewrite(&[], steps));
+                self.proposal = Some(rewrite(&[], steps)?);
             }
             PlanEdit::Accept => {
                 self.tasks = self.proposal.take().ok_or(PlanError::NoProposal)?;
@@ -394,6 +400,29 @@ mod tests {
         assert_eq!(plan.tasks[0].id, "t3");
         assert_eq!(plan.tasks[1].id, "t2");
         assert_eq!(plan.tasks[1].status, TaskStatus::InProgress);
+    }
+
+    #[test]
+    fn a_rewrite_that_would_drop_a_dependency_is_refused() {
+        let mut plan = GoalPlan::new(&owner(1), "prj");
+        plan.apply(&PlanEdit::SetPlan(steps("first; second")))
+            .expect("plan");
+        // Give "second" a dependency on "first" through a stored document.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&plan.encode().expect("encode")).expect("json");
+        value["tasks"][1]["depends_on"] = serde_json::json!(["t1"]);
+        let mut plan = GoalPlan::decode(&owner(1), &value.to_string()).expect("decode");
+        // Renaming the dependency's title would drop the dependency.
+        assert_eq!(
+            plan.apply(&PlanEdit::SetPlan(steps("renamed; second"))),
+            Err(PlanError::MissingDependency)
+        );
+        assert_eq!(plan.tasks[0].title, "first", "the plan is untouched");
+        assert_eq!(plan.tasks[1].depends_on, ["t1"]);
+        // Keeping the title keeps the dependency.
+        plan.apply(&PlanEdit::SetPlan(steps("first; second")))
+            .expect("rewrite keeping titles");
+        assert_eq!(plan.tasks[1].depends_on, ["t1"]);
     }
 
     #[test]
