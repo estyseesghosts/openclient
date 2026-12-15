@@ -74,13 +74,25 @@ impl InspectorState {
     }
 
     /// Stores loaded text for the current selection.
-    pub fn complete(&mut self, id: TranscriptItemId, text: String) {
+    ///
+    /// A completion carrying a stale generation (or a different row) is
+    /// ignored, so a late load cannot overwrite a newer selection.
+    pub fn complete(&mut self, id: TranscriptItemId, generation: u64, text: String) {
+        if !self.is_current(&id, generation) {
+            return;
+        }
         self.item = Some(InspectedItem { id, text });
         self.error = None;
     }
 
     /// Records why the selected row could not be loaded.
-    pub fn fail(&mut self, reason: String) {
+    ///
+    /// A failure carrying a stale generation is ignored for the same reason
+    /// as a stale completion.
+    pub fn fail(&mut self, generation: u64, reason: String) {
+        if generation != self.generation || self.selected.is_none() {
+            return;
+        }
         self.item = None;
         self.error = Some(reason);
     }
@@ -750,16 +762,43 @@ impl TranscriptState {
             }
         };
 
-        while cut_row > 0 && self.rows[cut_row - 1].is_activity() {
-            cut_row -= 1;
-        }
-        if cut_row < self.rows.len() {
-            let item = self.rows[cut_row]
+        // Widen over preceding activity rows, and over marker rows that
+        // were flushed before the burst but sit canonically between its
+        // items (their source index is at or after the burst's first item).
+        // Leaving such a marker in the retained prefix would re-emit it in
+        // the rebuilt suffix, duplicating its presentation id.
+        let burst_row = cut_row;
+        let mut earliest_item = cut_item;
+        while cut_row > 0 {
+            let previous = &self.rows[cut_row - 1];
+            let previous_item = previous
                 .sources
                 .iter()
                 .filter_map(|id| self.item_cache.iter().position(|(cached, _)| cached == id))
-                .min()
-                .unwrap_or(cut_item);
+                .min();
+            if previous.is_activity() {
+                earliest_item = earliest_item.min(previous_item.unwrap_or(earliest_item));
+                cut_row -= 1;
+                continue;
+            }
+            match previous_item {
+                Some(index) if index >= earliest_item => {
+                    cut_row -= 1;
+                }
+                _ => break,
+            }
+        }
+        if cut_row < self.rows.len() {
+            let mut item = earliest_item;
+            for row in &self.rows[cut_row..=burst_row.min(self.rows.len() - 1)] {
+                for source in &row.sources {
+                    if let Some(index) =
+                        self.item_cache.iter().position(|(cached, _)| cached == source)
+                    {
+                        item = item.min(index);
+                    }
+                }
+            }
             return Some(IncrementalCut { row: cut_row, item });
         }
         Some(IncrementalCut {
@@ -1473,7 +1512,7 @@ fn shell_tail_lines(text: &str) -> Vec<String> {
     }
     let complete = text.ends_with('\n');
     let mut lines: Vec<&str> = text.lines().collect();
-    if !complete && lines.len() > 1 {
+    if !complete {
         lines.pop();
     }
     let start = lines.len().saturating_sub(3);
@@ -1556,6 +1595,7 @@ fn rev_refs(parts: &[String]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use identity::OperationTarget;
@@ -1571,6 +1611,7 @@ mod tests {
     use runtime::ActiveConversation;
 
     use super::ListPlan;
+    use super::PresentationId;
     use super::PresentationKind;
     use super::TranscriptState;
 
@@ -1912,13 +1953,62 @@ mod tests {
         assert!(!inspector.is_current(&first, generation));
         assert!(inspector.is_current(&second, newer));
 
-        inspector.complete(first.clone(), "stale".into());
-        assert!(inspector.text_for(&first).is_some());
+        inspector.complete(first.clone(), generation, "stale".into());
+        assert!(inspector.text_for(&first).is_none());
         assert!(inspector.text_for(&second).is_none());
+        inspector.fail(generation, "stale failure".into());
+        assert!(inspector.error().is_none());
+        inspector.complete(second.clone(), newer, "current".into());
+        assert_eq!(inspector.text_for(&second), Some("current"));
 
         inspector.clear();
         assert!(!inspector.is_current(&first, generation));
         assert!(inspector.selected().is_none());
+    }
+
+    #[test]
+    fn an_incremental_delta_after_a_buffered_marker_does_not_duplicate_it() {
+        let key = session("ses_a");
+        let sequence = |running: bool| {
+            vec![
+                group("g1", vec![child("c1", "read", ItemStatus::Completed)]),
+                reasoning("r1"),
+                group(
+                    "g2",
+                    vec![child(
+                        "c2",
+                        "grep",
+                        if running {
+                            ItemStatus::Running
+                        } else {
+                            ItemStatus::Completed
+                        },
+                    )],
+                ),
+                item("msg_t", 1),
+            ]
+        };
+        let mut state = TranscriptState::new();
+        state.apply(Some(&conversation(key.clone(), sequence(false))), true, &[]);
+        let mut fresh = TranscriptState::new();
+        fresh.apply(Some(&conversation(key.clone(), sequence(false))), true, &[]);
+        assert_eq!(state.ids(), fresh.ids());
+
+        state.apply(Some(&conversation(key.clone(), sequence(true))), true, &[]);
+        fresh.apply(Some(&conversation(key, sequence(true))), true, &[]);
+        assert_eq!(state.ids(), fresh.ids());
+        let unique: HashSet<&PresentationId> = state.ids().iter().collect();
+        assert_eq!(unique.len(), state.ids().len(), "duplicate presentation ids");
+    }
+
+    #[test]
+    fn a_single_unterminated_shell_line_is_not_complete() {
+        assert!(super::shell_tail_lines("abc").is_empty());
+        assert_eq!(super::shell_tail_lines("a\nb"), vec!["a".to_owned()]);
+        assert_eq!(
+            super::shell_tail_lines("a\nb\n"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
     }
 
     #[test]
