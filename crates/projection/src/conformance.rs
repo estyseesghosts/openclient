@@ -310,11 +310,35 @@ mod tests {
     }
 
     #[test]
-    fn two_independent_renderer_replays_produce_the_same_trace() {
+    fn replay_is_deterministic() {
         let first = replay(fixture_messages().expect("fixture"), &[]).expect("first");
         let second = replay(fixture_messages().expect("fixture"), &[]).expect("second");
         assert_eq!(first, second);
-        assert_eq!(trace_from(&first), trace_from(&second));
+    }
+
+    #[test]
+    fn the_incremental_pipeline_reaches_the_same_trace_as_the_full_walk() {
+        // A second construction path (the store change-log entry point)
+        // must land on the same trace as `replay`'s full walk; comparing
+        // `replay` to itself could not catch a pipeline divergence.
+        use conversations::ConversationStore;
+
+        use super::fixture_session;
+        use super::trace;
+        use crate::Projection;
+
+        let messages = fixture_messages().expect("fixture");
+        let session = fixture_session();
+        let mut store = ConversationStore::new(session.clone());
+        store
+            .apply_snapshot(store.snapshot_ticket(), messages)
+            .expect("snapshot");
+        let changes = store.drain_changes();
+        let mut projection = Projection::new(session);
+        projection.refresh_changes(&store, &changes);
+        let via_changes = trace(projection.items());
+        let via_refresh = replay(fixture_messages().expect("fixture"), &[]).expect("replay");
+        assert_eq!(via_changes, via_refresh);
     }
 
     #[test]
@@ -327,15 +351,5 @@ mod tests {
         let reconciled = replay(fixture_messages().expect("fixture"), &faults).expect("reconciled");
         assert_eq!(reconciled, canonical);
         assert!(conformance_errors(&reconciled).is_empty());
-    }
-
-    fn trace_from(value: &super::ConformanceTrace) -> Vec<(&str, &str, u64)> {
-        value
-            .shape
-            .iter()
-            .zip(value.ids.iter())
-            .zip(value.revisions.iter())
-            .map(|((shape, id), revision)| (*shape, id.as_str(), *revision))
-            .collect()
     }
 }

@@ -131,6 +131,15 @@ impl Projection {
     /// message. This full walk remains the fallback for a new session, a bulk
     /// replacement and conformance tests.
     pub fn refresh(&mut self, store: &ConversationStore) -> ChangeSet {
+        // Fail closed on a foreign store, like `inspect_item`: projecting
+        // another session's messages would mix sessions row by row.
+        if store.session() != &self.session {
+            self.recomputed_last = 0;
+            return ChangeSet {
+                revision: self.revision,
+                ..ChangeSet::default()
+            };
+        }
         let mut recomputed = 0;
         let count = store.messages().count();
         let mut raw = Vec::with_capacity(count);
@@ -167,6 +176,13 @@ impl Projection {
         store: &ConversationStore,
         changes: &conversations::StoreChanges,
     ) -> ChangeSet {
+        if store.session() != &self.session {
+            self.recomputed_last = 0;
+            return ChangeSet {
+                revision: self.revision,
+                ..ChangeSet::default()
+            };
+        }
         if changes.is_empty() {
             self.recomputed_last = 0;
             return ChangeSet {
@@ -237,7 +253,16 @@ impl Projection {
         if same_shape {
             let mut published = ChangeSet::default();
             for item in replacements {
-                let index = self.index[&item.id];
+                // A replacement id missing from the published index (for
+                // example a duplicate row id across messages) must not
+                // panic mid-splice with `raw` already mutated; fall back
+                // to rebuilding every row from the updated `raw`.
+                let Some(&index) = self.index.get(&item.id) else {
+                    return self.rebuild_items();
+                };
+                if self.items.get(index).is_none() {
+                    return self.rebuild_items();
+                }
                 if item.content_rev != self.items[index].content_rev {
                     published.updated.push(item.id.clone());
                     self.items[index] = item;
@@ -272,7 +297,7 @@ impl Projection {
         for entry in &self.raw {
             flat.extend(entry.rows.iter().cloned());
         }
-        let merged = merge_adjacent_tool_groups(flat);
+        let merged = merge_adjacent_tool_groups(flat, &self.mcp_servers);
         let next_items: Vec<Arc<TranscriptItem>> = merged
             .into_iter()
             .map(|item| {
@@ -438,7 +463,10 @@ fn shell_exit_code(exit: Option<&DataValue>) -> Option<i32> {
 /// child list at every step. A run of one keeps its original `Arc`; a longer
 /// run rebuilds one row with the concatenated children, which keeps the same
 /// row identity (the first group's) and the same content revision.
-fn merge_adjacent_tool_groups(items: Vec<Arc<TranscriptItem>>) -> Vec<Arc<TranscriptItem>> {
+fn merge_adjacent_tool_groups(
+    items: Vec<Arc<TranscriptItem>>,
+    mcp_servers: &std::collections::BTreeSet<String>,
+) -> Vec<Arc<TranscriptItem>> {
     let mut merged: Vec<Arc<TranscriptItem>> = Vec::new();
     let mut run: Vec<Arc<TranscriptItem>> = Vec::new();
     for item in items {
@@ -448,14 +476,14 @@ fn merge_adjacent_tool_groups(items: Vec<Arc<TranscriptItem>>) -> Vec<Arc<Transc
             run.push(item);
             continue;
         }
-        flush_tool_run(&mut merged, &mut run);
+        flush_tool_run(&mut merged, &mut run, mcp_servers);
         if mergeable {
             run.push(item);
         } else {
             merged.push(item);
         }
     }
-    flush_tool_run(&mut merged, &mut run);
+    flush_tool_run(&mut merged, &mut run, mcp_servers);
     merged
 }
 
@@ -468,7 +496,11 @@ fn is_mergeable_group(item: &TranscriptItem) -> bool {
 
 /// Emits one collected run: a single group is republished as-is, and a longer
 /// run is rebuilt once from its concatenated children.
-fn flush_tool_run(merged: &mut Vec<Arc<TranscriptItem>>, run: &mut Vec<Arc<TranscriptItem>>) {
+fn flush_tool_run(
+    merged: &mut Vec<Arc<TranscriptItem>>,
+    run: &mut Vec<Arc<TranscriptItem>>,
+    mcp_servers: &std::collections::BTreeSet<String>,
+) {
     match run.len() {
         0 => {}
         1 => merged.push(run.remove(0)),
@@ -484,6 +516,7 @@ fn flush_tool_run(merged: &mut Vec<Arc<TranscriptItem>>, run: &mut Vec<Arc<Trans
                 first.message.clone(),
                 children,
                 &first.model,
+                Some(mcp_servers),
             )));
             run.clear();
         }
@@ -498,15 +531,25 @@ fn project_message(
     let item = entry.item();
     let message = entry.message();
     match &entry.content {
-        EntryContent::User { text, .. } => {
+        EntryContent::User { text, attachments } => {
             let created_ms = entry.time.created.map(|time| time as i64);
             let created_key =
                 created_ms.map_or_else(|| "<absent>".to_owned(), |time| time.to_string());
+            // Attachments are entry-only: the row carries no attachment
+            // field, and export/renderer attachment detail reads the
+            // canonical entry. Folding their count into the fingerprint
+            // (only when present, so attachment-free rows keep their
+            // revision) at least refreshes the row when one is added.
+            let attachment_count = attachments.len().to_string();
+            let mut fingerprint_parts: Vec<&str> = vec![text, &created_key];
+            if !attachments.is_empty() {
+                fingerprint_parts.push(&attachment_count);
+            }
             let mut row = plain_item(
                 TranscriptItemId::entry(item, message, "user"),
                 entry,
                 ItemKind::UserText,
-                fingerprint(&[text, &created_key]),
+                fingerprint(&fingerprint_parts),
                 String::new(),
                 text.clone(),
                 ItemStatus::None,
@@ -588,8 +631,13 @@ fn project_message(
                 body,
                 row_status,
             );
-            row.has_full_content = output.is_some();
-            row.truncated = truncated;
+            // `output.truncated` means the server already cut the retained
+            // output; the local preview bound is a second, separate cut.
+            // A server-truncated body is neither full nor complete, even
+            // when it fits under the local preview limit.
+            let server_truncated = output.as_ref().is_some_and(|output| output.truncated);
+            row.has_full_content = output.is_some() && !server_truncated;
+            row.truncated = truncated || server_truncated;
             row.shell_id = Some(id.clone());
             row.duration_ms = shell_duration_ms(&entry.time);
             row.exit_code = shell_exit_code(exit.as_ref());
@@ -603,6 +651,7 @@ fn project_message(
                 &format!("{:?}", row.exit_code),
                 if row.has_full_content { "output" } else { "" },
                 if row.truncated { "truncated" } else { "" },
+                &format!("{:?}", row.shell_end),
             ]);
             items.push(row);
         }
@@ -766,6 +815,7 @@ fn project_assistant(
                             message.cloned(),
                             vec![child],
                             &model,
+                            None,
                         ));
                     } else {
                         pending.push(child);
@@ -813,6 +863,7 @@ fn flush_tools(
         entry.message().cloned(),
         children,
         model,
+        None,
     ));
 }
 
@@ -822,12 +873,16 @@ fn tool_group(
     message: Option<DomainMessageId>,
     children: Vec<ToolChild>,
     model: &Option<ObservedModel>,
+    mcp_servers: Option<&std::collections::BTreeSet<String>>,
 ) -> TranscriptItem {
     let first = children.first().expect("a tool group has a child");
     let heading = if children.len() == 1 {
         first.label.clone()
     } else {
-        summarize(&children)
+        match mcp_servers {
+            Some(servers) => summarize_with(&children, servers),
+            None => summarize(&children),
+        }
     };
     let body = children
         .iter()
@@ -1202,7 +1257,7 @@ mod tests {
             ItemId::try_new(session.clone(), None, message.message().as_str()).expect("item");
         let qualified =
             DomainMessageId::try_new(session.clone(), message.message().as_str()).expect("message");
-        super::tool_group(session, item, Some(qualified), children, model)
+        super::tool_group(session, item, Some(qualified), children, model, None)
     }
 
     fn legacy_tool(tool: &ToolPart) -> harness_api::ToolCall {
@@ -2246,7 +2301,10 @@ mod tests {
             &None,
         ));
 
-        let merged = merge_adjacent_tool_groups(vec![first, second, third]);
+        let merged = merge_adjacent_tool_groups(
+            vec![first, second, third],
+            &std::collections::BTreeSet::new(),
+        );
 
         assert_eq!(merged.len(), 1, "a mergeable run is one row");
         assert_eq!(merged[0].id, first_id, "the first group owns the row id");
@@ -2376,7 +2434,8 @@ mod tests {
             &None,
         ));
 
-        let merged = merge_adjacent_tool_groups(vec![group.clone()]);
+        let merged =
+            merge_adjacent_tool_groups(vec![group.clone()], &std::collections::BTreeSet::new());
 
         assert_eq!(merged.len(), 1);
         assert!(
@@ -2414,7 +2473,8 @@ mod tests {
             vec![child(2)],
             &None,
         ));
-        let merged = merge_adjacent_tool_groups(vec![first, second]);
+        let merged =
+            merge_adjacent_tool_groups(vec![first, second], &std::collections::BTreeSet::new());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].children.len(), 2);
         assert_eq!(merged[0].heading, "Read 2 files");
@@ -2791,5 +2851,216 @@ mod tests {
             .map(|item| item.body.as_str())
             .collect();
         assert_eq!(bodies, ["older", "a", "b"]);
+    }
+    fn canonical_entry(session: &SessionKey, id: &str, content: EntryContent) -> ConversationEntry {
+        let item = ItemId::try_new(session.clone(), None, id).expect("item id");
+        let message = DomainMessageId::try_new(session.clone(), id).expect("message id");
+        ConversationEntry::new(
+            item,
+            Some(message),
+            ConversationTime {
+                created: Some(1.0),
+                ..ConversationTime::default()
+            },
+            content,
+        )
+        .expect("entry")
+    }
+
+    fn mcp_tool(name: &str) -> ContentPart {
+        ContentPart::Tool(Box::new(harness_api::ToolCall {
+            id: format!("call-{name}"),
+            name: name.into(),
+            executed: true,
+            time: ConversationTime::default(),
+            state: harness_api::ToolState::Completed {
+                input: DataValue::Null,
+                content: vec![harness_api::ToolContent::Text("ok".into())],
+                metadata: DataValue::Null,
+            },
+            children: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn a_merged_tool_run_keeps_its_mcp_attribution() {
+        let session = session();
+        let assistant = |id: &str| {
+            canonical_entry(
+                &session,
+                id,
+                EntryContent::Assistant(Box::new(harness_api::AssistantContent {
+                    agent: None,
+                    model: None,
+                    parts: vec![mcp_tool("github.issue")],
+                    finish: None,
+                    raw_finish: None,
+                    error: None,
+                    cost: None,
+                    usage: None,
+                })),
+            )
+        };
+        let mut store = ConversationStore::new(session.clone());
+        store
+            .0
+            .apply_snapshot(
+                store.snapshot_ticket(),
+                vec![assistant("msg_mcp_1"), assistant("msg_mcp_2")],
+            )
+            .expect("snapshot");
+        let mut projection = Projection::new(session);
+        projection.set_mcp_servers(["github"]);
+        projection.refresh(&store);
+        assert_eq!(projection.items().len(), 1, "adjacent runs still merge");
+        assert_eq!(projection.items()[0].heading, "Called github 2 times");
+    }
+
+    #[test]
+    fn a_server_truncated_shell_is_neither_full_nor_complete() {
+        let session = session();
+        let entry = canonical_entry(
+            &session,
+            "msg_shell_trunc",
+            EntryContent::Shell {
+                id: "sh_trunc".into(),
+                command: "cat big".into(),
+                status: ShellStatus::Exited,
+                exit: None,
+                output: Some(harness_api::ShellOutput {
+                    text: "short but server-cut".into(),
+                    cursor: 0,
+                    size: 999,
+                    truncated: true,
+                }),
+            },
+        );
+        let mut items = Vec::new();
+        super::project_message(&session, &entry, &mut items);
+        assert!(items[0].truncated, "server truncation is truncation");
+        assert!(
+            !items[0].has_full_content,
+            "server-truncated output cannot be offered as full content"
+        );
+    }
+
+    #[test]
+    fn a_shell_end_only_change_moves_the_content_revision() {
+        let session = session();
+        let shell = |status: ShellStatus| {
+            canonical_entry(
+                &session,
+                "msg_shell_end",
+                EntryContent::Shell {
+                    id: "sh_end".into(),
+                    command: "sleep 9".into(),
+                    status,
+                    exit: None,
+                    output: None,
+                },
+            )
+        };
+        let project = |entry: &ConversationEntry| {
+            let mut items = Vec::new();
+            super::project_message(&session, entry, &mut items);
+            items.remove(0)
+        };
+        let timed_out = project(&shell(ShellStatus::Timeout));
+        let unknown = project(&shell(ShellStatus::Unknown));
+        assert_eq!(timed_out.shell_end, Some(crate::model::ShellEnd::TimedOut));
+        assert_eq!(unknown.shell_end, None);
+        assert_ne!(
+            timed_out.content_rev, unknown.content_rev,
+            "Timeout vs Unknown must not share a stale row"
+        );
+    }
+
+    #[test]
+    fn adding_a_user_attachment_moves_the_content_revision() {
+        let session = session();
+        let user = |attachments: Vec<DataValue>| {
+            canonical_entry(
+                &session,
+                "msg_attach",
+                EntryContent::User {
+                    text: "hi".into(),
+                    attachments,
+                },
+            )
+        };
+        let project = |entry: &ConversationEntry| {
+            let mut items = Vec::new();
+            super::project_message(&session, entry, &mut items);
+            items.remove(0)
+        };
+        let plain = project(&user(Vec::new()));
+        let attached = project(&user(vec![DataValue::Text("file.png".into())]));
+        assert_ne!(plain.content_rev, attached.content_rev);
+    }
+
+    #[test]
+    fn refresh_from_a_foreign_session_store_publishes_nothing() {
+        let session = session();
+        let foreign_session = SessionKey::new(
+            identity::ServerId::new(),
+            identity::SessionId::try_new("ses_other").expect("session id"),
+        );
+        let entry = canonical_entry(
+            &foreign_session,
+            "msg_foreign",
+            EntryContent::User {
+                text: "not mine".into(),
+                attachments: Vec::new(),
+            },
+        );
+        let mut foreign = conversations::ConversationStore::new(foreign_session);
+        foreign
+            .apply_snapshot(foreign.snapshot_ticket(), vec![entry])
+            .expect("snapshot");
+        let mut projection = Projection::new(session);
+        let changes = projection.refresh(&foreign);
+        assert!(projection.items().is_empty());
+        assert!(changes.is_empty());
+        let foreign_changes = foreign.drain_changes();
+        let changes = projection.refresh_changes(&foreign, &foreign_changes);
+        assert!(projection.items().is_empty());
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn a_splice_replacement_missing_from_the_index_falls_back_instead_of_panicking() {
+        let session = session();
+        let entry_session = session.clone();
+        let user = |text: &str| {
+            canonical_entry(
+                &entry_session,
+                "msg_splice",
+                EntryContent::User {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                },
+            )
+        };
+        let mut store = ConversationStore::new(session.clone());
+        store
+            .0
+            .apply_snapshot(store.snapshot_ticket(), vec![user("one")])
+            .expect("snapshot");
+        store.drain_changes();
+        let mut projection = Projection::new(session);
+        projection.refresh(&store);
+        assert_eq!(projection.items()[0].body, "one");
+        // Simulate a published index that never learned this row (duplicate
+        // row ids across messages leave earlier duplicates unindexed).
+        projection.index.remove(&projection.items()[0].id.clone());
+
+        store
+            .0
+            .apply_snapshot(store.snapshot_ticket(), vec![user("two")])
+            .expect("snapshot");
+        let changes = store.drain_changes();
+        let published = projection.refresh_changes(&store, &changes);
+        assert_eq!(projection.items()[0].body, "two");
+        assert_eq!(published.updated.len(), 1);
     }
 }

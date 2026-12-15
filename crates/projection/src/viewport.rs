@@ -90,8 +90,25 @@ pub struct Viewport {
 
 impl Viewport {
     /// Creates an empty viewport for one session.
+    ///
+    /// Non-finite or negative config values fall back to the defaults: a
+    /// NaN `bottom_tolerance` would make the at-bottom test always false
+    /// and a negative one would refuse to resume following at the tail.
     #[must_use]
     pub fn new(session: SessionKey, config: ViewportConfig) -> Self {
+        let sane = |value: f32, fallback: f32| {
+            if value.is_finite() && value >= 0.0 {
+                value
+            } else {
+                fallback
+            }
+        };
+        let defaults = ViewportConfig::default();
+        let config = ViewportConfig {
+            viewport_height: sane(config.viewport_height, defaults.viewport_height),
+            overscan: sane(config.overscan, defaults.overscan),
+            bottom_tolerance: sane(config.bottom_tolerance, defaults.bottom_tolerance),
+        };
         Self {
             session,
             config,
@@ -229,7 +246,11 @@ impl Viewport {
         let Some(index) = self.index_of(&anchor.item) else {
             return false;
         };
-        let offset = anchor.offset.min(self.rows[index].height);
+        let offset = if anchor.offset.is_finite() {
+            anchor.offset.clamp(0.0, self.rows[index].height)
+        } else {
+            0.0
+        };
         self.scroll_y = (self.starts[index] + offset).clamp(0.0, self.max_scroll());
         self.mode = ScrollMode::Reading;
         self.anchor = Some(ScrollAnchor {
@@ -421,6 +442,47 @@ mod tests {
         (0..count)
             .map(|index| row(&format!("row-{index}"), height))
             .collect()
+    }
+
+    #[test]
+    fn a_nan_or_negative_bottom_tolerance_still_resumes_following_at_the_tail() {
+        for tolerance in [f32::NAN, -5.0] {
+            let mut viewport = Viewport::new(
+                session("ses_1"),
+                ViewportConfig {
+                    viewport_height: 100.0,
+                    overscan: 0.0,
+                    bottom_tolerance: tolerance,
+                },
+            );
+            viewport.set_rows(rows(20, 20.0));
+            viewport.scroll_to(0.0);
+            assert_eq!(
+                viewport.mode(),
+                ScrollMode::Reading,
+                "tolerance {tolerance}"
+            );
+            viewport.scroll_to(f32::MAX);
+            assert_eq!(
+                viewport.mode(),
+                ScrollMode::Following,
+                "tolerance {tolerance} must not strand the reader in Reading"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_anchor_clamps_a_negative_offset_to_the_row() {
+        let mut viewport = viewport(100.0);
+        viewport.set_rows(rows(10, 20.0));
+        let restored = viewport.restore_anchor(ScrollAnchor {
+            item: id("row-2"),
+            offset: -30.0,
+        });
+        assert!(restored);
+        let anchor = viewport.current_anchor().expect("anchor");
+        assert_eq!(anchor.offset, 0.0);
+        assert_eq!(anchor.item, id("row-2"));
     }
 
     #[test]

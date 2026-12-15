@@ -44,7 +44,8 @@ pub struct Execution {
     pub prompts: Vec<ItemId>,
     /// Assistant messages of this execution, in order.
     pub assistant_messages: Vec<ItemId>,
-    /// Public assistant text, byte for byte, joined across messages.
+    /// Public assistant text: each part kept byte for byte, whitespace-only
+    /// parts dropped, and parts joined with paragraph breaks.
     pub text: String,
     /// The `idle` record that closed it, if any.
     pub closed_by: Option<ItemId>,
@@ -103,7 +104,9 @@ pub struct CompleteResponse {
     pub closed_by: Option<ItemId>,
     /// Opening prompt or shell command.
     pub prompt: Option<String>,
-    /// Assistant Markdown, exactly as sent; reasoning and tools excluded.
+    /// Assistant Markdown, joined from the sent text parts (whitespace-only
+    /// parts dropped, parts separated by paragraph breaks); reasoning and
+    /// tools excluded. It is not a verbatim retransmission.
     pub text: String,
 }
 
@@ -283,7 +286,9 @@ impl ResponseIndex {
 }
 
 /// Joins assistant text with the smallest paragraph break, keeping each part
-/// byte for byte, as Margarita's `joinAssistantText` does.
+/// byte for byte, as Margarita's `joinAssistantText` does. Parts of one
+/// message are joined the same way as parts of different messages, so two
+/// parts split mid-sentence gain a paragraph break between them.
 fn join_assistant_text(text: &mut String, part: &str) {
     let separator = if text.is_empty() || text.ends_with("\n\n") {
         ""

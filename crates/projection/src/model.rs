@@ -91,6 +91,12 @@ fn entry_prefix(item: &ItemId, message: Option<&MessageId>) -> String {
 
 impl TranscriptItem {
     /// The server message behind this row, in the shared key spelling.
+    ///
+    /// `None` means either that the row has no message, or that its native
+    /// message id is unusable as an identity id (empty, over-length, or
+    /// containing a control character); the two cases are indistinguishable
+    /// here, so callers needing that distinction must validate the native
+    /// id themselves.
     #[must_use]
     pub fn message_key(&self) -> Option<identity::MessageKey> {
         self.message

@@ -370,20 +370,23 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
             (ItemStatus::Running, body, true, truncated)
         }
         ToolState::Completed { content, .. } => {
-            let mut preview = String::new();
+            let mut preview = crate::preview::BoundedPreview::new(BODY_CHARS);
+            let mut first = true;
             for part in content {
-                append_content(&mut preview, part);
+                append_content_bounded(&mut preview, part, &mut first);
             }
-            let (body, truncated) = clip(&preview, BODY_CHARS);
+            let (body, truncated) = preview.finish();
             (ItemStatus::Completed, body, true, truncated)
         }
         ToolState::Error { error, content, .. } => {
-            let mut preview = error.message.clone();
-            preview.push('\n');
+            let mut preview = crate::preview::BoundedPreview::new(BODY_CHARS);
+            preview.push_str(&error.message);
+            preview.push_char('\n');
+            let mut first = false;
             for part in content {
-                append_content(&mut preview, part);
+                append_content_bounded(&mut preview, part, &mut first);
             }
-            let (body, truncated) = clip(&preview, BODY_CHARS);
+            let (body, truncated) = preview.finish();
             (ItemStatus::Failed, body, true, truncated)
         }
         ToolState::Unknown(_) => (ItemStatus::None, String::new(), false, false),
@@ -395,7 +398,7 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
 /// The inspector retains the original available text; this display copy only
 /// drops escape sequences that could move the cursor or change colours outside
 /// the row. Newlines and tabs are preserved.
-fn sanitize_terminal_text(text: &str) -> String {
+pub fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {
@@ -436,18 +439,21 @@ fn sanitize_terminal_text(text: &str) -> String {
     out
 }
 
-fn append_content(output: &mut String, part: &ToolContent) {
-    if !output.is_empty() {
-        output.push('\n');
+fn append_content_bounded(
+    output: &mut crate::preview::BoundedPreview,
+    part: &ToolContent,
+    first: &mut bool,
+) {
+    if !*first {
+        output.push_char('\n');
     }
+    *first = false;
     match part {
         ToolContent::Text(text) => output.push_str(text),
-        ToolContent::File { name, mime, .. } => {
-            output.push_str(&format!(
-                "file: {} ({mime})",
-                name.as_deref().unwrap_or("unnamed")
-            ));
-        }
+        ToolContent::File { name, mime, .. } => output.push_str(&format!(
+            "file: {} ({mime})",
+            name.as_deref().unwrap_or("unnamed")
+        )),
         ToolContent::Unknown(_) => output.push_str("[unsupported tool content]"),
     }
 }
@@ -476,8 +482,9 @@ pub fn tool_path(tool: &ToolCall) -> Option<String> {
 /// A unified diff for an edit-like call, bounded for inline display.
 ///
 /// Prefers the server's own patch, then `patchText`, then a patch synthesised
-/// from `oldString`/`newString` (or `content` for `write`). Line numbers in a
-/// synthesised patch start at 1 because the file position is unknown.
+/// from `oldString`/`newString` (or `content` for `write`). A synthesised
+/// patch carries no hunk header and no line numbers: the file position of the
+/// edit is unknown, so none are fabricated.
 #[must_use]
 pub fn edit_diff(tool: &ToolCall) -> Option<DiffPreview> {
     let category = classify(&tool.name);
@@ -525,13 +532,9 @@ fn unified(path: Option<&str>, removed: &str, added: &str) -> String {
     let path = path.unwrap_or("file");
     let removed = normalized_lines(removed);
     let added = normalized_lines(added);
-    let mut out = format!(
-        "--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@",
-        if removed.is_empty() { 0 } else { 1 },
-        removed.len(),
-        if added.is_empty() { 0 } else { 1 },
-        added.len()
-    );
+    // No hunk header: the edit's position in the file is unknown, and a
+    // fabricated `@@ -1,N +1,N @@` would display invented line numbers.
+    let mut out = format!("--- a/{path}\n+++ b/{path}");
     for line in &removed {
         out.push('\n');
         out.push('-');
@@ -561,8 +564,17 @@ fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview
     let mut hidden = 0;
     let mut old_next: Option<u32> = None;
     let mut new_next: Option<u32> = None;
+    let mut seen_hunk = false;
     for raw in patch.replace("\r\n", "\n").split('\n') {
-        let kind = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+        // "\ No newline at end of file" annotates the previous line; it is
+        // not content and must not advance either line counter.
+        if raw.starts_with('\\') {
+            continue;
+        }
+        // File headers only precede the first hunk. Inside a hunk a line
+        // starting "--" or "++" is removed/added content, not a header.
+        let is_file_header = !seen_hunk && (raw.starts_with("+++") || raw.starts_with("---"));
+        let kind = if is_file_header || raw.starts_with("@@") {
             DiffLineKind::Header
         } else if raw.starts_with('+') {
             additions += 1;
@@ -576,6 +588,9 @@ fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview
         // Numbering follows the hunk headers of a server patch: context
         // advances both counters, `-` old only, `+` new only. A malformed
         // header leaves this hunk unnumbered rather than guessing.
+        if kind == DiffLineKind::Header && raw.starts_with("@@") {
+            seen_hunk = true;
+        }
         if numbered && kind == DiffLineKind::Header && raw.starts_with("@@") {
             match parse_hunk_header(raw) {
                 Some((old_start, new_start)) => {
@@ -631,8 +646,9 @@ fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview
     }
 }
 
-/// Parses `@@ -a[,b] +c[,d] @@`, returning the hunk starts. Counts are
-/// validated as numbers but not needed for numbering lines.
+/// Parses `@@ -a[,b] +c[,d] @@`, returning the hunk starts. Both starts and
+/// counts must parse as numbers; a malformed header leaves the hunk
+/// unnumbered instead of trusting its starts.
 fn parse_hunk_header(raw: &str) -> Option<(u32, u32)> {
     let mut parts = raw.split_whitespace();
     if parts.next()? != "@@" {
@@ -642,11 +658,14 @@ fn parse_hunk_header(raw: &str) -> Option<(u32, u32)> {
     let new = parts.next()?;
     let parse = |part: &str, sign: char| -> Option<u32> {
         let body = part.strip_prefix(sign)?;
-        let (start, _count) = match body.split_once(',') {
+        let (start, count) = match body.split_once(',') {
             Some((start, count)) => (start, count),
             None => (body, "1"),
         };
         let start: u32 = start.parse().ok()?;
+        // The count is validated even though numbering only needs the
+        // start; a header whose count is not a number is malformed.
+        let _: u32 = count.parse().ok()?;
         // A zero start means "no lines on this side"; the next numbered
         // line is still start + 1 for the other side's counterpart.
         Some(start)
@@ -858,6 +877,61 @@ mod tests {
         );
         let diff = edit_diff(&tool).expect("diff");
         assert!(!diff.numbered);
+        assert!(diff
+            .lines
+            .iter()
+            .all(|line| line.old_line.is_none() && line.new_line.is_none()));
+    }
+
+    #[test]
+    fn synthesised_diff_has_no_fabricated_hunk_header() {
+        let tool = edit(
+            "edit",
+            serde_json::json!({
+                "filePath": "src/lib.rs",
+                "oldString": "old",
+                "newString": "new",
+            }),
+        );
+        let diff = edit_diff(&tool).expect("diff");
+        assert!(
+            diff.lines.iter().all(|line| !line.text.starts_with("@@")),
+            "a synthesised patch must not invent hunk positions: {:?}",
+            diff.lines
+        );
+    }
+
+    #[test]
+    fn patch_parser_treats_marker_content_as_content_and_skips_no_newline_notes() {
+        // A removed line whose content starts "--" and an added line whose
+        // content starts "++" are content inside a hunk, not file headers.
+        // The "\ No newline" note advances neither counter.
+        let patch = "--- a/f\n+++ b/f\n@@ -10,3 +20,3 @@\n ctx\n---not-a-header\n\\ No newline at end of file\n+++not-a-header\n";
+        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        assert_eq!((diff.additions, diff.deletions), (1, 1), "{diff:?}");
+        let numbered: Vec<(DiffLineKind, Option<u32>, Option<u32>)> = diff
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.old_line, line.new_line))
+            .collect();
+        assert_eq!(
+            numbered,
+            vec![
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Context, Some(10), Some(20)),
+                (DiffLineKind::Remove, Some(11), None),
+                (DiffLineKind::Add, None, Some(21)),
+                (DiffLineKind::Context, Some(12), Some(22)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hunk_header_with_a_non_numeric_count_is_malformed() {
+        let patch = "--- a/f\n+++ b/f\n@@ -10,x +20,2 @@\n ctx\n";
+        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
         assert!(diff
             .lines
             .iter()

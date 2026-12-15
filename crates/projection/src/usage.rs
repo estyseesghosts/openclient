@@ -196,17 +196,7 @@ pub fn message_usage<'a>(messages: impl Iterator<Item = &'a ConversationEntry>) 
                         continue;
                     };
                     turn.used_tools = true;
-                    usage.activity.tool_calls += 1;
-                    usage.activity.categories.add(classify(&tool.name));
-                    let count = match tool.state {
-                        ToolState::Completed { .. } => &mut usage.activity.succeeded,
-                        ToolState::Error { .. } => &mut usage.activity.failed,
-                        ToolState::Running { .. } => &mut usage.activity.running,
-                        ToolState::Streaming { .. } | ToolState::Unknown(_) => {
-                            &mut usage.activity.other
-                        }
-                    };
-                    *count += 1;
+                    count_tool(tool, 0, &mut usage.activity);
                 }
             }
             _ => {}
@@ -217,6 +207,30 @@ pub fn message_usage<'a>(messages: impl Iterator<Item = &'a ConversationEntry>) 
         current.filter(|turn| turn.output_tokens.is_finite() && turn.reasoning_tokens.is_finite());
     usage.since_compaction = (usage.compactions > 0 && since.is_finite()).then_some(since);
     usage
+}
+
+/// Counts one tool call the way the projector expands it: a call with
+/// children contributes its children (recursively, to the projector's
+/// depth cap) instead of itself, plus itself when it failed, so usage and
+/// the transcript's tool rows count the same calls.
+fn count_tool(tool: &harness_api::ToolCall, depth: usize, activity: &mut Activity) {
+    if !tool.children.is_empty() && depth < crate::projector::MAX_TOOL_CHILD_DEPTH {
+        for child in &tool.children {
+            count_tool(child, depth + 1, activity);
+        }
+        if !matches!(tool.state, ToolState::Error { .. }) {
+            return;
+        }
+    }
+    activity.tool_calls += 1;
+    activity.categories.add(classify(&tool.name));
+    let count = match tool.state {
+        ToolState::Completed { .. } => &mut activity.succeeded,
+        ToolState::Error { .. } => &mut activity.failed,
+        ToolState::Running { .. } => &mut activity.running,
+        ToolState::Streaming { .. } | ToolState::Unknown(_) => &mut activity.other,
+    };
+    *count += 1;
 }
 
 /// How full the context was at the latest step.
@@ -479,6 +493,67 @@ mod tests {
         absent.as_object_mut().expect("object").remove("tokens");
         let usage = read(&[user("msg_u1"), absent]);
         assert_eq!(usage.current_turn, None);
+    }
+
+    #[test]
+    fn nested_tool_children_count_like_the_projected_rows() {
+        use harness_api::AssistantContent;
+        use harness_api::ContentPart;
+        use harness_api::ConversationEntry;
+        use harness_api::ConversationTime;
+        use harness_api::DataValue;
+        use harness_api::EntryContent;
+        use harness_api::ItemId;
+        use harness_api::MessageId as DomainMessageId;
+        use harness_api::ToolCall;
+        use harness_api::ToolState;
+
+        fn tool(name: &str, children: Vec<ToolCall>) -> ToolCall {
+            ToolCall {
+                id: format!("call-{name}"),
+                name: name.into(),
+                executed: true,
+                time: ConversationTime::default(),
+                state: ToolState::Completed {
+                    input: DataValue::Null,
+                    content: Vec::new(),
+                    metadata: DataValue::Null,
+                },
+                children,
+            }
+        }
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("usage-nested").expect("session"),
+        );
+        let item = ItemId::try_new(session.clone(), None, "msg_nested").expect("item");
+        let message = DomainMessageId::try_new(session.clone(), "msg_nested").expect("message");
+        let host = tool(
+            "execute",
+            vec![tool("read", Vec::new()), tool("bash", Vec::new())],
+        );
+        let entry = ConversationEntry::new(
+            item,
+            Some(message),
+            ConversationTime::default(),
+            EntryContent::Assistant(Box::new(AssistantContent {
+                agent: None,
+                model: None,
+                parts: vec![ContentPart::Tool(Box::new(host))],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                usage: None,
+            })),
+        )
+        .expect("entry");
+        let usage = message_usage(std::iter::once(&entry));
+        assert_eq!(usage.activity.tool_calls, 2, "children, not the host alone");
+        assert_eq!(usage.activity.categories.read, 1);
+        assert_eq!(usage.activity.categories.shell, 1);
+        assert_eq!(usage.activity.categories.code, 0);
+        assert_eq!(usage.activity.succeeded, 2);
     }
 
     #[test]

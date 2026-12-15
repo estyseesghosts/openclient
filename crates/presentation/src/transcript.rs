@@ -1384,6 +1384,26 @@ fn activity_burst(children: &[ToolChild]) -> ActivityBurst {
     burst
 }
 
+/// Safe `+N −M` totals for a burst's edits, only when every edit touched a
+/// distinct path and carries a patch; otherwise `None`, never a guess.
+fn change_totals(changes: &[ChangeEntry]) -> Option<(usize, usize)> {
+    if changes.is_empty() {
+        return None;
+    }
+    let mut seen_paths = HashSet::new();
+    let (mut additions, mut deletions) = (0_usize, 0_usize);
+    for entry in changes {
+        let path = entry.path.as_ref()?;
+        if !seen_paths.insert(path.as_str()) {
+            return None;
+        }
+        let diff = entry.diff.as_ref()?;
+        additions = additions.checked_add(diff.additions)?;
+        deletions = deletions.checked_add(diff.deletions)?;
+    }
+    Some((additions, deletions))
+}
+
 /// The single top-level activity box for one burst. Compact and Detailed both
 /// use this identity; only `detailed` and the child content revision differ.
 fn activity_box_row(
@@ -1423,6 +1443,8 @@ fn activity_box_row(
         material.push(failure.label.clone());
         material.push(failure.detail.clone());
     }
+    let row_changes = burst.changes.clone();
+    let totals = change_totals(&row_changes);
     PresentationRow {
         id: PresentationId::new(PresentationKind::Routine, first),
         kind: PresentationKind::Routine,
@@ -1432,9 +1454,9 @@ fn activity_box_row(
         heading: "Activity".to_owned(),
         status,
         children,
-        changes: Vec::new(),
+        changes: row_changes,
         burst: Some(burst),
-        totals: None,
+        totals,
         shell_tail: Vec::new(),
         shell_waiting: false,
         shell_truncated: false,
@@ -1508,7 +1530,7 @@ fn normalize_path(path: &str) -> String {
 /// Terminal cursor/title/OSC sequences are removed rather than interpreted;
 /// the transcript is not a terminal emulator.
 fn shell_tail_lines(text: &str) -> Vec<String> {
-    let text = sanitize_shell_text(text);
+    let text = projection::sanitize_terminal_text(text);
     if text.is_empty() {
         return Vec::new();
     }
@@ -1522,41 +1544,6 @@ fn shell_tail_lines(text: &str) -> Vec<String> {
         .iter()
         .map(|line| (*line).to_owned())
         .collect()
-}
-
-fn sanitize_shell_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '\u{1b}' {
-            match chars.next() {
-                Some('[') => {
-                    for byte in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&byte) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    while let Some(byte) = chars.next() {
-                        if byte == '\u{7}' {
-                            break;
-                        }
-                        if byte == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) | None => {}
-            }
-            continue;
-        }
-        if character == '\n' || character == '\t' || !character.is_control() {
-            out.push(character);
-        }
-    }
-    out
 }
 
 fn push_child_material(material: &mut Vec<String>, child: &ToolChild) {
@@ -2167,6 +2154,8 @@ mod tests {
         assert_eq!(burst.changes[0].counts.as_deref(), Some("+3 −1"));
         assert_eq!(burst.changes[1].counts.as_deref(), Some("+1 −1"));
         assert!(burst.changes.iter().all(|entry| entry.diff.is_some()));
+        assert_eq!(row.changes.len(), 2, "the row carries its edit entries");
+        assert_eq!(row.totals, Some((4, 2)), "unique patched edits sum");
     }
 
     #[test]

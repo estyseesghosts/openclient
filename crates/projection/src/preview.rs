@@ -5,9 +5,6 @@
 //! JSON argument tree or thousands of small tool parts cannot force a full
 //! copy just to throw the tail away.
 
-#[cfg(test)]
-use serde_json::Value;
-
 /// Accumulates up to a fixed number of characters and records whether more
 /// input remained.
 pub(crate) struct BoundedPreview {
@@ -68,58 +65,6 @@ pub(crate) fn text_preview(text: &str, limit: usize) -> (String, bool) {
     let mut preview = BoundedPreview::new(limit);
     preview.push_str(text);
     preview.finish()
-}
-
-/// Bounds a JSON value without serializing the whole tree first.
-#[cfg(test)]
-pub(crate) fn json_preview(value: &Value, limit: usize) -> (String, bool) {
-    let mut preview = BoundedPreview::new(limit);
-    write_json(&mut preview, value);
-    preview.finish()
-}
-
-#[cfg(test)]
-fn write_json(preview: &mut BoundedPreview, value: &Value) {
-    if preview.is_full() {
-        preview.mark_truncated();
-        return;
-    }
-    match value {
-        Value::Null => preview.push_str("null"),
-        Value::Bool(flag) => preview.push_str(if *flag { "true" } else { "false" }),
-        Value::Number(number) => preview.push_str(&number.to_string()),
-        Value::String(text) => write_json_string(preview, text),
-        Value::Array(values) => {
-            preview.push_char('[');
-            for (index, item) in values.iter().enumerate() {
-                if preview.is_full() {
-                    preview.mark_truncated();
-                    return;
-                }
-                if index > 0 {
-                    preview.push_char(',');
-                }
-                write_json(preview, item);
-            }
-            preview.push_char(']');
-        }
-        Value::Object(entries) => {
-            preview.push_char('{');
-            for (index, (key, item)) in entries.iter().enumerate() {
-                if preview.is_full() {
-                    preview.mark_truncated();
-                    return;
-                }
-                if index > 0 {
-                    preview.push_char(',');
-                }
-                write_json_string(preview, key);
-                preview.push_char(':');
-                write_json(preview, item);
-            }
-            preview.push_char('}');
-        }
-    }
 }
 
 /// Bounds a provider-neutral value without copying its entire tree.
@@ -203,8 +148,34 @@ fn write_json_string(preview: &mut BoundedPreview, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::json_preview;
+    use super::data_preview;
     use super::text_preview;
+
+    fn to_data(raw: serde_json::Value) -> harness_api::DataValue {
+        match raw {
+            serde_json::Value::Null => harness_api::DataValue::Null,
+            serde_json::Value::Bool(value) => harness_api::DataValue::Boolean(value),
+            serde_json::Value::Number(number) => {
+                if let Some(value) = number.as_i64() {
+                    harness_api::DataValue::Signed(value)
+                } else if let Some(value) = number.as_u64() {
+                    harness_api::DataValue::Unsigned(value)
+                } else {
+                    harness_api::DataValue::Float(number.as_f64().expect("number"))
+                }
+            }
+            serde_json::Value::String(text) => harness_api::DataValue::Text(text),
+            serde_json::Value::Array(items) => {
+                harness_api::DataValue::Sequence(items.into_iter().map(to_data).collect())
+            }
+            serde_json::Value::Object(items) => harness_api::DataValue::Object(
+                items
+                    .into_iter()
+                    .map(|(key, value)| (key, to_data(value)))
+                    .collect(),
+            ),
+        }
+    }
 
     #[test]
     fn text_preview_stops_at_the_budget_and_keeps_whole_characters() {
@@ -231,7 +202,7 @@ mod tests {
             "first": huge,
             "later": {"nested": huge},
         });
-        let (text, truncated) = json_preview(&value, 64);
+        let (text, truncated) = data_preview(&to_data(value), 64);
 
         assert!(truncated);
         assert_eq!(text.chars().count(), 64);
@@ -243,7 +214,7 @@ mod tests {
     #[test]
     fn json_strings_are_escaped_without_serializing_the_tail() {
         let value = serde_json::json!({"text": "line\n\"quoted\"\u{1}"});
-        let (text, truncated) = json_preview(&value, 200);
+        let (text, truncated) = data_preview(&to_data(value), 200);
 
         assert!(!truncated);
         assert_eq!(text, "{\"text\":\"line\\n\\\"quoted\\\"\\u0001\"}");
@@ -272,7 +243,7 @@ mod tests {
     #[test]
     fn arrays_stop_after_the_budget() {
         let value = serde_json::json!((0..10_000).collect::<Vec<_>>());
-        let (text, truncated) = json_preview(&value, 10);
+        let (text, truncated) = data_preview(&to_data(value), 10);
 
         assert!(truncated);
         assert_eq!(text.chars().count(), 10);
