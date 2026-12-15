@@ -145,7 +145,7 @@ mod tests {
             model: None,
             pending_agent: None,
             pending_model: None,
-            cost: 0.0,
+            cost: None,
             tokens: Default::default(),
             outcome: None,
             viewed: false,

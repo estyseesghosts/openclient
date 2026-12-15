@@ -291,8 +291,9 @@ pub struct SessionSummary {
     /// Model switch recorded but not yet in effect, when the
     /// server reports one; applied by the next user message.
     pub pending_model: Option<ModelRef>,
-    /// Accumulated cost in US dollars.
-    pub cost: f64,
+    /// Accumulated cost in US dollars, when the harness reports one.
+    /// `None` means not reported, never a reported zero.
+    pub cost: Option<f64>,
     /// Accumulated token usage.
     pub tokens: harness_api::Usage,
     /// Terminal outcome of the last execution, when settled.

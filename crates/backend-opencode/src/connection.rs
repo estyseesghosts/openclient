@@ -168,7 +168,7 @@ fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
         agent: info.agent,
         pending_agent: None,
         pending_model: None,
-        cost: info.cost,
+        cost: Some(info.cost),
         title: info.title,
         directory: info.location.directory.as_str().to_owned(),
         busy_ms: info.time.busy,
@@ -617,7 +617,7 @@ impl domain::ManagementBackend for OpenCodeConnection {
             Ok(domain::Generated {
                 tokens: conversation::usage(&generated.tokens),
                 text: generated.text,
-                cost: generated.cost,
+                cost: Some(generated.cost),
             })
         })
     }

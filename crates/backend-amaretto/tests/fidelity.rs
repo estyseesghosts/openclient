@@ -153,7 +153,7 @@ async fn children_usage_and_fork() {
     // session() attaches, so its record carries the daemon's
     // cumulative totals and cost, never the context estimate.
     let record = connection.session(&parent).await.expect("session");
-    assert_eq!(record.cost, 1.25);
+    assert_eq!(record.cost, Some(1.25));
     assert_eq!(record.tokens.input, 111.0);
     assert_eq!(record.tokens.output, 22.0);
     assert_eq!(record.tokens.cache_read, 7.0);
@@ -168,7 +168,7 @@ async fn children_usage_and_fork() {
         })
         .await
         .expect("roots again");
-    assert_eq!(roots.sessions[0].cost, 1.25);
+    assert_eq!(roots.sessions[0].cost, Some(1.25));
     assert_eq!(roots.sessions[0].tokens.input, 111.0);
 
     // Children query: the child arrives with its parent named.

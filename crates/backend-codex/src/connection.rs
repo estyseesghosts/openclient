@@ -260,7 +260,7 @@ impl CodexConnection {
             model,
             pending_agent: None,
             pending_model: None,
-            cost: 0.0,
+            cost: None,
             tokens: state.usage.unwrap_or_default(),
             outcome: None,
             title,

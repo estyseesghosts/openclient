@@ -7598,7 +7598,7 @@ async fn a_side_answer_does_not_admit_a_turn() {
         runtime::SideQuestionOutcome::Answered { text, tokens, cost } => {
             assert_eq!(text, "side answer to What is two plus two?");
             assert_eq!(tokens.output, 5.0);
-            assert_eq!(cost, 0.00125);
+            assert_eq!(cost, Some(0.00125));
         }
         other => panic!("unexpected side question outcome: {other:?}"),
     }
