@@ -186,6 +186,27 @@ impl ServiceRegistrationFile {
         #[cfg(unix)]
         require_private_permissions(&file_metadata)?;
 
+        // Pin the containing directory before opening the record through
+        // it, so swapping an ancestor directory between the checks above
+        // and the open cannot redirect the read to a different directory.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let pinned_directory = pin_directory(directory, &directory_metadata)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let file_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| RegistrationError::UnsafeLocation {
+                path: self.path.clone(),
+            })?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let file = open_in_pinned_directory(&pinned_directory, file_name).map_err(|source| {
+            RegistrationError::Io {
+                operation: "open",
+                path: self.path.clone(),
+                source,
+            }
+        })?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let file = open_private(&self.path).map_err(|source| RegistrationError::Io {
             operation: "open",
             path: self.path.clone(),
@@ -198,7 +219,12 @@ impl ServiceRegistrationFile {
             path: self.path.clone(),
             source,
         })?;
-        if !opened.is_file() || is_link(&opened) || opened.len() > MAX_RECORD_BYTES {
+        #[cfg(unix)]
+        let same_object = same_object(&opened, &file_metadata);
+        #[cfg(not(unix))]
+        let same_object = true;
+        if !opened.is_file() || is_link(&opened) || opened.len() > MAX_RECORD_BYTES || !same_object
+        {
             return Err(RegistrationError::UnsafeLocation {
                 path: self.path.clone(),
             });
@@ -443,6 +469,58 @@ fn require_private_permissions(metadata: &fs::Metadata) -> Result<(), Registrati
     Ok(())
 }
 
+#[cfg(unix)]
+fn same_object(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+/// Opens `directory` without following a final symlink and confirms it is
+/// the same directory object the path check inspected.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pin_directory(directory: &Path, expected: &fs::Metadata) -> Result<fs::File, RegistrationError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const O_DIRECTORY: i32 = 0o0200000;
+    const O_NOFOLLOW: i32 = 0o400000;
+    const O_CLOEXEC: i32 = 0o2000000;
+    let pinned = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        .open(directory)
+        .map_err(|source| RegistrationError::Io {
+            operation: "open",
+            path: directory.to_owned(),
+            source,
+        })?;
+    let opened = pinned.metadata().map_err(|source| RegistrationError::Io {
+        operation: "inspect",
+        path: directory.to_owned(),
+        source,
+    })?;
+    if !opened.is_dir() || opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        return Err(RegistrationError::UnsafeLocation {
+            path: directory.to_owned(),
+        });
+    }
+    Ok(pinned)
+}
+
+/// Opens `name` relative to a pinned directory, addressed through
+/// `/proc/self/fd`, so the containing directory is the pinned object even
+/// if its path is renamed or replaced after pinning.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_in_pinned_directory(
+    pinned_directory: &fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<fs::File> {
+    use std::os::unix::io::AsRawFd;
+
+    let path = PathBuf::from(format!("/proc/self/fd/{}", pinned_directory.as_raw_fd())).join(name);
+    open_private(&path)
+}
 /// Verifies the ACL of the opened record and of its containing directory on
 /// Windows. Unix has no ACL stage; its mode is checked before the open
 /// and rechecked on the opened file.
@@ -1090,6 +1168,39 @@ mod tests {
         assert!(matches!(error, RegistrationError::UnsafeLocation { .. }));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_pinned_directory_still_opens_its_record_after_the_path_is_swapped() {
+        use std::io::Read;
+
+        let root = super::private_temp_root();
+        let directory = root.path().join("opencode");
+        fs::create_dir_all(&directory).expect("state directory should be created");
+        let record = directory.join("service-local.json");
+        fs::write(&record, VALID).expect("record should be written");
+        let expected = fs::symlink_metadata(&directory).expect("directory metadata");
+        let pinned = super::pin_directory(&directory, &expected).expect("directory should pin");
+
+        // Swap the directory at its path for a different one. The pinned
+        // descriptor still names the original directory object.
+        let moved = root.path().join("moved");
+        fs::rename(&directory, &moved).expect("directory should move");
+        fs::create_dir(&directory).expect("replacement directory should be created");
+        fs::write(directory.join("service-local.json"), "spoofed")
+            .expect("spoof should be written");
+
+        let mut file =
+            super::open_in_pinned_directory(&pinned, record.file_name().expect("file name"))
+                .expect("record should open through the pinned directory");
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("record should read");
+        assert_eq!(text, VALID);
+
+        assert!(matches!(
+            super::pin_directory(&directory, &expected),
+            Err(RegistrationError::UnsafeLocation { .. })
+        ));
+    }
     #[cfg(unix)]
     #[test]
     fn a_record_readable_by_other_users_is_rejected() {

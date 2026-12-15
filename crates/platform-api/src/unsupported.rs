@@ -16,8 +16,8 @@ use crate::registration::{
 use crate::secret::{SecretRef, SecretStore, SecretStoreError, SecretString};
 
 /// Human-readable status for diagnostics, logs and release notes.
-pub const PLATFORM_STATUS: &str = "unverified build stub: native credential storage and \
-local-service discovery are not implemented or tested on this platform";
+pub const PLATFORM_STATUS: &str =
+    "unverified build stub: native credential storage is not implemented or tested on this platform";
 /// A fail-closed stand-in for the Windows Credential Manager adapter.
 ///
 /// `open()` always fails. The [`SecretStore`] implementation is present so the
@@ -75,6 +75,12 @@ mod tests {
     use crate::secret::SecretRef;
     use crate::secret::SecretStore;
     use crate::secret::SecretString;
+
+    #[test]
+    fn status_names_credential_storage_only_not_discovery() {
+        assert!(super::PLATFORM_STATUS.contains("credential storage"));
+        assert!(!super::PLATFORM_STATUS.contains("local-service discovery"));
+    }
 
     #[test]
     fn the_stub_refuses_to_open_the_credential_store() {
