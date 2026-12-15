@@ -102,7 +102,8 @@ impl ConversationStore {
             | ConversationChange::ToolProgress { target, .. }
             | ConversationChange::ToolOutputDelta { target, .. }
             | ConversationChange::ToolSucceeded { target, .. }
-            | ConversationChange::ToolFailed { target, .. } => target.item(),
+            | ConversationChange::ToolFailed { target, .. }
+            | ConversationChange::ToolChildrenReplaced { target, .. } => target.item(),
         };
         self.ensure_session(id.session())?;
         if let Some(event_id) = event.native_event() {
@@ -250,6 +251,15 @@ impl ConversationStore {
                 true
             }
             ConversationChange::ToolReplaced { target, tool } => self.replace_tool(target, tool)?,
+            ConversationChange::ToolChildrenReplaced { target, children } => {
+                let tool = self.tool_mut(target)?;
+                if tool.children == *children {
+                    false
+                } else {
+                    tool.children = children.clone();
+                    true
+                }
+            }
             ConversationChange::TurnStarted(_) | ConversationChange::Diagnostic(_) => {
                 unreachable!("non-content events returned above")
             }
@@ -583,6 +593,7 @@ impl ConversationStore {
                 input: String::new(),
             },
             time: ConversationTime::default(),
+            children: Vec::new(),
         })));
         Ok(true)
     }

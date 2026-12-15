@@ -152,6 +152,7 @@ fn tool(id: String, name: String, state: ToolState, time: ConversationTime) -> C
         executed: false,
         state,
         time,
+        children: Vec::new(),
     }))
 }
 

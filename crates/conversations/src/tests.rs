@@ -425,6 +425,110 @@ fn tool_lifecycle_is_applied_in_order() {
     ));
 }
 #[test]
+fn tool_children_replace_the_parent_and_stale_targets_error() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call_1".into()).unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "execute".into(),
+            },
+        ))
+        .unwrap();
+    let child = harness_api::ToolCall {
+        id: "child_1".into(),
+        name: "read".into(),
+        executed: true,
+        state: ToolState::Running {
+            input: DataValue::Null,
+            metadata: DataValue::Null,
+        },
+        time: ConversationTime::default(),
+        children: Vec::new(),
+    };
+    store
+        .apply_event(&event(
+            &s,
+            "children",
+            ConversationChange::ToolChildrenReplaced {
+                target: target.clone(),
+                children: vec![child.clone()],
+            },
+        ))
+        .unwrap();
+    let children_of = |store: &ConversationStore| {
+        let EntryContent::Assistant(assistant) =
+            &store.message(&item(&s, "msg_1")).unwrap().content
+        else {
+            panic!("assistant")
+        };
+        let ContentPart::Tool(tool) = &assistant.parts[0] else {
+            panic!("tool")
+        };
+        tool.children.clone()
+    };
+    assert_eq!(children_of(&store), vec![child.clone()]);
+    // Replacing with the same children changes nothing.
+    assert!(matches!(
+        store.apply_event(&event(
+            &s,
+            "children-again",
+            ConversationChange::ToolChildrenReplaced {
+                target: target.clone(),
+                children: vec![child.clone()],
+            },
+        )),
+        Ok(EventOutcome::Ignored(IgnoreReason::Inconsistent))
+    ));
+    // Replacement is wholesale: an empty list clears the previous children.
+    store
+        .apply_event(&event(
+            &s,
+            "children-clear",
+            ConversationChange::ToolChildrenReplaced {
+                target,
+                children: Vec::new(),
+            },
+        ))
+        .unwrap();
+    assert!(children_of(&store).is_empty());
+    // A stale tool target behaves like the other stale tool changes.
+    let stale_tool =
+        ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "missing".into()).unwrap();
+    assert!(matches!(
+        store.apply_event(&event(
+            &s,
+            "stale-tool",
+            ConversationChange::ToolChildrenReplaced {
+                target: stale_tool,
+                children: vec![child.clone()],
+            },
+        )),
+        Err(ConversationError::UnknownToolCall(_))
+    ));
+    let stale_item = ToolTarget::new(
+        item(&s, "msg_unknown"),
+        message(&s, "msg_unknown"),
+        "call_1".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.apply_event(&event(
+            &s,
+            "stale-item",
+            ConversationChange::ToolChildrenReplaced {
+                target: stale_item,
+                children: vec![child],
+            },
+        )),
+        Err(ConversationError::UnknownMessage(_))
+    ));
+}
+#[test]
 fn huge_ordinals_are_rejected_without_filling_content() {
     let s = session();
     let mut store = ConversationStore::new(s.clone());
@@ -894,6 +998,7 @@ fn tool_over_streaming_text_still_rejects() {
             input: String::new(),
         },
         time: harness_api::ConversationTime::default(),
+        children: Vec::new(),
     };
     let replaced = event(
         &s,

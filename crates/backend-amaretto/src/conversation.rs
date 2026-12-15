@@ -387,6 +387,7 @@ fn tool_part(
         executed: false,
         state: ToolState::Running { input, metadata },
         time: ConversationTime::default(),
+        children: Vec::new(),
     }))
 }
 
@@ -424,6 +425,7 @@ fn assistant_entry(
                     executed: false,
                     state,
                     time: ConversationTime::default(),
+                    children: Vec::new(),
                 }))
             }
             IrBlock::Image { .. } | IrBlock::Document { .. } => {
@@ -743,6 +745,7 @@ impl<'a> Projector<'a> {
             executed: true,
             state: ToolState::Running { input, metadata },
             time: ConversationTime::default(),
+            children: Vec::new(),
         };
         let metadata = tool_metadata_of(&tool);
         settle_tool(&mut tool, payload.is_error, &message, metadata);

@@ -93,6 +93,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
                 content: vec![ToolContent::Text(output.into())],
                 metadata: DataValue::Null,
             },
+            children: Vec::new(),
         }))
     };
     let assistant = |parts| {

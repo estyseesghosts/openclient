@@ -180,6 +180,7 @@ fn tool(value: wire::ToolPart, raw: Option<&Value>) -> Result<domain::ToolCall, 
         executed: value.executed,
         state,
         time: time(value.time),
+        children: Vec::new(),
     })
 }
 

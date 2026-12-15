@@ -219,6 +219,11 @@ pub struct ToolCall {
     pub executed: bool,
     pub state: ToolState,
     pub time: ConversationTime,
+    /// Calls made inside this call, in execution order. Code-mode
+    /// (`execute`) scripts record the tool calls they made here; ordinary
+    /// calls leave this empty. Missing on older persisted data.
+    #[serde(default)]
+    pub children: Vec<ToolCall>,
 }
 
 /// Vector order is native part order; no sorting by content kind is permitted.
@@ -532,6 +537,11 @@ pub enum ConversationChange {
         target: PartTarget,
         tool: Box<ToolCall>,
     },
+    /// Replaces, wholesale, the calls made inside the target call.
+    ToolChildrenReplaced {
+        target: ToolTarget,
+        children: Vec<ToolCall>,
+    },
     Diagnostic(Diagnostic),
 }
 
@@ -574,7 +584,8 @@ impl ConversationChange {
             | Self::ToolProgress { target, .. }
             | Self::ToolOutputDelta { target, .. }
             | Self::ToolSucceeded { target, .. }
-            | Self::ToolFailed { target, .. } => Some(target.message.session()),
+            | Self::ToolFailed { target, .. }
+            | Self::ToolChildrenReplaced { target, .. } => Some(target.message.session()),
             Self::Diagnostic(_) => None,
         }
     }
@@ -732,6 +743,57 @@ mod tests {
         assert!(ConversationEvent::new(Some(event_id.clone()), change.clone()).is_err());
         let raw = serde_json::json!({"native_event": event_id, "change": change});
         assert!(serde_json::from_value::<ConversationEvent>(raw).is_err());
+    }
+
+    fn tool_call(id: &str, children: Vec<ToolCall>) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "execute".into(),
+            executed: true,
+            state: ToolState::Running {
+                input: DataValue::Null,
+                metadata: DataValue::Null,
+            },
+            time: ConversationTime::default(),
+            children,
+        }
+    }
+
+    #[test]
+    fn tool_call_without_children_deserializes_and_nested_order_round_trips() {
+        let raw = serde_json::json!({
+            "id": "parent",
+            "name": "execute",
+            "executed": true,
+            "state": {"Running": {"input": "Null", "metadata": "Null"}},
+            "time": {
+                "created": null,
+                "first_token": null,
+                "streamed": null,
+                "completed": null,
+                "ran": null
+            }
+        });
+        let loaded: ToolCall = serde_json::from_value(raw).unwrap();
+        assert!(loaded.children.is_empty());
+
+        let nested = tool_call(
+            "parent",
+            vec![
+                tool_call("first", Vec::new()),
+                tool_call("second", vec![tool_call("grandchild", Vec::new())]),
+            ],
+        );
+        let encoded = serde_json::to_string(&nested).unwrap();
+        let decoded: ToolCall = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, nested);
+        let ids: Vec<&str> = decoded
+            .children
+            .iter()
+            .map(|child| child.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(decoded.children[1].children[0].id, "grandchild");
     }
 
     #[test]
