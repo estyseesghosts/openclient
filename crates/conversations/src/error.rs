@@ -34,4 +34,9 @@ pub enum ConversationError {
         "seen-event history overflowed; reconciliation is required before further streamed appends"
     )]
     SeenHistoryOverflow,
+    #[error("streamed content exceeds the {limit}-byte limit")]
+    ContentTooLarge {
+        /// Byte limit that was crossed.
+        limit: usize,
+    },
 }

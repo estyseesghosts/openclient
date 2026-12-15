@@ -769,3 +769,88 @@ async fn shutdown_surfaces_a_failed_final_flush() {
         "unexpected error: {error}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_cache_records_are_rejected_at_enqueue_and_do_not_block_critical_writes() {
+    let db = TestDb::new();
+    let worker =
+        StorageWorker::spawn(db.path(), config()).expect("worker should open the database");
+    let handle = worker.handle();
+    let server = ServerId::new();
+    let session = session_id("ses_1");
+
+    let mut bad_session = session_record("prj_a", 100, 1);
+    bad_session.location = "x".repeat(70_000);
+    let error = handle
+        .cache_session(server, bad_session)
+        .await
+        .expect_err("over-cap location must be rejected at enqueue");
+    assert!(matches!(
+        error,
+        storage_redb::StorageError::Invalid { field: "location" }
+    ));
+
+    let mut bad_message = message(1, 1);
+    bad_message.message_id = "x".repeat(70_000);
+    let error = handle
+        .try_cache_message(server, session.clone(), bad_message)
+        .expect_err("over-cap message id must be rejected at enqueue");
+    assert!(matches!(
+        error,
+        storage_redb::StorageError::Invalid {
+            field: "message_id"
+        }
+    ));
+
+    let outcome = handle
+        .write_draft(
+            server,
+            "ses_1".into(),
+            DraftRecord {
+                text: "durable".into(),
+                updated_ms: 1,
+                ..DraftRecord::default()
+            },
+        )
+        .await
+        .expect("critical write still commits behind no poison record");
+    assert_eq!(outcome, storage_redb::CachePut::Written);
+
+    worker.shutdown().await.expect("shutdown should succeed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_do_not_flush_cache_or_clear_failure_health() {
+    let db = TestDb::new();
+    let worker =
+        StorageWorker::spawn(db.path(), config()).expect("worker should open the database");
+    let handle = worker.handle();
+    let server = ServerId::new();
+    let session = session_id("ses_1");
+    handle
+        .try_cache_message(server, session, message(1, 10))
+        .expect("cache write should queue");
+    handle
+        .inject_commit_failures(3)
+        .await
+        .expect("inject failures");
+    handle.flush().await.expect_err("injected flush must fail");
+    let health = handle.health().await.expect("health should read");
+    assert!(!health.healthy, "failed flush is unhealthy");
+    assert!(health.pending_records >= 1);
+
+    let history = handle
+        .read_history(server, "prj_a".into())
+        .await
+        .expect("a read must not need the cache batch committed first");
+    assert!(history.is_empty());
+    let health = handle.health().await.expect("health should read");
+    assert!(
+        !health.healthy,
+        "a successful read must not clear failure health while records stay pending"
+    );
+    assert!(health.pending_records >= 1);
+
+    handle.flush().await.expect("retry flush should succeed");
+    worker.shutdown().await.expect("shutdown should succeed");
+}

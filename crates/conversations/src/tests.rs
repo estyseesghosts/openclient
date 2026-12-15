@@ -1305,3 +1305,152 @@ fn seen_history_overflow_blocks_appends_until_reconciliation() {
         .unwrap();
     assert_eq!(assistant_text(&store), Some("answer continued"));
 }
+
+#[test]
+fn streamed_text_beyond_the_part_cap_is_rejected_and_stays_unseen() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let big = "x".repeat(crate::MAX_STREAMED_PART_BYTES + 1);
+    let event = delta(&s, "evt_big", 0, &big);
+    assert_eq!(
+        store.apply_event(&event),
+        Err(ConversationError::ContentTooLarge {
+            limit: crate::MAX_STREAMED_PART_BYTES,
+        })
+    );
+    assert_eq!(
+        store.apply_event(&event),
+        Err(ConversationError::ContentTooLarge {
+            limit: crate::MAX_STREAMED_PART_BYTES,
+        }),
+        "redelivery must retry, not report a duplicate"
+    );
+    assert!(store.message(&item(&s, "msg_1")).is_none());
+    store.apply_event(&delta(&s, "evt_small", 0, "hi")).unwrap();
+    assert_eq!(assistant_text(&store), Some("hi"));
+}
+
+#[test]
+fn streamed_tool_input_beyond_the_part_cap_is_rejected_and_stays_unseen() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call_1".into()).unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "evt_start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "bash".into(),
+            },
+        ))
+        .unwrap();
+    let big = "x".repeat(crate::MAX_STREAMED_PART_BYTES + 1);
+    let event = event(
+        &s,
+        "evt_input_big",
+        ConversationChange::ToolInputDelta {
+            target: target.clone(),
+            delta: big,
+        },
+    );
+    assert!(matches!(
+        store.apply_event(&event),
+        Err(ConversationError::ContentTooLarge {
+            limit: crate::MAX_STREAMED_PART_BYTES,
+        })
+    ));
+    assert!(matches!(
+        store.apply_event(&event),
+        Err(ConversationError::ContentTooLarge { .. }),
+    ));
+}
+
+#[test]
+fn snapshot_reconciles_only_entries_it_carried_after_seen_overflow() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_snapshot(
+            store.snapshot_ticket(),
+            vec![assistant(&s, "msg_1", "one"), assistant(&s, "msg_2", "two")],
+        )
+        .unwrap();
+    for index in 0..=crate::types::SEEN_EVENT_HISTORY {
+        let id = NativeEventId::try_new(s.clone(), format!("evt_{index}")).unwrap();
+        store.remember_event(&id);
+    }
+    assert_eq!(
+        store.apply_event(&delta(&s, "evt_a", 0, "hello")),
+        Err(ConversationError::SeenHistoryOverflow)
+    );
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![assistant(&s, "msg_2", "two")])
+        .unwrap();
+    assert_eq!(
+        store.apply_event(&delta(&s, "evt_a", 0, "hello")),
+        Err(ConversationError::SeenHistoryOverflow),
+        "msg_1 was not carried by the page and stays blocked"
+    );
+    let target2 = PartTarget::new(item(&s, "msg_2"), Some(message(&s, "msg_2")), 0).unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "evt_b",
+            ConversationChange::TextDelta {
+                target: target2,
+                kind: TextKind::Answer,
+                delta: " continued".into(),
+            },
+        ))
+        .unwrap();
+    let EntryContent::Assistant(second) = &store.message(&item(&s, "msg_2")).unwrap().content
+    else {
+        panic!("assistant");
+    };
+    assert_eq!(second.parts[0], ContentPart::Text("two continued".into()));
+}
+
+#[test]
+fn tool_output_delta_before_its_tool_stays_unseen_for_redelivery() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call_1".into()).unwrap();
+    let output = event(
+        &s,
+        "evt_output",
+        ConversationChange::ToolOutputDelta {
+            target: target.clone(),
+            delta: "preview".into(),
+        },
+    );
+    assert!(matches!(
+        store.apply_event(&output),
+        Err(ConversationError::UnknownMessage(_))
+    ));
+    store
+        .apply_event(&event(
+            &s,
+            "evt_start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "bash".into(),
+            },
+        ))
+        .unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "evt_called",
+            ConversationChange::ToolCalled {
+                target: target.clone(),
+                input: DataValue::Text("args".into()),
+                executed: true,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        store.apply_event(&output),
+        Ok(EventOutcome::Changed { .. })
+    ));
+}

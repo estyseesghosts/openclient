@@ -21,8 +21,50 @@ use crate::types::EventOutcome;
 use crate::types::IgnoreReason;
 use crate::types::MAX_PARTS_PER_MESSAGE;
 use crate::types::MAX_PART_GAP;
+use crate::types::MAX_STREAMED_ENTRY_BYTES;
+use crate::types::MAX_STREAMED_PART_BYTES;
 
 const RUNNING_OUTPUT_LIMIT: usize = 16 * 1024;
+
+/// Streamed bytes retained by one entry: text and reasoning part text
+/// plus the input of tool calls still streaming.
+fn streamed_entry_bytes(parts: &[ContentPart]) -> usize {
+    let mut total = 0_usize;
+    for part in parts {
+        let bytes = match part {
+            ContentPart::Text(text) => text.len(),
+            ContentPart::Reasoning { text, .. } => text.len(),
+            ContentPart::Tool(tool) => match &tool.state {
+                ToolState::Streaming { input } => input.len(),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        total = total.saturating_add(bytes);
+    }
+    total
+}
+
+fn check_streamed_growth(
+    entry_total: usize,
+    old_part_len: usize,
+    new_part_len: usize,
+) -> Result<(), ConversationError> {
+    if new_part_len > MAX_STREAMED_PART_BYTES {
+        return Err(ConversationError::ContentTooLarge {
+            limit: MAX_STREAMED_PART_BYTES,
+        });
+    }
+    let prospective = entry_total
+        .saturating_sub(old_part_len)
+        .saturating_add(new_part_len);
+    if prospective > MAX_STREAMED_ENTRY_BYTES {
+        return Err(ConversationError::ContentTooLarge {
+            limit: MAX_STREAMED_ENTRY_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Where one streamed fragment belongs in an entry's parts vector.
 enum PartSlot {
@@ -118,13 +160,14 @@ impl ConversationStore {
         // runtime treats this error as a cue to fetch the history tail.
         // Replacement-style changes stay available; they are idempotent
         // by content.
+        let append_item = match event.change() {
+            ConversationChange::TextDelta { target, .. } => Some(target.item()),
+            ConversationChange::ToolInputDelta { target, .. }
+            | ConversationChange::ToolOutputDelta { target, .. } => Some(target.item()),
+            _ => None,
+        };
         if self.seen_history_overflowed
-            && matches!(
-                event.change(),
-                ConversationChange::TextDelta { .. }
-                    | ConversationChange::ToolInputDelta { .. }
-                    | ConversationChange::ToolOutputDelta { .. }
-            )
+            && append_item.is_some_and(|item| !self.seen_overflow_reconciled.contains(item))
         {
             return Err(ConversationError::SeenHistoryOverflow);
         }
@@ -186,6 +229,7 @@ impl ConversationStore {
                         // arrive before the snapshot page that carried the item, and
                         // forgetting it would let that stale page resurrect it.
                         if let Some(index) = self.index.get(item).copied() {
+                            self.seen_overflow_reconciled.remove(item);
                             self.entries.remove(index);
                             self.rebuild_index();
                             self.part_ordinals
@@ -249,18 +293,15 @@ impl ConversationStore {
                         }
                     }
                     ConversationChange::ToolOutputDelta { target, delta } => {
-                        match self.tool_mut(target) {
-                            Ok(tool) => match &mut tool.state {
-                                ToolState::Running { metadata, .. } => {
-                                    append_running_output(metadata, delta)
-                                }
-                                _ => false,
-                            },
-                            Err(
-                                ConversationError::UnknownMessage(_)
-                                | ConversationError::UnknownToolCall(_),
-                            ) => false,
-                            Err(error) => return Err(error),
+                        // Like every sibling tool event, an unknown target
+                        // stays unseen so redelivery after the tool-intro
+                        // event lands can still apply the preview.
+                        let tool = self.tool_mut(target)?;
+                        match &mut tool.state {
+                            ToolState::Running { metadata, .. } => {
+                                append_running_output(metadata, delta)
+                            }
+                            _ => false,
                         }
                     }
                     ConversationChange::ToolSucceeded {
@@ -682,6 +723,10 @@ impl ConversationStore {
                 *slots.last().expect("recorded slot")
             }
         };
+        let entry_total = {
+            let assistant = self.assistant_mut(&item)?;
+            streamed_entry_bytes(&assistant.parts)
+        };
         let assistant = self.assistant_mut(&item)?;
         let text = match (&mut assistant.parts[index], kind) {
             (ContentPart::Text(text), TextKind::Answer)
@@ -692,6 +737,7 @@ impl ConversationStore {
             if text == value {
                 Ok(created)
             } else {
+                check_streamed_growth(entry_total, text.len(), value.len())?;
                 text.clear();
                 text.push_str(value);
                 Ok(true)
@@ -699,6 +745,7 @@ impl ConversationStore {
         } else if value.is_empty() {
             Ok(created)
         } else {
+            check_streamed_growth(entry_total, text.len(), text.len() + value.len())?;
             text.push_str(value);
             Ok(true)
         }
@@ -753,6 +800,10 @@ impl ConversationStore {
         value: &str,
         replace: bool,
     ) -> Result<bool, ConversationError> {
+        let entry_total = {
+            let assistant = self.assistant_mut(target.item())?;
+            streamed_entry_bytes(&assistant.parts)
+        };
         let tool = self.tool_mut(target)?;
         match &mut tool.state {
             ToolState::Streaming { input } => {
@@ -760,6 +811,7 @@ impl ConversationStore {
                     if input == value {
                         Ok(false)
                     } else {
+                        check_streamed_growth(entry_total, input.len(), value.len())?;
                         input.clear();
                         input.push_str(value);
                         Ok(true)
@@ -767,6 +819,7 @@ impl ConversationStore {
                 } else if value.is_empty() {
                     Ok(false)
                 } else {
+                    check_streamed_growth(entry_total, input.len(), input.len() + value.len())?;
                     input.push_str(value);
                     Ok(true)
                 }

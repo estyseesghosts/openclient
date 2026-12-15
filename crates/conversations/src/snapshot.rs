@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use harness_api::ConversationEntry;
@@ -94,35 +95,63 @@ impl ConversationStore {
                 preserved.push(entry.clone());
             }
         }
-        for entry in preserved {
-            let id = entry.message.item();
-            let old_position = old_ids.iter().position(|old| old == id).unwrap_or(0);
-            let mut insert_at = None;
-            for previous in old_ids[..old_position].iter().rev() {
-                if let Some(position) = incoming
-                    .iter()
-                    .position(|existing| existing.message.item() == previous)
-                {
-                    insert_at = Some(position + 1);
-                    break;
-                }
-            }
-            if insert_at.is_none() {
-                for following in &old_ids[old_position + 1..] {
-                    if let Some(position) = incoming
-                        .iter()
-                        .position(|existing| existing.message.item() == following)
-                    {
-                        insert_at = Some(position);
-                        break;
-                    }
-                }
-            }
-            match insert_at {
-                Some(position) => incoming.insert(position, entry),
-                None => incoming.push(entry),
+        // Reinsert preserved entries in one linear pass: a single walk
+        // over the old order records, for each preserved entry, the
+        // nearest preceding incoming neighbour, and a reverse walk
+        // records the nearest following one. Bucketing by anchor keeps
+        // the merge linear instead of rescanning both lists per entry.
+        let incoming_positions: HashMap<ItemId, usize> = incoming
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.message.item().clone(), position))
+            .collect();
+        let preserved_ids: HashSet<ItemId> = preserved
+            .iter()
+            .map(|entry| entry.message.item().clone())
+            .collect();
+        let mut after_anchor: HashMap<ItemId, Option<usize>> = HashMap::new();
+        let mut last_incoming: Option<usize> = None;
+        for old_id in &old_ids {
+            if let Some(position) = incoming_positions.get(old_id) {
+                last_incoming = Some(*position);
+            } else if preserved_ids.contains(old_id) {
+                after_anchor.insert(old_id.clone(), last_incoming);
             }
         }
+        let mut before_anchor: HashMap<ItemId, Option<usize>> = HashMap::new();
+        let mut next_incoming: Option<usize> = None;
+        for old_id in old_ids.iter().rev() {
+            if let Some(position) = incoming_positions.get(old_id) {
+                next_incoming = Some(*position);
+            } else if preserved_ids.contains(old_id) {
+                before_anchor.insert(old_id.clone(), next_incoming);
+            }
+        }
+        let mut after_buckets: HashMap<usize, Vec<MessageEntry>> = HashMap::new();
+        let mut before_buckets: HashMap<usize, Vec<MessageEntry>> = HashMap::new();
+        let mut tail: Vec<MessageEntry> = Vec::new();
+        for entry in preserved {
+            let id = entry.message.item();
+            match after_anchor.get(id).copied().flatten() {
+                Some(position) => after_buckets.entry(position).or_default().push(entry),
+                None => match before_anchor.get(id).copied().flatten() {
+                    Some(position) => before_buckets.entry(position).or_default().push(entry),
+                    None => tail.push(entry),
+                },
+            }
+        }
+        let mut merged: Vec<MessageEntry> = Vec::with_capacity(incoming.len() + tail.len());
+        for (position, entry) in incoming.into_iter().enumerate() {
+            if let Some(mut bucket) = before_buckets.remove(&position) {
+                merged.append(&mut bucket);
+            }
+            merged.push(entry);
+            if let Some(mut bucket) = after_buckets.remove(&position) {
+                merged.append(&mut bucket);
+            }
+        }
+        merged.extend(tail);
+        let incoming = merged;
         let changed =
             self.entries.len() != incoming.len()
                 || self.entries.iter().zip(&incoming).any(|(old, new)| {
@@ -144,10 +173,11 @@ impl ConversationStore {
         for id in &ordinal_items {
             self.rebuild_part_ordinals(id);
         }
-        // An authoritative page landed: dedupe risk from evicted ids is
-        // reconciled against server state, so streamed appends may flow
-        // again even when newer local rows were preserved.
-        self.seen_history_overflowed = false;
+        // Only entries this page actually carried are reconciled against
+        // server state; entries outside the page keep fail-closed append
+        // protection until a page carries them too.
+        let carried: Vec<ItemId> = incoming_ids.into_iter().collect();
+        self.reconcile_seen_overflow(carried);
         if preserved_newer {
             self.requires_reconciliation = true;
             Ok(SnapshotOutcome::MergedWithNewerLocalState)
@@ -212,9 +242,14 @@ impl ConversationStore {
             for id in &moved {
                 self.record_moved(id);
             }
+            let carried: Vec<ItemId> = older
+                .iter()
+                .map(|entry| entry.message.item().clone())
+                .collect();
             older.append(&mut self.entries);
             self.entries = older;
             self.rebuild_index();
+            self.reconcile_seen_overflow(carried);
             let ordinal_items: Vec<ItemId> = self
                 .entries
                 .iter()
@@ -262,6 +297,7 @@ impl ConversationStore {
         self.removed.remove(&id);
         if let Some(index) = self.index.get(&id).copied() {
             if self.entries[index].message == message {
+                self.reconcile_seen_overflow([id]);
                 return Ok(false);
             }
             self.bump_revision();
@@ -272,6 +308,7 @@ impl ConversationStore {
             }
             self.rebuild_part_ordinals(&id);
             self.record_updated(&id);
+            self.reconcile_seen_overflow([id]);
             return Ok(true);
         }
         self.bump_revision();
@@ -295,6 +332,7 @@ impl ConversationStore {
         }
         self.rebuild_index();
         self.rebuild_part_ordinals(&id);
+        self.reconcile_seen_overflow([id]);
         Ok(true)
     }
 }

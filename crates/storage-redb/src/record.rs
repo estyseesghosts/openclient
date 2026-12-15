@@ -115,6 +115,10 @@ pub enum PlanWrite {
 }
 
 /// A configured server. Credentials are deliberately absent.
+///
+/// All-public fields are a deliberate record-literal convention in this
+/// workspace, so this struct intentionally carries no non_exhaustive
+/// attribute.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ServerProfile {
     /// Harness family fixed for this server identity.

@@ -983,3 +983,60 @@ fn duplicate_form_field_keys_are_rejected() {
         }
     );
 }
+
+#[test]
+fn hidden_or_inactive_external_fields_do_not_block_the_form() {
+    let mut hidden = field("authorize", "external", false);
+    hidden.hidden = true;
+    assert_eq!(validate_form_answer(&[hidden], &FormAnswer::new()), Ok(()));
+
+    let mut external = field("authorize", "external", false);
+    external.when = vec![harness_api::FormCondition::Equal {
+        key: "choice".into(),
+        value: AnswerValue::Text("go".into()),
+    }];
+    let fields = vec![field("choice", "string", true), external];
+    let mut answer = FormAnswer::new();
+    answer.insert("choice".into(), AnswerValue::Text("stop".into()));
+    assert_eq!(validate_form_answer(&fields, &answer), Ok(()));
+
+    answer.insert("choice".into(), AnswerValue::Text("go".into()));
+    assert_eq!(
+        validate_form_answer(&fields, &answer),
+        Err(InteractionError::ExternalAction {
+            key: "authorize".into()
+        }),
+        "an active visible external field still rejects the form"
+    );
+}
+
+#[test]
+fn identical_upsert_refresh_does_not_bump_revision() {
+    let server = ServerId::new();
+    let key = session(server);
+    let epoch = ConnectionEpoch::new(1);
+    let binding = BindingRevision::new(1);
+    let mut store = InteractionStore::new();
+    store
+        .upsert_permission(key.clone(), epoch, binding, request())
+        .expect("first upsert");
+    let revision = store.revision();
+    store
+        .upsert_permission(key.clone(), epoch, binding, request())
+        .expect("identical refresh");
+    assert_eq!(
+        store.revision(),
+        revision,
+        "identical refresh changes nothing"
+    );
+
+    let mut changed = request();
+    changed.action = "ls".into();
+    store
+        .upsert_permission(key, epoch, binding, changed)
+        .expect("changed upsert");
+    assert!(
+        store.revision() > revision,
+        "changed content bumps revision"
+    );
+}

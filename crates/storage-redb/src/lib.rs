@@ -1,6 +1,9 @@
 //! Durable local storage on redb.
 //!
-//! One app-controlled writer owns the database. Server identity is the first
+//! The app runs one worker per process as its writer, while several
+//! processes may open the same file concurrently in redb's
+//! `ConcurrencyMode::MultiWriter` mode (see the store module). Server identity
+//! is the first
 //! component of every server-scoped key. Caches carry explicit revisions and
 //! are never presented as current server truth; a stale write is rejected
 //! instead of applied.

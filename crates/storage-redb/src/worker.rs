@@ -97,6 +97,9 @@ pub struct WorkerStats {
     pub pending_bytes: u64,
     /// Cached payload bytes removed by automatic budget checks.
     pub cache_evicted_bytes: u64,
+    /// Pending cache records dropped because they failed validation and
+    /// could never commit.
+    pub invalid_dropped: u64,
 }
 
 /// Health of the single writer.
@@ -140,10 +143,16 @@ impl StorageHandle {
         server: ServerId,
         record: SessionRecord,
     ) -> Result<(), StorageError> {
+        // Validate every key component at enqueue time. A record that can
+        // never commit must be rejected here, not restored into the pending
+        // batch where it would wedge every later flush.
+        crate::store::validate_key_component("project_id", &record.project_id)?;
+        crate::store::validate_key_component("location", &record.location)?;
         let session =
             SessionId::try_new(record.session_id.clone()).map_err(|_| StorageError::Invalid {
                 field: "session_id",
             })?;
+        crate::store::validate_key_component("session_id", session.as_str())?;
         self.send(Command::CacheSession {
             server,
             session,
@@ -161,6 +170,8 @@ impl StorageHandle {
         session: SessionId,
         record: MessageRecord,
     ) -> Result<(), StorageError> {
+        crate::store::validate_key_component("message_id", &record.message_id)?;
+        crate::store::validate_key_component("session_id", &record.session_id)?;
         if record.session_id != session.as_str() {
             return Err(StorageError::Invalid {
                 field: "session_id",
@@ -823,6 +834,7 @@ struct Metrics {
     critical_writes: AtomicU64,
     pending_bytes: AtomicU64,
     cache_evicted_bytes: AtomicU64,
+    invalid_dropped: AtomicU64,
     commit_failures: AtomicU64,
     consecutive_failures: AtomicU32,
     healthy: AtomicBool,
@@ -842,6 +854,7 @@ impl Metrics {
             critical_writes: self.critical_writes.load(Ordering::Relaxed),
             pending_bytes: self.pending_bytes.load(Ordering::Relaxed),
             cache_evicted_bytes: self.cache_evicted_bytes.load(Ordering::Relaxed),
+            invalid_dropped: self.invalid_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -1141,11 +1154,11 @@ async fn run(
             _ = ticker.tick(), if !pending.is_empty() => {
                 let wrote = flush(&store, &mut pending, &metrics).await;
                 if matches!(wrote, Ok(true)) {
-                    let _ = enforce_budget(&store, &config, &metrics).await;
+                    enforce_budget_logged(&store, &config, &metrics).await;
                 }
             }
             _ = budget_ticker.tick(), if config.max_cache_bytes > 0 => {
-                let _ = enforce_budget(&store, &config, &metrics).await;
+                enforce_budget_logged(&store, &config, &metrics).await;
             }
         }
     }
@@ -1266,10 +1279,7 @@ async fn handle(
             project,
             reply,
         } => {
-            let result = critical(store, pending, metrics, move |store| {
-                store.history(server, &project)
-            })
-            .await;
+            let result = blocking(store, move |store| store.history(server, &project)).await;
             let _ = reply.send(result);
         }
         Command::AppendHistory {
@@ -1315,10 +1325,7 @@ async fn handle(
             session,
             reply,
         } => {
-            let result = critical(store, pending, metrics, move |store| {
-                store.plan(server, &session)
-            })
-            .await;
+            let result = blocking(store, move |store| store.plan(server, &session)).await;
             let _ = reply.send(result);
         }
         Command::WritePlan {
@@ -1376,10 +1383,7 @@ async fn handle(
             let _ = reply.send(result);
         }
         Command::ReadPreference { name, reply } => {
-            let result = critical(store, pending, metrics, move |store| {
-                store.preference(&name)
-            })
-            .await;
+            let result = blocking(store, move |store| store.preference(&name)).await;
             let _ = reply.send(result);
         }
         Command::WritePreference { name, value, reply } => {
@@ -1491,7 +1495,7 @@ async fn maybe_flush(
     if pending.len() >= config.batch_max_records || pending.bytes >= config.batch_max_bytes {
         let wrote = flush(store, pending, metrics).await;
         if matches!(wrote, Ok(true)) {
-            let _ = enforce_budget(store, config, metrics).await;
+            enforce_budget_logged(store, config, metrics).await;
         }
     }
 }
@@ -1501,6 +1505,15 @@ async fn maybe_flush(
 /// Drafts, profiles, view state and preferences live in separate tables and
 /// are never candidates. `0` disables the check. The return value is the
 /// number of bytes removed, so callers can report it without a second scan.
+async fn enforce_budget_logged(store: &Arc<Store>, config: &StorageConfig, metrics: &Metrics) {
+    if let Err(error) = enforce_budget(store, config, metrics).await {
+        tracing::error!(
+            error = %error,
+            "storage worker: cache budget enforcement failed"
+        );
+    }
+}
+
 async fn enforce_budget(
     store: &Arc<Store>,
     config: &StorageConfig,
@@ -1532,7 +1545,18 @@ where
     F: FnOnce(&Store) -> Result<T, StorageError> + Send + 'static,
     T: Send + 'static,
 {
-    let _ = flush(store, pending, metrics).await?;
+    // A pending cache batch touches session/message tables that critical
+    // writes never use, so a failed cache flush must not gate them. The
+    // batch stays pending (or is quarantined when invalid) and the flush
+    // itself already recorded the failure; the critical write below is a
+    // durable operation in its own right.
+    if let Err(error) = flush(store, pending, metrics).await {
+        tracing::error!(
+            error = %error,
+            pending_records = pending.len(),
+            "storage worker: pending cache flush failed; continuing with critical write"
+        );
+    }
     if metrics.take_injected_failure() {
         let error = StorageError::Worker("injected critical write failure".into());
         metrics.record_failure(&error);
@@ -1566,26 +1590,7 @@ async fn flush(
             let attempt_batch = batch.clone();
             match blocking(store, move |store| store.commit_batch(&attempt_batch)).await {
                 Ok(outcome) => {
-                    metrics.commits.fetch_add(1, Ordering::Relaxed);
-                    let wrote_messages = outcome
-                        .messages()
-                        .contains(&crate::record::CachePut::Written);
-                    metrics.sessions_written.fetch_add(
-                        outcome
-                            .sessions()
-                            .iter()
-                            .filter(|outcome| **outcome == crate::record::CachePut::Written)
-                            .count() as u64,
-                        Ordering::Relaxed,
-                    );
-                    metrics.messages_written.fetch_add(
-                        outcome
-                            .messages()
-                            .iter()
-                            .filter(|outcome| **outcome == crate::record::CachePut::Written)
-                            .count() as u64,
-                        Ordering::Relaxed,
-                    );
+                    let wrote_messages = record_batch_outcome(metrics, &outcome);
                     metrics.record_success();
                     return Ok(wrote_messages);
                 }
@@ -1597,9 +1602,90 @@ async fn flush(
         }
     }
     let error = last_error.unwrap_or_else(|| StorageError::Worker("commit failed".into()));
+    if matches!(error, StorageError::Invalid { .. }) {
+        // A record that fails validation can never commit, and restoring
+        // it would wedge every later flush (and, through it, critical
+        // writes) behind one poison record. Drop only the invalid
+        // records, count them, and commit the rest of the batch.
+        let (valid, dropped) = quarantine_invalid(batch);
+        metrics
+            .invalid_dropped
+            .fetch_add(dropped, Ordering::Relaxed);
+        if valid.is_empty() {
+            metrics.record_success();
+            return Ok(false);
+        }
+        let attempt_batch = valid.clone();
+        return match blocking(store, move |store| store.commit_batch(&attempt_batch)).await {
+            Ok(outcome) => {
+                let wrote_messages = record_batch_outcome(metrics, &outcome);
+                metrics.record_success();
+                Ok(wrote_messages)
+            }
+            Err(error) => {
+                pending.restore(valid, metrics);
+                metrics.record_failure(&error);
+                Err(error)
+            }
+        };
+    }
     pending.restore(batch, metrics);
     metrics.record_failure(&error);
     Err(error)
+}
+
+fn record_batch_outcome(metrics: &Metrics, outcome: &crate::batch::BatchOutcome) -> bool {
+    metrics.commits.fetch_add(1, Ordering::Relaxed);
+    let wrote_messages = outcome
+        .messages()
+        .contains(&crate::record::CachePut::Written);
+    metrics.sessions_written.fetch_add(
+        outcome
+            .sessions()
+            .iter()
+            .filter(|outcome| **outcome == crate::record::CachePut::Written)
+            .count() as u64,
+        Ordering::Relaxed,
+    );
+    metrics.messages_written.fetch_add(
+        outcome
+            .messages()
+            .iter()
+            .filter(|outcome| **outcome == crate::record::CachePut::Written)
+            .count() as u64,
+        Ordering::Relaxed,
+    );
+    wrote_messages
+}
+
+/// Splits a batch into records that can commit and records that can never
+/// pass validation, applying the same checks as commit_batch.
+fn quarantine_invalid(batch: StoreBatch) -> (StoreBatch, u64) {
+    let (sessions, messages) = batch.into_parts();
+    let mut valid = StoreBatch::new();
+    let mut dropped = 0_u64;
+    for (server, record) in sessions {
+        let session_ok = SessionId::try_new(record.session_id.clone()).is_ok();
+        if session_ok
+            && crate::store::validate_key_component("project_id", &record.project_id).is_ok()
+            && crate::store::validate_key_component("location", &record.location).is_ok()
+        {
+            valid.push_session(server, record);
+        } else {
+            dropped += 1;
+        }
+    }
+    for (server, session, record) in messages {
+        if crate::store::validate_key_component("message_id", &record.message_id).is_ok()
+            && crate::store::validate_key_component("session_id", &record.session_id).is_ok()
+            && record.session_id == session.as_str()
+        {
+            valid.push_message(server, session, record);
+        } else {
+            dropped += 1;
+        }
+    }
+    (valid, dropped)
 }
 
 async fn blocking<T, F>(store: &Arc<Store>, work: F) -> Result<T, StorageError>

@@ -145,7 +145,7 @@ fn removal(revision: u64) -> DraftRecord {
     }
 }
 
-fn validate(field: &'static str, value: &str) -> Result<(), StorageError> {
+pub(crate) fn validate_key_component(field: &'static str, value: &str) -> Result<(), StorageError> {
     // Key components are length-prefixed with a u16, so a component over
     // u16::MAX bytes would saturate the prefix while the full text is still
     // written, making shorter keys byte-prefixes of longer ones. Reject
@@ -707,13 +707,13 @@ impl Store {
         }
         {
             let mut views = transaction.open_table(VIEW_STATE)?;
-            let keys: Vec<Vec<u8>> = views
-                .iter()?
-                .filter_map(|entry| {
-                    let (key, _) = entry.ok()?;
-                    view_state_belongs_to(key.value(), &uuid).then(|| key.value().to_vec())
-                })
-                .collect();
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for entry in views.iter()? {
+                let (key, _) = entry?;
+                if view_state_belongs_to(key.value(), &uuid) {
+                    keys.push(key.value().to_vec());
+                }
+            }
             for key in keys {
                 views.remove(key.as_slice())?;
             }
@@ -731,8 +731,8 @@ impl Store {
         server: ServerId,
         record: &SessionRecord,
     ) -> Result<CachePut, StorageError> {
-        validate("project_id", &record.project_id)?;
-        validate("location", &record.location)?;
+        validate_key_component("project_id", &record.project_id)?;
+        validate_key_component("location", &record.location)?;
         let session = session_id(record)?;
 
         let transaction = self.db.begin_write()?;
@@ -810,8 +810,8 @@ impl Store {
             let mut message_index = transaction.open_table(MESSAGE_BY_SESSION)?;
 
             for (server, record) in batch.sessions() {
-                validate("project_id", &record.project_id)?;
-                validate("location", &record.location)?;
+                validate_key_component("project_id", &record.project_id)?;
+                validate_key_component("location", &record.location)?;
                 let session = session_id(record)?;
                 let key = keys::session_record(*server, &session);
                 let existing: Option<SessionRecord> = match sessions.get(key.as_slice())? {
@@ -863,8 +863,8 @@ impl Store {
             }
 
             for (server, session, record) in batch.messages() {
-                validate("message_id", &record.message_id)?;
-                validate("session_id", &record.session_id)?;
+                validate_key_component("message_id", &record.message_id)?;
+                validate_key_component("session_id", &record.session_id)?;
                 if record.session_id != session.as_str() {
                     return Err(StorageError::Invalid {
                         field: "session_id",
@@ -934,6 +934,8 @@ impl Store {
         project_id: &str,
         location: &str,
     ) -> Result<Vec<SessionRecord>, StorageError> {
+        validate_key_component("project_id", project_id)?;
+        validate_key_component("location", location)?;
         let prefix = keys::session_by_project_prefix(server, project_id, location);
         let transaction = self.db.begin_read()?;
         let index = transaction.open_table(SESSION_BY_PROJECT)?;
@@ -969,8 +971,8 @@ impl Store {
         session: &SessionId,
         record: &MessageRecord,
     ) -> Result<CachePut, StorageError> {
-        validate("message_id", &record.message_id)?;
-        validate("session_id", &record.session_id)?;
+        validate_key_component("message_id", &record.message_id)?;
+        validate_key_component("session_id", &record.session_id)?;
         if record.session_id != session.as_str() {
             return Err(StorageError::Invalid {
                 field: "session_id",
@@ -1031,6 +1033,7 @@ impl Store {
         session: &SessionId,
         message_id: &str,
     ) -> Result<Option<MessageRecord>, StorageError> {
+        validate_key_component("message_id", message_id)?;
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(MESSAGE_RECORDS)?;
         let Some(value) =
@@ -1216,7 +1219,7 @@ impl Store {
         scope: &str,
         draft: &DraftRecord,
     ) -> Result<CachePut, StorageError> {
-        validate("scope", scope)?;
+        validate_key_component("scope", scope)?;
         let transaction = self.db.begin_write()?;
         let outcome = {
             let mut table = transaction.open_table(DRAFT_RECORDS)?;
@@ -1232,6 +1235,7 @@ impl Store {
         server: ServerId,
         scope: &str,
     ) -> Result<Option<DraftRecord>, StorageError> {
+        validate_key_component("scope", scope)?;
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(DRAFT_RECORDS)?;
         Ok(stored_draft(&table, &keys::draft(server, scope))?.filter(|draft| !draft.removed))
@@ -1256,7 +1260,7 @@ impl Store {
         scope: &str,
         submission: &SubmissionRecord,
     ) -> Result<(), StorageError> {
-        validate("scope", scope)?;
+        validate_key_component("scope", scope)?;
         let bytes = record::encode(record::SUBMISSION_VERSION, submission)?;
         let key = keys::submission(server, scope, submission.revision, submission.operation);
         let transaction = self.db.begin_write()?;
@@ -1282,6 +1286,7 @@ impl Store {
         revision: u64,
         operation: u64,
     ) -> Result<(), StorageError> {
+        validate_key_component("scope", scope)?;
         let transaction = self.db.begin_write()?;
         {
             let mut table = transaction.open_table(SUBMISSION_RECORDS)?;
@@ -1300,7 +1305,7 @@ impl Store {
         operation: u64,
         draft: &DraftRecord,
     ) -> Result<CachePut, StorageError> {
-        validate("scope", scope)?;
+        validate_key_component("scope", scope)?;
         let transaction = self.db.begin_write()?;
         let outcome = {
             let mut drafts = transaction.open_table(DRAFT_RECORDS)?;
@@ -1323,7 +1328,7 @@ impl Store {
         scope: &str,
         revision: u64,
     ) -> Result<(), StorageError> {
-        validate("scope", scope)?;
+        validate_key_component("scope", scope)?;
         let key = keys::draft(server, scope);
         let transaction = self.db.begin_write()?;
         {
@@ -1351,6 +1356,7 @@ impl Store {
         server: ServerId,
         scope: &str,
     ) -> Result<Vec<SubmissionRecord>, StorageError> {
+        validate_key_component("scope", scope)?;
         let prefix = keys::draft(server, scope);
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(SUBMISSION_RECORDS)?;
@@ -1371,6 +1377,7 @@ impl Store {
 
     /// Accepted prompts of one project, oldest first.
     pub fn history(&self, server: ServerId, project: &str) -> Result<Vec<String>, StorageError> {
+        validate_key_component("project", project)?;
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(HISTORY_RECORDS)?;
         let Some(value) = table.get(keys::draft(server, project).as_slice())? else {
@@ -1387,7 +1394,7 @@ impl Store {
         project: &str,
         text: &str,
     ) -> Result<Vec<String>, StorageError> {
-        validate("project", project)?;
+        validate_key_component("project", project)?;
         let key = keys::draft(server, project);
         let transaction = self.db.begin_write()?;
         let entries = {
@@ -1523,7 +1530,7 @@ impl Store {
         entry_revision: u64,
         draft_revision: u64,
     ) -> Result<QueueRecall, StorageError> {
-        validate("scope", scope)?;
+        validate_key_component("scope", scope)?;
         let owner = session.session().as_str();
         if scope != owner
             && !scope
@@ -1582,8 +1589,8 @@ impl Store {
         window: &str,
         state: &ViewStateRecord,
     ) -> Result<(), StorageError> {
-        validate("installation", installation)?;
-        validate("window", window)?;
+        validate_key_component("installation", installation)?;
+        validate_key_component("window", window)?;
         let bytes = record::encode(record::VIEW_STATE_VERSION, state)?;
         let transaction = self.db.begin_write()?;
         {
@@ -1605,6 +1612,8 @@ impl Store {
         session: &SessionId,
         window: &str,
     ) -> Result<Option<ViewStateRecord>, StorageError> {
+        validate_key_component("installation", installation)?;
+        validate_key_component("window", window)?;
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(VIEW_STATE)?;
         let Some(value) =
@@ -1617,7 +1626,7 @@ impl Store {
 
     /// Stores a non-secret preference string.
     pub fn put_preference(&self, name: &str, value: &str) -> Result<(), StorageError> {
-        validate("name", name)?;
+        validate_key_component("name", name)?;
         let bytes = record::encode(record::PREFERENCE_VERSION, &value.to_string())?;
         let transaction = self.db.begin_write()?;
         {
@@ -1637,7 +1646,7 @@ impl Store {
         name: &str,
         update: impl FnOnce(Option<String>) -> Option<String>,
     ) -> Result<Option<String>, StorageError> {
-        validate("name", name)?;
+        validate_key_component("name", name)?;
         let key = keys::preference(name);
         let transaction = self.db.begin_write()?;
         let stored = {
@@ -1666,6 +1675,7 @@ impl Store {
 
     /// Reads a preference string.
     pub fn preference(&self, name: &str) -> Result<Option<String>, StorageError> {
+        validate_key_component("name", name)?;
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(PREFERENCES)?;
         let Some(value) = table.get(keys::preference(name).as_slice())? else {
@@ -1765,9 +1775,9 @@ mod tests {
 
     #[test]
     fn validate_rejects_overlong_components() {
-        assert!(validate("location", &"x".repeat(65_535)).is_ok());
+        assert!(validate_key_component("location", &"x".repeat(65_535)).is_ok());
         assert!(matches!(
-            validate("location", &"x".repeat(65_536)),
+            validate_key_component("location", &"x".repeat(65_536)),
             Err(StorageError::Invalid { field: "location" })
         ));
     }

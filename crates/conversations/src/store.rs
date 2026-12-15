@@ -38,10 +38,16 @@ pub struct ConversationStore {
     pub(crate) seen_events: VecDeque<NativeEventId>,
     pub(crate) seen_set: HashSet<NativeEventId>,
     /// Set when seen-history eviction may have dropped the id of an event
-    /// that could still be replayed. Cleared when an authoritative
-    /// snapshot lands; while set, streamed appends fail closed instead
-    /// of risking a duplicate application.
+    /// that could still be replayed. While set, streamed appends fail
+    /// closed instead of risking a duplicate application, except for
+    /// entries an authoritative page has actually carried (see
+    /// `seen_overflow_reconciled`). The flag itself clears only once
+    /// every retained entry has been reconciled.
     pub(crate) seen_history_overflowed: bool,
+    /// Entries whose streamed appends are safe again because an
+    /// authoritative page carried them after the seen-history overflow.
+    /// Bounded by the retained entries: pruned whenever a page lands.
+    pub(crate) seen_overflow_reconciled: HashSet<ItemId>,
     pub(crate) diagnostics: VecDeque<Diagnostic>,
     pub(crate) removed: HashMap<ItemId, ConversationRevision>,
     pub(crate) removal_order: VecDeque<(ItemId, ConversationRevision)>,
@@ -74,6 +80,7 @@ impl ConversationStore {
             seen_events: VecDeque::new(),
             seen_set: HashSet::new(),
             seen_history_overflowed: false,
+            seen_overflow_reconciled: HashSet::new(),
             diagnostics: VecDeque::new(),
             removed: HashMap::new(),
             removal_order: VecDeque::new(),
@@ -390,6 +397,25 @@ impl ConversationStore {
                 .push(index);
         }
     }
+    /// Marks entries an authoritative page carried as safe for streamed
+    /// appends again, pruning ids that are no longer retained. The
+    /// overflow flag clears only when every retained entry is reconciled,
+    /// so a partial or empty page cannot switch the protection off for
+    /// entries it never carried.
+    pub(crate) fn reconcile_seen_overflow(&mut self, carried: impl IntoIterator<Item = ItemId>) {
+        self.seen_overflow_reconciled.extend(carried);
+        self.seen_overflow_reconciled
+            .retain(|id| self.index.contains_key(id));
+        if self.seen_history_overflowed
+            && self
+                .entries
+                .iter()
+                .all(|entry| self.seen_overflow_reconciled.contains(entry.message.item()))
+        {
+            self.seen_history_overflowed = false;
+            self.seen_overflow_reconciled.clear();
+        }
+    }
     pub(crate) fn remember_event(&mut self, id: &NativeEventId) -> bool {
         if !self.seen_set.insert(id.clone()) {
             return false;
@@ -405,6 +431,10 @@ impl ConversationStore {
                 // pretending dedupe still covers the whole stream.
                 self.requires_reconciliation = true;
                 self.seen_history_overflowed = true;
+                // A fresh eviction may concern any entry, including ones
+                // an earlier page reconciled, so their protection lapses
+                // until a page carries them again.
+                self.seen_overflow_reconciled.clear();
             }
         }
         true

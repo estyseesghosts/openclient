@@ -23,7 +23,12 @@ use harness_api::FormField;
 /// rejected when required or when a value was supplied because this client
 /// cannot claim schema validity.
 /// Extra answer keys are rejected so a typo cannot silently submit a field the
-/// server will ignore.
+/// server will ignore. Hidden and inactive fields are skipped before any
+/// kind dispatch, including external fields: an active, visible external
+/// field rejects the whole form whether or not it was answered, because
+/// this client cannot perform the external action. A hidden or inactive
+/// external field carries no answer and must not block the rest of the
+/// form, matching how prepare_form_answer drops inactive values.
 pub fn validate_form_answer(
     fields: &[FormField],
     answer: &FormAnswer,
@@ -108,13 +113,13 @@ fn validate_active_answer(
         }
     }
     for field in fields {
+        if field.hidden || !active.contains(field.key.as_str()) {
+            continue;
+        }
         if field.kind == "external" {
             return Err(InteractionError::ExternalAction {
                 key: field.key.clone(),
             });
-        }
-        if field.hidden || !active.contains(field.key.as_str()) {
-            continue;
         }
         let value = answer.get(&field.key);
         if matches!(value, Some(AnswerValue::Number(number)) if !number.is_finite()) {

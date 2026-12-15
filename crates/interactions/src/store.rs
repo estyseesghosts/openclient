@@ -123,6 +123,10 @@ impl LocationFormKey {
 }
 
 /// A pending location-owned form plus the observations it was formed under.
+///
+/// All-public fields are a deliberate record-literal convention in this
+/// workspace (the same choice as ServerProfile in storage-redb), so this
+/// struct intentionally carries no non_exhaustive attribute.
 #[derive(Clone, Debug)]
 pub struct PendingLocationForm {
     /// Full form as reported by the server.
@@ -139,6 +143,8 @@ pub struct PendingLocationForm {
 
 /// A pending permission request plus the observations it was formed under.
 #[derive(Clone, Debug)]
+/// All-public fields are a deliberate record-literal convention here; see
+/// PendingLocationForm.
 pub struct PendingPermission {
     /// Full request as reported by the server.
     pub request: PermissionRequest,
@@ -158,6 +164,8 @@ pub struct PendingPermission {
 
 /// A pending form plus the observations it was formed under.
 #[derive(Clone, Debug)]
+/// All-public fields are a deliberate record-literal convention here; see
+/// PendingLocationForm.
 pub struct PendingForm {
     /// Full form as reported by the server.
     pub form: FormInfo,
@@ -467,7 +475,9 @@ impl InteractionStore {
                 generation,
             },
         );
-        self.touch();
+        if !same_instance {
+            self.touch();
+        }
         Ok(key)
     }
 
@@ -512,7 +522,9 @@ impl InteractionStore {
                 generation,
             },
         );
-        self.touch();
+        if !same_instance {
+            self.touch();
+        }
         Ok(key)
     }
 
@@ -642,7 +654,9 @@ impl InteractionStore {
                 generation,
             },
         );
-        self.touch();
+        if !same_instance {
+            self.touch();
+        }
         key
     }
 

@@ -5,6 +5,14 @@ pub(crate) const SEEN_EVENT_HISTORY: usize = 4096;
 pub const MAX_PARTS_PER_MESSAGE: usize = 1_024;
 /// Largest ordinal gap tolerated when earlier part events were lost.
 pub const MAX_PART_GAP: usize = 16;
+/// Largest accumulated byte size of one streamed text part or tool input.
+/// A part that crosses this bound is rejected and left unseen, so the
+/// event can be redelivered or replaced wholesale by reconciliation
+/// instead of growing the in-memory store without limit.
+pub const MAX_STREAMED_PART_BYTES: usize = 4 * 1024 * 1024;
+/// Largest total streamed text and tool-input bytes retained for one
+/// entry across all of its parts.
+pub const MAX_STREAMED_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 /// Monotonic revision of one conversation store.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ConversationRevision(pub(crate) u64);

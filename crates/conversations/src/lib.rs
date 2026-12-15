@@ -25,6 +25,8 @@ pub use types::SnapshotTicket;
 pub use types::StoreChanges;
 pub use types::MAX_PARTS_PER_MESSAGE;
 pub use types::MAX_PART_GAP;
+pub use types::MAX_STREAMED_ENTRY_BYTES;
+pub use types::MAX_STREAMED_PART_BYTES;
 
 #[cfg(test)]
 mod tests;

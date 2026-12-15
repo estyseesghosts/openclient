@@ -1314,3 +1314,55 @@ fn concurrent_stale_and_fresh_message_writes_keep_the_fresh_revision() {
         assert_eq!(stored.revision, 9, "stale write overwrote fresh data");
     }
 }
+
+#[test]
+fn over_cap_reads_return_invalid_instead_of_panicking() {
+    let db = TestDb::new();
+    let store = db.open();
+    let server = ServerId::new();
+    let session = SessionId::try_new("ses_1").unwrap();
+    let long = "x".repeat(65_536);
+
+    assert!(matches!(
+        store.draft(server, &long),
+        Err(StorageError::Invalid { field: "scope" })
+    ));
+    assert!(matches!(
+        store.message(server, &session, &long),
+        Err(StorageError::Invalid {
+            field: "message_id"
+        })
+    ));
+    assert!(matches!(
+        store.sessions_in_project(server, &long, "loc"),
+        Err(StorageError::Invalid {
+            field: "project_id"
+        })
+    ));
+    assert!(matches!(
+        store.sessions_in_project(server, "prj", &long),
+        Err(StorageError::Invalid { field: "location" })
+    ));
+    assert!(matches!(
+        store.submissions(server, &long),
+        Err(StorageError::Invalid { field: "scope" })
+    ));
+    assert!(matches!(
+        store.history(server, &long),
+        Err(StorageError::Invalid { field: "project" })
+    ));
+    assert!(matches!(
+        store.preference(&long),
+        Err(StorageError::Invalid { field: "name" })
+    ));
+    assert!(matches!(
+        store.view_state(&long, server, &session, "window"),
+        Err(StorageError::Invalid {
+            field: "installation"
+        })
+    ));
+    assert!(matches!(
+        store.settle_submission(server, &long, 1, 1),
+        Err(StorageError::Invalid { field: "scope" })
+    ));
+}
