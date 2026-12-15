@@ -200,20 +200,26 @@ pub struct TranscriptItem {
     /// about whether the process still runs in the background; only the
     /// server's job list can say that.
     pub shell_end: Option<ShellEnd>,
-    /// Interruption kind for [`ItemKind::Marker`] rows. `Some` only where
-    /// the projector saw an interrupted or cancelled execution end;
-    /// ordinary markers (agent/model/location switches) stay `None` and
-    /// detailed-only in presentation.
+    /// Compact-visible marker kind: an interruption or cancellation
+    /// for [`ItemKind::Marker`] rows, or a background-result notice
+    /// for [`ItemKind::System`] rows. `Some` rows are shown in
+    /// Compact as well as Detailed; `None` rows stay detailed-only
+    /// scaffolding in presentation.
     pub marker: Option<MarkerKind>,
 }
 
-/// What an interruption marker means.
+/// What a compact-visible marker means.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MarkerKind {
     /// The user interrupted the turn.
     Interrupted,
     /// The turn was cancelled before it ran to completion.
     Cancelled,
+    /// A background-result completion notice: a finished background
+    /// agent's answer delivered as synthetic harness input, not user
+    /// prose. Carried on `System` rows, shown in Compact like an
+    /// interruption.
+    BackgroundResult,
 }
 
 /// How a server shell stopped being a foreground shell.

@@ -1095,8 +1095,17 @@ fn build_rows_from(
 
     for item in active.items.iter().skip(start) {
         match item.kind {
-            ItemKind::Reasoning | ItemKind::System | ItemKind::Skill => {
+            ItemKind::Reasoning | ItemKind::Skill => {
                 if detailed {
+                    markers.push(content_row(item));
+                }
+            }
+            ItemKind::System => {
+                // A background-result notice is an outcome fact (a
+                // finished agent's answer), like an interruption:
+                // visible in Compact too. Every other System marker
+                // stays detailed-only scaffolding.
+                if detailed || item.marker.is_some() {
                     markers.push(content_row(item));
                 }
             }
@@ -1672,6 +1681,22 @@ mod tests {
         let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
         value.kind = ItemKind::Marker;
         value.status = ItemStatus::Marker;
+        Arc::new(value)
+    }
+
+    fn background_result(id: &str) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        value.kind = ItemKind::System;
+        value.status = ItemStatus::None;
+        value.marker = Some(projection::MarkerKind::BackgroundResult);
+        value.body = "Background agent scout finished.".into();
+        Arc::new(value)
+    }
+
+    fn plain_system(id: &str) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        value.kind = ItemKind::System;
+        value.status = ItemStatus::None;
         Arc::new(value)
     }
 
@@ -2673,6 +2698,44 @@ mod tests {
         detailed_state.apply(Some(&conversation(key, items)), true, &[]);
         assert!(detailed_state
             .row_index_for(&TranscriptItemId::from_encoded("msg_interrupt"))
+            .is_some());
+    }
+
+    #[test]
+    fn background_result_shows_in_compact_and_other_system_markers_stay_detailed_only() {
+        let key = session("ses_a");
+        let items = vec![
+            item("msg_a", 1),
+            background_result("msg_bg"),
+            item("msg_b", 1),
+        ];
+        let mut compact = TranscriptState::new();
+        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        assert!(compact
+            .row_index_for(&TranscriptItemId::from_encoded("msg_bg"))
+            .is_some());
+        let mut detailed_state = TranscriptState::new();
+        detailed_state.apply(Some(&conversation(key.clone(), items)), true, &[]);
+        assert!(detailed_state
+            .row_index_for(&TranscriptItemId::from_encoded("msg_bg"))
+            .is_some());
+
+        // An ordinary System marker without the typed marker keeps
+        // its detailed-only behavior exactly.
+        let items = vec![
+            item("msg_a", 1),
+            plain_system("msg_plain_system"),
+            item("msg_b", 1),
+        ];
+        let mut compact = TranscriptState::new();
+        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        assert!(compact
+            .row_index_for(&TranscriptItemId::from_encoded("msg_plain_system"))
+            .is_none());
+        let mut detailed_state = TranscriptState::new();
+        detailed_state.apply(Some(&conversation(key, items)), true, &[]);
+        assert!(detailed_state
+            .row_index_for(&TranscriptItemId::from_encoded("msg_plain_system"))
             .is_some());
     }
 

@@ -515,7 +515,7 @@ fn project_message(
             items.push(row);
         }
         EntryContent::Assistant(assistant) => project_assistant(session, entry, assistant, items),
-        EntryContent::System { text, .. } | EntryContent::Synthetic { text, .. } => {
+        EntryContent::System { text, .. } => {
             items.push(plain_item(
                 TranscriptItemId::entry(item, message, "system"),
                 entry,
@@ -525,6 +525,25 @@ fn project_message(
                 text.clone(),
                 ItemStatus::None,
             ));
+        }
+        EntryContent::Synthetic { text, description } => {
+            let mut row = plain_item(
+                TranscriptItemId::entry(item, message, "system"),
+                entry,
+                ItemKind::System,
+                fingerprint(&[text, description.as_deref().unwrap_or("")]),
+                String::new(),
+                text.clone(),
+                ItemStatus::None,
+            );
+            // A background-result completion notice keeps a typed
+            // identity downstream instead of being recognised by its
+            // body shape: presentation shows marked System rows in
+            // Compact, like interruption markers.
+            if description.as_deref() == Some("background result") {
+                row.marker = Some(crate::model::MarkerKind::BackgroundResult);
+            }
+            items.push(row);
         }
         EntryContent::Skill { name, text, .. } => {
             items.push(plain_item(
@@ -642,6 +661,11 @@ fn project_message(
                     }
                     crate::model::MarkerKind::Cancelled => {
                         ("Cancelled".to_owned(), "Cancelled".to_owned())
+                    }
+                    // Idle outcomes never carry this marker; it rides
+                    // System rows for background-result notices.
+                    crate::model::MarkerKind::BackgroundResult => {
+                        ("Background result".to_owned(), String::new())
                     }
                 };
                 let mut row = plain_item(
@@ -2106,6 +2130,48 @@ mod tests {
             names,
             expected.iter().map(String::as_str).collect::<Vec<_>>()
         );
+    }
+
+    fn project_entry(content: EntryContent) -> Vec<TranscriptItem> {
+        let session = session();
+        let item = ItemId::try_new(session.clone(), None, "msg_marker").expect("item");
+        let message = DomainMessageId::try_new(session.clone(), "msg_marker").expect("message");
+        let entry =
+            ConversationEntry::new(item, Some(message), ConversationTime::default(), content)
+                .expect("entry");
+        let mut items = Vec::new();
+        project_message(&session, &entry, &mut items);
+        items
+    }
+
+    #[test]
+    fn background_result_synthetic_entries_carry_a_typed_marker() {
+        let notice = project_entry(EntryContent::Synthetic {
+            text: "Background agent scout finished. <background-result shipped</background-result>"
+                .to_owned(),
+            description: Some("background result".to_owned()),
+        });
+        assert_eq!(notice.len(), 1);
+        assert_eq!(notice[0].kind, ItemKind::System);
+        assert_eq!(
+            notice[0].marker,
+            Some(crate::model::MarkerKind::BackgroundResult)
+        );
+
+        // The marker comes from the typed synthetic description, not
+        // from anything in the body: the same words under another
+        // description (or on a plain System entry) stay unmarked.
+        let plain_synthetic = project_entry(EntryContent::Synthetic {
+            text: "Background agent scout finished. <background-result shipped</background-result>"
+                .to_owned(),
+            description: None,
+        });
+        assert_eq!(plain_synthetic[0].marker, None);
+        let system_entry = project_entry(EntryContent::System {
+            text: "notice".to_owned(),
+            description: Some("background result".to_owned()),
+        });
+        assert_eq!(system_entry[0].marker, None);
     }
 
     #[test]
