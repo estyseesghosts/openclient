@@ -76,7 +76,15 @@ impl<'de> Deserialize<'de> for ModelInfo {
             limit: Option<ModelLimit>,
         }
 
-        let wire = Wire::deserialize(deserializer)?;
+        let mut wire = Wire::deserialize(deserializer)?;
+        // An empty identifier is absent, never a value: an empty modelID
+        // must fall back to id rather than shadow it (audit2 #50).
+        if wire.model_id.as_deref() == Some("") {
+            wire.model_id = None;
+        }
+        if wire.id.as_deref() == Some("") {
+            wire.id = None;
+        }
         let has_identifier = [wire.model_id.as_deref(), wire.id.as_deref()]
             .into_iter()
             .flatten()
@@ -122,12 +130,18 @@ pub struct ModelLimit {
 }
 
 impl ModelInfo {
-    /// The model identifier, preferring `modelID` and falling back to `id`.
+    /// The model identifier, preferring a non-empty modelID and falling
+    /// back to a non-empty id.
+    ///
+    /// Entries are deserialized with empty identifiers normalized to absent,
+    /// but this accessor also filters empties so a hand-built entry cannot
+    /// shadow a real id with an empty modelID (audit2 #50).
     #[must_use]
     pub fn model_id(&self) -> &str {
         self.model_id
             .as_deref()
-            .or(self.id.as_deref())
+            .filter(|identifier| !identifier.is_empty())
+            .or_else(|| self.id.as_deref().filter(|identifier| !identifier.is_empty()))
             .unwrap_or_default()
     }
 }
@@ -174,6 +188,27 @@ mod tests {
         assert!(list.data[0].limit.is_none());
     }
 
+    #[test]
+    fn an_empty_model_id_falls_back_to_a_real_id() {
+        let list: ModelList = serde_json::from_str(
+            r#"{"data":[{"modelID":"","id":"real","providerID":"p","enabled":true}]}"#
+        )
+        .expect("catalog with an empty modelID and a real id");
+        assert_eq!(list.data[0].model_id(), "real");
+        assert_eq!(list.data[0].model_id, None);
+        let manual = super::ModelInfo {
+            model_id: Some(String::new()),
+            id: Some("manual".to_owned()),
+            provider_id: "p".to_owned(),
+            name: None,
+            kind: None,
+            enabled: true,
+            canonical: None,
+            variants: Vec::new(),
+            limit: None,
+        };
+        assert_eq!(manual.model_id(), "manual");
+    }
     #[test]
     fn an_entry_without_any_identifier_is_a_decode_error() {
         assert!(serde_json::from_str::<ModelList>(r#"{"data":[{"providerID":"p"}]}"#).is_err());

@@ -17,6 +17,8 @@ use crate::ApiErrorKind;
 use crate::Operation;
 use crate::PINNED_UPSTREAM_VERSION;
 
+/// Operation IDs added by the v2.4.4 pin. They are absent from a v2.4.3
+/// server even though the local client may declare them.
 const V244_ADDED_OPERATIONS: &[&str] = &[
     "experimental.blob.content",
     "experimental.blob.create",
