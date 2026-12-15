@@ -961,7 +961,7 @@ impl Pending {
                 PendingKey::Message(server, session, message_id) => {
                     match self
                         .messages
-                        .get(&(server.clone(), session.clone(), message_id.clone()))
+                        .get(&(server, session.clone(), message_id.clone()))
                     {
                         Some((_, size, current)) if *current == seq => self
                             .messages
