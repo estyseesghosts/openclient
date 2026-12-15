@@ -7,6 +7,13 @@ use thiserror::Error;
 /// The taxonomy is deliberately semantic rather than a raw status code:
 /// presentation must distinguish offline, unauthorized, incompatible, missing,
 /// busy and stale state (`docs/interface-design.md`).
+///
+/// Deliberate exception to the `#[non_exhaustive]` policy: this is a
+/// closed, pinned taxonomy that consumers match exhaustively to
+/// translate every kind. `#[non_exhaustive]` would force a wildcard
+/// arm at each site, silently reclassifying any future kind instead of
+/// failing to compile until it is translated. New kinds arrive only
+/// with a new pin, which is where the exhaustive sites get updated.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ApiErrorKind {
     /// Request was rejected as malformed before any server effect.

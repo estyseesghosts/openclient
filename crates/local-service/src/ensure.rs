@@ -890,8 +890,11 @@ mod tests {
         let script = directory.path().join("opencode");
         // The parent backgrounds a sleeper inheriting both pipes and
         // exits 0 at once. The success path must not join the readers
-        // without bound, or the sleeper wedges the attempt forever.
-        std::fs::write(&script, "#!/bin/sh\nsleep 5 &\nexit 0\n").expect("script");
+        // without bound, or the sleeper wedges the attempt forever. The
+        // sleeper outlives the 2s reader bound by far, and the elapsed
+        // assert sits just above that bound, so the pre-fix unbounded
+        // join fails this test by waiting out the sleeper.
+        std::fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n").expect("script");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("executable script");
@@ -901,8 +904,8 @@ mod tests {
 
         assert_eq!(outcome, StartOutcome::Succeeded);
         assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "a grandchild holding a pipe must not hang the success path: {:?}",
+            started.elapsed() < Duration::from_secs(4),
+            "the bounded reader wait is 2s; waiting out the 30s sleeper means the join is unbounded: {:?}",
             started.elapsed()
         );
     }

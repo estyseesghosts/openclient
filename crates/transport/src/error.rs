@@ -7,6 +7,13 @@ use thiserror::Error;
 /// The error deliberately retains only a bounded, redacted diagnostic message.
 /// Response bodies can contain prompts, file contents or tokens and are never
 /// copied wholesale into an error or log (`PROJECT-RULES.md` 10).
+///
+/// Deliberate exception to the `#[non_exhaustive]` policy: this is an
+/// all-public struct that workspace crates construct directly for
+/// local validation failures, and `#[non_exhaustive]` on a struct
+/// forbids literal construction outside this crate. The public fields
+/// are the API; adding a field is a compile-checked change at every
+/// construction site and at every read.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 #[error("{kind:?}: {message}")]
 pub struct TransportError {

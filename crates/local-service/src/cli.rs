@@ -532,16 +532,22 @@ mod tests {
         // The parent prints its version, backgrounds a sleeper that
         // inherits both pipes, and exits 0. The success path must use
         // the bounded join and still read the capture already received,
-        // or VERSION_TIMEOUT is decorative in this shape.
-        write_executable(&script, b"#!/bin/sh\nprintf '1.2.3\n'\nsleep 5 &\nexit 0\n");
+        // or VERSION_TIMEOUT is decorative in this shape. The sleeper
+        // outlives the 2s reader bound by far, and the elapsed assert
+        // sits just above that bound, so the pre-fix unbounded join
+        // fails this test by waiting out the sleeper.
+        write_executable(
+            &script,
+            b"#!/bin/sh\nprintf '1.2.3\n'\nsleep 30 &\nexit 0\n",
+        );
 
         let started = Instant::now();
         let outcome = run_version(&script, Duration::from_secs(10));
 
         assert_eq!(outcome, VersionOutcome::Ok("1.2.3".into()));
         assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "a grandchild holding a pipe must not hang the success path: {:?}",
+            started.elapsed() < Duration::from_secs(4),
+            "the bounded reader wait is 2s; waiting out the 30s sleeper means the join is unbounded: {:?}",
             started.elapsed()
         );
     }

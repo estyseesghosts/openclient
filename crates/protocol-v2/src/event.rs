@@ -527,6 +527,13 @@ impl EventEnvelope {
 }
 
 /// A decoded event this client understands.
+///
+/// Deliberate exception to the `#[non_exhaustive]` policy: the variant
+/// set is closed by the pinned schema, and consumers match it
+/// exhaustively. `#[non_exhaustive]` would force wildcard arms that
+/// silently drop future variants instead of failing to compile until
+/// they are handled. New variants arrive only with a new pin, which
+/// is where the exhaustive matches get updated.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecodedEvent {
     /// The initial event on a fresh SSE subscription.
