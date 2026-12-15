@@ -1124,6 +1124,24 @@ async fn children_admitted_from_a_child_listing_survive_a_root_refresh() {
     // the refresh was still in flight.
     wait_for_list(&fake, lists_before).await;
     wait::wait_settled(&handle, Duration::from_secs(10)).await;
+    // Settled proves the actor received the refresh completion, not
+    // that it applied it. This sentinel queues behind that dispatch on
+    // the actor, so its publication proves the refresh was applied
+    // before the absence assertions below.
+    emit(
+        &fake,
+        "evt_root_refresh_sentinel",
+        "session.status",
+        json!({"sessionID": "ses_b", "status": {"type": "busy"}}),
+    )
+    .await;
+    wait_for(&mut updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == "ses_b"
+                && summary.activity == runtime::SessionActivity::Busy
+        })
+    })
+    .await;
     let snapshot = updates.borrow().clone();
     let mut children: Vec<SessionKey> = snapshot
         .children_of(&b)
@@ -1259,6 +1277,24 @@ async fn a_deleted_child_stays_gone_after_a_root_refresh() {
     // the refresh was still in flight.
     wait_for_list(&fake, lists_before).await;
     wait::wait_settled(&handle, Duration::from_secs(10)).await;
+    // Settled proves the actor received the refresh completion, not
+    // that it applied it. This sentinel queues behind that dispatch on
+    // the actor, so its publication proves the refresh was applied
+    // before the absence assertions below.
+    emit(
+        &fake,
+        "evt_root_refresh_sentinel",
+        "session.status",
+        json!({"sessionID": "ses_b", "status": {"type": "busy"}}),
+    )
+    .await;
+    wait_for(&mut updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == "ses_b"
+                && summary.activity == runtime::SessionActivity::Busy
+        })
+    })
+    .await;
     let snapshot = updates.borrow().clone();
     let keys: Vec<SessionKey> = snapshot
         .children_of(&b)

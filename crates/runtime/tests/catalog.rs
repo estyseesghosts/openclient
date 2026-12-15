@@ -162,6 +162,40 @@ async fn emit(fake: &FakeServer, id: &str, kind: &str, data: Value) {
         .expect("emit event");
 }
 
+/// Emits a-toggling activity sentinel and waits until it is visible.
+///
+/// Used after a stale completion: the actor received that completion
+/// (see `wait::wait_retired`) and is therefore inside its dispatch, so
+/// this sentinel, queued behind it, can only publish once the dispatch
+/// has finished. Callers pick a session and value the sentinel actually
+/// changes, so the wait cannot pass on the pre-sentinel snapshot.
+async fn sentinel_activity(
+    fake: &FakeServer,
+    updates: &mut watch::Receiver<Arc<ServerSnapshot>>,
+    event_id: &str,
+    session: &str,
+    busy: bool,
+) {
+    emit(
+        fake,
+        event_id,
+        "session.status",
+        json!({"sessionID": session, "status": {"type": if busy { "busy" } else { "idle" }}}),
+    )
+    .await;
+    let expected = if busy {
+        runtime::SessionActivity::Busy
+    } else {
+        runtime::SessionActivity::Idle
+    };
+    wait_for(updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == session && summary.activity == expected
+        })
+    })
+    .await;
+}
+
 async fn hold_list(fake: &FakeServer) -> MessageGate {
     let gate = MessageGate::default();
     fake.state().lock().await.config.sessions_gate = Some(gate.clone());
@@ -249,6 +283,14 @@ async fn a_creation_acknowledged_after_reconnect_does_not_mutate_the_replacement
     assert_eq!(late.session().as_str(), "ses_created_2");
 
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(
+        &replacement,
+        &mut updates,
+        "evt_sentinel_create",
+        "ses_shared",
+        true,
+    )
+    .await;
     let snapshot = handle.snapshot();
     assert!(
         !snapshot
@@ -706,8 +748,13 @@ async fn a_move_during_a_list_response_survives_the_older_catalog() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(&fake, &mut updates, "evt_sentinel_move", "ses_shared", true).await;
     let snapshot = handle.snapshot();
     let shared = snapshot
         .sessions
@@ -765,8 +812,30 @@ async fn a_delete_during_a_list_response_is_not_resurrected() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    // Following-refresh acknowledgement: the actor enters the refresh
+    // completion's retirement only after finishing the stale dispatch,
+    // and the fake saw the refresh list request in between.
+    let lists_before = fake.state().lock().await.session_list_reads;
+    let retired_through_stale = handle.request_stats().retired;
+    handle
+        .send(ServerCommand::Refresh)
+        .await
+        .expect("refresh command");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while fake.state().lock().await.session_list_reads <= lists_before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the following refresh never reached the fake"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait::wait_retired(&handle, retired_through_stale, Duration::from_secs(10)).await;
     assert!(
         handle.snapshot().sessions.is_empty(),
         "an earlier list response must not recreate a deleted session"
@@ -821,8 +890,20 @@ async fn an_archive_during_a_list_response_is_not_undone() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(
+        &fake,
+        &mut updates,
+        "evt_sentinel_archive",
+        "ses_shared",
+        true,
+    )
+    .await;
     assert!(
         handle.snapshot().sessions[0].archived,
         "an earlier list response must not unarchive a session"
@@ -887,8 +968,20 @@ async fn a_rename_during_a_list_response_keeps_the_new_title() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(
+        &fake,
+        &mut updates,
+        "evt_sentinel_rename",
+        "ses_shared",
+        true,
+    )
+    .await;
     assert_eq!(handle.snapshot().sessions[0].title, "new title");
 
     handle
@@ -974,8 +1067,13 @@ async fn a_repeated_equal_status_still_marks_the_session_fresh() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(&fake, &mut updates, "evt_sentinel_busy_a", "ses_b", false).await;
     let snapshot = handle.snapshot();
     let a = snapshot
         .sessions
@@ -1063,8 +1161,13 @@ async fn an_activity_change_during_a_list_response_wins() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(&fake, &mut updates, "evt_sentinel_idle_a", "ses_b", false).await;
     let snapshot = handle.snapshot();
     let a = snapshot
         .sessions
@@ -1141,8 +1244,20 @@ async fn a_list_response_from_a_replaced_connection_is_discarded() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(
+        &replacement,
+        &mut updates,
+        "evt_sentinel_replaced",
+        "ses_shared",
+        true,
+    )
+    .await;
     let snapshot = handle.snapshot();
     assert_eq!(snapshot.sessions[0].title, "new");
     assert_eq!(snapshot.sessions[0].location, "/srv/new");
@@ -1220,8 +1335,20 @@ async fn a_move_does_not_disturb_a_running_sibling_session() {
     gate.release.add_permits(1);
     // Nothing inside the supervisor publishes for a correctly discarded
     // response, so the retirement counter is the observable that the
-    // actor handled the stale completion before these assertions run.
+    // actor received the stale completion. Retirement precedes dispatch,
+    // so each site pairs it with a sentinel (or, for the delete test, a
+    // following refresh) that the actor can only process after that
+    // dispatch finishes; only then do the assertions below test the
+    // stale-apply contract instead of the receipt.
     wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
+    sentinel_activity(
+        &fake,
+        &mut updates,
+        "evt_sentinel_move_sibling",
+        "ses_a",
+        true,
+    )
+    .await;
     let snapshot = handle.snapshot();
     let a = snapshot
         .sessions

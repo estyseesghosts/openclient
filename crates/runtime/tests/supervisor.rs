@@ -8143,10 +8143,13 @@ async fn a_protocol_mismatch_is_terminal_and_never_redials() {
 
     // Incompatible is terminal by construction: the connect-failure
     // handler schedules a reconnect only for Offline, never for
-    // Incompatible. With that status published and the supervisor
-    // settled, a short drain suffices; no backoff window to outlast.
+    // Incompatible. Belt and braces: after the settled wait, drain for
+    // a full reconnect backoff window (first retry would land 1-1.5 s
+    // out: 500 ms base doubled once, plus up to 500 ms jitter), so even
+    // a regression that scheduled a redial for Incompatible would dial
+    // again inside the window and trip the attempts assert below.
     wait::wait_settled(&handle, Duration::from_secs(10)).await;
-    let _ = tokio::time::timeout(Duration::from_millis(600), updates.changed()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), updates.changed()).await;
     assert_eq!(
         attempts.load(std::sync::atomic::Ordering::SeqCst),
         1,

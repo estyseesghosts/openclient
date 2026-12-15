@@ -101,9 +101,17 @@ async fn a_root_refresh_that_omits_listed_children_keeps_them() {
         .send(ServerCommand::Refresh)
         .await
         .expect("refresh requested");
-    // The refresh must be known settled before absence is asserted; a
-    // fixed sleep passes vacuously while it is still in flight.
+    // Settled proves receipt, not application. A following refresh
+    // closes that gap: the actor enters its retirement only after
+    // finishing the first refresh dispatch, so observing it proves the
+    // first refresh was applied before absence is asserted.
     wait::wait_settled(&handle, Duration::from_secs(15)).await;
+    let retired_through_refresh = handle.request_stats().retired;
+    handle
+        .send(ServerCommand::Refresh)
+        .await
+        .expect("refresh requested");
+    wait::wait_retired(&handle, retired_through_refresh, Duration::from_secs(15)).await;
 
     let snapshot = updates.borrow().clone();
     let mut children: Vec<SessionKey> = snapshot

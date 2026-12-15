@@ -71,10 +71,13 @@ pub async fn wait_broadcast(
 /// completion queued for the actor.
 ///
 /// Retirement is accounted before a completion is dispatched, so this
-/// proves the actor has received every completion; callers that also
-/// need the applied result pair it with a publication-revision wait. It
-/// is the observable that lets absence assertions run after the work
-/// they concern is known to be settled, instead of after a fixed sleep.
+/// proves the actor has received every completion, not that it applied
+/// them. Callers asserting on an applied (or discarded) result must pair
+/// this with a publication-revision wait, a sentinel the actor processes
+/// only after the target dispatch finishes, or a following request whose
+/// retirement the actor can only enter afterwards. It is the observable
+/// that lets absence assertions run after the work they concern is known
+/// to be settled, instead of after a fixed sleep.
 pub async fn wait_settled(handle: &runtime::ServerHandle, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -94,11 +97,12 @@ pub async fn wait_settled(handle: &runtime::ServerHandle, timeout: Duration) {
 /// `after`.
 ///
 /// Retirement is accounted when the actor receives a completion, before
-/// it dispatches the payload. For a discarded stale completion the
-/// dispatch is an immediate return, and for an applied one the catalog
-/// mutation precedes the first await inside the handler, so observing
-/// the retirement (and then letting the actor run) proves the stale
-/// response was handled before the caller asserts on the outcome.
+/// it dispatches the payload, so this alone proves receipt, not
+/// application. Pair it with a sentinel processed after the target
+/// dispatch (the actor is one sequential task, so a sentinel published
+/// after this wait can only appear once the dispatch has finished), or
+/// with a following request: the actor enters the next retirement only
+/// after finishing the current dispatch.
 pub async fn wait_retired(handle: &runtime::ServerHandle, after: u64, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
