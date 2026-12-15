@@ -171,10 +171,15 @@ Completions still use two bounded channels:
 | reliable | 256 | prompt/submission outcomes, mutations, permission/form replies, interrupts-with-result, inbox, diff, export, inspection, children, cache flush |
 | advisory | 32 | history tail, session list, catalogs, shell output, pending reload, plain interrupt |
 
-A full reliable queue applies backpressure to the worker; nothing is dropped. A
-full advisory queue applies backpressure only to advisory work and counts an
-`advisory_backpressure` event. Workers never hold actor state or a lock, and a
-worker releases its network permit before queueing.
+A full reliable queue applies backpressure to the worker. At shutdown the actor
+drains already-queued completions before aborting any task, so a caller whose
+completion was queued or blocked on a full queue still receives its typed
+outcome; a task aborted while queueing afterwards settles through its
+`CallerSettlement` guard instead of a dropped channel. Advisory completions
+carry no caller, so after that drain window they may be discarded. A full
+advisory queue otherwise only applies backpressure to advisory work and counts
+an `advisory_backpressure` event. Workers never hold actor state or a lock, and
+a worker releases its network permit before queueing.
 
 ## Counters
 
@@ -225,11 +230,27 @@ receives the completion, so it includes workers blocked on a full queue.
 - `flush_persisted` is now a tracked internal completion. The actor no longer
   awaits the storage worker's redb commit at the end of a turn; the result
   advances committed-message bookkeeping or records an error on the actor.
-- No disk read or write happens directly on the actor thread.
+- No disk read or write happens directly on the actor thread. The one storage
+  read the actor still awaits inline is the cache-sequence lookup when a
+  session opens; it is a round-trip to the storage worker, not disk I/O on the
+  actor, and it carries a deadline (below).
 - Connection setup (`info`, first session list, event-stream open) remains a
   serialized lifecycle barrier: commands sent during a replacement stay in the
   bounded command mailbox and are handled after the connection settles. It does
   not spawn unbounded work.
+- Inline awaits on the actor are deadline-bounded: 30 s for network calls
+  (matching the adapters' own request budgets) and 10 s for storage
+  round-trips. A hung adapter or storage worker therefore surfaces as a typed
+  timeout and a reconnect instead of freezing command, input and completion
+  processing with `Shutdown` stuck behind it in the mailbox.
+- A task that dies without settling (a panicked adapter task) is reaped on the
+  supervisor tick: every per-request reservation recorded by request id (shell
+  polls, job and inbox reads, catalog slots, goal mutations, compaction
+  requests, queue dispatch, interaction answering flags, pending reads and
+  in-flight revert phases) is cleared for that id only, leaving live siblings
+  untouched. Supervisor shutdown joins the actor task (bounded, then aborted)
+  and forces the published snapshot to `Stopped` if the actor panicked or
+  wedged, so a dead supervisor never hides behind a live-looking snapshot.
 
 ## Child-session ancestry
 
