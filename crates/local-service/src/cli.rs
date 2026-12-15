@@ -93,7 +93,12 @@ impl CliSearch {
         Self {
             path: std::env::var_os("PATH"),
             home: home_directory(),
+            // PATHEXT is a Windows variable. A stray Unix value must not
+            // replace the bare executable name during resolution.
+            #[cfg(windows)]
             pathext: std::env::var_os("PATHEXT"),
+            #[cfg(not(windows))]
+            pathext: None,
         }
     }
 }
@@ -194,6 +199,12 @@ fn candidate_names(extensions: &[String]) -> Vec<String> {
 }
 
 fn executable_extensions(pathext: Option<&std::ffi::OsStr>) -> Vec<String> {
+    // PATHEXT only has meaning on Windows. Elsewhere a configured value
+    // would replace the bare candidate name with `.exe`-style names and
+    // detection would miss a working CLI, so it is ignored entirely.
+    if !cfg!(windows) {
+        return Vec::new();
+    }
     let configured = pathext
         .map(|value| value.to_string_lossy().into_owned())
         .filter(|value| !value.trim().is_empty());
@@ -288,16 +299,49 @@ pub fn run_version(command: &Path, timeout: Duration) -> VersionOutcome {
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                join_readers_bounded(stdout, stderr);
                 return VersionOutcome::TimedOut;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                join_readers_bounded(stdout, stderr);
                 return VersionOutcome::Failed(safe_io_reason(&error));
             }
         }
     }
+}
+
+/// How long a killed command's reader threads may linger before their
+/// handles are dropped.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Joins reader threads with a bounded wait after the child was killed.
+/// A grandchild inheriting a pipe keeps its reader blocked past the kill;
+/// waiting without bound would hang the caller, so after the bound the
+/// handle is dropped and the thread is detached to finish on its own.
+fn join_readers_bounded(
+    stdout: Option<std::thread::JoinHandle<String>>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+) {
+    join_bounded(stdout);
+    join_bounded(stderr);
+}
+
+fn join_bounded(handle: Option<std::thread::JoinHandle<String>>) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + READER_JOIN_TIMEOUT;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Dropping a finished handle discards its result. Dropping a thread
+    // still blocked after the bound (a grandchild holding the pipe)
+    // detaches it here, explicitly, rather than leaking it by an
+    // incidental drop on an early return.
+    drop(handle);
 }
 
 fn read_bounded_async(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -535,6 +579,48 @@ mod tests {
         };
 
         assert_eq!(resolve(&search), Some(installed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pathext_is_ignored_on_unix_so_the_bare_cli_is_found() {
+        let path_dir = root();
+        let bare = path_dir.path().join("opencode");
+        write_stub(&bare);
+        let search = CliSearch {
+            path: Some(path_dir.path().as_os_str().to_owned()),
+            home: None,
+            // A stray Unix PATHEXT must not replace the bare candidate
+            // with ".exe"-style names and miss the working CLI.
+            pathext: Some(OsString::from(".EXE;.BAT;.CMD")),
+        };
+
+        assert_eq!(resolve(&search), Some(bare));
+        assert!(
+            executable_extensions(Some(std::ffi::OsStr::new(".EXE"))).is_empty(),
+            "PATHEXT has no meaning off Windows"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_version_command_with_a_pipe_holding_grandchild_returns() {
+        let directory = root();
+        let script = directory.path().join("opencode");
+        // The grandchild inherits the pipes and keeps them open after the
+        // child is killed, so its readers stay blocked; the bounded join
+        // must still let the call return (detaching those readers).
+        write_executable(&script, b"#!/bin/sh\nsleep 30 &\nwait\n");
+
+        let started = Instant::now();
+        let outcome = run_version(&script, Duration::from_millis(200));
+
+        assert_eq!(outcome, VersionOutcome::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a killed command whose pipes stay open must not hang the caller: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]
