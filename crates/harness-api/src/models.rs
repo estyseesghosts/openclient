@@ -100,6 +100,9 @@ pub fn check_model(
     model: &ModelRef,
     catalog: Option<&[ModelInfo]>,
 ) -> Result<(), ModelUnavailable> {
+    if model.id.trim().is_empty() || model.provider_id.trim().is_empty() {
+        return Err(ModelUnavailable::Unknown);
+    }
     let catalog = catalog.ok_or(ModelUnavailable::CatalogNotLoaded)?;
     let listed = catalog
         .iter()
@@ -146,6 +149,7 @@ pub enum AgentMode {
     #[default]
     All,
     /// A mode this build does not know; offered nowhere.
+    #[serde(other)]
     Unknown,
 }
 
@@ -206,6 +210,7 @@ pub enum McpStatus {
         error: String,
     },
     /// A state this build does not know; never treated as connected.
+    #[serde(other)]
     Unknown,
 }
 
@@ -214,5 +219,77 @@ impl McpStatus {
     #[must_use]
     pub const fn is_connected(&self) -> bool {
         matches!(self, Self::Connected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentInfo;
+    use super::AgentMode;
+    use super::McpServerInfo;
+    use super::McpStatus;
+    use super::ModelInfo;
+    use super::ModelRef;
+    use super::ModelUnavailable;
+    use super::check_model;
+
+    fn model(id: &str, provider_id: &str) -> ModelRef {
+        ModelRef {
+            id: id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            variant: None,
+        }
+    }
+
+    fn entry(id: &str, provider_id: &str) -> ModelInfo {
+        ModelInfo {
+            provider_id: provider_id.to_owned(),
+            id: id.to_owned(),
+            name: None,
+            kind: None,
+            enabled: true,
+            variants: Vec::new(),
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn an_empty_model_or_provider_id_matches_no_catalog_entry() {
+        let catalog = vec![entry("", "prov"), entry("m1", "")];
+        assert_eq!(
+            check_model(&model("", "prov"), Some(&catalog)),
+            Err(ModelUnavailable::Unknown)
+        );
+        assert_eq!(
+            check_model(&model("m1", ""), Some(&catalog)),
+            Err(ModelUnavailable::Unknown)
+        );
+        assert_eq!(
+            check_model(&model("  ", "prov"), Some(&catalog)),
+            Err(ModelUnavailable::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_named_enabled_model_still_passes() {
+        let catalog = vec![entry("m1", "prov")];
+        assert_eq!(check_model(&model("m1", "prov"), Some(&catalog)), Ok(()));
+    }
+
+    #[test]
+    fn unknown_agent_mode_and_mcp_status_deserialize_as_unknown() {
+        let agent: AgentInfo = serde_json::from_value(serde_json::json!({
+            "id": "a1", "name": "A", "mode": "future-mode", "hidden": false
+        }))
+        .expect("unknown mode must not fail the catalog entry");
+        assert_eq!(agent.mode, AgentMode::Unknown);
+        assert!(!agent.mode.selectable());
+        assert!(!agent.mode.mentionable());
+        let server: McpServerInfo = serde_json::from_value(serde_json::json!({
+            "name": "srv", "status": "future-status"
+        }))
+        .expect("unknown MCP status must not fail the catalog entry");
+        assert_eq!(server.status, McpStatus::Unknown);
+        assert!(!server.status.is_connected());
     }
 }
