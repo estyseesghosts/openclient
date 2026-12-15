@@ -16,19 +16,22 @@ use harness_api::MentionDialect;
 /// leading quote or trailing prose punctuation. A quoted name uses the first
 /// quote character it does not contain, because the grammar has no escapes;
 /// backslashes stay literal, as Windows paths need.
+///
+/// Returns `None` when the name needs quotes but contains all three quote
+/// characters: no token the grammar parses could round-trip it, so the
+/// caller must refuse the insertion instead of sending a truncated name.
 #[must_use]
-pub fn mention_token(name: &str) -> String {
+pub fn mention_token(name: &str) -> Option<String> {
     let needs_quotes = name.contains(char::is_whitespace)
         || name.starts_with(['"', '\'', '`'])
         || name.ends_with([',', '.', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '`']);
     if !needs_quotes {
-        return format!("@{name}");
+        return Some(format!("@{name}"));
     }
     let quote = ['"', '\'', '`']
         .into_iter()
-        .find(|quote| !name.contains(*quote))
-        .unwrap_or('"');
-    format!("@{quote}{name}{quote}")
+        .find(|quote| !name.contains(*quote))?;
+    Some(format!("@{quote}{name}{quote}"))
 }
 
 /// Agents that may be mentioned: visible, and usable as a subagent.
@@ -120,14 +123,20 @@ mod tests {
             "notes.",
             "\"quoted",
         ] {
-            let token = mention_token(name);
+            let token = mention_token(name).expect("token");
             let text = format!("see {token} now");
             let found = crate::file_reference::find_file_mentions(&text);
             assert_eq!(found.len(), 1, "{token}");
             assert_eq!(found[0].path, name, "{token}");
         }
-        assert_eq!(mention_token("src/lib.rs"), "@src/lib.rs");
-        assert_eq!(mention_token("src/my file.rs"), "@\"src/my file.rs\"");
+        assert_eq!(mention_token("src/lib.rs").as_deref(), Some("@src/lib.rs"));
+        assert_eq!(
+            mention_token("src/my file.rs").as_deref(),
+            Some("@\"src/my file.rs\"")
+        );
+        // A name containing every quote character cannot be quoted in a
+        // grammar with no escapes, so no token is offered for it.
+        assert_eq!(mention_token("a \"b\" 'c' `d` e"), None);
     }
 
     #[test]
