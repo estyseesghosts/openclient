@@ -59,10 +59,11 @@ match client.settle_prompt(outcome, current_session.as_ref(), composer_empty) {
         // `finished.pending` names the exact session/draft;
         // `finished.disposition` is Remove, Restore or Keep.
     }
-    client_core::PromptSettlement::Stopped => { /* keep drafts, show notice */ }
     client_core::PromptSettlement::Ignored => { /* duplicate/cancelled completion */ }
 }
 ```
+
+A supervisor that stops before classifying the request still settles as `Finished` with a `Keep` disposition, so its draft is preserved and the notice explains the stop. There is no separate stopped settlement.
 
 Every `OperationOutcome<T>` carries the `OperationId`, `OperationKind`, optional
 session and typed result. A scope comparison against the visible session is
