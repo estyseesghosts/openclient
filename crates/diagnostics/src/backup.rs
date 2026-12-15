@@ -2,8 +2,10 @@
 //!
 //! Credentials live in the OS secure store and are deliberately absent from
 //! redb. This export carries only preferences and server *aliases*: URLs are
-//! stripped of userinfo, and raw identities are fingerprinted so a backup can
-//! be shared without becoming a server-targeting map.
+//! stripped of userinfo, and raw identities are pseudonymized with unsalted
+//! fingerprints. Pseudonymized is not anonymized: a low-entropy or guessable
+//! identity can be recovered by hashing candidates, so a backup can still
+//! correlate servers whose identities an adversary knows or can guess.
 
 use std::collections::BTreeMap;
 

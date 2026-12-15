@@ -36,8 +36,10 @@ impl DiagnosticReport {
 
     /// Adds a fingerprinted identifier under an allowlisted key.
     ///
-    /// The raw value is hashed and never retained, so a server ID or session
-    /// title cannot leak through a support bundle.
+    /// The raw value is hashed and never retained. The fingerprint is only a
+    /// pseudonym, though: it is an unsalted hash, so a guessable low-entropy
+    /// value can be recovered by hashing candidates. Treat fingerprints as
+    /// linkable correlations, not anonymized identifiers.
     pub fn add_identifier(&mut self, key: &'static str, value: &str) {
         self.identifiers.insert(key.to_owned(), fingerprint(value));
     }
@@ -92,6 +94,15 @@ mod tests {
         assert!(!encoded.contains("hunter2"));
         assert!(!encoded.contains("abcdefghijklmnopqrstuv"));
         assert_eq!(report.code(), "panic");
+    }
+
+    #[test]
+    fn a_panic_report_redacts_a_standalone_jwt() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let report = panic_report(7, &format!("panic: leaked {jwt} at src/app.rs"));
+        let encoded = report.to_json().to_string();
+        assert!(!encoded.contains(jwt));
+        assert!(!encoded.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
     }
 
     #[test]

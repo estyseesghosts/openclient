@@ -50,7 +50,15 @@ fn normalize_key(key: &str) -> String {
 fn is_denied(key: &str) -> bool {
     let normalized = normalize_key(key);
     DENIED_KEYS.iter().any(|denied| {
-        normalized == *denied || normalized.ends_with(denied) || normalized.starts_with(denied)
+        if normalized == *denied || normalized.ends_with(denied) {
+            return true;
+        }
+        // Compounds such as secretKey or passwordHash carry the sensitive
+        // word as a prefix. A same-prefix word whose remainder is not a known
+        // suffix (tokenCount, tokenizer, secretary) is not a secret field.
+        normalized
+            .strip_prefix(denied)
+            .is_some_and(|remainder| matches!(remainder, "hash" | "key" | "value"))
     })
 }
 
@@ -59,10 +67,8 @@ fn strip_controls(input: &str) -> String {
     let mut output = String::with_capacity(input.len().min(MAX_TEXT_CHARS));
     let mut chars = input.chars().peekable();
     let mut kept = 0;
+    let mut truncated = false;
     while let Some(character) = chars.next() {
-        if kept >= MAX_TEXT_CHARS {
-            break;
-        }
         if character == '\u{1b}' {
             match chars.next() {
                 Some('[') => {
@@ -89,11 +95,15 @@ fn strip_controls(input: &str) -> String {
             continue;
         }
         if character == '\n' || character == '\t' || !character.is_control() {
+            if kept >= MAX_TEXT_CHARS {
+                truncated = true;
+                break;
+            }
             output.push(character);
             kept += 1;
         }
     }
-    if kept >= MAX_TEXT_CHARS {
+    if truncated {
         output.push('\u{2026}');
     }
     output
@@ -136,7 +146,13 @@ pub fn redact_text(input: &str) -> String {
         let lowered = word.to_ascii_lowercase();
         let mut replaced = false;
 
-        if hide_next {
+        if hide_next && is_punctuation_only(word) {
+            // A punctuation word does not consume the shield: in
+            // "Bearer , <token>" the comma passes through and the token
+            // that follows it is still hidden.
+            output.push_str(word);
+            replaced = true;
+        } else if hide_next {
             output.push_str(REDACTED);
             hide_next = matches!(lowered.as_str(), "basic" | "bearer");
             replaced = true;
@@ -178,6 +194,10 @@ pub fn redact_text(input: &str) -> String {
     output
 }
 
+fn is_punctuation_only(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(|character| !character.is_alphanumeric())
+}
+
 fn looks_like_token(word: &str) -> bool {
     let core = word.trim_matches(|character: char| {
         matches!(character, ',' | ';' | ')' | '(' | '"' | '\'' | '.' | ':')
@@ -193,10 +213,42 @@ fn looks_like_token(word: &str) -> bool {
         || core.starts_with("sk-")
         || core.starts_with("xox")
         || core.starts_with("AKIA")
-        || core.contains("..") && core.split('.').count() == 3
+        || is_jwt_like(core)
 }
 
-/// Fingerprints an identifier for correlation without persisting the raw ID.
+/// A real JWT is three base64url segments joined by single dots. Requiring
+/// every segment to be at least 20 characters keeps ordinary dotted words
+/// (host names, file names) from being redacted while catching live tokens
+/// that arrive with no Bearer or token= context.
+fn is_jwt_like(core: &str) -> bool {
+    let mut segments = core.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let Some(second) = segments.next() else {
+        return false;
+    };
+    let Some(third) = segments.next() else {
+        return false;
+    };
+    if segments.next().is_some() {
+        return false;
+    }
+    [first, second, third].iter().all(|segment| {
+        segment.len() >= 20
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    })
+}
+
+/// Pseudonymizes an identifier for correlation without persisting the raw ID.
+///
+/// This is an unsalted hash truncated to 64 bits, so it is pseudonymized
+/// rather than anonymized. A low-entropy or guessable identifier (a short
+/// sequential server ID, say) can be recovered by hashing candidates, and
+/// fingerprints of the same value correlate across exports. Treat them as
+/// linkable pseudonyms, never as proof that the raw value is unknowable.
 #[must_use]
 pub fn fingerprint(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
@@ -273,6 +325,57 @@ mod tests {
         let redacted = redact_text(&text);
         assert!(!redacted.contains("title"));
         assert!(redacted.chars().count() <= 513);
+    }
+
+    #[test]
+    fn standalone_jwt_with_single_dots_is_redacted() {
+        let redacted = redact_text("leaked eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c in a panic");
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        assert!(!redacted.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn ordinary_dotted_words_are_not_redacted_as_jwts() {
+        let redacted = redact_text("visit www.example.test or open the file.name.txt");
+        assert!(redacted.contains("www.example.test"));
+        assert!(redacted.contains("file.name.txt"));
+    }
+
+    #[test]
+    fn exactly_full_text_is_not_marked_truncated() {
+        let text = "x".repeat(512);
+        let redacted = redact_text(&text);
+        assert_eq!(redacted, text);
+        assert!(!redacted.contains('\u{2026}'));
+        let over = redact_text(&"x".repeat(513));
+        assert!(over.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn key_redaction_does_not_drop_same_prefix_fields() {
+        let value = json!({
+            "tokenCount": 42,
+            "tokenizer": "bpe",
+            "secretary": "ada",
+            "legacy_token": "gone",
+            "secretKey": "gone",
+            "passwordHash": "gone"
+        });
+        let clean = redact_json(&value);
+        assert_eq!(clean["tokenCount"], 42);
+        assert_eq!(clean["tokenizer"], "bpe");
+        assert_eq!(clean["secretary"], "ada");
+        assert!(clean.get("legacy_token").is_none());
+        assert!(clean.get("secretKey").is_none());
+        assert!(clean.get("passwordHash").is_none());
+    }
+
+    #[test]
+    fn punctuation_word_does_not_consume_the_bearer_shield() {
+        let redacted = redact_text("Bearer , abcdefghijklmnopqrstuvwx");
+        assert!(!redacted.contains("abcdefghijklmnopqrstuvwx"));
+        assert!(redacted.contains(" , "));
     }
 
     #[test]
