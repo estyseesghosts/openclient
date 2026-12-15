@@ -122,12 +122,14 @@ impl<D> DraftCoordinator<D> {
     }
 
     /// Queues a prompt that has been handed to the supervisor.
+    /// Returns the composer generation, or `None` when this operation
+    /// identity is already in flight and the submission was refused.
     pub fn begin_submission(
         &mut self,
         operation: OperationId,
         session: SessionKey,
         draft: D,
-    ) -> u64 {
+    ) -> Option<u64> {
         self.admission
             .begin_submission(operation.get(), session, draft)
     }

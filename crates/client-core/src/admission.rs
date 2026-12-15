@@ -193,8 +193,15 @@ impl<D> AdmissionState<D> {
     /// Queues a prompt that has been handed to the supervisor.
     ///
     /// `action` is the caller's identity for the completion closure. It must be
-    /// unique among in-flight submissions; a reusable counter is sufficient.
-    pub fn begin_submission(&mut self, action: u64, session: SessionKey, draft: D) -> u64 {
+    /// unique among in-flight submissions; a reusable counter is sufficient,
+    /// and the coordinator that issues identities owns that uniqueness.
+    /// A duplicate is refused (`None`, state untouched): settling matches
+    /// the first entry with an action, so a duplicate would settle the
+    /// wrong draft.
+    pub fn begin_submission(&mut self, action: u64, session: SessionKey, draft: D) -> Option<u64> {
+        if self.pending.iter().any(|pending| pending.action == action) {
+            return None;
+        }
         let generation = self.edited(&session);
         self.pending.push_back(PendingSubmission {
             action,
@@ -203,7 +210,7 @@ impl<D> AdmissionState<D> {
             generation,
         });
         self.notice = None;
-        generation
+        Some(generation)
     }
 
     /// Applies a server-proved outcome to the submission that produced it.
@@ -360,6 +367,29 @@ mod tests {
             super::draft_disposition(&rejected(1), true, false, false),
             DraftDisposition::Keep
         );
+    }
+
+    #[test]
+    fn a_duplicate_action_id_is_refused_not_queued() {
+        let mut state = AdmissionState::new();
+        let first = session("ses_1");
+        assert!(state
+            .begin_submission(1, first.clone(), "first".to_owned())
+            .is_some());
+        assert_eq!(
+            state.begin_submission(1, session("ses_2"), "second".to_owned()),
+            None,
+            "a duplicate in-flight action must not queue behind the first"
+        );
+        assert_eq!(state.pending_len(), 1);
+        let finished = state
+            .finish(1, &unknown(1), Some(&first), true)
+            .expect("the first draft settles");
+        assert_eq!(finished.pending.draft, "first");
+        // Once settled, the identity may be reused.
+        assert!(state
+            .begin_submission(1, first, "again".to_owned())
+            .is_some());
     }
 
     #[test]
