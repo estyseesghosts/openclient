@@ -391,6 +391,74 @@ impl EventEnvelope {
                     to: data.to,
                 })
             }
+            "session.agent.selected" => {
+                let data: AgentSelectedData = self.data()?;
+                Ok(DecodedEvent::AgentSelected {
+                    session_id: data.session_id,
+                    agent: data.agent,
+                    previous: data.previous,
+                })
+            }
+            "session.model.selected" => {
+                let data: ModelSelectedData = self.data()?;
+                Ok(DecodedEvent::ModelSelected {
+                    session_id: data.session_id,
+                    model: data.model,
+                    previous: data.previous,
+                })
+            }
+            "session.retry.scheduled" => {
+                let data: RetryScheduledData = self.data()?;
+                Ok(DecodedEvent::RetryScheduled {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    attempt: data.attempt,
+                    at: data.at,
+                    error: data.error,
+                })
+            }
+            "session.step.started" => {
+                let data: StepStartedData = self.data()?;
+                Ok(DecodedEvent::StepStarted {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    agent: data.agent,
+                    model: data.model,
+                    started: data.started,
+                })
+            }
+            "session.step.ended" => {
+                let data: StepEndedData = self.data()?;
+                Ok(DecodedEvent::StepEnded {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    finish: data.finish,
+                    cost: data.cost,
+                    tokens: data.tokens,
+                })
+            }
+            "session.step.failed" => {
+                let data: StepFailedData = self.data()?;
+                Ok(DecodedEvent::StepFailed {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                    error: data.error,
+                })
+            }
+            "session.step.streamed" => {
+                let data: StepStreamedData = self.data()?;
+                Ok(DecodedEvent::StepStreamed {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                })
+            }
+            "session.step.first-token" => {
+                let data: StepStreamedData = self.data()?;
+                Ok(DecodedEvent::StepFirstToken {
+                    session_id: data.session_id,
+                    message_id: data.assistant_message_id,
+                })
+            }
             "session.usage.updated" => {
                 let data: UsageUpdatedData = self.data()?;
                 Ok(DecodedEvent::UsageUpdated {
@@ -796,6 +864,86 @@ pub enum DecodedEvent {
         /// Committed boundary.
         to: MessageId,
     },
+    /// The session's agent was switched, here or elsewhere.
+    AgentSelected {
+        /// Owning session.
+        session_id: SessionId,
+        /// Newly selected agent.
+        agent: String,
+        /// Previously selected agent, when reported.
+        previous: Option<String>,
+    },
+    /// The session's model was switched, here or elsewhere.
+    ModelSelected {
+        /// Owning session.
+        session_id: SessionId,
+        /// Newly selected model.
+        model: ModelRef,
+        /// Previously selected model, when reported.
+        previous: Option<ModelRef>,
+    },
+    /// A provider failure scheduled a retry of the step.
+    RetryScheduled {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Attempt number.
+        attempt: u64,
+        /// Millisecond timestamp of the next attempt.
+        at: u64,
+        /// Structured failure behind the retry.
+        error: StructuredError,
+    },
+    /// A model step started.
+    StepStarted {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Agent running the step.
+        agent: String,
+        /// Model running the step.
+        model: ModelRef,
+        /// Step start timestamp, when reported.
+        started: Option<u64>,
+    },
+    /// A model step ended.
+    StepEnded {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Finish reason as reported (stop, length, tool-calls, ...).
+        finish: String,
+        /// Cost of the step.
+        cost: Option<f64>,
+        /// Usage of the step.
+        tokens: Option<TokenUsage>,
+    },
+    /// A model step failed.
+    StepFailed {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+        /// Structured failure.
+        error: StructuredError,
+    },
+    /// A model step streamed output.
+    StepStreamed {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+    },
+    /// A model step produced its first token.
+    StepFirstToken {
+        /// Owning session.
+        session_id: SessionId,
+        /// Owning assistant message.
+        message_id: MessageId,
+    },
     /// Lifetime session usage changed.
     UsageUpdated {
         /// Owning session.
@@ -1170,6 +1318,84 @@ struct UsageUpdatedData {
     session_id: SessionId,
     cost: f64,
     tokens: TokenUsage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentSelectedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    agent: String,
+    #[serde(default)]
+    previous: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelSelectedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    model: ModelRef,
+    #[serde(default)]
+    previous: Option<ModelRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryScheduledData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    attempt: u64,
+    at: u64,
+    error: StructuredError,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepStartedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    agent: String,
+    model: ModelRef,
+    #[serde(default)]
+    started: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepEndedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    finish: String,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    tokens: Option<TokenUsage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepFailedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
+    error: StructuredError,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepStreamedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "assistantMessageID")]
+    assistant_message_id: MessageId,
 }
 
 #[derive(Deserialize)]
