@@ -180,7 +180,10 @@ pub(crate) fn a_headless_reader_recovers_drafts_like_the_desktop() {
         server,
         identity::SessionId::try_new("ses_shared").expect("session"),
     );
-    let headless = DraftScope::new(session.clone(), DraftOrigin::Reader("core-consumer".into()));
+    let headless = DraftScope::new(
+        session.clone(),
+        DraftOrigin::reader("core-consumer").expect("core-consumer is a valid reader name"),
+    );
     let desktop = DraftScope::new(session.clone(), DraftOrigin::Desktop);
     let server = session.server();
     {

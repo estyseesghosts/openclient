@@ -433,3 +433,81 @@ impl PreparedQueueMutation {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
+    use identity::MessageId;
+    use identity::OperationTarget;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::PreparedQueueMutation;
+    use super::QueueMutation;
+    use crate::operation::OperationId;
+
+    #[tokio::test]
+    async fn without_a_durable_inbox_no_queue_mutation_is_prepared() {
+        let fake = fake_opencode::FakeServer::start(fake_opencode::server::FakeConfig::default())
+            .await
+            .expect("fake server");
+        let server = ServerId::new();
+        let session = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+        let target = OperationTarget::new(
+            session.clone(),
+            BindingRevision::INITIAL,
+            ConnectionEpoch::INITIAL,
+        );
+        let endpoint = transport::ServerEndpoint::parse(
+            &fake.base_url(),
+            transport::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let handle = runtime::spawn(runtime::SupervisorConfig {
+            server,
+            connection: runtime::ConnectionSpec {
+                connector: backend_opencode::OpenCodeConnector::shared(
+                    endpoint,
+                    None,
+                    transport::ClientLimits::default(),
+                ),
+            },
+            initial_session: None,
+            storage: None,
+            residency: runtime::ResidencyBudget::default(),
+        });
+        let mutation = QueueMutation::Cancel {
+            inbox_id: MessageId::try_new("msg_1").expect("message id"),
+        };
+
+        assert!(
+            PreparedQueueMutation::new_gated(
+                OperationId::new(1),
+                session.clone(),
+                target.clone(),
+                mutation.clone(),
+                handle.clone(),
+                false,
+            )
+            .is_none(),
+            "without a durable inbox nothing is prepared"
+        );
+        assert!(
+            PreparedQueueMutation::new_gated(
+                OperationId::new(2),
+                session,
+                target,
+                mutation,
+                handle.clone(),
+                true,
+            )
+            .is_some(),
+            "with a durable inbox the mutation is prepared"
+        );
+
+        handle.shutdown().await;
+        fake.shutdown();
+    }
+}
