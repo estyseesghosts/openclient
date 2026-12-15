@@ -203,3 +203,24 @@ async fn the_least_recently_used_session_is_released_first() {
         .expect("shutdown");
     fake.shutdown();
 }
+
+#[tokio::test]
+async fn zero_capacity_is_rejected_instead_of_opening_an_unheld_view() {
+    let fake = FakeServer::start(fake_config()).await.expect("fake");
+    let server = ServerId::new();
+    let handle = ready(&fake, server).await;
+
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hot = HotSessions::new(handle.clone(), 0);
+    }));
+    assert!(
+        rejected.is_err(),
+        "capacity zero must be rejected, not silently accepted"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}

@@ -9,6 +9,7 @@
 //! the wire request, its authority and the exact target.
 
 use std::future::Future;
+use std::time::Duration;
 
 use harness_api::FormAnswer;
 use harness_api::ModelRef;
@@ -135,10 +136,12 @@ impl<'client, D> PreparedPrompt<'client, D> {
     ) -> impl Future<Output = OperationOutcome<SubmissionOutcome>> + Send + use<D> {
         // Identities come from this coordinator's own counter, so a
         // duplicate here would mean the counter itself was reused.
-        let _registered =
-            self.drafts
-                .begin_submission(self.operation, self.session.clone(), self.draft);
-        debug_assert!(_registered.is_some(), "operation identities are unique");
+        let _registered = self
+            .drafts
+            .begin_submission(self.operation, self.session.clone(), self.draft)
+            .expect(
+                "operation identities are unique: a duplicate means the issuing                  coordinator reused its counter, so settlement would have no                  pending submission to retire",
+            );
         // Created outside the future so that dropping it unpolled is reported.
         let mut guard = self.drafts.guard(self.operation);
         let Self {
@@ -268,9 +271,7 @@ impl PreparedSideQuestion {
             })
             .await;
         let result = match sent {
-            Ok(()) => receiver
-                .await
-                .map_err(|_| runtime::RuntimeError::SupervisorStopped),
+            Ok(()) => await_side_question(receiver, SIDE_QUESTION_TIMEOUT).await,
             Err(error) => Err(error),
         };
         OperationOutcome::new(
@@ -279,6 +280,24 @@ impl PreparedSideQuestion {
             Some(self.session),
             result,
         )
+    }
+}
+
+/// How long a side-question dispatch waits for the supervisor's answer.
+///
+/// The transport bounds one generation request at 30s; this bound gives the
+/// supervisor's queueing and completion path the same again before the
+/// dispatch is given up as stopped, instead of hanging forever on a sender
+/// a wedged supervisor never completes or drops.
+const SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn await_side_question(
+    receiver: tokio::sync::oneshot::Receiver<SideQuestionOutcome>,
+    bound: Duration,
+) -> Result<SideQuestionOutcome, runtime::RuntimeError> {
+    match tokio::time::timeout(bound, receiver).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(_)) | Err(_) => Err(runtime::RuntimeError::SupervisorStopped),
     }
 }
 
@@ -638,6 +657,11 @@ impl PreparedAgentSwitch {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use runtime::SideQuestionOutcome;
+
+    use super::await_side_question;
     use super::ActionCoordinator;
 
     #[test]
@@ -653,6 +677,33 @@ mod tests {
         assert_eq!(
             actions.issue(),
             crate::operation::OperationId::new(u64::MAX)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wedged_supervisor_cannot_hang_a_side_question_forever() {
+        let (_sender, receiver) = tokio::sync::oneshot::channel::<SideQuestionOutcome>();
+        let result = await_side_question(receiver, Duration::from_millis(10)).await;
+        assert_eq!(
+            result,
+            Err(runtime::RuntimeError::SupervisorStopped),
+            "a sender that never completes settles as stopped at the bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_side_question_passes_through_the_bound() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        sender
+            .send(SideQuestionOutcome::Refused {
+                reason: "question is empty".into(),
+            })
+            .expect("receiver is waiting");
+        assert_eq!(
+            await_side_question(receiver, Duration::from_secs(5)).await,
+            Ok(SideQuestionOutcome::Refused {
+                reason: "question is empty".into(),
+            })
         );
     }
 

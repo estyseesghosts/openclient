@@ -14,6 +14,7 @@ use runtime::Capability;
 /// The three variants are states of one immediate action, not a persistent
 /// mode. Nothing is stored: the action is derived from live session state and
 /// the transient steer modifier.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ComposerAction {
     /// The session is idle; submit the draft into the conversation.

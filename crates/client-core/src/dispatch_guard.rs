@@ -12,9 +12,15 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
-use std::sync::PoisonError;
 
 use crate::operation::OperationId;
+
+/// Most dropped-dispatch reports the ledger holds before it refuses more.
+///
+/// The owner drains on every retirement pass, so reaching this bound means
+/// it has stopped draining; one entry per abandoned dispatch would otherwise
+/// leak for the life of the coordinator.
+pub(crate) const MAX_RETIRED_REPORTS: usize = 1024;
 
 /// What can be proven about a request whose future was dropped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +53,15 @@ impl RetirementLedger {
         std::mem::take(&mut *self.lock())
     }
 
+    fn push(&self, report: (OperationId, Admission)) {
+        let mut held = self.lock();
+        assert!(
+            held.len() < MAX_RETIRED_REPORTS,
+            "retirement ledger is full: its owner must drain dropped dispatches instead of growing it without bound"
+        );
+        held.push(report);
+    }
+
     /// Puts reports back, ahead of later ones, for callers that could not
     /// classify them yet. A report is never silently consumed.
     pub(crate) fn restore(&self, mut reports: Vec<(OperationId, Admission)>) {
@@ -54,13 +69,21 @@ impl RetirementLedger {
             return;
         }
         let mut held = self.lock();
-        reports.extend(std::mem::take(&mut *held));
+        assert!(
+            reports.len() + held.len() <= MAX_RETIRED_REPORTS,
+            "retirement ledger is full: its owner must drain dropped dispatches instead of growing it without bound"
+        );
+        // The lock is held for the whole splice: restored reports stay ahead
+        // of later ones and no intermediate empty state is ever published.
+        let existing = std::mem::take(&mut *held);
+        reports.extend(existing);
         *held = reports;
     }
 
-    // Every update is a single push or take, so a poisoned list is still whole.
     fn lock(&self) -> MutexGuard<'_, Vec<(OperationId, Admission)>> {
-        self.dropped.lock().unwrap_or_else(PoisonError::into_inner)
+        self.dropped
+            .lock()
+            .expect("retirement ledger poisoned: a thread panicked while holding it, so its reports cannot be trusted")
     }
 }
 
@@ -87,7 +110,7 @@ impl DispatchGuard {
 impl Drop for DispatchGuard {
     fn drop(&mut self) {
         if let Some(ledger) = self.ledger.take() {
-            ledger.lock().push((self.operation, self.admission));
+            ledger.push((self.operation, self.admission));
         }
     }
 }
@@ -96,6 +119,7 @@ impl Drop for DispatchGuard {
 mod tests {
     use super::Admission;
     use super::RetirementLedger;
+    use super::MAX_RETIRED_REPORTS;
     use crate::operation::OperationId;
 
     #[test]
@@ -115,5 +139,14 @@ mod tests {
             ]
         );
         assert!(ledger.drain().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "retirement ledger is full")]
+    fn an_owner_that_stops_draining_hits_the_bound() {
+        let ledger = RetirementLedger::default();
+        for index in 0..=MAX_RETIRED_REPORTS {
+            drop(ledger.guard(OperationId::new(index as u64 + 1)));
+        }
     }
 }

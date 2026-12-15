@@ -198,6 +198,9 @@ fn completion_follows_the_cursor_anywhere_in_the_draft() {
     assert_eq!(before.path, "a b");
     // A cursor inside a multi-byte character is refused, not sliced.
     assert_eq!(active_mention("@é", 2), None);
+    // A stale cursor past the end of a shrunk draft is refused, not sliced.
+    assert_eq!(active_mention("abc", 100), None);
+    assert_eq!(active_mention("@é", usize::MAX), None);
 }
 
 #[test]

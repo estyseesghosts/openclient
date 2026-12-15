@@ -70,10 +70,13 @@ impl RequestOwnership {
 
 /// Classifies one request against the displayed session.
 ///
-/// `sessions` must be the catalog for the displayed session's server. A
-/// cross-server request is classified as [`RequestOwnership::ForeignServer`]
-/// before any identifier is compared, so identical upstream session ids on two
-/// hosts can never be confused.
+/// Only summaries on the displayed session's server are consulted, so a
+/// mixed catalog cannot reparent a chain onto a foreign session that reuses
+/// an upstream id. When the catalog lists one session id twice, the first
+/// summary wins and later duplicates are ignored. A cross-server request is
+/// classified as [`RequestOwnership::ForeignServer`] before any identifier
+/// is compared, so identical upstream session ids on two hosts can never be
+/// confused.
 #[must_use]
 pub fn request_ownership(
     displayed: &SessionKey,
@@ -86,10 +89,13 @@ pub fn request_ownership(
     if displayed == request {
         return RequestOwnership::Direct;
     }
-    let by_id: BTreeMap<&SessionId, &SessionSummary> = sessions
-        .iter()
-        .map(|summary| (summary.key.session(), summary))
-        .collect();
+    let mut by_id: BTreeMap<&SessionId, &SessionSummary> = BTreeMap::new();
+    for summary in sessions {
+        if summary.key.server() != displayed.server() {
+            continue;
+        }
+        by_id.entry(summary.key.session()).or_insert(summary);
+    }
     let mut current = request.clone();
     for depth in 1..=MAX_ANCESTRY_DEPTH {
         let Some(summary) = by_id.get(&current.session()) else {
@@ -210,6 +216,42 @@ mod tests {
         assert_eq!(
             request_ownership(&root, &[], &foreign),
             RequestOwnership::ForeignServer
+        );
+    }
+
+    #[test]
+    fn a_foreign_summary_cannot_reparent_a_chain() {
+        let server = ServerId::new();
+        let foreign_server = ServerId::new();
+        let root = session(server, "ses_root");
+        let child = session(server, "ses_child");
+        let foreign_child = session(foreign_server, "ses_child");
+        // The foreign duplicate (listed last, so it would have won a
+        // last-wins map) claims the displayed session as its parent.
+        let catalog = vec![
+            summary(&root, None),
+            summary(&child, None),
+            summary(&foreign_child, Some("ses_root")),
+        ];
+        assert_eq!(
+            request_ownership(&root, &catalog, &child),
+            RequestOwnership::ForeignSession
+        );
+    }
+
+    #[test]
+    fn the_first_duplicate_summary_wins() {
+        let server = ServerId::new();
+        let root = session(server, "ses_root");
+        let child = session(server, "ses_child");
+        let catalog = vec![
+            summary(&child, Some("ses_root")),
+            summary(&child, None),
+            summary(&root, None),
+        ];
+        assert_eq!(
+            request_ownership(&root, &catalog, &child),
+            RequestOwnership::Descendant { depth: 1 }
         );
     }
 

@@ -61,8 +61,19 @@ pub struct HotSessions {
 
 impl HotSessions {
     /// Creates an empty set holding at most `capacity` sessions.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` is zero: a set that holds nothing cannot
+    /// honour `open`, which promises a held view, so zero is a programming
+    /// error rather than a way to disable retention. Callers that want no
+    /// hot set should not build one.
     #[must_use]
     pub fn new(handle: ServerHandle, capacity: usize) -> Self {
+        assert!(
+            capacity > 0,
+            "hot session capacity must be at least one; zero holds nothing and open cannot honour its contract"
+        );
         Self {
             handle,
             capacity,

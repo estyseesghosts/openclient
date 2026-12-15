@@ -15,6 +15,10 @@ use super::DraftScope;
 use super::Recovery;
 use super::StoredComposer;
 
+fn reader_origin(name: &str) -> DraftOrigin {
+    DraftOrigin::reader(name).expect("valid reader name")
+}
+
 fn session(server: ServerId, id: &str) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(id).expect("session id"))
 }
@@ -58,17 +62,14 @@ fn desktop_keeps_its_earlier_scope_and_readers_get_their_own() {
     let server = ServerId::new();
     let a = session(server, "ses_a");
     let desktop = DraftScope::new(a.clone(), DraftOrigin::Desktop);
-    let terminal = DraftScope::new(a.clone(), DraftOrigin::Reader("margarita".into()));
+    let terminal = DraftScope::new(a.clone(), reader_origin("margarita"));
     assert_eq!(desktop.key(), "ses_a");
     assert_eq!(terminal.key(), "\u{1f}9:margarita:ses_a");
     let impostor = DraftScope::new(session(server, "ses_1@margarita"), DraftOrigin::Desktop);
-    let reader = DraftScope::new(
-        session(server, "ses_1"),
-        DraftOrigin::Reader("margarita".into()),
-    );
+    let reader = DraftScope::new(session(server, "ses_1"), reader_origin("margarita"));
     assert_ne!(impostor.key(), reader.key());
-    let split_a = DraftScope::new(session(server, "c"), DraftOrigin::Reader("a:b".into()));
-    let split_b = DraftScope::new(session(server, "b:c"), DraftOrigin::Reader("a".into()));
+    let split_a = DraftScope::new(session(server, "c"), reader_origin("a:b"));
+    let split_b = DraftScope::new(session(server, "b:c"), reader_origin("a"));
     assert_ne!(split_a.key(), split_b.key());
     assert_eq!(DraftOrigin::reader(""), None);
     assert_eq!(DraftOrigin::reader("bad\u{7f}"), None);
@@ -85,8 +86,8 @@ fn two_readers_drafting_a_and_b_never_clear_each_other() {
     let server = ServerId::new();
     let (a, b) = (session(server, "ses_a"), session(server, "ses_b"));
     let desktop_a = DraftScope::new(a.clone(), DraftOrigin::Desktop);
-    let terminal_a = DraftScope::new(a.clone(), DraftOrigin::Reader("margarita".into()));
-    let terminal_b = DraftScope::new(b.clone(), DraftOrigin::Reader("margarita".into()));
+    let terminal_a = DraftScope::new(a.clone(), reader_origin("margarita"));
+    let terminal_b = DraftScope::new(b.clone(), reader_origin("margarita"));
     for (scope, text, revision) in [
         (&desktop_a, "desktop A", 1),
         (&terminal_a, "terminal A", 2),
@@ -181,7 +182,7 @@ fn a_draft_comes_back_after_restart_but_not_over_new_typing() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("drafts.redb");
     let a = session(ServerId::new(), "ses_a");
-    let scope = DraftScope::new(a.clone(), DraftOrigin::Reader("cli".into()));
+    let scope = DraftScope::new(a.clone(), reader_origin("cli"));
     {
         let store = Store::open(&path).expect("open");
         store

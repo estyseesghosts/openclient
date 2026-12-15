@@ -9,6 +9,7 @@ use harness_api::ModelInfo;
 use runtime::Feature;
 
 /// One client-owned command.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalCommand {
     /// Compact the session context.
@@ -327,7 +328,10 @@ impl ModelChoice {
         };
         let (provider, model) = reference.split_once('/')?;
         let blank = |part: &str| part.is_empty() || part.contains(char::is_whitespace);
-        if blank(provider) || blank(model) || variant.is_some_and(blank) {
+        if blank(provider)
+            || blank(model)
+            || variant.is_some_and(|part| blank(part) || part.contains('#'))
+        {
             return None;
         }
         Some(Self {
@@ -583,7 +587,7 @@ mod tests {
                 variant: Some("high".into()),
             })))
         );
-        for malformed in ["llama", "/llama", "a/", "a/b#", "a/b c"] {
+        for malformed in ["llama", "/llama", "a/", "a/b#", "a/b c", "a/b#c#d"] {
             assert_eq!(
                 parse(LocalCommand::Model, malformed),
                 Err(ArgumentError::Malformed),

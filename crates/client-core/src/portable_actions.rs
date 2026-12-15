@@ -328,25 +328,6 @@ pub enum QueueMutation {
     },
 }
 
-impl QueueMutation {
-    /// Whether this mutation needs a durable server inbox. Every queue
-    /// mutation does: a harness that only steers has no parked item to
-    /// retarget or cancel.
-    #[must_use]
-    pub fn requires_inbox(&self) -> bool {
-        match self {
-            Self::SetDelivery { .. } | Self::Cancel { .. } => true,
-        }
-    }
-
-    /// Whether a harness with the given inbox support may prepare this
-    /// mutation at all.
-    #[must_use]
-    pub fn is_supported(&self, inbox_supported: bool) -> bool {
-        !self.requires_inbox() || inbox_supported
-    }
-}
-
 /// One explicit job-cancel request captured against the owning session.
 #[must_use]
 pub struct PreparedJobCancel {
@@ -426,9 +407,10 @@ impl PreparedQueueMutation {
         handle: ServerHandle,
         inbox_supported: bool,
     ) -> Option<Self> {
-        mutation
-            .is_supported(inbox_supported)
-            .then(|| Self::new(operation, session, target, mutation, handle))
+        // Every queue mutation needs a durable server inbox: a harness
+        // that only steers has no parked item to retarget or cancel, so
+        // nothing is prepared without one.
+        inbox_supported.then(|| Self::new(operation, session, target, mutation, handle))
     }
 
     /// Dispatches once and returns the runtime's classified outcome.
@@ -449,30 +431,5 @@ impl PreparedQueueMutation {
             Some(self.session),
             result,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use harness_api::Delivery;
-    use identity::MessageId;
-
-    use super::QueueMutation;
-
-    #[test]
-    fn every_queue_mutation_needs_a_durable_inbox() {
-        let id = MessageId::try_new("msg_1").expect("message id");
-        let cancel = QueueMutation::Cancel {
-            inbox_id: id.clone(),
-        };
-        let steer = QueueMutation::SetDelivery {
-            inbox_id: id,
-            delivery: Delivery::Steer,
-        };
-        for mutation in [cancel, steer] {
-            assert!(mutation.requires_inbox());
-            assert!(!mutation.is_supported(false));
-            assert!(mutation.is_supported(true));
-        }
     }
 }

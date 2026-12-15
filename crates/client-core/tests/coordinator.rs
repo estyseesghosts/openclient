@@ -381,8 +381,8 @@ async fn queue_and_revert_prepare_against_a_harness_that_offers_them() {
     // which reports both the durable inbox and staged rewind; the
     // preparations must therefore succeed (the refused side, for a
     // harness reporting neither, is pinned by the unit gates on
-    // `OperationKind::supported_by`, `QueueMutation::is_supported`
-    // and `LocalCommand::is_visible`).
+    // `OperationKind::supported_by` and `LocalCommand::is_visible`,
+    // and by the `"inbox_supported"` gate in `PreparedQueueMutation::new_gated`).
     let fake = FakeServer::start(fake_config()).await.expect("fake server");
     let server = ServerId::new();
     let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));

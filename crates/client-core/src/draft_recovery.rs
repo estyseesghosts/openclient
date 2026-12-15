@@ -23,6 +23,37 @@ use storage_redb::AttachmentDescriptor;
 use storage_redb::DraftRecord;
 use storage_redb::SubmissionRecord;
 
+/// The stable name of a non-desktop reader.
+///
+/// The name must be non-empty and carry no control characters, because it is
+/// baked into the storage key. The field is private and the only constructor
+/// is the validating one in this module, so a `DraftOrigin::Reader` cannot
+/// be built with an unchecked name from outside it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DraftReaderName(String);
+
+impl DraftReaderName {
+    fn new(name: String) -> Option<Self> {
+        if name.is_empty() || name.chars().any(char::is_control) {
+            None
+        } else {
+            Some(Self(name))
+        }
+    }
+
+    /// The validated reader name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DraftReaderName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 /// Which client typed a draft.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum DraftOrigin {
@@ -31,7 +62,7 @@ pub enum DraftOrigin {
     Desktop,
     /// Another reader, named stably across restarts (for example
     /// `"margarita"` or `"cli"`), so that its drafts come back after one.
-    Reader(String),
+    Reader(DraftReaderName),
 }
 
 impl DraftOrigin {
@@ -39,11 +70,15 @@ impl DraftOrigin {
     /// characters, because it is baked into the storage key.
     #[must_use]
     pub fn reader(name: impl Into<String>) -> Option<Self> {
-        let name = name.into();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            None
-        } else {
-            Some(Self::Reader(name))
+        DraftReaderName::new(name.into()).map(Self::Reader)
+    }
+
+    /// The validated name of a named reader, when this origin is one.
+    #[must_use]
+    pub const fn reader_name(&self) -> Option<&DraftReaderName> {
+        match self {
+            Self::Reader(name) => Some(name),
+            Self::Desktop => None,
         }
     }
 }
@@ -87,7 +122,9 @@ impl DraftScope {
         let session = self.session.session().as_str();
         match &self.origin {
             DraftOrigin::Desktop => session.to_owned(),
-            DraftOrigin::Reader(name) => format!("\u{1f}{}:{name}:{session}", name.len()),
+            DraftOrigin::Reader(name) => {
+                format!("\u{1f}{}:{name}:{session}", name.as_str().len())
+            }
         }
     }
 

@@ -35,6 +35,7 @@ pub enum ServerLocality {
 }
 
 /// Freshness of one server's cached view.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverviewFreshness {
     /// The connection is live and the data is current.
@@ -193,6 +194,7 @@ pub struct OverviewProject {
 }
 
 /// Overview filters shared by every client.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverviewFilter {
     /// Every session, including archived and cached rows.
@@ -232,6 +234,14 @@ pub struct SessionOverview {
 impl SessionOverview {
     pub(crate) fn invalidate_server(&mut self, server: ServerId) {
         self.sources.retain(|source| source.server != server);
+        let published = self.projects.len();
+        self.projects.retain(|project| project.server != server);
+        if self.projects.len() != published {
+            let mut projects = std::mem::take(&mut self.projects);
+            Self::reindex(&mut projects, &mut self.by_key);
+            self.projects = projects;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Creates an empty overview.
@@ -281,7 +291,7 @@ impl SessionOverview {
                     right.location.as_str(),
                 ))
         });
-        self.reindex(&mut projects, &mut by_key);
+        Self::reindex(&mut projects, &mut by_key);
 
         self.sources = next_sources;
         self.projects = projects;
@@ -384,11 +394,7 @@ impl SessionOverview {
         }
     }
 
-    fn reindex(
-        &self,
-        projects: &mut [OverviewProject],
-        by_key: &mut HashMap<SessionKey, (usize, usize)>,
-    ) {
+    fn reindex(projects: &mut [OverviewProject], by_key: &mut HashMap<SessionKey, (usize, usize)>) {
         by_key.clear();
         for (project_index, project) in projects.iter().enumerate() {
             for (session_index, session) in project.sessions.iter().enumerate() {
@@ -589,6 +595,64 @@ mod tests {
         assert_eq!(overview.sessions().count(), 2);
         assert_eq!(overview.filtered(OverviewFilter::Local).count(), 1);
         assert_eq!(overview.filtered(OverviewFilter::Remote).count(), 1);
+    }
+
+    #[test]
+    fn invalidating_a_server_drops_its_rows_and_they_stay_dropped() {
+        let gone = ServerId::new();
+        let kept = ServerId::new();
+        let gone_snapshot = snapshot(
+            gone,
+            vec![session(gone, "ses_gone", "prj", false)],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        let kept_snapshot = snapshot(
+            kept,
+            vec![session(kept, "ses_kept", "prj", false)],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        let mut overview = SessionOverview::new();
+        assert!(overview.refresh(&[
+            OverviewInput {
+                snapshot: &gone_snapshot,
+                locality: ServerLocality::Local,
+            },
+            OverviewInput {
+                snapshot: &kept_snapshot,
+                locality: ServerLocality::Remote,
+            },
+        ]));
+        assert_eq!(overview.sessions().count(), 2);
+        let revision = overview.revision();
+
+        overview.invalidate_server(gone);
+        assert_eq!(
+            overview.sessions().count(),
+            1,
+            "rows of the gone server stay published"
+        );
+        assert!(overview
+            .session(&SessionKey::new(
+                gone,
+                SessionId::try_new("ses_gone").expect("session id"),
+            ))
+            .is_none());
+        assert!(
+            overview.revision() > revision,
+            "dropping rows bumps the revision"
+        );
+
+        // A later refresh that omits the invalidated server must not
+        // resurrect its rows, even though every remaining source matches.
+        assert!(!overview.refresh(&[OverviewInput {
+            snapshot: &kept_snapshot,
+            locality: ServerLocality::Remote,
+        }]));
+        assert_eq!(overview.sessions().count(), 1);
     }
 
     #[test]

@@ -69,6 +69,8 @@ pub enum ReferenceError {
     InvalidDirectory,
     /// The harness sends typed text unchanged, so no server URI exists.
     NoUriDialect,
+    /// The mention span does not fall on character boundaries in the draft.
+    InvalidSpan,
 }
 
 impl std::fmt::Display for ReferenceError {
@@ -83,6 +85,9 @@ impl std::fmt::Display for ReferenceError {
             }
             Self::NoUriDialect => {
                 formatter.write_str("this harness sends typed text unchanged and takes no file URI")
+            }
+            Self::InvalidSpan => {
+                formatter.write_str("the reference span is not on a character boundary")
             }
         }
     }
@@ -285,10 +290,11 @@ pub fn find_file_mentions(text: &str) -> Vec<FileMention> {
 
 /// The reference being typed at `cursor`, a byte offset into `text`.
 ///
-/// Returns `None` when the cursor is not on a character boundary.
+/// Returns `None` when the cursor is past the end of the text or is not on a
+/// character boundary.
 #[must_use]
 pub fn active_mention(text: &str, cursor: usize) -> Option<FileMention> {
-    if cursor == 0 || !text.is_char_boundary(cursor) || cursor > text.len() {
+    if cursor == 0 || cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
     }
     let before = &text[..cursor];
@@ -549,9 +555,18 @@ pub fn draft_references_with_policy(
     }
     let mut references = DraftReferences::default();
     for mention in find_file_mentions(text) {
+        let (Some(start), Some(end)) = (
+            byte_to_utf16(text, mention.start),
+            byte_to_utf16(text, mention.end),
+        ) else {
+            return Err(Box::new(RefusedReference {
+                mention,
+                error: ReferenceError::InvalidSpan,
+            }));
+        };
         let span = harness_api::PromptMention {
-            start: byte_to_utf16(text, mention.start).unwrap_or_default() as u64,
-            end: byte_to_utf16(text, mention.end).unwrap_or_default() as u64,
+            start: start as u64,
+            end: end as u64,
             text: mention.text.clone(),
         };
         if is_bare_agent_name(&mention) && agents.contains(&mention.path) {
