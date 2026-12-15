@@ -94,7 +94,7 @@ pub(crate) fn a_default_never_changes_effort_silently() {
         Some(&saved),
         None,
         Some(&models),
-        &[],
+        Some(&[]),
     );
     assert_eq!(resolved.model, None);
     assert_eq!(resolved.model_source, ChoiceSource::ServerDefault);

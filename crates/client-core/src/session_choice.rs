@@ -91,17 +91,19 @@ fn agent_available(wanted: &str, catalog: &[AgentInfo]) -> bool {
 /// for the model and the agent separately, against the catalogs of the
 /// location the session is created in.
 ///
-/// `models` is `None` while that location's model list has not loaded. The
-/// first model in precedence is then kept unchecked rather than replaced by
-/// a lower layer or the server default; the runtime refuses creation until
-/// the list confirms it, so no other model is ever used in its place.
+/// `models` and `agents` are each `None` while that location's list has
+/// not loaded. The first value in precedence is then kept unchecked
+/// rather than replaced by a lower layer or the server default; the
+/// runtime refuses creation until the lists confirm it, so no other
+/// model or agent is ever used in its place. An empty but loaded list
+/// is different: a pin it does not contain is skipped with a notice.
 #[must_use]
 pub fn resolve_session_choice(
     explicit: &SessionPreference,
     project: Option<&SessionPreference>,
     application: Option<&SessionPreference>,
     models: Option<&[ModelInfo]>,
-    agents: &[AgentInfo],
+    agents: Option<&[AgentInfo]>,
 ) -> ResolvedChoice {
     let layers = [
         (Some(explicit), ChoiceSource::Explicit),
@@ -140,7 +142,8 @@ pub fn resolve_session_choice(
             .as_ref()
             .filter(|_| resolved.agent.is_none())
         {
-            if agent_available(agent, agents) {
+            let agent_known = agents.is_none_or(|catalog| agent_available(agent, catalog));
+            if agent_known {
                 resolved.agent = Some(agent.clone());
             } else {
                 resolved.skipped.push(format!(
@@ -189,7 +192,7 @@ mod tests {
             Some(&preference("a", Some("max"), "helper")),
             Some(&preference("b", None, "build")),
             Some(&models),
-            &agents,
+            Some(&agents),
         );
         assert_eq!(resolved.model.as_ref().map(|m| m.id.as_str()), Some("b"));
         assert_eq!(resolved.model_source, ChoiceSource::ApplicationDefault);
@@ -201,7 +204,7 @@ mod tests {
             None,
             None,
             Some(&models),
-            &agents,
+            Some(&agents),
         );
         assert_eq!(none.model, None);
         assert_eq!(none.model_source, ChoiceSource::ServerDefault);
@@ -213,10 +216,22 @@ mod tests {
             Some(&preference("a", Some("max"), "build")),
             Some(&preference("b", None, "build")),
             None,
-            &agents,
+            Some(&agents),
         );
         assert_eq!(unloaded.model.as_ref().map(|m| m.id.as_str()), Some("a"));
         assert_eq!(unloaded.model_source, ChoiceSource::ProjectDefault);
         assert!(unloaded.skipped.is_empty());
+
+        // An unloaded agent list keeps the pinned agent the same way: an
+        // empty catalog used to read as absent and dropped the pin.
+        let unloaded_agents = resolve_session_choice(
+            &SessionPreference::default(),
+            Some(&preference("a", None, "build")),
+            None,
+            Some(&models),
+            None,
+        );
+        assert_eq!(unloaded_agents.agent.as_deref(), Some("build"));
+        assert!(unloaded_agents.skipped.is_empty());
     }
 }

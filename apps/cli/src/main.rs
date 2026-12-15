@@ -140,7 +140,7 @@ async fn run(options: Options) -> Result<ExitCode, String> {
             None,
             None,
             Some(&snapshot.models),
-            &snapshot.agents,
+            Some(&snapshot.agents),
         );
         // Never send with something other than what was asked for.
         if !resolved.skipped.is_empty() {
