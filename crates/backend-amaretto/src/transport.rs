@@ -44,6 +44,7 @@ use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 /// How long one request may wait for the daemon's reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -174,6 +175,19 @@ impl SessionCache {
             self.prompts.drain(..excess);
             self.prompts_evicted = true;
         }
+    }
+
+    /// Replaces the retained prompt set with the one an attach
+    /// snapshot carried. The snapshot is the daemon's whole
+    /// pending set by construction, so the cache is complete
+    /// again and any earlier eviction stops forcing attach
+    /// round-trips on every lookup.
+    pub(crate) fn replace_prompts(&mut self, prompt: Option<&Prompt>) {
+        self.prompts.clear();
+        if let Some(prompt) = prompt {
+            self.prompts.push(prompt.clone());
+        }
+        self.prompts_evicted = false;
     }
 }
 
@@ -320,6 +334,7 @@ pub(crate) struct Transport {
     notifications: broadcast::Sender<RawNotif>,
     shared: Arc<Mutex<SharedState>>,
     closed: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
 }
 
 /// Bounds daemon-supplied text before it reaches an error message.
@@ -361,6 +376,24 @@ fn daemon_error(code: &str, message: &str) -> BackendError {
         }
         _ => BackendError::new(ErrorKind::Unknown, text),
     }
+}
+
+/// The terminal error a locally shut down transport reports:
+/// admission is unknown, exactly like a lost connection.
+fn local_shutdown_error() -> BackendError {
+    BackendError::new(
+        ErrorKind::Transport,
+        "amaretto transport was shut down locally",
+    )
+}
+
+/// Resolves when the shutdown watch fires (or every sender is
+/// gone, which ends this generation just the same).
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
 }
 
 fn decode_reply(body: &Value) -> Reply {
@@ -522,10 +555,20 @@ impl Transport {
             state.terminal_error = None;
         }
         let closed = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
         {
             let closed = Arc::clone(&closed);
+            let mut shutdown_rx = shutdown_tx.subscribe();
             tokio::spawn(async move {
-                while let Some(envelope) = writer_rx.recv().await {
+                loop {
+                    let envelope = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut shutdown_rx) => break,
+                        next = writer_rx.recv() => match next {
+                            Some(envelope) => envelope,
+                            None => break,
+                        },
+                    };
                     if amaretto_proto::codec::write_frame(&mut write_half, &envelope)
                         .await
                         .is_err()
@@ -541,14 +584,26 @@ impl Transport {
             let shared = Arc::clone(&shared);
             let closed = Arc::clone(&closed);
             let notif_tx = notif_tx.clone();
+            let mut shutdown_rx = shutdown_tx.subscribe();
             tokio::spawn(async move {
                 let mut read_half = read_half;
                 let terminal: BackendError = loop {
-                    let read = tokio::time::timeout(
-                        idle_timeout,
-                        amaretto_proto::codec::read_frame(&mut read_half),
-                    )
-                    .await;
+                    // A local shutdown wins over a frame that is
+                    // still in flight: this generation is being
+                    // replaced, and folding its late frames into
+                    // the shared cache (or broadcasting them to
+                    // its old subscribers) would corrupt the
+                    // replacement generation that inherits both.
+                    let read = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut shutdown_rx) => {
+                            break local_shutdown_error();
+                        }
+                        read = tokio::time::timeout(
+                            idle_timeout,
+                            amaretto_proto::codec::read_frame(&mut read_half),
+                        ) => read,
+                    };
                     match read {
                         Err(_) => {
                             break BackendError::new(
@@ -557,6 +612,9 @@ impl Transport {
                             );
                         }
                         Ok(Ok(Some(frame))) => {
+                            if *shutdown_rx.borrow() {
+                                break local_shutdown_error();
+                            }
                             if frame.t == "reply" {
                                 if let Some(id) = frame.id {
                                     let waiter =
@@ -601,6 +659,7 @@ impl Transport {
             notifications: notif_tx,
             shared,
             closed,
+            shutdown: shutdown_tx,
         }
     }
 
@@ -609,10 +668,22 @@ impl Transport {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Marks this generation unusable, so the next caller reconnects
-    /// rather than reusing a transport that missed a re-attach.
+    /// Shuts this generation down for real, so the next caller
+    /// reconnects rather than reusing a transport that missed a
+    /// re-attach. The reader and writer tasks are signalled to
+    /// stop, pending waiters fail admission-unknown, and no
+    /// frame this generation still receives can fold into the
+    /// shared cache or reach its old subscribers: an orphaned
+    /// reader from a refused re-attach must not outlive the
+    /// generation that replaced it.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        let _ = self.shutdown.send(true);
+        if let Ok(mut pending) = self.pending.lock() {
+            for (_, waiter) in pending.drain() {
+                let _ = waiter.send(Err(local_shutdown_error()));
+            }
+        }
     }
 
     /// Why the reader stopped, when it stopped on a bad frame or EOF.
@@ -741,10 +812,7 @@ impl Transport {
         for event in &attach.events {
             note_unknown(cache, &event.kind);
         }
-        cache.prompts.clear();
-        if let Some(prompt) = &attach.prompt {
-            cache.prompts.push(prompt.clone());
-        }
+        cache.replace_prompts(attach.prompt.as_ref());
         cache.state = Some(attach.state);
         cache.status = attach.status.clone();
         cache.commands = Some(attach.commands.clone());
@@ -1011,6 +1079,90 @@ mod tests {
     }
 
     #[test]
+    fn an_attach_replacement_resets_prompts_evicted() {
+        use amaretto_proto::client::PromptKind;
+        let prompt = |prompt_id: &str| Prompt {
+            prompt_id: prompt_id.to_owned(),
+            tool_call_id: "call".to_owned(),
+            title: "Run?".to_owned(),
+            detail: "ls".to_owned(),
+            choices: Vec::new(),
+            kind: PromptKind::Approval,
+            allow_text: false,
+            text_placeholder: None,
+            timeout_s: None,
+            via_child: None,
+        };
+        let mut cache = SessionCache::default();
+        for n in 0..=MAX_PENDING_PROMPTS {
+            cache.note_prompt(prompt(&format!("p-{n}")));
+        }
+        assert!(cache.prompts_evicted, "over the cap evicts");
+        cache.replace_prompts(Some(&prompt("p-current")));
+        assert!(
+            !cache.prompts_evicted,
+            "an attach that fully replaces the set makes the cache complete again"
+        );
+        assert_eq!(cache.prompts.len(), 1);
+        assert!(cache.prompt_by_id("p-current").is_some());
+        cache.replace_prompts(None);
+        assert!(
+            !cache.prompts_evicted && cache.prompts.is_empty(),
+            "an attach carrying no prompt is complete and empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_closed_stops_the_reader_instead_of_orphaning_it() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("pair");
+        let transport = Transport::spawn(client_stream);
+        let mut notifications = transport.subscribe();
+        let server = tokio::spawn(async move {
+            let _request = server_reads_one(&mut server_stream).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Late frame from the dying generation: a committed
+            // event a replacement generation must never fold in.
+            let frame = Envelope::notify(
+                amaretto_proto::client::EVENT,
+                Some("s-1".to_owned()),
+                serde_json::json!({"event": {"seq": 42, "ts": "2026-01-01T00:00:42.000Z", "kind": "future.thing", "payload": {}}}),
+            );
+            let _ = amaretto_proto::codec::write_frame(&mut server_stream, &frame).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let in_flight = {
+            let transport = transport.clone();
+            tokio::spawn(async move {
+                transport
+                    .request_with_id("daemon.status", None, serde_json::json!({}))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        transport.mark_closed();
+        let error = tokio::time::timeout(Duration::from_secs(5), in_flight)
+            .await
+            .expect("shutdown settles the waiter instead of orphaning it")
+            .expect("task joins")
+            .expect_err("in-flight request fails on shutdown");
+        assert_eq!(error.kind, ErrorKind::Transport);
+        assert!(error.message.contains("shut down locally"), "{error:?}");
+        // Give the late frame time to arrive (and be refused).
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let lagged = tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await;
+        assert!(
+            lagged.is_err(),
+            "no frame from the shut-down generation reaches old subscribers: {lagged:?}"
+        );
+        let cache = transport.session_cache("s-1");
+        assert!(
+            cache.is_none(),
+            "the orphaned reader must not fold late frames into shared state: {cache:?}"
+        );
+        server.abort();
+    }
+
+    #[test]
     fn prompts_from_two_sessions_coexist_and_resolve_independently() {
         use amaretto_proto::client::PromptKind;
         use amaretto_proto::events::PromptChoice;
@@ -1158,6 +1310,7 @@ mod tests {
             notifications: notif_tx,
             shared: Arc::new(Mutex::new(SharedState::default())),
             closed: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::channel(false).0,
         };
         let error = tokio::time::timeout(
             Duration::from_secs(2),

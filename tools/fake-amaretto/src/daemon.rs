@@ -180,9 +180,12 @@ pub const UPLOAD_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum decoded bytes in one blob.append chunk (4 MiB).
 pub const UPLOAD_CHUNK_MAX: usize = 4 * 1024 * 1024;
 
-/// Frames queued for one client writer before the fake sheds
-/// sends to it instead of queueing without bound.
+/// Frames queued for one client writer before senders wait
+/// for room instead of dropping frames.
 const WRITER_CAPACITY: usize = 1_024;
+/// Serialized-size cap on one history page and one attach
+/// reply, matching the real daemon (6 MiB).
+pub const MAX_REPLY_BYTES: usize = 6 * 1024 * 1024;
 
 /// Received frames retained for test inspection. Past this, the
 /// oldest frame is dropped: a long-lived fake must not grow
@@ -420,8 +423,8 @@ impl FakeDaemon {
                 .map(|c| c.tx.clone())
                 .collect::<Vec<_>>()
         };
-        for tx in senders {
-            let _ = tx.try_send(frame.clone());
+        for tx in &senders {
+            enqueue(tx, frame.clone());
         }
     }
 
@@ -440,8 +443,8 @@ impl FakeDaemon {
                 .map(|c| c.tx.clone())
                 .collect::<Vec<_>>()
         };
-        for tx in senders {
-            let _ = tx.try_send(frame.clone());
+        for tx in &senders {
+            enqueue(tx, frame.clone());
         }
     }
 
@@ -807,10 +810,10 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
     }
     let hello_id = first.id.unwrap_or(0);
     if first.t != amaretto_proto::client::HELLO {
-        let _ = tx.try_send(bad_request(
-            hello_id,
-            "first frame must be hello".to_owned(),
-        ));
+        enqueue(
+            &tx,
+            bad_request(hello_id, "first frame must be hello".to_owned()),
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
         cleanup(&inner);
         writer_task.abort();
@@ -821,27 +824,33 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
         client: String::new(),
     });
     if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
-        let _ = tx.try_send(err_reply(
-            hello_id,
-            ErrorCode::ProtocolMismatch,
-            &format!(
-                "protocol mismatch: client {}, daemon {}",
-                hello.protocol,
-                amaretto_proto::PROTOCOL_VERSION
+        enqueue(
+            &tx,
+            err_reply(
+                hello_id,
+                ErrorCode::ProtocolMismatch,
+                &format!(
+                    "protocol mismatch: client {}, daemon {}",
+                    hello.protocol,
+                    amaretto_proto::PROTOCOL_VERSION
+                ),
             ),
-        ));
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
         cleanup(&inner);
         writer_task.abort();
         return;
     }
-    let _ = tx.try_send(Envelope::reply_ok(
-        hello_id,
-        body_value(HelloRes {
-            protocol: amaretto_proto::PROTOCOL_VERSION,
-            daemon: inner.scenario.daemon.clone(),
-        }),
-    ));
+    enqueue(
+        &tx,
+        Envelope::reply_ok(
+            hello_id,
+            body_value(HelloRes {
+                protocol: amaretto_proto::PROTOCOL_VERSION,
+                daemon: inner.scenario.daemon.clone(),
+            }),
+        ),
+    );
 
     loop {
         let frame = tokio::select! {
@@ -877,27 +886,27 @@ async fn dispatch(
     match frame.t.as_str() {
         amaretto_proto::client::CATALOG_AGENTS_LIST
         | amaretto_proto::client::CATALOG_MCP_LIST => {
-            let _ = tx.try_send(handle_catalog(inner, req_id, &frame.t, &frame.body));
+            enqueue(tx, handle_catalog(inner, req_id, &frame.t, &frame.body));
             false
         }
         amaretto_proto::client::SESSION_LIST => {
-            let _ = tx.try_send(handle_list(inner, req_id, &frame.body));
+            enqueue(tx, handle_list(inner, req_id, &frame.body));
             false
         }
         amaretto_proto::client::SESSION_CREATE => {
-            let _ = tx.try_send(handle_create(inner, req_id, &frame.body));
+            enqueue(tx, handle_create(inner, req_id, &frame.body));
             false
         }
         SESSION_FORK => {
-            let _ = tx.try_send(handle_fork(inner, req_id, &frame.body));
+            enqueue(tx, handle_fork(inner, req_id, &frame.body));
             false
         }
         amaretto_proto::client::DAEMON_STATUS => {
-            let _ = tx.try_send(handle_status(inner, req_id));
+            enqueue(tx, handle_status(inner, req_id));
             false
         }
         amaretto_proto::client::DAEMON_SHUTDOWN => {
-            let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+            enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
             tokio::time::sleep(Duration::from_millis(10)).await;
             {
                 let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -907,7 +916,7 @@ async fn dispatch(
             true
         }
         BLOB_BEGIN | BLOB_APPEND | BLOB_COMMIT | BLOB_ABORT => {
-            let _ = tx.try_send(handle_blob(inner, client_id, req_id, &frame));
+            enqueue(tx, handle_blob(inner, client_id, req_id, &frame));
             false
         }
         amaretto_proto::client::SESSION_ATTACH
@@ -951,7 +960,7 @@ async fn dispatch(
         }
         other => {
             if frame.id.is_some() {
-                let _ = tx.try_send(err_reply(
+                enqueue(tx, err_reply(
                     req_id,
                     ErrorCode::UnknownType,
                     &format!("unknown frame type {other:?}"),
@@ -1403,9 +1412,32 @@ fn senders_attached(state: &State, sid: &str) -> Vec<Sender<Envelope>> {
         .collect()
 }
 
+/// Queues one frame for a client writer, applying backpressure
+/// instead of dropping it when the writer queue is full: a slow
+/// reader makes the sender wait (on a spawned task, so the
+/// handler itself never blocks) until the writer drains a
+/// slot, where the old try-and-drop behavior lost replies and
+/// hung the client until its request timeout. A closed writer
+/// drops, as before, and a full queue under no runtime at all
+/// has nowhere to wait, so only that case still drops.
+fn enqueue(tx: &Sender<Envelope>, frame: Envelope) {
+    match tx.try_send(frame) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let tx = tx.clone();
+                handle.spawn(async move {
+                    let _ = tx.send(frame).await;
+                });
+            }
+        }
+    }
+}
+
 fn broadcast_to(senders: &[Sender<Envelope>], frame: &Envelope) {
     for tx in senders {
-        let _ = tx.try_send(frame.clone());
+        enqueue(tx, frame.clone());
     }
 }
 
@@ -1435,7 +1467,7 @@ async fn handle_session_frame(
     frame: &Envelope,
 ) {
     let Some(sid) = frame.sid.clone() else {
-        let _ = tx.try_send(bad_request(req_id, "missing sid".to_owned()));
+        enqueue(tx, bad_request(req_id, "missing sid".to_owned()));
         return;
     };
     match frame.t.as_str() {
@@ -1452,16 +1484,16 @@ async fn handle_session_frame(
                     client.attached.remove(&sid);
                 }
             }
-            let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+            enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
         }
         amaretto_proto::client::SESSION_INPUT => {
             let req: SessionInputReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.input body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.input body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1471,10 +1503,10 @@ async fn handle_session_frame(
             let req: SessionSteerReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.steer body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.steer body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1484,10 +1516,10 @@ async fn handle_session_frame(
             let req: SessionCommandReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.command body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.command body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1497,10 +1529,10 @@ async fn handle_session_frame(
             let req: SessionRespondReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.respond body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.respond body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1518,10 +1550,10 @@ async fn handle_session_frame(
                 match serde_json::from_value(frame.body.clone()) {
                     Ok(req) => req,
                     Err(err) => {
-                        let _ = tx.try_send(bad_request(
-                            req_id,
-                            format!("bad session.model.set body: {err}"),
-                        ));
+                        enqueue(
+                            tx,
+                            bad_request(req_id, format!("bad session.model.set body: {err}")),
+                        );
                         return;
                     }
                 };
@@ -1531,10 +1563,10 @@ async fn handle_session_frame(
             let req: SessionAgentSetReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.agent.set body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.agent.set body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1553,10 +1585,10 @@ async fn handle_session_frame(
             let req: SessionGoalSetReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.goal.set body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.goal.set body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1569,10 +1601,10 @@ async fn handle_session_frame(
             let req: SessionQueueCancelReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.queue.cancel body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.queue.cancel body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1582,10 +1614,10 @@ async fn handle_session_frame(
             let req: SessionQueueUpdateReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.queue.update body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.queue.update body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1595,10 +1627,10 @@ async fn handle_session_frame(
             let req: SessionFilesSearchReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = tx.try_send(bad_request(
-                        req_id,
-                        format!("bad session.files.search body: {err}"),
-                    ));
+                    enqueue(
+                        tx,
+                        bad_request(req_id, format!("bad session.files.search body: {err}")),
+                    );
                     return;
                 }
             };
@@ -1652,6 +1684,12 @@ async fn handle_session_frame(
     }
 }
 
+/// Serialized size of a history page's events, as its reply
+/// carries them (the real daemon's byte-budget measure).
+fn history_page_bytes(events: &[Event]) -> usize {
+    serde_json::to_string(events).map_or(0, |text| text.len())
+}
+
 /// Serves one `session.history` page with the daemon's cursor semantics:
 /// `Older` reads below the cursor newest-first, `Newer` above it, and the
 /// page comes back ascending with `has_more` when anything lies beyond it.
@@ -1660,14 +1698,14 @@ fn handle_history(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
     {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(req_id, format!("bad history body: {err}")));
+            enqueue(tx, bad_request(req_id, format!("bad history body: {err}")));
             return;
         }
     };
     let page = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         let limit = usize::try_from(req.limit.clamp(1, 500)).unwrap_or(500);
@@ -1688,8 +1726,23 @@ fn handle_history(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
                 .cloned()
                 .collect(),
         };
-        let has_more = matching.len() > limit;
+        let mut has_more = matching.len() > limit;
         matching.truncate(limit);
+        // The real daemon also cuts the page at its byte budget
+        // (6 MiB serialized), dropping from the far side and
+        // saying has_more, so large-event paging folds empty
+        // pages exactly as against the real daemon.
+        while matching.len() > 1 && history_page_bytes(&matching) > MAX_REPLY_BYTES {
+            if matches!(
+                req.direction,
+                amaretto_proto::client::HistoryDirection::Older
+            ) {
+                drop(matching.remove(0));
+            } else {
+                drop(matching.pop());
+            }
+            has_more = true;
+        }
         if matches!(
             req.direction,
             amaretto_proto::client::HistoryDirection::Older
@@ -1701,7 +1754,7 @@ fn handle_history(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
             has_more,
         }
     };
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(page)));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(page)));
 }
 
 fn handle_attach(
@@ -1715,18 +1768,21 @@ fn handle_attach(
     let req: SessionAttachReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(req_id, format!("bad attach body: {err}")));
+            enqueue(tx, bad_request(req_id, format!("bad attach body: {err}")));
             return;
         }
     };
-    let result = {
+    let (result, dropped) = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         if record.meta.archived_at.is_some() {
-            let _ = tx.try_send(err_reply(req_id, ErrorCode::Busy, "session is archived"));
+            enqueue(
+                tx,
+                err_reply(req_id, ErrorCode::Busy, "session is archived"),
+            );
             return;
         }
         let limit = usize::try_from(req.replay_limit.min(2000)).unwrap_or(2000);
@@ -1734,21 +1790,37 @@ fn handle_attach(
         // is the last `replay_limit` events, nothing narrower.
         // (An earlier fake honored a from_seq field the daemon
         // ignores, validating a reconnect the daemon never had.)
-        let events: Vec<Event> = if limit == 0 {
+        let mut events: Vec<Event> = if limit == 0 {
             Vec::new()
         } else {
             let start = record.events.len().saturating_sub(limit);
             record.events[start..].to_vec()
         };
-        SessionAttachRes {
+        let build = |events: &Vec<Event>| SessionAttachRes {
             session: record.meta.clone(),
-            events,
+            events: events.clone(),
             live: record.live.clone(),
             prompt: record.prompt.clone(),
             state: record.state,
             status: record.status.clone(),
             commands: record.commands.clone(),
+        };
+        // The real daemon cuts the attach reply at the same
+        // byte budget, dropping the oldest replayed events and
+        // saying so in a notice after the reply.
+        let mut res = build(&events);
+        let mut size = serde_json::to_string(&res).map_or(0, |text| text.len());
+        let mut dropped: u64 = 0;
+        while size > MAX_REPLY_BYTES && !events.is_empty() {
+            let first_len = serde_json::to_string(&events[0]).map_or(0, |text| text.len()) + 1;
+            events.remove(0);
+            dropped += 1;
+            size = size.saturating_sub(first_len);
         }
+        if dropped > 0 {
+            res = build(&events);
+        }
+        (res, dropped)
     };
     {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -1756,7 +1828,22 @@ fn handle_attach(
             client.attached.insert(sid.to_owned());
         }
     }
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(result)));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(result)));
+    if dropped > 0 {
+        enqueue(
+            tx,
+            Envelope::notify(
+                amaretto_proto::client::NOTICE,
+                Some(sid.to_owned()),
+                body_value(NoticeNotif {
+                    level: NoticeLevel::Info,
+                    text: format!(
+                        "older history not shown ({dropped} events); full log is preserved"
+                    ),
+                }),
+            ),
+        );
+    }
 }
 
 fn handle_input(
@@ -1768,7 +1855,7 @@ fn handle_input(
     steer: bool,
 ) {
     if text.trim().is_empty() {
-        let _ = tx.try_send(bad_request(req_id, "input text is empty".to_owned()));
+        enqueue(tx, bad_request(req_id, "input text is empty".to_owned()));
         return;
     }
     let (events, senders, running_turn) = {
@@ -1776,7 +1863,7 @@ fn handle_input(
         state.next_turn += 1;
         let turn_id = format!("t-{:016x}", state.next_turn);
         let Some(record) = find_session(&mut state, sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         let was_running = record.active_turn.is_some();
@@ -1857,12 +1944,12 @@ fn handle_input(
         } else {
             SteerDeliveredAs::Input
         };
-        let _ = tx.try_send(Envelope::reply_ok(
-            req_id,
-            body_value(SessionSteerRes { delivered_as }),
-        ));
+        enqueue(
+            tx,
+            Envelope::reply_ok(req_id, body_value(SessionSteerRes { delivered_as })),
+        );
     } else {
-        let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+        enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
     }
     let running = SessionState {
         core: CorePresence::Ready,
@@ -1883,10 +1970,10 @@ fn handle_input(
 
 fn handle_command(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, text: &str) {
     if !text.starts_with('/') {
-        let _ = tx.try_send(bad_request(
-            req_id,
-            "command must start with '/'".to_owned(),
-        ));
+        enqueue(
+            tx,
+            bad_request(req_id, "command must start with '/'".to_owned()),
+        );
         return;
     }
     // The reply goes first, then (for /compact) the compaction
@@ -1894,7 +1981,7 @@ fn handle_command(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
     let compaction = if text.trim() == "/compact" {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         let event = commit_event(
@@ -1919,12 +2006,12 @@ fn handle_command(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
     } else {
         let state = inner.state.lock().expect("fake daemon state lock poisoned");
         if !state.sessions.iter().any(|s| s.meta.id == sid) {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         }
         None
     };
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
     if let Some((event, senders)) = compaction {
         broadcast_to(&senders, &event_notif(sid, &event));
     }
@@ -1965,7 +2052,7 @@ fn handle_respond(
     let outcome = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         match record.prompt.clone() {
@@ -1996,10 +2083,10 @@ fn handle_respond(
         }
     };
     let (accepted, event, state_value, senders) = outcome;
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionRespondRes { accepted }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionRespondRes { accepted })),
+    );
     if accepted {
         if let Some(event) = &event {
             broadcast_to(&senders, &event_notif(sid, event));
@@ -2025,7 +2112,7 @@ fn handle_interrupt(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
     let outcome = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         match record.active_turn.take() {
@@ -2051,7 +2138,7 @@ fn handle_interrupt(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
         }
     };
     let (event, senders) = outcome;
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
     if let Some(event) = &event {
         broadcast_to(&senders, &event_notif(sid, event));
         let idle = SessionState {
@@ -2073,43 +2160,46 @@ fn handle_interrupt(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
 fn handle_agents_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if record.session_agents_not_found {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     }
     let mut agents = record.agents.clone();
     agents.sort_by(|a, b| a.name.cmp(&b.name));
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionAgentsListRes { agents }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionAgentsListRes { agents })),
+    );
 }
 
 fn handle_agent_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, name: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if name.trim().is_empty() {
-        let _ = tx.try_send(bad_request(
-            req_id,
-            "agent name must be a non-empty string".to_owned(),
-        ));
+        enqueue(
+            tx,
+            bad_request(req_id, "agent name must be a non-empty string".to_owned()),
+        );
         return;
     }
     let Some(definition) = record.agents.iter().find(|agent| agent.name == name) else {
-        let _ = tx.try_send(bad_request(req_id, format!("unknown agent {name:?}")));
+        enqueue(tx, bad_request(req_id, format!("unknown agent {name:?}")));
         return;
     };
     if record.meta.kind == "main" && definition.kind != AgentKind::Primary {
-        let _ = tx.try_send(bad_request(
-            req_id,
-            format!("agent {name:?} is subagent-only and cannot be the primary agent"),
-        ));
+        enqueue(
+            tx,
+            bad_request(
+                req_id,
+                format!("agent {name:?} is subagent-only and cannot be the primary agent"),
+            ),
+        );
         return;
     }
     // A switch is recorded, never applied at once: the agent in effect
@@ -2122,17 +2212,20 @@ fn handle_agent_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
             .then(|| definition.name.clone()),
     };
     record.pending_agent = reply.pending_agent.clone();
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(reply)));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(reply)));
 }
 
 fn handle_model_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, model: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if model.trim().is_empty() {
-        let _ = tx.try_send(bad_request(req_id, "model must not be empty".to_owned()));
+        enqueue(
+            tx,
+            bad_request(req_id, "model must not be empty".to_owned()),
+        );
         return;
     }
     let active = record.meta.model.clone();
@@ -2142,7 +2235,7 @@ fn handle_model_set(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
         model: active,
         pending_model,
     };
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(reply)));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(reply)));
 }
 
 /// Applies the selections recorded by `session.agent.set` and
@@ -2194,27 +2287,30 @@ fn handle_catalog(inner: &Inner, req_id: u64, frame_type: &str, body: &Value) ->
 fn handle_mcp_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if record.session_mcp_not_found {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     }
     if !record.mcp_mounted {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::UnknownType,
-            "session.mcp.list is not available: the core MCP plugin is not mounted",
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::UnknownType,
+                "session.mcp.list is not available: the core MCP plugin is not mounted",
+            ),
+        );
         return;
     }
     let mut servers = record.mcp_servers.clone();
     servers.sort_by(|a, b| a.name.cmp(&b.name));
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionMcpListRes { servers }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionMcpListRes { servers })),
+    );
 }
 
 fn handle_goal(
@@ -2227,15 +2323,18 @@ fn handle_goal(
 ) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if !record.goal_mounted {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::UnknownType,
-            &format!("{frame_type} is not available: the core-goal plugin is not mounted"),
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::UnknownType,
+                &format!("{frame_type} is not available: the core-goal plugin is not mounted"),
+            ),
+        );
         return;
     }
     let goal = &mut record.goal;
@@ -2243,7 +2342,7 @@ fn handle_goal(
         amaretto_proto::client::SESSION_GOAL_SET => {
             let text = set_text.unwrap_or_default();
             if text.trim().is_empty() {
-                let _ = tx.try_send(bad_request(req_id, "goal text is empty".to_owned()));
+                enqueue(tx, bad_request(req_id, "goal text is empty".to_owned()));
                 return;
             }
             goal.text = Some(text);
@@ -2269,52 +2368,61 @@ fn handle_goal(
         _ => {}
     }
     let snapshot = goal.clone();
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(snapshot)));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(snapshot)));
 }
 
 fn handle_queue_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if record.queue_times_out {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::Timeout,
-            "session.queue.list timed out waiting for the core",
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::Timeout,
+                "session.queue.list timed out waiting for the core",
+            ),
+        );
         return;
     }
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionQueueListRes {
-            entries: record.queue.clone(),
-        }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionQueueListRes {
+                entries: record.queue.clone(),
+            }),
+        ),
+    );
 }
 
 fn handle_queue_cancel(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, id: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if record.queue_times_out {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::Timeout,
-            "session.queue.cancel timed out waiting for the core",
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::Timeout,
+                "session.queue.cancel timed out waiting for the core",
+            ),
+        );
         return;
     }
     let before = record.queue.len();
     record.queue.retain(|entry| entry.id != id);
     let cancelled = record.queue.len() != before;
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionQueueCancelRes { cancelled }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionQueueCancelRes { cancelled })),
+    );
 }
 
 /// Moves one still-queued entry to the other queue, as the core does.
@@ -2330,15 +2438,18 @@ fn handle_queue_update(
 ) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if record.queue_times_out {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::Timeout,
-            "session.queue.update timed out waiting for the core",
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::Timeout,
+                "session.queue.update timed out waiting for the core",
+            ),
+        );
         return;
     }
     let target = match delivery {
@@ -2365,10 +2476,10 @@ fn handle_queue_update(
             next[slot] += 1;
         }
     }
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionQueueUpdateRes { updated }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionQueueUpdateRes { updated })),
+    );
 }
 
 /// Case-insensitive subsequence match, the real search's rule.
@@ -2398,15 +2509,18 @@ fn handle_files_search(
 ) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let query = req.query.trim();
     if query.chars().count() > 512 {
-        let _ = tx.try_send(bad_request(
-            req_id,
-            "session.files.search query is over 512 characters".to_owned(),
-        ));
+        enqueue(
+            tx,
+            bad_request(
+                req_id,
+                "session.files.search query is over 512 characters".to_owned(),
+            ),
+        );
         return;
     }
     let limit = match req.limit {
@@ -2421,22 +2535,28 @@ fn handle_files_search(
         .collect();
     let truncated = u64::try_from(paths.len()).unwrap_or(u64::MAX) > limit;
     paths.truncate(limit as usize);
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionFilesSearchRes { paths, truncated }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionFilesSearchRes { paths, truncated }),
+        ),
+    );
 }
 
 fn handle_usage(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionUsageRes::from_status(record.status.as_ref())),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionUsageRes::from_status(record.status.as_ref())),
+        ),
+    );
 }
 
 // --- Operations section: scripted replies for diff, checkpoints,
@@ -2453,32 +2573,41 @@ fn handle_diff(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, bod
     let req: SessionDiffReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(req_id, format!("bad session.diff body: {err}")));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.diff body: {err}")),
+            );
             return;
         }
     };
     if req.turn_id.is_some() && (req.from_seq.is_some() || req.to_seq.is_some()) {
-        let _ = tx.try_send(bad_request(
-            req_id,
-            "a turn and a seq range cannot both name the diff range".to_owned(),
-        ));
+        enqueue(
+            tx,
+            bad_request(
+                req_id,
+                "a turn and a seq range cannot both name the diff range".to_owned(),
+            ),
+        );
         return;
     }
     let state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     match &record.diff {
         Some(diff) => {
-            let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(diff.clone())));
+            enqueue(tx, Envelope::reply_ok(req_id, body_value(diff.clone())));
         }
         None => {
-            let _ = tx.try_send(err_reply(
-                req_id,
-                ErrorCode::Unavailable,
-                "checkpoints are unavailable",
-            ));
+            enqueue(
+                tx,
+                err_reply(
+                    req_id,
+                    ErrorCode::Unavailable,
+                    "checkpoints are unavailable",
+                ),
+            );
         }
     }
 }
@@ -2493,24 +2622,27 @@ fn handle_checkpoints_list(
     let req: SessionCheckpointsListReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.checkpoints.list body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.checkpoints.list body: {err}")),
+            );
             return;
         }
     };
     let state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let limit = usize::try_from(req.limit.unwrap_or(50).min(500)).unwrap_or(50);
     let checkpoints: Vec<_> = record.checkpoints.iter().take(limit).cloned().collect();
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionCheckpointsListRes { checkpoints }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionCheckpointsListRes { checkpoints }),
+        ),
+    );
 }
 
 fn handle_checkpoint_rewind(
@@ -2523,22 +2655,22 @@ fn handle_checkpoint_rewind(
     let req: SessionCheckpointRewindReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.checkpoint.rewind body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.checkpoint.rewind body: {err}")),
+            );
             return;
         }
     };
     let outcome = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(src_index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
-            let _ = tx.try_send(not_found(req_id, sid));
+            enqueue(tx, not_found(req_id, sid));
             return;
         };
         let src = &state.sessions[src_index];
         if src.state.turn != TurnState::Idle || src.active_turn.is_some() {
-            let _ = tx.try_send(busy_reply(req_id, "session has a running turn"));
+            enqueue(tx, busy_reply(req_id, "session has a running turn"));
             return;
         }
         let Some(checkpoint) = src
@@ -2546,11 +2678,14 @@ fn handle_checkpoint_rewind(
             .iter()
             .find(|c| c.checkpoint_id == req.checkpoint_id)
         else {
-            let _ = tx.try_send(err_reply(
-                req_id,
-                ErrorCode::NotFound,
-                &format!("checkpoint not found: {}", req.checkpoint_id),
-            ));
+            enqueue(
+                tx,
+                err_reply(
+                    req_id,
+                    ErrorCode::NotFound,
+                    &format!("checkpoint not found: {}", req.checkpoint_id),
+                ),
+            );
             return;
         };
         let boundaries: Vec<i64> = src
@@ -2570,10 +2705,13 @@ fn handle_checkpoint_rewind(
         };
         let fork_seq = req.fork_seq.unwrap_or(derived);
         if req.fork_seq.is_some() && fork_seq != 0 && !boundaries.contains(&fork_seq) {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("fork point must be a turn boundary (seq {fork_seq})"),
-            ));
+            enqueue(
+                tx,
+                bad_request(
+                    req_id,
+                    format!("fork point must be a turn boundary (seq {fork_seq})"),
+                ),
+            );
             return;
         }
         let forked_conflicts = src.rewind_forked_conflicts.clone();
@@ -2673,19 +2811,22 @@ fn handle_checkpoint_rewind(
                 session_mcp_not_found: false,
                 fork_attach_refused: false,
             });
-            let _ = tx.try_send(Envelope::reply_ok(
-                req_id,
-                body_value(SessionCheckpointRewindRes {
-                    operation: "forked_new_session".to_owned(),
-                    source_sid: sid.to_owned(),
-                    new_sid: Some(new_sid.clone()),
-                    fork_seq,
-                    restored_checkpoint: req.checkpoint_id.clone(),
-                    restored: true,
-                    conflicts: forked_conflicts,
-                    new_checkpoint: Some("cp-restored".to_owned()),
-                }),
-            ));
+            enqueue(
+                tx,
+                Envelope::reply_ok(
+                    req_id,
+                    body_value(SessionCheckpointRewindRes {
+                        operation: "forked_new_session".to_owned(),
+                        source_sid: sid.to_owned(),
+                        new_sid: Some(new_sid.clone()),
+                        fork_seq,
+                        restored_checkpoint: req.checkpoint_id.clone(),
+                        restored: true,
+                        conflicts: forked_conflicts,
+                        new_checkpoint: Some("cp-restored".to_owned()),
+                    }),
+                ),
+            );
             broadcast_to(&senders, &event_notif(sid, &rewind_event));
             broadcast_to(
                 &senders,
@@ -2702,23 +2843,23 @@ fn handle_checkpoint_rewind(
             return;
         }
     };
-    let _ = tx.try_send(Envelope::reply_ok(req_id, body_value(outcome)));
+    enqueue(tx, Envelope::reply_ok(req_id, body_value(outcome)));
 }
 
 fn handle_jobs_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
     let req: SessionJobsListReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.jobs.list body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.jobs.list body: {err}")),
+            );
             return;
         }
     };
     let state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let jobs = record
@@ -2728,10 +2869,10 @@ fn handle_jobs_list(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
         .filter(|job| !req.running_only || job.state == JobState::Running)
         .cloned()
         .collect();
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionJobsListRes { jobs }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionJobsListRes { jobs })),
+    );
 }
 
 fn finished_job(job: &mut JobInfo) {
@@ -2751,24 +2892,27 @@ fn handle_jobs_output(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
     let req: SessionJobsOutputReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.jobs.output body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.jobs.output body: {err}")),
+            );
             return;
         }
     };
     let state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = state.sessions.iter().find(|s| s.meta.id == sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let Some(job) = record.jobs.iter().find(|job| job.id == req.id) else {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::NotFound,
-            &format!("job not found: {}", req.id),
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::NotFound,
+                &format!("job not found: {}", req.id),
+            ),
+        );
         return;
     };
     let all = record.job_outputs.get(&req.id).cloned().unwrap_or_default();
@@ -2786,18 +2930,21 @@ fn handle_jobs_output(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
     while end > start && !all.is_char_boundary(end) {
         end -= 1;
     }
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionJobsOutputRes {
-            id: req.id.clone(),
-            data: all[start..end].to_owned(),
-            offset: start as u64,
-            next_offset: end as u64,
-            dropped_before: 0,
-            finished: job.state == JobState::Finished,
-            exit: job.exit.clone(),
-        }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionJobsOutputRes {
+                id: req.id.clone(),
+                data: all[start..end].to_owned(),
+                offset: start as u64,
+                next_offset: end as u64,
+                dropped_before: 0,
+                finished: job.state == JobState::Finished,
+                exit: job.exit.clone(),
+            }),
+        ),
+    );
 }
 
 fn handle_jobs_kill(
@@ -2811,21 +2958,24 @@ fn handle_jobs_kill(
     let req: SessionJobsKillReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(req_id, format!("bad kill body: {err}")));
+            enqueue(tx, bad_request(req_id, format!("bad kill body: {err}")));
             return;
         }
     };
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let Some(job) = record.jobs.iter_mut().find(|job| job.id == req.id) else {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::NotFound,
-            &format!("job not found: {}", req.id),
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::NotFound,
+                &format!("job not found: {}", req.id),
+            ),
+        );
         return;
     };
     let (killed, already_finished) = if job.state == JobState::Finished {
@@ -2835,23 +2985,29 @@ fn handle_jobs_kill(
         (true, false)
     };
     if shell {
-        let _ = tx.try_send(Envelope::reply_ok(
-            req_id,
-            body_value(SessionShellKillRes {
-                id: req.id,
-                killed,
-                already_finished,
-            }),
-        ));
+        enqueue(
+            tx,
+            Envelope::reply_ok(
+                req_id,
+                body_value(SessionShellKillRes {
+                    id: req.id,
+                    killed,
+                    already_finished,
+                }),
+            ),
+        );
     } else {
-        let _ = tx.try_send(Envelope::reply_ok(
-            req_id,
-            body_value(SessionJobsKillRes {
-                id: req.id,
-                killed,
-                already_finished,
-            }),
-        ));
+        enqueue(
+            tx,
+            Envelope::reply_ok(
+                req_id,
+                body_value(SessionJobsKillRes {
+                    id: req.id,
+                    killed,
+                    already_finished,
+                }),
+            ),
+        );
     }
 }
 
@@ -2859,16 +3015,16 @@ fn handle_jobs_detach(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
     let req: SessionJobsDetachReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.jobs.detach body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.jobs.detach body: {err}")),
+            );
             return;
         }
     };
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let next_p = record
@@ -2880,15 +3036,18 @@ fn handle_jobs_detach(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
         .unwrap_or(0)
         + 1;
     let Some(job) = record.jobs.iter_mut().find(|job| job.id == req.id) else {
-        let _ = tx.try_send(err_reply(
-            req_id,
-            ErrorCode::NotFound,
-            &format!("job not found: {}", req.id),
-        ));
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::NotFound,
+                &format!("job not found: {}", req.id),
+            ),
+        );
         return;
     };
     if job.state == JobState::Finished {
-        let _ = tx.try_send(bad_request(req_id, "job already finished".to_owned()));
+        enqueue(tx, bad_request(req_id, "job already finished".to_owned()));
         return;
     }
     if req.name.is_some() {
@@ -2899,34 +3058,37 @@ fn handle_jobs_detach(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &s
         job.id = format!("p{next_p}");
     }
     let reply_job = job.clone();
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionJobsDetachRes {
-            id: reply_job.id.clone(),
-            job: reply_job,
-            already_detached,
-        }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionJobsDetachRes {
+                id: reply_job.id.clone(),
+                job: reply_job,
+                already_detached,
+            }),
+        ),
+    );
 }
 
 fn handle_shell_run(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
     let req: SessionShellRunReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.shell.run body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.shell.run body: {err}")),
+            );
             return;
         }
     };
     if req.command.trim().is_empty() {
-        let _ = tx.try_send(bad_request(req_id, "command is empty".to_owned()));
+        enqueue(tx, bad_request(req_id, "command is empty".to_owned()));
         return;
     }
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let next = record
@@ -2952,39 +3114,42 @@ fn handle_shell_run(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str
     };
     record.jobs.push(job.clone());
     record.job_outputs.entry(job.id.clone()).or_default();
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionShellRunRes { job }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionShellRunRes { job })),
+    );
 }
 
 fn handle_rename(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, body: &Value) {
     let req: SessionRenameReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = tx.try_send(bad_request(
-                req_id,
-                format!("bad session.rename body: {err}"),
-            ));
+            enqueue(
+                tx,
+                bad_request(req_id, format!("bad session.rename body: {err}")),
+            );
             return;
         }
     };
     let title = req.title.trim();
     if title.is_empty() || title.chars().count() > 200 {
-        let _ = tx.try_send(bad_request(req_id, "title is empty or too long".to_owned()));
+        enqueue(
+            tx,
+            bad_request(req_id, "title is empty or too long".to_owned()),
+        );
         return;
     }
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     record.meta.title = Some(title.to_owned());
     let session = record.meta.clone();
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionRenameRes { session }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(req_id, body_value(SessionRenameRes { session })),
+    );
 }
 
 fn handle_archive(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, archive: bool) {
@@ -2994,44 +3159,47 @@ fn handle_archive(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str, 
     // cannot have attachments by construction).
     let anyone_attached = state.clients.iter().any(|c| c.attached.contains(sid));
     let Some(record) = find_session(&mut state, sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     if record.state.turn != TurnState::Idle || record.active_turn.is_some() {
-        let _ = tx.try_send(busy_reply(req_id, "session has a running turn"));
+        enqueue(tx, busy_reply(req_id, "session has a running turn"));
         return;
     }
     if archive && anyone_attached {
-        let _ = tx.try_send(busy_reply(req_id, "session has attached clients"));
+        enqueue(tx, busy_reply(req_id, "session has attached clients"));
         return;
     }
     record.meta.archived_at = archive.then(|| crate::scenario::FAKE_TS.to_owned());
     let session = record.meta.clone();
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        if archive {
-            body_value(SessionArchiveRes { session })
-        } else {
-            body_value(SessionUnarchiveRes { session })
-        },
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            if archive {
+                body_value(SessionArchiveRes { session })
+            } else {
+                body_value(SessionUnarchiveRes { session })
+            },
+        ),
+    );
 }
 
 fn handle_delete(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
-        let _ = tx.try_send(not_found(req_id, sid));
+        enqueue(tx, not_found(req_id, sid));
         return;
     };
     let record = &state.sessions[index];
     if record.state.turn != TurnState::Idle || record.active_turn.is_some() {
-        let _ = tx.try_send(busy_reply(req_id, "session has a running turn"));
+        enqueue(tx, busy_reply(req_id, "session has a running turn"));
         return;
     }
     // Like the real daemon, deleting refuses while any client
     // is attached, including the requester (detach first).
     if state.clients.iter().any(|c| c.attached.contains(sid)) {
-        let _ = tx.try_send(busy_reply(req_id, "session has attached clients"));
+        enqueue(tx, busy_reply(req_id, "session has attached clients"));
         return;
     }
     if state
@@ -3039,21 +3207,27 @@ fn handle_delete(inner: &Inner, tx: &Sender<Envelope>, req_id: u64, sid: &str) {
         .iter()
         .any(|s| s.meta.parent_id.as_deref() == Some(sid))
     {
-        let _ = tx.try_send(bad_request(req_id, "session still has children".to_owned()));
+        enqueue(
+            tx,
+            bad_request(req_id, "session still has children".to_owned()),
+        );
         return;
     }
     state.sessions.remove(index);
     for client in &mut state.clients {
         client.attached.remove(sid);
     }
-    let _ = tx.try_send(Envelope::reply_ok(
-        req_id,
-        body_value(SessionDeleteRes {
-            sid: sid.to_owned(),
-            deleted: true,
-            warnings: Vec::new(),
-        }),
-    ));
+    enqueue(
+        tx,
+        Envelope::reply_ok(
+            req_id,
+            body_value(SessionDeleteRes {
+                sid: sid.to_owned(),
+                deleted: true,
+                warnings: Vec::new(),
+            }),
+        ),
+    );
 }
 
 /// Builds the daemon's record for one scripted session.
@@ -3096,9 +3270,25 @@ fn session_record(session: &SessionScenario) -> SessionRecord {
 
 #[cfg(test)]
 mod tests {
+    use super::enqueue;
     use super::push_received_frame;
     use super::MAX_RECEIVED_FRAMES;
     use amaretto_proto::codec::Envelope;
+
+    #[tokio::test]
+    async fn enqueue_waits_for_room_instead_of_dropping() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let first = Envelope::notify("probe", None, serde_json::json!({"n": 1}));
+        let second = Envelope::notify("probe", None, serde_json::json!({"n": 2}));
+        enqueue(&tx, first.clone());
+        // The queue is full now: the old try-send dropped this.
+        enqueue(&tx, second.clone());
+        assert_eq!(rx.recv().await, Some(first));
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the queued frame is delivered once room frees");
+        assert_eq!(delivered, Some(second));
+    }
 
     #[test]
     fn the_received_log_is_bounded() {

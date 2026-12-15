@@ -137,6 +137,10 @@ const MAX_LIST_FETCH: u64 = 1_000;
 /// How long a caller waits for the reconnect lock before the
 /// call fails instead of queueing behind a wedged reconnect.
 const RECONNECT_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a caller waits for the agent-switch lock before the
+/// call fails instead of queueing behind a switch whose round
+/// trip is bounded by the transport timeout anyway.
+const SWITCH_LOCK_TIMEOUT: Duration = RECONNECT_LOCK_TIMEOUT;
 /// How long one re-attached session may take on reconnect.
 /// The transport bounds each request at the same span; naming
 /// it here keeps the reconnect loop's worst case readable:
@@ -200,6 +204,29 @@ pub(crate) struct DeferredAgents {
 impl DeferredAgents {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Acquires the switch lock with the standard bound, so no
+    /// caller queues without limit behind a holder whose wire
+    /// round trip already has its own transport timeout.
+    pub(crate) async fn lock_switch(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, BackendError> {
+        self.lock_switch_within(SWITCH_LOCK_TIMEOUT).await
+    }
+
+    async fn lock_switch_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, BackendError> {
+        tokio::time::timeout(timeout, self.switch_lock.lock())
+            .await
+            .map_err(|_| {
+                BackendError::new(
+                    ErrorKind::Timeout,
+                    "timed out waiting for the amaretto agent-switch lock",
+                )
+            })
     }
 
     fn get(&self, sid: &str) -> Option<String> {
@@ -288,8 +315,12 @@ pub struct AmarettoConnection {
     /// seq-derived id, so the alias is resolved here against
     /// the first compaction event past the request point.
     /// An entry leaves the map when that resolution happens,
-    /// or when a later compact finds it already completed.
-    pub(crate) compact_requests: Mutex<HashMap<String, CompactRequest>>,
+    /// when a later compact finds it already completed, or when
+    /// the live compaction.failed frame settles it as failed:
+    /// that frame is live-only, so no history event ever lands
+    /// for a failed compaction. Shared with the live event
+    /// source, which is where that frame arrives.
+    pub(crate) compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -410,7 +441,7 @@ impl AmarettoConnection {
             subagent_outcomes: Mutex::new(HashMap::new()),
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
-            compact_requests: Mutex::new(HashMap::new()),
+            compact_requests: Arc::new(Mutex::new(HashMap::new())),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -440,7 +471,7 @@ impl AmarettoConnection {
             subagent_outcomes: Mutex::new(HashMap::new()),
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
-            compact_requests: Mutex::new(HashMap::new()),
+            compact_requests: Arc::new(Mutex::new(HashMap::new())),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -975,7 +1006,7 @@ impl AmarettoConnection {
         // until this older choice is recorded before recording
         // its own. Wire order then always ends at the newest
         // choice, never at a stale deferred one.
-        let _switch = self.deferred_agents.switch_lock.lock().await;
+        let _switch = self.deferred_agents.lock_switch().await?;
         let Some(agent) = self.deferred_agents.get(sid) else {
             return Ok(());
         };
@@ -1055,10 +1086,6 @@ fn cursor_offset(cursor: Option<&str>) -> Result<u64, BackendError> {
     }
 }
 
-/// Whether a session page reaches past the window one `session.list`
-/// read can return. When the window is full and the page needs more
-/// than it holds, the rows beyond it are unknown: the page must fail
-/// rather than report the catalog as ended.
 /// The fetch size for one list read: cursor offset plus page
 /// limit, never past the window. Saturating, because the offset
 /// arrives parsed from a caller-held cursor string.
@@ -1066,8 +1093,26 @@ fn list_fetch(offset: u64, limit: u64) -> u64 {
     offset.saturating_add(limit).min(MAX_LIST_FETCH)
 }
 
+/// Whether a session page reaches the window one session.list
+/// read can return. When the window is full and the page ends at
+/// or past its edge, the rows beyond it are unknown: the page must
+/// fail rather than report the catalog as ended.
 fn list_window_exceeded(total: u64, offset: u64, limit: u64) -> bool {
-    total >= MAX_LIST_FETCH && offset.saturating_add(limit) > MAX_LIST_FETCH
+    total >= MAX_LIST_FETCH && offset.saturating_add(limit) >= MAX_LIST_FETCH
+}
+
+/// The error a full listing window reports instead of an end: a
+/// page that reaches the clamp cannot tell an exactly-full catalog
+/// from a larger one the daemon cut, so ending silently there
+/// would hide every session past the window.
+fn list_window_error() -> BackendError {
+    BackendError::new(
+        ErrorKind::Unknown,
+        format!(
+            "amaretto reads session lists in windows of {MAX_LIST_FETCH}; \
+             this page lies past the window"
+        ),
+    )
 }
 
 /// One draft file attachment decoded and validated for upload.
@@ -1331,6 +1376,10 @@ struct LiveEvents {
     /// session id. A change here is what tells the runtime its
     /// cached inbox is stale.
     queue_counts: HashMap<String, (u64, u64)>,
+    /// The connection's tracked compact requests, shared so a
+    /// live compaction.failed frame can settle (drop) the entry
+    /// it finished: no committed event ever lands for a failure.
+    compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
 }
 
 impl LiveEvents {
@@ -1338,6 +1387,33 @@ impl LiveEvents {
         let session = SessionId::try_new(sid)
             .map_err(|_| BackendError::decode("amaretto sent an invalid session identifier"))?;
         Ok(SessionKey::new(self.server, session))
+    }
+
+    /// Drops the oldest tracked compact request for this
+    /// session: the live failure settled it, and keeping it
+    /// would report the compaction pending forever (its alias
+    /// resolving NotFound on every read, the map growing, and
+    /// every pending check rescanning history for an event
+    /// that will never land). The failure itself still reaches
+    /// the runtime as the CompactionFailed change this frame
+    /// translated to, so dropping here loses nothing.
+    fn settle_failed_compaction(&self, sid: &str) {
+        if let Ok(mut map) = self.compact_requests.lock() {
+            let oldest = map
+                .iter()
+                .filter(|(_, request)| request.sid == sid)
+                .min_by(|(_, left), (_, right)| {
+                    left.after_seq.cmp(&right.after_seq).then_with(|| {
+                        left.created_ms
+                            .partial_cmp(&right.created_ms)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                })
+                .map(|(alias, _)| alias.clone());
+            if let Some(alias) = oldest {
+                map.remove(&alias);
+            }
+        }
     }
 
     fn translate(&mut self, raw: RawNotif) -> ServerEvent {
@@ -1553,7 +1629,11 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<LiveNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                self.translator.translate_live(&key, notif.live)
+                let event = self.translator.translate_live(&key, notif.live);
+                if matches!(event.change, ServerChange::CompactionFailed { .. }) {
+                    self.settle_failed_compaction(sid);
+                }
+                event
             }
             amaretto_proto::client::STATUS => {
                 let Some(sid) = raw.sid.as_deref() else {
@@ -1613,6 +1693,14 @@ impl EventSource for LiveEvents {
 /// Page size when a history query names none. The daemon clamps any request
 /// to its own maximum, so this only shapes the common case.
 const HISTORY_PAGE_LIMIT: u32 = 200;
+
+/// Whether a next cursor is new to this paging loop. The
+/// first sighting records it and advances; a repeat means the
+/// daemon handed back an edge this loop already followed, so
+/// continuing would refetch the same page forever.
+fn paging_progresses(seen: &mut std::collections::HashSet<String>, next: &str) -> bool {
+    seen.insert(next.to_owned())
+}
 
 /// Whether a history page edge moves past the cursor the page
 /// was asked from: upward for a newer read, downward for an
@@ -1686,6 +1774,7 @@ impl SessionBackend for AmarettoConnection {
                 translator: LiveTranslator::default(),
                 pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
+                compact_requests: Arc::clone(&self.compact_requests),
             }) as Box<dyn EventSource>)
         })
     }
@@ -1723,13 +1812,7 @@ impl SessionBackend for AmarettoConnection {
                 .await?;
             let total = reply.sessions.len() as u64;
             if list_window_exceeded(total, offset, limit) {
-                return Err(BackendError::new(
-                    ErrorKind::Unknown,
-                    format!(
-                        "amaretto reads session lists in windows of {MAX_LIST_FETCH}; \
-                         this page lies past the window"
-                    ),
-                ));
+                return Err(list_window_error());
             }
             let mut page: Vec<SessionRecord> = reply
                 .sessions
@@ -1801,6 +1884,13 @@ impl SessionBackend for AmarettoConnection {
                         .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
                         .await?;
                     let Some(meta) = reply.sessions.iter().find(|meta| meta.id == sid) else {
+                        // A full window that does not name this
+                        // session may simply have cut it: that is
+                        // the window error, not the attach refusal
+                        // this fallback started from.
+                        if (reply.sessions.len() as u64) >= MAX_LIST_FETCH {
+                            return Err(list_window_error());
+                        }
                         return Err(error);
                     };
                     let mut record = catalog::session_record(meta, None, None)?;
@@ -1993,13 +2083,27 @@ impl SessionBackend for AmarettoConnection {
                 _ => false,
             };
             let mut query = HistoryQuery::default();
+            // Every cursor handed back so far: a daemon repeating
+            // an edge (or cycling back to an earlier one) would
+            // otherwise refetch the same pages forever, because
+            // the guard inside history only fires on the
+            // zero-record fold it skips itself.
+            let mut seen_cursors: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             loop {
                 let page = self.history(message.session(), &query).await?;
                 if let Some(record) = page.records.into_iter().find(|record| is_wanted(record)) {
                     return Ok(record);
                 }
                 match page.next {
-                    Some(next) => query.cursor = Some(next),
+                    Some(next) => {
+                        if !paging_progresses(&mut seen_cursors, &next) {
+                            return Err(BackendError::decode(
+                                "amaretto message paging stopped advancing",
+                            ));
+                        }
+                        query.cursor = Some(next);
+                    }
                     None => break,
                 }
             }
@@ -2888,6 +2992,7 @@ mod tests {
             translator: LiveTranslator::default(),
             pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
+            compact_requests: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2984,6 +3089,46 @@ mod tests {
                 .change,
             ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
             "a failed compaction frame without a reason must not be read as success"
+        );
+    }
+
+    #[test]
+    fn a_live_compaction_failure_settles_the_tracked_request() {
+        let mut events = live_events();
+        events.compact_requests.lock().expect("lock").insert(
+            "amaretto-compact-7".to_owned(),
+            CompactRequest {
+                sid: SID.to_owned(),
+                after_seq: 3,
+                created_ms: 1.0,
+            },
+        );
+        events.compact_requests.lock().expect("lock").insert(
+            "amaretto-compact-9".to_owned(),
+            CompactRequest {
+                sid: SID.to_owned(),
+                after_seq: 9,
+                created_ms: 2.0,
+            },
+        );
+        let event = events.translate(RawNotif {
+            t: amaretto_proto::client::LIVE.to_owned(),
+            sid: Some(SID.to_owned()),
+            body: serde_json::json!({"live": {"kind": "compaction.failed", "reason": "boom"}}),
+        });
+        assert!(
+            matches!(event.change, ServerChange::CompactionFailed { .. }),
+            "the failure still surfaces as finished-failed: {:?}",
+            event.change
+        );
+        let tracked = events.compact_requests.lock().expect("lock");
+        assert!(
+            !tracked.contains_key("amaretto-compact-7"),
+            "the oldest tracked request for the session settles on its failure"
+        );
+        assert!(
+            tracked.contains_key("amaretto-compact-9"),
+            "a newer request the failure did not finish stays tracked"
         );
     }
 
@@ -3864,8 +4009,10 @@ mod tests {
             50
         ));
         assert!(
-            !list_window_exceeded(MAX_LIST_FETCH, MAX_LIST_FETCH - 50, 50),
-            "a page that ends exactly at the window is answered"
+            list_window_exceeded(MAX_LIST_FETCH, MAX_LIST_FETCH - 50, 50),
+            "a page ending exactly at a full window is indistinguishable \
+             from a clamped larger catalog, so it must fail rather \
+             than report the catalog as ended"
         );
         assert!(
             !list_window_exceeded(3, 0, 50),
@@ -3886,6 +4033,35 @@ mod tests {
         assert!(decoded_size_upper_bound(&over).expect("estimate") > MAX_ATTACHMENT_BYTES);
         let under = "A".repeat(1_000);
         assert!(decoded_size_upper_bound(&under).expect("estimate") <= MAX_ATTACHMENT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn switch_lock_acquisition_is_bounded() {
+        let agents = DeferredAgents::new();
+        let _held = agents.switch_lock.lock().await;
+        let error = agents
+            .lock_switch_within(Duration::from_millis(20))
+            .await
+            .expect_err("a held switch lock must time out, not queue forever");
+        assert_eq!(error.kind, ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn message_paging_cursors_must_not_repeat() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            paging_progresses(&mut seen, "10"),
+            "first sighting advances"
+        );
+        assert!(paging_progresses(&mut seen, "20"));
+        assert!(
+            !paging_progresses(&mut seen, "20"),
+            "a daemon repeating its edge stops the loop"
+        );
+        assert!(
+            !paging_progresses(&mut seen, "10"),
+            "a daemon cycling back to an earlier edge stops the loop"
+        );
     }
 
     #[test]
