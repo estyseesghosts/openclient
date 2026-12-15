@@ -89,6 +89,88 @@ impl Default for RequestCounters {
     }
 }
 
+/// Decrements a counter without ever wrapping below zero. A bulk abort
+/// resets the waiting count while an aborted task's guard may still run;
+/// saturation keeps that race at zero instead of a huge phantom count.
+fn decrement_saturating(counter: &std::sync::atomic::AtomicUsize) {
+    let _ = counter.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |value| Some(value.saturating_sub(1)),
+    );
+}
+
+/// Counts one bulk task waiting for a network permit.
+///
+/// The count is released exactly once: by [`Self::release`] when the
+/// permit is acquired, or by drop when the task is aborted while waiting
+/// (the acquire future never returns, so an inline decrement would leak).
+/// Decrementing saturates at zero for the abort-race described on
+/// [`decrement_saturating`].
+pub(super) struct WaitingGuard {
+    counters: Arc<RequestCounters>,
+    active: bool,
+}
+
+impl WaitingGuard {
+    pub(super) fn new(counters: Arc<RequestCounters>) -> Self {
+        counters
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            counters,
+            active: true,
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            decrement_saturating(&self.counters.waiting);
+        }
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            decrement_saturating(&self.counters.waiting);
+        }
+    }
+}
+
+/// Queues one tracked completion, accounting for its depth.
+///
+/// The depth is incremented before queueing and is decremented by the
+/// actor when it receives the completion. If the channel is already
+/// closed, or closes while this task waits on a full channel, nobody will
+/// ever receive it, so the increment is undone here instead of leaking.
+pub(super) async fn queue_completion(
+    sender: &tokio::sync::mpsc::Sender<TrackedCompletion>,
+    tracked: TrackedCompletion,
+    advisory: bool,
+    counters: &RequestCounters,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio::sync::mpsc::error::TrySendError;
+
+    counters.completion_depth.fetch_add(1, Relaxed);
+    match sender.try_send(tracked) {
+        Ok(()) => {}
+        Err(TrySendError::Full(tracked)) => {
+            if advisory {
+                counters.advisory_backpressure.fetch_add(1, Relaxed);
+            }
+            if sender.send(tracked).await.is_err() {
+                decrement_saturating(&counters.completion_depth);
+            }
+        }
+        Err(TrySendError::Closed(_)) => {
+            decrement_saturating(&counters.completion_depth);
+        }
+    }
+}
+
 /// Snapshot of one supervisor's request-lifetime counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RequestStats {
@@ -185,5 +267,67 @@ impl<T> Drop for CallerSettlement<T> {
         if let (Some(outcome), Some(sender)) = (outcome, self.sender.take()) {
             let _ = sender.send(outcome);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use super::super::Completion;
+    use super::queue_completion;
+    use super::RequestCounters;
+    use super::RequestId;
+    use super::TrackedCompletion;
+    use super::WaitingGuard;
+
+    #[test]
+    fn waiting_guard_releases_exactly_once_on_drop_or_release() {
+        let counters = Arc::new(RequestCounters::default());
+        let mut guard = WaitingGuard::new(counters.clone());
+        assert_eq!(counters.waiting.load(Relaxed), 1);
+        guard.release();
+        assert_eq!(counters.waiting.load(Relaxed), 0);
+        guard.release();
+        assert_eq!(counters.waiting.load(Relaxed), 0, "release is idempotent");
+        drop(guard);
+        assert_eq!(
+            counters.waiting.load(Relaxed),
+            0,
+            "drop after release is a no-op"
+        );
+
+        let aborted = WaitingGuard::new(counters.clone());
+        assert_eq!(counters.waiting.load(Relaxed), 1);
+        drop(aborted);
+        assert_eq!(
+            counters.waiting.load(Relaxed),
+            0,
+            "an aborted waiter releases on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_completion_channel_does_not_leak_depth() {
+        let counters = RequestCounters::default();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let (completion_sender, _outcome) = tokio::sync::oneshot::channel();
+        let tracked = TrackedCompletion {
+            id: RequestId(1),
+            ready_at: Instant::now(),
+            completion: Completion::RemoveShell {
+                completion: completion_sender,
+                result: Ok(()),
+            },
+        };
+        queue_completion(&sender, tracked, false, &counters).await;
+        assert_eq!(
+            counters.completion_depth.load(Relaxed),
+            0,
+            "a completion nobody can receive must not stay counted"
+        );
     }
 }

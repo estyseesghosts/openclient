@@ -46,6 +46,15 @@ impl Reverts {
         self.sessions.remove(session);
     }
 
+    /// Whether the entry for this session still names the given request.
+    /// A completion that fails this check is stale: a newer step owns the
+    /// session, and the stale result must not mutate its state.
+    fn names(&self, session: &SessionKey, request: super::RequestId) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|entry| entry.request == Some(request))
+    }
+
     fn in_flight(&self, session: &SessionKey) -> bool {
         matches!(
             self.sessions.get(session).map(|entry| &entry.phase),
@@ -221,6 +230,7 @@ impl Actor {
                 RevertAction::Clear => client.rewind().clear(&target).await.map(|()| (None, None)),
             };
             Completion::Revert {
+                request: id,
                 epoch,
                 session,
                 action,
@@ -262,6 +272,7 @@ impl Actor {
         inputs: &mut mpsc::Receiver<Input>,
     ) {
         let Completion::Revert {
+            request,
             epoch,
             session,
             action,
@@ -271,30 +282,39 @@ impl Actor {
         else {
             unreachable!("complete_revert received another completion");
         };
+        // A completion queued before a reconnect can arrive after a newer
+        // revert has started for this session. Only the request the entry
+        // still names may mutate revert state; a stale caller still receives
+        // its typed outcome, but the live step is never clobbered.
+        let current = self.reverts.names(&session, request);
         let outcome = if epoch != self.connection.epoch {
             let reason = "connection changed before the revert step was known".to_owned();
-            self.reverts.sessions.insert(
-                session,
-                RevertEntry {
-                    phase: RevertPhase::Unknown {
-                        reason: reason.clone(),
+            if current {
+                self.reverts.sessions.insert(
+                    session,
+                    RevertEntry {
+                        phase: RevertPhase::Unknown {
+                            reason: reason.clone(),
+                        },
+                        request: None,
                     },
-                    request: None,
-                },
-            );
+                );
+            }
             RevertOutcome::new(CommandOutcome::Unknown { reason })
         } else {
             match result {
                 Ok((staged, forked)) => {
-                    self.reverts.forget(&session);
-                    self.set_staged(&session, staged);
-                    if matches!(action, RevertAction::Commit { .. }) {
-                        self.reload_active(inputs).await;
+                    if current {
+                        self.reverts.forget(&session);
+                        self.set_staged(&session, staged);
+                        if matches!(action, RevertAction::Commit { .. }) {
+                            self.reload_active(inputs).await;
+                        }
                     }
                     // The source session stays live; the fork is a new session
                     // in this server's catalog, so the list must learn of it.
                     let forked = forked.map(|id| SessionKey::new(self.config.server, id));
-                    if forked.is_some() {
+                    if current && forked.is_some() {
                         self.refresh_sessions();
                     }
                     RevertOutcome {
@@ -310,7 +330,8 @@ impl Actor {
                     // backend keeps the stage, so the retry still
                     // finds it staged.
                     let conflicts = error.conflicts.clone();
-                    let mut outcome = RevertOutcome::new(self.revert_failed(session, &error).await);
+                    let mut outcome =
+                        RevertOutcome::new(self.revert_failed(session, &error, current).await);
                     outcome.conflicts = conflicts;
                     outcome
                 }
@@ -320,7 +341,12 @@ impl Actor {
         let _ = completion.send(outcome);
     }
 
-    async fn revert_failed(&mut self, session: SessionKey, error: &BackendError) -> CommandOutcome {
+    async fn revert_failed(
+        &mut self,
+        session: SessionKey,
+        error: &BackendError,
+        current: bool,
+    ) -> CommandOutcome {
         // The server may have restored some files before failing, so a server
         // error is as uncertain as a lost reply.
         let uncertain =
@@ -330,27 +356,31 @@ impl Actor {
                 "The result is unknown ({}). Files may have changed.",
                 error.message
             );
-            self.reverts.sessions.insert(
-                session.clone(),
-                RevertEntry {
-                    phase: RevertPhase::Unknown {
-                        reason: reason.clone(),
+            if current {
+                self.reverts.sessions.insert(
+                    session.clone(),
+                    RevertEntry {
+                        phase: RevertPhase::Unknown {
+                            reason: reason.clone(),
+                        },
+                        request: None,
                     },
-                    request: None,
-                },
-            );
-            self.reread_revert(&session).await;
+                );
+                self.reread_revert(&session).await;
+            }
             CommandOutcome::Unknown { reason }
         } else {
-            self.reverts.sessions.insert(
-                session,
-                RevertEntry {
-                    phase: RevertPhase::Failed {
-                        reason: error.message.clone(),
+            if current {
+                self.reverts.sessions.insert(
+                    session,
+                    RevertEntry {
+                        phase: RevertPhase::Failed {
+                            reason: error.message.clone(),
+                        },
+                        request: None,
                     },
-                    request: None,
-                },
-            );
+                );
+            }
             CommandOutcome::Rejected {
                 reason: error.message.clone(),
             }
@@ -413,5 +443,33 @@ mod tests {
             reverts.reconciled();
             assert_eq!(reverts.phase(&key), None);
         }
+    }
+
+    #[test]
+    fn only_the_named_request_is_current() {
+        use super::super::requests::RequestId;
+
+        let server = ServerId::new();
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_revert").expect("session id"),
+        );
+        let mut reverts = Reverts::default();
+        reverts.sessions.insert(
+            key.clone(),
+            super::RevertEntry {
+                phase: RevertPhase::Committing,
+                request: Some(RequestId(9)),
+            },
+        );
+        assert!(reverts.names(&key, RequestId(9)));
+        assert!(
+            !reverts.names(&key, RequestId(3)),
+            "a completion from before the live step must not be current"
+        );
+        assert!(!reverts.names(
+            &SessionKey::new(server, SessionId::try_new("ses_other").expect("session id")),
+            RequestId(9)
+        ));
     }
 }

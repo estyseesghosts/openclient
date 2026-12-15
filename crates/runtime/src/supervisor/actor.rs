@@ -89,6 +89,7 @@ impl Actor {
                 generation: 0,
                 observations: HashMap::new(),
                 refresh_pending: false,
+                refresh_request: None,
                 refresh_again: false,
             },
             catalogs: CatalogState {
@@ -231,14 +232,29 @@ impl Actor {
         self.publish();
     }
 
-    /// Handles every completion already queued at exit, briefly waiting for
-    /// a worker blocked on a full completion channel to enqueue its result.
+    /// Whether a finished worker is blocked queueing its completion into a
+    /// full channel. Such a worker has already taken its caller's sender,
+    /// so aborting it would drop the typed outcome and read as stopped.
+    pub(super) fn has_blocked_completion(&self) -> bool {
+        self.requests
+            .in_flight
+            .values()
+            .any(|tracked| tracked.settled.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Handles every completion already queued at exit, waiting within a
+    /// bounded budget for workers blocked on a full completion channel to
+    /// enqueue theirs. Receiving frees a slot, so a blocked worker enqueues
+    /// promptly once scheduled; the budget only bounds a pathological
+    /// channel. Workers still running at the deadline are aborted next,
+    /// while their settlement guard is still armed.
     async fn drain_completions(
         &mut self,
         completions: &mut mpsc::Receiver<TrackedCompletion>,
         advisories: &mut mpsc::Receiver<TrackedCompletion>,
         inputs: &mut mpsc::Receiver<Input>,
     ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let mut drained = false;
             while let Ok(tracked) = completions.try_recv() {
@@ -260,12 +276,20 @@ impl Actor {
             if drained {
                 continue;
             }
-            // One short wait for a worker that is blocked sending into a
-            // full channel: receiving above freed a slot, so it may enqueue
-            // a moment later. Anything still outstanding after that is
-            // settled by aborting its task, whose settlement guard sends
-            // the typed outcome as the future is dropped.
-            let next = tokio::time::timeout(Duration::from_millis(25), completions.recv()).await;
+            if !self.has_blocked_completion() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let next = tokio::time::timeout(remaining, async {
+                tokio::select! {
+                    tracked = completions.recv() => tracked,
+                    tracked = advisories.recv() => tracked,
+                }
+            })
+            .await;
             match next {
                 Ok(Some(tracked)) => {
                     self.requests
@@ -274,6 +298,8 @@ impl Actor {
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     self.handle_completion(tracked, inputs).await;
                 }
+                // A closed channel means no worker can enqueue; a timeout
+                // means the bounded budget is spent.
                 _ => return,
             }
         }
@@ -392,12 +418,12 @@ impl Actor {
         let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task_settled = settled.clone();
         let handle = tokio::spawn(async move {
-            use std::sync::atomic::Ordering::Relaxed;
-
             let completion = if class == RequestClass::Bulk {
-                counters.waiting.fetch_add(1, Relaxed);
+                // Released on acquire, or by drop when this task is aborted
+                // while waiting and the acquire future never returns.
+                let mut waiting = super::requests::WaitingGuard::new(counters.clone());
                 let permit = bulk_budget.acquire().await;
-                counters.waiting.fetch_sub(1, Relaxed);
+                waiting.release();
                 let Ok(permit) = permit else {
                     return;
                 };
@@ -431,15 +457,7 @@ impl Actor {
             };
             let advisory = tracked.completion.is_advisory();
             let sender = if advisory { &advisories } else { &completions };
-            counters.completion_depth.fetch_add(1, Relaxed);
-            if let Err(tokio::sync::mpsc::error::TrySendError::Full(tracked)) =
-                sender.try_send(tracked)
-            {
-                if advisory {
-                    counters.advisory_backpressure.fetch_add(1, Relaxed);
-                }
-                let _ = sender.send(tracked).await;
-            }
+            super::requests::queue_completion(sender, tracked, advisory, &counters).await;
         });
         self.requests.in_flight.insert(
             id,
@@ -603,6 +621,14 @@ impl Actor {
         cleared |= self
             .reverts
             .reap_request(id, "the revert step failed before its result was known");
+        // A session-list task that died owns the pending-refresh flag; clear
+        // it by identity and honor one latched follow-up with a fresh task.
+        if self.reap_dead_refresh(id) {
+            cleared = true;
+            if std::mem::take(&mut self.sessions.refresh_again) {
+                self.refresh_sessions();
+            }
+        }
         cleared
     }
 
@@ -626,13 +652,10 @@ impl Actor {
             aborted = aborted.saturating_add(1);
         }
         self.requests.in_flight.retain(|id, _| keep.contains(id));
-        // No replaceable task survives this call, so any waiting count is
-        // gone. Durable requests are control work and never hold a bulk
-        // permit, so they cannot account for a remaining wait.
-        self.requests
-            .counters
-            .waiting
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // Bulk tasks aborted while waiting release their waiting count when
+        // their WaitingGuard drops with the cancelled future; durable
+        // requests are control work and never hold a bulk permit. No reset
+        // here: a stale reset would race those guards and new waits.
         self.requests
             .counters
             .in_flight

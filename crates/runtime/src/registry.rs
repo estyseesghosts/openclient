@@ -92,10 +92,29 @@ impl Drop for Entry {
 /// server lifetimes, snapshots and routing.
 pub struct ServerRegistry {
     runtime: tokio::runtime::Handle,
-    worker: StorageWorker,
+    // Optional only so the consuming shutdown can take and join the worker
+    // while this type implements Drop for the plain-drop path.
+    worker: Option<StorageWorker>,
     storage: StorageHandle,
     servers: BTreeMap<ServerId, Entry>,
     updates: broadcast::Sender<Arc<ServerSnapshot>>,
+}
+
+impl Drop for ServerRegistry {
+    /// Dropping the registry kicks off supervisor shutdown instead of
+    /// detaching the actors. Each handle gets its joined shutdown on the
+    /// registry's runtime; the snapshot forwarders abort with their
+    /// entries. An explicit [`ServerRegistry::shutdown`] empties the map
+    /// first, so this never runs twice. The storage worker stops itself
+    /// on drop.
+    fn drop(&mut self) {
+        for entry in std::mem::take(&mut self.servers).into_values() {
+            let handle = entry.handle.clone();
+            self.runtime.spawn(async move {
+                handle.shutdown().await;
+            });
+        }
+    }
 }
 
 impl ServerRegistry {
@@ -118,7 +137,7 @@ impl ServerRegistry {
         let (updates, _) = broadcast::channel(256);
         Ok(Self {
             runtime,
-            worker,
+            worker: Some(worker),
             storage,
             servers: BTreeMap::new(),
             updates,
@@ -241,7 +260,9 @@ impl ServerRegistry {
                 entry.handle.shutdown().await;
             }
         }
-        self.worker.shutdown().await?;
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown().await?;
+        }
         Ok(())
     }
 }
@@ -426,5 +447,68 @@ mod tests {
     #[test]
     fn the_registry_is_send_for_background_bootstrap() {
         assert_send::<ServerRegistry>();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_registry_shuts_down_its_supervisors() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use harness_api::BackendError;
+        use harness_api::Connection;
+        use harness_api::Connector;
+        use identity::ServerId;
+        use storage_redb::StorageConfig;
+
+        use super::ServerRegistry;
+        use crate::snapshot::ConnectionStatus;
+        use crate::ConnectionSpec;
+        use crate::SupervisorConfig;
+
+        #[derive(Debug)]
+        struct FailingConnector;
+
+        impl Connector for FailingConnector {
+            fn connect(
+                &self,
+                _server: ServerId,
+                _epoch: identity::ConnectionEpoch,
+            ) -> Result<Arc<dyn Connection>, BackendError> {
+                Err(BackendError::decode("no server in tests"))
+            }
+        }
+
+        let server = ServerId::new();
+        let database = std::env::temp_dir().join(format!("sandcat-registry-drop-{server}.redb"));
+        let mut registry = ServerRegistry::new(
+            &database,
+            StorageConfig::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("registry");
+        registry
+            .register(SupervisorConfig {
+                server,
+                connection: ConnectionSpec {
+                    connector: Arc::new(FailingConnector),
+                },
+                initial_session: None,
+                storage: None,
+                residency: crate::ResidencyBudget::default(),
+            })
+            .expect("register");
+        let handle = registry.handle(server).expect("handle");
+        drop(registry);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if handle.snapshot().status == ConnectionStatus::Stopped {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropping the registry must stop the supervisor"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

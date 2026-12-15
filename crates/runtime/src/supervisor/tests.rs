@@ -243,6 +243,77 @@ async fn shutdown_joins_the_actor_and_publishes_stopped() {
     // A second shutdown is a no-op, not a hang.
     handle.shutdown().await;
 }
+#[tokio::test(flavor = "current_thread")]
+async fn the_drain_waits_only_for_settled_workers() {
+    use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use super::requests::RequestCounters;
+    use super::requests::RequestId;
+    use super::TrackedHandle;
+
+    #[derive(Debug)]
+    struct FailingConnector;
+
+    impl Connector for FailingConnector {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            Err(BackendError::decode("no server in tests"))
+        }
+    }
+
+    let config = || super::SupervisorConfig {
+        server: ServerId::new(),
+        connection: super::ConnectionSpec {
+            connector: Arc::new(FailingConnector),
+        },
+        initial_session: None,
+        storage: None,
+        residency: super::ResidencyBudget::default(),
+    };
+    // Borrow an initial snapshot from a real spawn, then stop it.
+    let probe = super::spawn(config());
+    let initial = probe.snapshot();
+    probe.shutdown().await;
+
+    let (updates, _rx) = tokio::sync::watch::channel(initial);
+    let (inputs, _inputs_rx) = tokio::sync::mpsc::channel(1);
+    let (completions, _completions_rx) = tokio::sync::mpsc::channel(1);
+    let (advisories, _advisories_rx) = tokio::sync::mpsc::channel(1);
+    let mut actor = super::Actor::new(
+        config(),
+        updates,
+        inputs,
+        completions,
+        advisories,
+        Arc::new(RequestCounters::default()),
+    );
+    assert!(!actor.has_blocked_completion(), "nothing settled yet");
+    let settled = Arc::new(AtomicBool::new(false));
+    actor.requests.in_flight.insert(
+        RequestId(1),
+        TrackedHandle {
+            handle: tokio::spawn(async {}),
+            settled: settled.clone(),
+            durable: false,
+        },
+    );
+    assert!(
+        !actor.has_blocked_completion(),
+        "a running worker is not blocked"
+    );
+    settled.store(true, std::sync::atomic::Ordering::Release);
+    assert!(
+        actor.has_blocked_completion(),
+        "a settled worker blocked on a full channel must hold the drain"
+    );
+}
 
 mod steer_background {
     use std::collections::BTreeSet;
