@@ -282,3 +282,26 @@ async fn invalid_arguments_never_reach_the_network() {
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr.contains("--json needs --print"), "stderr: {stderr}");
 }
+
+#[tokio::test]
+async fn data_directory_falls_back_to_xdg_without_sandcat_data_dir() {
+    // Regression (audit #236): on Unix with neither SANDCAT_DATA_DIR nor the
+    // Windows variables, the CLI used to fail with "set SANDCAT_DATA_DIR"
+    // before it ever looked for a profile database.
+    let state = TempDir::new().expect("temporary directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_sandcat-cli"))
+        .args(["--remote", "named", "hi"])
+        .env("XDG_STATE_HOME", state.path())
+        .env_remove("SANDCAT_DATA_DIR")
+        .env_remove("SANDCAT_SERVER_URL")
+        .env_remove("LOCALAPPDATA")
+        .env_remove("APPDATA")
+        .output()
+        .expect("sandcat-cli runs");
+    let (_, stderr) = text(&output);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("no paired server"),
+        "expected the profile lookup under the XDG state home, got: {stderr}"
+    );
+}
