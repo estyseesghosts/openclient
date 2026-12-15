@@ -103,6 +103,11 @@ pub fn pair_manual_at(
 ) -> Result<ResolvedServer, ProfileError> {
     crate::require_opencode(store, server)?;
     let endpoint = ServerEndpoint::parse(endpoint, security)?;
+    if endpoint.is_plaintext() && !is_loopback(endpoint.base().as_str()) {
+        return Err(ProfileError::Unavailable {
+            reason: "refusing plain HTTP to a non-loopback host".to_owned(),
+        });
+    }
     let lock = store.lock_profile_operations()?;
     let snapshot = store.profile_snapshot(server)?;
     let previous = snapshot.profile.as_ref();
@@ -155,7 +160,10 @@ pub fn pair_manual_at(
 /// Resolves a previously paired remote profile from storage.
 ///
 /// Plaintext is accepted only when the stored endpoint is loopback; a remote
-/// endpoint must be HTTPS. A credential reference that no longer has a secret
+/// endpoint must be HTTPS. The stored allow_plaintext flag never widens
+/// this beyond loopback (audit #161): a tampered or migrated record must
+/// not be able to turn a remote endpoint into cleartext carrying the
+/// credential. A credential reference that no longer has a secret
 /// fails closed instead of connecting unauthenticated.
 pub fn resolve_manual(
     store: &Store,
@@ -170,7 +178,7 @@ pub fn resolve_manual(
     if profile.local || profile.local_installation.is_some() || profile.local_source.is_some() {
         return Ok(None);
     }
-    let security = if profile.allow_plaintext || is_loopback(&profile.endpoint) {
+    let security = if is_loopback(&profile.endpoint) {
         TransportSecurity::AllowPlaintext
     } else {
         TransportSecurity::TlsOnly
@@ -216,7 +224,10 @@ fn is_loopback(endpoint: &str) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(name)) => {
+            name.eq_ignore_ascii_case("localhost")
+                || name.to_ascii_lowercase().ends_with(".localhost")
+        }
         None => false,
     }
 }
@@ -518,6 +529,58 @@ mod tests {
                 storage_redb::StorageError::ProfileChanged
             ))
         ));
+    }
+
+    #[test]
+    fn stored_plaintext_flag_never_permits_cleartext_to_a_remote_host() {
+        // Regression for audit #161: a stored allow_plaintext flag must not
+        // turn a remote HTTP endpoint into a plaintext connection.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let stored = ServerProfile {
+            codex: None,
+            amaretto: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: None,
+            endpoint: "http://example.test:4096".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: None,
+            allow_plaintext: true,
+            paired_at_ms: 1,
+        };
+        store.put_profile(server, &stored).expect("profile");
+        assert!(resolve_manual(&store, &secrets, server).is_err());
+        // The same record over HTTPS, and a loopback HTTP record even
+        // without the flag, still resolve.
+        let mut https = stored.clone();
+        https.endpoint = "https://example.test:4096".into();
+        https.allow_plaintext = false;
+        store
+            .compare_and_put_profile(
+                server,
+                &store.profile_snapshot(server).expect("snapshot"),
+                &https,
+            )
+            .expect("https profile");
+        assert!(resolve_manual(&store, &secrets, server)
+            .expect("resolve https")
+            .is_some());
+        let mut loopback = https;
+        loopback.endpoint = "http://127.0.0.1:4096".into();
+        store
+            .compare_and_put_profile(
+                server,
+                &store.profile_snapshot(server).expect("snapshot"),
+                &loopback,
+            )
+            .expect("loopback profile");
+        assert!(resolve_manual(&store, &secrets, server)
+            .expect("resolve loopback")
+            .is_some());
     }
 
     #[test]
