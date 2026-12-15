@@ -50,7 +50,7 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.jobs().cancel(&job_id).await;
+            let result = client.jobs().cancel_at(&target, &job_id).await;
             Completion::CancelJob {
                 epoch,
                 completion: settle.take_sender(),

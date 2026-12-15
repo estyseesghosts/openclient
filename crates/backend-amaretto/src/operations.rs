@@ -1169,6 +1169,48 @@ impl JobBackend for AmarettoConnection {
         })
     }
 
+    fn cancel_at<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        job: &'a str,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if job.trim().is_empty() {
+                return Err(BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "job id is empty",
+                ));
+            }
+            let owner = self.own_target(target)?;
+            if let Some((qualified_owner, bare)) = split_qualified_job(job) {
+                if qualified_owner != owner {
+                    return Err(BackendError::new(
+                        ErrorKind::Conflict,
+                        format!("job {job:?} belongs to a different session than the target"),
+                    ));
+                }
+                if self.subagents.lock().is_ok_and(|set| set.contains(bare)) {
+                    return self.interrupt_subagent(bare).await;
+                }
+                return self.kill_job(&owner, bare).await;
+            }
+            if self.subagents.lock().is_ok_and(|set| set.contains(job)) {
+                return self.interrupt_subagent(job).await;
+            }
+            // Bare ids repeat across sessions, so the target names
+            // the one session to address instead of guessing among
+            // every holder on the connection.
+            let jobs = self.fetch_jobs(&owner, false).await?;
+            if jobs.iter().any(|candidate| candidate.id == job) {
+                return self.kill_job(&owner, job).await;
+            }
+            Err(BackendError::new(
+                ErrorKind::NotFound,
+                format!("unknown job {job:?} in the target session"),
+            ))
+        })
+    }
+
     fn background_tools<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
