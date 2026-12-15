@@ -225,7 +225,7 @@ impl Actor {
                 let key = SessionKey::new(self.config.server, request.session_id.clone());
                 let binding = self.binding_for(&key);
                 self.note_pending_change(&key);
-                self.interactions.store.upsert_permission(
+                let _ = self.interactions.store.upsert_permission(
                     key,
                     self.connection.epoch,
                     binding,
@@ -261,7 +261,7 @@ impl Actor {
                 let key = SessionKey::new(self.config.server, form.session_id.clone());
                 let binding = self.binding_for(&key);
                 self.note_pending_change(&key);
-                self.interactions.store.upsert_form(
+                let _ = self.interactions.store.upsert_form(
                     key,
                     self.connection.epoch,
                     binding,

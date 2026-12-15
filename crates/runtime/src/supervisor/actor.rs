@@ -1320,7 +1320,7 @@ impl Actor {
                     .map(|request| request.id.clone())
                     .collect();
                 for request in permissions {
-                    self.interactions.store.upsert_permission(
+                    let _ = self.interactions.store.upsert_permission(
                         session.clone(),
                         self.connection.epoch,
                         binding,
@@ -1336,7 +1336,7 @@ impl Actor {
             Ok(forms) => {
                 let keep: Vec<_> = forms.iter().map(|form| form.id.clone()).collect();
                 for form in forms {
-                    self.interactions.store.upsert_form(
+                    let _ = self.interactions.store.upsert_form(
                         session.clone(),
                         self.connection.epoch,
                         binding,
