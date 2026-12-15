@@ -145,6 +145,10 @@ pub struct SessionScenario {
     pub session_agents_not_found: bool,
     /// Likewise for the session-scoped MCP frame.
     pub session_mcp_not_found: bool,
+    /// When true, a fork of this session is born archived, so
+    /// attaching the fork refuses busy: the shape a fork whose
+    /// post-fork attach fails takes.
+    pub fork_attach_refused: bool,
 }
 
 impl SessionScenario {
@@ -184,6 +188,7 @@ impl SessionScenario {
             rewind_forked_conflicts: Vec::new(),
             session_agents_not_found: false,
             session_mcp_not_found: false,
+            fork_attach_refused: false,
         }
     }
 
@@ -286,6 +291,14 @@ impl SessionScenario {
     #[must_use]
     pub fn session_mcp_not_found(mut self) -> Self {
         self.session_mcp_not_found = true;
+        self
+    }
+
+    /// Scripts forks of this session attaching as refused:
+    /// the fork is born archived.
+    #[must_use]
+    pub fn fork_attach_refused(mut self) -> Self {
+        self.fork_attach_refused = true;
         self
     }
 
