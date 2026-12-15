@@ -658,7 +658,9 @@ pub(crate) async fn usage_reads_the_open_session() {
     let mut fake = single();
     fake.messages.entry(SHARED.into()).or_default().push(json!({
         "type": "assistant", "id": "msg_usage", "time": {"created": 9e12, "completed": 9e12},
-        "content": [], "tokens": {"input": 40.0, "output": 2.0}
+        "agent": "build", "model": {"id": "model", "providerID": "provider"},
+        "content": [],
+        "tokens": {"input": 40.0, "output": 2.0, "reasoning": 0.0, "cache": {"read": 0.0, "write": 0.0}}
     }));
     let mut harness = Harness::start(vec![
         ServerConfig::new(fake, SHARED),
@@ -680,7 +682,9 @@ pub(crate) async fn usage_reads_the_open_session() {
     let usage = usage_snapshot(&snapshot, &detail.borrow()).expect("usage");
     assert!(matches!(
         usage.context,
-        ContextReading::Measured { tokens, limit: None, .. } if tokens == 42.0
+        // The pinned-required model on the message is in the fake
+        // catalog, whose context limit is 100000.
+        ContextReading::Measured { tokens, limit: Some(100_000), .. } if tokens == 42.0
     ));
     let other_key = harness.key(1, SHARED);
     let other_detail = harness
