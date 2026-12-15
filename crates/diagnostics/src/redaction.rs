@@ -202,6 +202,11 @@ fn looks_like_token(word: &str) -> bool {
     let core = word.trim_matches(|character: char| {
         matches!(character, ',' | ';' | ')' | '(' | '"' | '\'' | '.' | ':')
     });
+    // JWTs get their own check first: a padded segment ends in '=', which
+    // the plain charset gate below would reject outright.
+    if is_jwt_like(core) {
+        return true;
+    }
     if core.len() < 20
         || !core.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
@@ -219,7 +224,8 @@ fn looks_like_token(word: &str) -> bool {
 /// A real JWT is three base64url segments joined by single dots. Requiring
 /// every segment to be at least 20 characters keeps ordinary dotted words
 /// (host names, file names) from being redacted while catching live tokens
-/// that arrive with no Bearer or token= context.
+/// that arrive with no Bearer or token= context. Trailing '=' padding on a
+/// segment is tolerated, as some encoders pad each segment.
 fn is_jwt_like(core: &str) -> bool {
     let mut segments = core.split('.');
     let Some(first) = segments.next() else {
@@ -235,8 +241,10 @@ fn is_jwt_like(core: &str) -> bool {
         return false;
     }
     [first, second, third].iter().all(|segment| {
-        segment.len() >= 20
-            && segment
+        let unpadded = segment.trim_end_matches('=');
+        segment.len() - unpadded.len() <= 2
+            && unpadded.len() >= 20
+            && unpadded
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     })
@@ -340,6 +348,18 @@ mod tests {
         let redacted = redact_text("visit www.example.test or open the file.name.txt");
         assert!(redacted.contains("www.example.test"));
         assert!(redacted.contains("file.name.txt"));
+    }
+
+    #[test]
+    fn padded_jwt_is_redacted_but_padded_plain_word_is_not() {
+        let padded = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9=.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ==.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c=";
+        let redacted = redact_text(&format!("leaked {padded} in a panic"));
+        assert!(!redacted.contains(padded));
+        assert!(!redacted.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c="));
+        assert!(redacted.contains("[redacted]"));
+        // A random long word ending in '=' is not a JWT and stays readable.
+        let plain = redact_text("a value of abcdefghijklmnopqrstuvwx= here");
+        assert!(plain.contains("abcdefghijklmnopqrstuvwx="));
     }
 
     #[test]
