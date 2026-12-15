@@ -61,8 +61,10 @@ impl RouteGeneration {
 
     /// Next generation after an effective route change.
     #[must_use]
+    /// Saturates at the ceiling instead of wrapping to a generation an
+    /// old intent may still carry.
     pub const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
+        Self(self.0.saturating_add(1))
     }
 }
 
@@ -152,7 +154,7 @@ impl RouteCoordinator {
         route: Option<SessionKey>,
         epoch: ConnectionEpoch,
     ) -> NavigationIntent {
-        self.actions_issued = self.actions_issued.wrapping_add(1);
+        self.actions_issued = self.actions_issued.saturating_add(1);
         let action = NavigationActionId::new(self.actions_issued);
         self.latest_action = action;
         NavigationIntent {
@@ -212,6 +214,14 @@ mod tests {
             route_generation: ROUTE_GENERATION,
             action: NavigationActionId::new(9),
         }
+    }
+
+    #[test]
+    fn generations_saturate_instead_of_wrapping() {
+        assert_eq!(
+            RouteGeneration::new(u64::MAX).next(),
+            RouteGeneration::new(u64::MAX)
+        );
     }
 
     #[test]
