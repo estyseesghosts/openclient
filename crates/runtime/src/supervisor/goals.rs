@@ -26,6 +26,8 @@ struct Entry {
     /// The last answer the server gave.
     verified: Option<Option<NativeGoal>>,
     mutation_epoch: Option<ConnectionEpoch>,
+    /// The request carrying the mutation, so a dead task can be reaped.
+    mutation_request: Option<super::RequestId>,
 }
 
 /// Goal readings by session.
@@ -54,6 +56,7 @@ impl Goals {
             state: NativeGoalState::Unknown,
             verified: None,
             mutation_epoch: None,
+            mutation_request: None,
         });
         entry.ticket = ticket;
         entry
@@ -95,6 +98,19 @@ impl Goals {
                 },
             };
         }
+    }
+
+    /// Releases a mutation reservation whose task died unsettled.
+    pub(super) fn reap_request(&mut self, request: super::RequestId) -> bool {
+        let mut reaped = false;
+        for entry in self.sessions.values_mut() {
+            if entry.mutation_request == Some(request) {
+                entry.mutation_epoch = None;
+                entry.mutation_request = None;
+                reaped = true;
+            }
+        }
+        reaped
     }
 
     fn is_current(&self, session: &SessionKey, ticket: u64) -> bool {
@@ -155,6 +171,9 @@ impl Actor {
             },
         );
         let id = self.next_request();
+        if let Some(entry) = self.goals.sessions.get_mut(target.session()) {
+            entry.mutation_request = Some(id);
+        }
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
             let result = client
@@ -186,6 +205,7 @@ impl Actor {
             .filter(|entry| entry.mutation_epoch == Some(epoch))
         {
             entry.mutation_epoch = None;
+            entry.mutation_request = None;
         }
         if self.action_block(&target).is_some() {
             let _ = completion.send(CommandOutcome::Unknown {

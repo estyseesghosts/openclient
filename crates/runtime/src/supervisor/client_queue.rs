@@ -43,8 +43,9 @@ pub(super) struct ClientQueues {
     records: HashMap<SessionKey, Arc<QueueRecord>>,
     /// Sessions a person let dispatch, on the connection they did it on.
     armed: HashMap<SessionKey, ConnectionEpoch>,
-    /// Sessions with a dispatch task running.
-    sending: HashSet<SessionKey>,
+    /// Sessions with a dispatch task running, by request id, so a dead
+    /// task's dispatch can be reaped by identity.
+    sending: HashMap<SessionKey, super::RequestId>,
     /// Sessions whose last dispatch has not seen its turn end.
     held: HashSet<SessionKey>,
 }
@@ -78,6 +79,21 @@ impl ClientQueues {
         self.records.remove(session);
         self.armed.remove(session);
         self.held.remove(session);
+        self.sending.remove(session);
+    }
+
+    /// Releases sending and held markers owned by a dead dispatch task.
+    pub(super) fn reap_request(&mut self, request: super::RequestId) -> bool {
+        let sessions: Vec<SessionKey> = self
+            .sending
+            .iter()
+            .filter_map(|(session, id)| (*id == request).then_some(session.clone()))
+            .collect();
+        for session in &sessions {
+            self.sending.remove(session);
+            self.held.remove(session);
+        }
+        !sessions.is_empty()
     }
 
     /// Test seam: arm and hold a queue as a live dispatch would,
@@ -295,7 +311,7 @@ impl Actor {
             return;
         };
         let epoch = self.connection.epoch;
-        let sending = self.queues.sending.contains(&session);
+        let sending = self.queues.sending.contains_key(&session);
         let id = self.next_request();
         let key = session.clone();
         self.spawn_durable_scenario_request(id, slot, async move {
@@ -326,7 +342,7 @@ impl Actor {
     pub(super) fn dispatch_queued(&mut self, session: &SessionKey) {
         let epoch = self.connection.epoch;
         if self.queues.armed.get(session) != Some(&epoch)
-            || self.queues.sending.contains(session)
+            || self.queues.sending.contains_key(session)
             || self.queues.held.contains(session)
             || !self.queues_locally()
         {
@@ -362,9 +378,9 @@ impl Actor {
             return;
         };
         let target = OperationTarget::new(session.clone(), self.binding_for(session), epoch);
-        self.queues.sending.insert(session.clone());
         self.queues.held.insert(session.clone());
         let id = self.next_request();
+        self.queues.sending.insert(session.clone(), id);
         let key = session.clone();
         self.spawn_durable_scenario_request(id, slot, async move {
             let mut sent = false;

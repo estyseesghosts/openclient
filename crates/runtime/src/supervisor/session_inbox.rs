@@ -31,6 +31,9 @@ struct InboxEntry {
     binding: BindingRevision,
     /// Identity of the newest read. A completion must match it exactly.
     ticket: u64,
+    /// The request carrying the newest read, so a dead task's `Loading`
+    /// state can be reaped by identity.
+    request: Option<super::RequestId>,
     state: InboxState,
     items: Arc<[InboxUser]>,
     last_used: u64,
@@ -115,6 +118,7 @@ impl InboxStates {
                 epoch,
                 binding,
                 ticket,
+                request: None,
                 state: InboxState::NotLoaded,
                 items: Arc::from(Vec::new()),
                 last_used: now,
@@ -143,6 +147,7 @@ impl InboxStates {
         if entry.epoch != epoch || entry.binding != binding || entry.ticket != ticket {
             return InboxFinish::Superseded;
         }
+        entry.request = None;
         match result {
             Ok(items) => {
                 entry.items = Arc::from(items);
@@ -156,6 +161,28 @@ impl InboxStates {
                 InboxFinish::Failed { error }
             }
         }
+    }
+
+    /// Records which request carries the newest read.
+    pub(super) fn set_request(&mut self, key: &SessionKey, request: super::RequestId) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.request = Some(request);
+        }
+    }
+
+    /// Settles a dead task's read as stale, leaving other reads alone.
+    pub(super) fn reap_request(&mut self, request: super::RequestId) -> bool {
+        let mut reaped = false;
+        for entry in self.entries.values_mut() {
+            if entry.request == Some(request) && entry.state == InboxState::Loading {
+                entry.state = InboxState::Stale;
+                entry.request = None;
+                self.ticket = self.ticket.wrapping_add(1);
+                entry.ticket = self.ticket;
+                reaped = true;
+            }
+        }
+        reaped
     }
 
     /// Invalidates the newest read for one session.
@@ -184,6 +211,7 @@ impl InboxStates {
         for entry in self.entries.values_mut() {
             if entry.epoch == epoch && entry.state == InboxState::Loading {
                 entry.state = InboxState::Stale;
+                entry.request = None;
                 self.ticket = self.ticket.wrapping_add(1);
                 entry.ticket = self.ticket;
             }
@@ -240,6 +268,7 @@ impl InboxStates {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.ticket = ticket;
             entry.state = state;
+            entry.request = None;
         }
     }
 

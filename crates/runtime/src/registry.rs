@@ -238,7 +238,7 @@ impl ServerRegistry {
         let servers: Vec<ServerId> = self.servers.keys().copied().collect();
         for server in servers {
             if let Some(entry) = self.servers.remove(&server) {
-                let _ = entry.handle.send(ServerCommand::Shutdown).await;
+                entry.handle.shutdown().await;
             }
         }
         self.worker.shutdown().await?;

@@ -830,15 +830,25 @@ struct InteractionState {
     permissions: Arc<[PermissionView]>,
     forms: Arc<[FormView]>,
     location_forms: Arc<[crate::snapshot::LocationFormView]>,
-    /// Locations whose form list is currently in flight, so one refresh does
-    /// not queue duplicates.
-    location_forms_requested: std::collections::BTreeSet<String>,
+    /// Locations whose form list is currently in flight, by request id, so
+    /// one refresh does not queue duplicates and a dead read can be reaped.
+    location_forms_requested: std::collections::BTreeMap<String, RequestId>,
+    /// Interaction replies in flight, by request id, so a dead task's
+    /// `answering` reservation in the store can be released by identity.
+    answering: HashMap<RequestId, AnsweringRequest>,
     /// Counts pending-input changes learned from events and settled replies.
     /// A list requested before such a change may not describe it, so it must
     /// not be allowed to remove or resurrect requests.
     live_changes: u64,
     /// Per-session pending list read tickets, change counters and statuses.
     pending_reads: HashMap<SessionKey, SessionPendingReads>,
+}
+
+/// One interaction reply in flight and the store reservation it owns.
+pub(super) enum AnsweringRequest {
+    Permission(PermissionKey, u64),
+    Form(FormKey, u64),
+    LocationForm(::interactions::LocationFormKey, u64),
 }
 
 /// Read bookkeeping for one session's permission and form lists.
@@ -1080,6 +1090,16 @@ pub const SCENARIO_CONCURRENCY: usize = 8;
 /// Scenario requests allowed to wait locally before a typed overload.
 pub const SCENARIO_PENDING_LIMIT: usize = 64;
 
+/// Deadline for network work the actor awaits inline (the connect barrier
+/// and direct reads), matching the adapters' own request budgets. Without
+/// it one hung call freezes command, input and completion processing, and
+/// `Shutdown` sits unprocessed in the mailbox behind it.
+pub(super) const ACTOR_NETWORK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Deadline for storage work the actor awaits inline. A wedged storage
+/// worker must surface as an error, not freeze the actor.
+pub(super) const ACTOR_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Reliable completion queue. Every operation acknowledgement has a reserved
 /// path here; bounded capacity applies backpressure instead of dropping.
 const COMPLETION_QUEUE: usize = 256;
@@ -1119,7 +1139,17 @@ async fn fetch_sessions(
             cursor: cursor.clone(),
             parent: None,
         };
-        let page = client.list_sessions(&query).await?;
+        let page = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query))
+            .await
+        {
+            Ok(page) => page?,
+            Err(_) => {
+                return Err(harness_api::BackendError::new(
+                    harness_api::ErrorKind::Timeout,
+                    "listing sessions timed out",
+                ));
+            }
+        };
         sessions.extend(
             page.sessions
                 .into_iter()
@@ -1154,7 +1184,17 @@ async fn fetch_children(
             cursor: cursor.clone(),
             parent: Some(parent.session().clone()),
         };
-        let page = client.list_sessions(&query).await?;
+        let page = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query))
+            .await
+        {
+            Ok(page) => page?,
+            Err(_) => {
+                return Err(harness_api::BackendError::new(
+                    harness_api::ErrorKind::Timeout,
+                    "listing sessions timed out",
+                ));
+            }
+        };
         sessions.extend(
             page.sessions
                 .into_iter()

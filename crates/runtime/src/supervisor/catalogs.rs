@@ -152,24 +152,29 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             return;
         };
-        let entry = self.catalogs.locations.entry(&location);
-        let (in_flight, status) = match kind {
-            CatalogKind::Models => (entry.models.in_flight, &entry.models.status),
-            CatalogKind::Agents => (entry.agents.in_flight, &entry.agents.status),
-            CatalogKind::Commands => (entry.commands.in_flight, &entry.commands.status),
-            CatalogKind::Mcp => (entry.mcp.in_flight, &entry.mcp.status),
+        let (in_flight, status) = {
+            let entry = self.catalogs.locations.entry(&location);
+            match kind {
+                CatalogKind::Models => (entry.models.in_flight, entry.models.status.clone()),
+                CatalogKind::Agents => (entry.agents.in_flight, entry.agents.status.clone()),
+                CatalogKind::Commands => {
+                    (entry.commands.in_flight, entry.commands.status.clone())
+                }
+                CatalogKind::Mcp => (entry.mcp.in_flight, entry.mcp.status.clone()),
+            }
         };
-        if in_flight || *status == CatalogStatus::Loaded {
+        if in_flight || status == CatalogStatus::Loaded {
             return;
-        }
-        match kind {
-            CatalogKind::Models => entry.models.begin(),
-            CatalogKind::Agents => entry.agents.begin(),
-            CatalogKind::Commands => entry.commands.begin(),
-            CatalogKind::Mcp => entry.mcp.begin(),
         }
         let epoch = self.connection.epoch;
         let id = self.next_request();
+        let entry = self.catalogs.locations.entry(&location);
+        match kind {
+            CatalogKind::Models => entry.models.begin(id),
+            CatalogKind::Agents => entry.agents.begin(id),
+            CatalogKind::Commands => entry.commands.begin(id),
+            CatalogKind::Mcp => entry.mcp.begin(id),
+        }
         match kind {
             CatalogKind::Models => self.spawn_bulk_request(id, async move {
                 let result = client.catalogs().models(&location).await;

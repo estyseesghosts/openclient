@@ -44,7 +44,11 @@ pub struct ServerHandle {
     server: ServerId,
     commands: mpsc::Sender<ServerCommand>,
     updates: watch::Receiver<Arc<ServerSnapshot>>,
+    updates_tx: watch::Sender<Arc<ServerSnapshot>>,
     requests: Arc<RequestCounters>,
+    /// The actor task, taken by the first [`Self::shutdown`] caller so the
+    /// actor is joined instead of detached and outliving its registry.
+    actor: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl ServerHandle {
@@ -71,6 +75,45 @@ impl ServerHandle {
     #[must_use]
     pub fn same_supervisor(&self, other: &Self) -> bool {
         self.commands.same_channel(&other.commands)
+    }
+
+    /// Stops the supervisor and joins its actor task.
+    ///
+    /// The first caller takes and awaits the join handle (bounded, then
+    /// aborted); later calls are no-ops. A panicked or wedged actor is
+    /// logged and the published snapshot is forced to `Stopped`, so a dead
+    /// supervisor never hides behind a live-looking snapshot.
+    pub async fn shutdown(&self) {
+        let _ = self.send(ServerCommand::Shutdown).await;
+        let handle = {
+            let mut slot = self.actor.lock().await;
+            slot.take()
+        };
+        let Some(mut handle) = handle else {
+            return;
+        };
+        tokio::select! {
+            result = &mut handle => {
+                if let Err(error) = result {
+                    tracing::error!(
+                        server = %self.server,
+                        "supervisor actor ended with an error: {error}"
+                    );
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                tracing::error!(
+                    server = %self.server,
+                    "supervisor actor did not stop within 5s; aborting it"
+                );
+                handle.abort();
+            }
+        }
+        self.updates_tx.send_modify(|snapshot| {
+            let mut stopped = (**snapshot).clone();
+            stopped.status = ConnectionStatus::Stopped;
+            *snapshot = Arc::new(stopped);
+        });
     }
 
     /// Sends a command. Fails only when the supervisor has stopped.
@@ -979,6 +1022,7 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
     let (completions, completions_rx) = mpsc::channel(COMPLETION_QUEUE);
     let (advisories, advisories_rx) = mpsc::channel(ADVISORY_QUEUE);
     let requests = Arc::new(RequestCounters::default());
+    let updates_tx = updates.clone();
     let actor = Actor::new(
         config,
         updates,
@@ -987,11 +1031,18 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
         advisories,
         requests.clone(),
     );
-    tokio::spawn(actor.run(commands_rx, inputs_rx, completions_rx, advisories_rx));
+    let actor = Arc::new(tokio::sync::Mutex::new(Some(tokio::spawn(actor.run(
+        commands_rx,
+        inputs_rx,
+        completions_rx,
+        advisories_rx,
+    )))));
     ServerHandle {
         server,
         commands,
         updates: updates_rx,
+        updates_tx,
         requests,
+        actor,
     }
 }

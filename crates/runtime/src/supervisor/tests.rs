@@ -205,6 +205,45 @@ fn stale_targets_and_reconciliation_are_distinct() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_joins_the_actor_and_publishes_stopped() {
+    use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct FailingConnector;
+
+    impl Connector for FailingConnector {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            Err(BackendError::decode("no server in tests"))
+        }
+    }
+
+    let handle = super::spawn(super::SupervisorConfig {
+        server: ServerId::new(),
+        connection: super::ConnectionSpec {
+            connector: Arc::new(FailingConnector),
+        },
+        initial_session: None,
+        storage: None,
+        residency: super::ResidencyBudget::default(),
+    });
+    handle.shutdown().await;
+    assert_eq!(
+        handle.snapshot().status,
+        crate::snapshot::ConnectionStatus::Stopped,
+        "a joined shutdown publishes Stopped rather than leaving Connecting"
+    );
+    // A second shutdown is a no-op, not a hang.
+    handle.shutdown().await;
+}
+
 mod steer_background {
     use std::collections::BTreeSet;
 
@@ -272,6 +311,7 @@ mod steer_background {
         assert!(!reads.settle(RequestId(1)), "the follow-up is owed only once");
         assert!(reads.claim(RequestId(3)));
     }
+
 
     #[test]
     fn disarming_on_idle_or_reconnect_clears_the_intent() {

@@ -113,7 +113,8 @@ impl Actor {
                 pending_reads: HashMap::new(),
                 forms: Arc::from(Vec::new()),
                 location_forms: Arc::from(Vec::new()),
-                location_forms_requested: std::collections::BTreeSet::new(),
+                location_forms_requested: std::collections::BTreeMap::new(),
+            answering: HashMap::new(),
             },
             conversation: ConversationState::new(),
             ledger: SessionLedger::default(),
@@ -216,12 +217,66 @@ impl Actor {
                 }
             }
         }
+        // Settle completions that are already queued (and workers blocked
+        // queueing theirs) with their typed outcomes instead of dropping
+        // them: a dropped oneshot reads as `SupervisorStopped` to callers
+        // that were promised the typed `Unknown`.
+        self.drain_completions(&mut completions, &mut advisories, &mut inputs)
+            .await;
         self.abort_requests(AbortScope::All);
         if let Some(pump) = self.connection.pump.take() {
             pump.abort();
         }
         self.connection.status = ConnectionStatus::Stopped;
         self.publish();
+    }
+
+    /// Handles every completion already queued at exit, briefly waiting for
+    /// a worker blocked on a full completion channel to enqueue its result.
+    async fn drain_completions(
+        &mut self,
+        completions: &mut mpsc::Receiver<TrackedCompletion>,
+        advisories: &mut mpsc::Receiver<TrackedCompletion>,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        loop {
+            let mut drained = false;
+            while let Ok(tracked) = completions.try_recv() {
+                drained = true;
+                self.requests
+                    .counters
+                    .completion_depth
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                self.handle_completion(tracked, inputs).await;
+            }
+            while let Ok(tracked) = advisories.try_recv() {
+                drained = true;
+                self.requests
+                    .counters
+                    .completion_depth
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                self.handle_completion(tracked, inputs).await;
+            }
+            if drained {
+                continue;
+            }
+            // One short wait for a worker that is blocked sending into a
+            // full channel: receiving above freed a slot, so it may enqueue
+            // a moment later. Anything still outstanding after that is
+            // settled by aborting its task, whose settlement guard sends
+            // the typed outcome as the future is dropped.
+            let next = tokio::time::timeout(Duration::from_millis(25), completions.recv()).await;
+            match next {
+                Ok(Some(tracked)) => {
+                    self.requests
+                        .counters
+                        .completion_depth
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    self.handle_completion(tracked, inputs).await;
+                }
+                _ => return,
+            }
+        }
     }
 
     pub(super) fn next_request(&mut self) -> RequestId {
@@ -472,9 +527,82 @@ impl Actor {
                         }
                     }
                 }
+                if self.clear_dead_request(id) {
+                    self.publish();
+                }
             }
             self.retire_request(id);
         }
+    }
+
+    /// Clears every per-request reservation owned by a task that died
+    /// without settling (a panicked adapter task), by request identity.
+    ///
+    /// Each structure records the request that claimed its slot, so only
+    /// the dead task's entries are touched: a live sibling's reservation
+    /// survives and its completion still applies. Returns whether anything
+    /// was cleared.
+    pub(super) fn clear_dead_request(&mut self, id: RequestId) -> bool {
+        let mut cleared = false;
+        // Shell polls in flight for this request.
+        let shell_keys: Vec<(SessionKey, String)> = self
+            .shell
+            .in_flight
+            .iter()
+            .filter_map(|(key, request)| (*request == id).then_some(key.clone()))
+            .collect();
+        for key in &shell_keys {
+            self.shell.in_flight.remove(key);
+        }
+        cleared |= !shell_keys.is_empty();
+        // Job reads, inbox loads, catalog reads, goal mutations and
+        // compaction requests claimed by this request.
+        self.jobs.in_flight.retain(|_, request| *request != id);
+        cleared |= self.interactions.inboxes.reap_request(id);
+        cleared |= self.catalogs.locations.reap_request(id);
+        cleared |= self.goals.reap_request(id);
+        cleared |= self.compactions.reap_request(id);
+        // A queue dispatch that died is no longer sending or holding its turn.
+        cleared |= self.queues.reap_request(id);
+        // Interaction replies: release the store's `answering` reservation.
+        if let Some(answering) = self.interactions.answering.remove(&id) {
+            match answering {
+                super::AnsweringRequest::Permission(key, generation) => {
+                    self.interactions
+                        .store
+                        .permission_answer_failed_if(&key, generation);
+                }
+                super::AnsweringRequest::Form(key, generation) => {
+                    self.interactions.store.form_answer_failed_if(&key, generation);
+                }
+                super::AnsweringRequest::LocationForm(key, generation) => {
+                    self.interactions
+                        .store
+                        .location_form_answer_failed_if(&key, generation);
+                }
+            }
+            cleared = true;
+        }
+        // Pending-interaction reads and location-form reads in flight.
+        for reads in self.interactions.pending_reads.values_mut() {
+            if reads.in_flight == Some(id) {
+                reads.in_flight = None;
+                reads.again = false;
+                cleared = true;
+            }
+        }
+        let locations_before = self.interactions.location_forms_requested.len();
+        self.interactions
+            .location_forms_requested
+            .retain(|_, request| *request != id);
+        cleared |= self.interactions.location_forms_requested.len() != locations_before;
+        // An in-flight revert whose task died becomes `Unknown`, never a
+        // permanent refusal.
+        cleared |= self.reverts.reap_request(
+            id,
+            "the revert step failed before its result was known",
+        );
+        cleared
     }
 
     pub(super) fn abort_requests(&mut self, scope: AbortScope) {
@@ -949,15 +1077,18 @@ impl Actor {
             .filter(|location| seen.insert(location.clone()))
             .collect();
         for directory in locations {
-            if !self
+            if self
                 .interactions
                 .location_forms_requested
-                .insert(directory.as_str().to_owned())
+                .contains_key(directory.as_str())
             {
                 continue;
             }
             let client = client.clone();
             let id = self.next_request();
+            self.interactions
+                .location_forms_requested
+                .insert(directory.as_str().to_owned(), id);
             let requested = directory.clone();
             self.spawn_bulk_request(id, async move {
                 let result = client
@@ -1137,7 +1268,7 @@ impl Actor {
             | Completion::LocationFormReply { .. }
             | Completion::LocationFormCancel { .. }
             | Completion::FormCancel { .. }) => {
-                self.complete_interaction_reply(completion);
+                self.complete_interaction_reply(id, completion);
             }
             Completion::LocationForms {
                 epoch,

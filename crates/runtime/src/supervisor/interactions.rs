@@ -60,7 +60,8 @@ pub(super) fn replaced_instance(pending_generation: Option<u64>, reserved: u64) 
 
 impl Actor {
     /// Applies a typed permission or form reply outcome.
-    pub(super) fn complete_interaction_reply(&mut self, completion: Completion) {
+    pub(super) fn complete_interaction_reply(&mut self, id: super::RequestId, completion: Completion) {
+        self.interactions.answering.remove(&id);
         match completion {
             Completion::PermissionReply {
                 epoch,
@@ -404,6 +405,10 @@ impl Actor {
                 reason: "connection changed before the permission reply was known".into(),
             },
         );
+        self.interactions.answering.insert(
+            id,
+            super::AnsweringRequest::Permission(request_key.clone(), generation),
+        );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
             let result = client
@@ -482,6 +487,10 @@ impl Actor {
             InteractionReplyOutcome::Unknown {
                 reason: "connection changed before the form reply was known".into(),
             },
+        );
+        self.interactions.answering.insert(
+            id,
+            super::AnsweringRequest::Form(request_key.clone(), generation),
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
@@ -563,6 +572,10 @@ impl Actor {
                 reason: "connection changed before the form reply was known".into(),
             },
         );
+        self.interactions.answering.insert(
+            id,
+            super::AnsweringRequest::LocationForm(request_key.clone(), generation),
+        );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
             let result = client
@@ -643,6 +656,10 @@ impl Actor {
                 reason: "connection changed before the cancellation was known".into(),
             },
         );
+        self.interactions.answering.insert(
+            id,
+            super::AnsweringRequest::LocationForm(request_key.clone(), generation),
+        );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
             let result = client
@@ -714,6 +731,10 @@ impl Actor {
             InteractionReplyOutcome::Unknown {
                 reason: "connection changed before the cancellation was known".into(),
             },
+        );
+        self.interactions.answering.insert(
+            id,
+            super::AnsweringRequest::Form(request_key.clone(), generation),
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();

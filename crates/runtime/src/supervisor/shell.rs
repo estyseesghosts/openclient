@@ -28,7 +28,9 @@ const DEFERRED_PROBE: std::time::Duration = std::time::Duration::from_millis(400
 #[derive(Debug, Default)]
 pub(super) struct Jobs {
     sessions: std::collections::HashMap<SessionKey, JobsState>,
-    in_flight: std::collections::HashSet<SessionKey>,
+    /// The read in flight per session, by request id, so a dead task's
+    /// reservation can be reaped by identity.
+    pub(super) in_flight: std::collections::HashMap<SessionKey, super::RequestId>,
     again: std::collections::HashSet<SessionKey>,
     probes: std::collections::HashSet<SessionKey>,
 }
@@ -117,12 +119,13 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             return;
         };
-        if !self.jobs.in_flight.insert(session.clone()) {
+        if self.jobs.in_flight.contains_key(&session) {
             self.jobs.again.insert(session);
             return;
         }
         let epoch = self.connection.epoch;
         let id = self.next_request();
+        self.jobs.in_flight.insert(session.clone(), id);
         self.spawn_bulk_request(id, async move {
             let result = client.jobs().list(&session).await;
             Completion::Jobs {
@@ -142,7 +145,7 @@ impl Actor {
         if epoch != self.connection.epoch {
             return;
         }
-        if !self.jobs.in_flight.remove(&session) {
+        if self.jobs.in_flight.remove(&session).is_none() {
             // The session was deleted while the read was in flight.
             return;
         }
