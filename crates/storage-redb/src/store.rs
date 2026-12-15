@@ -146,7 +146,11 @@ fn removal(revision: u64) -> DraftRecord {
 }
 
 fn validate(field: &'static str, value: &str) -> Result<(), StorageError> {
-    if value.is_empty() {
+    // Key components are length-prefixed with a u16, so a component over
+    // u16::MAX bytes would saturate the prefix while the full text is still
+    // written, making shorter keys byte-prefixes of longer ones. Reject
+    // over-cap components instead of clamping them.
+    if value.is_empty() || value.len() > usize::from(u16::MAX) {
         return Err(StorageError::Invalid { field });
     }
     Ok(())
@@ -730,54 +734,64 @@ impl Store {
         validate("project_id", &record.project_id)?;
         validate("location", &record.location)?;
         let session = session_id(record)?;
-        let existing = self.session(server, &session)?;
-        if existing
-            .as_ref()
-            .is_some_and(|existing| existing.revision > record.revision)
-        {
-            return Ok(CachePut::Stale);
-        }
 
         let transaction = self.db.begin_write()?;
-        {
+        let outcome = {
             let mut records = transaction.open_table(SESSION_RECORDS)?;
             let mut index = transaction.open_table(SESSION_BY_PROJECT)?;
-            if let Some(existing) = &existing {
-                if existing.project_id != record.project_id
-                    || existing.location != record.location
-                    || existing.updated_ms != record.updated_ms
-                {
-                    index.remove(
-                        keys::session_by_project(
-                            server,
-                            &existing.project_id,
-                            &existing.location,
-                            existing.updated_ms,
-                            &session,
-                        )
-                        .as_slice(),
-                    )?;
+            // Staleness is checked against the record read inside this same
+            // write transaction, so a concurrent writer in another process
+            // cannot land a newer revision between the check and the write.
+            let key = keys::session_record(server, &session);
+            let existing: Option<SessionRecord> = match records.get(key.as_slice())? {
+                Some(value) => Some(record::decode(
+                    "session_records",
+                    record::SESSION_VERSION,
+                    value.value(),
+                )?),
+                None => None,
+            };
+            if existing
+                .as_ref()
+                .is_some_and(|existing| existing.revision > record.revision)
+            {
+                CachePut::Stale
+            } else {
+                if let Some(existing) = &existing {
+                    if existing.project_id != record.project_id
+                        || existing.location != record.location
+                        || existing.updated_ms != record.updated_ms
+                    {
+                        index.remove(
+                            keys::session_by_project(
+                                server,
+                                &existing.project_id,
+                                &existing.location,
+                                existing.updated_ms,
+                                &session,
+                            )
+                            .as_slice(),
+                        )?;
+                    }
                 }
+                index.insert(
+                    keys::session_by_project(
+                        server,
+                        &record.project_id,
+                        &record.location,
+                        record.updated_ms,
+                        &session,
+                    )
+                    .as_slice(),
+                    PRESENT,
+                )?;
+                let bytes = record::encode(record::SESSION_VERSION, record)?;
+                records.insert(key.as_slice(), bytes.as_slice())?;
+                CachePut::Written
             }
-            index.insert(
-                keys::session_by_project(
-                    server,
-                    &record.project_id,
-                    &record.location,
-                    record.updated_ms,
-                    &session,
-                )
-                .as_slice(),
-                PRESENT,
-            )?;
-            let bytes = record::encode(record::SESSION_VERSION, record)?;
-            records.insert(
-                keys::session_record(server, &session).as_slice(),
-                bytes.as_slice(),
-            )?;
-        }
+        };
         transaction.commit()?;
-        Ok(CachePut::Written)
+        Ok(outcome)
     }
 
     /// Applies session and message records in one write transaction.
@@ -923,15 +937,25 @@ impl Store {
         let prefix = keys::session_by_project_prefix(server, project_id, location);
         let transaction = self.db.begin_read()?;
         let index = transaction.open_table(SESSION_BY_PROJECT)?;
-        let mut sessions = Vec::new();
+        let records = transaction.open_table(SESSION_RECORDS)?;
+        let mut session_ids = Vec::new();
         for entry in index.range(prefix.as_slice()..)? {
             let (key, _) = entry?;
             if !key.value().starts_with(&prefix) {
                 break;
             }
-            let session = decode_session_id_suffix(key.value(), prefix.len() + 8)?;
-            if let Some(record) = self.session(server, &session)? {
-                sessions.push(record);
+            session_ids.push(decode_session_id_suffix(key.value(), prefix.len() + 8)?);
+        }
+        drop(index);
+        let mut sessions = Vec::new();
+        for session in &session_ids {
+            let key = keys::session_record(server, session);
+            if let Some(value) = records.get(key.as_slice())? {
+                sessions.push(record::decode(
+                    "session_records",
+                    record::SESSION_VERSION,
+                    value.value(),
+                )?);
             }
         }
         sessions.reverse();
@@ -952,44 +976,52 @@ impl Store {
                 field: "session_id",
             });
         }
-        let existing = self.message(server, session, &record.message_id)?;
-        if existing
-            .as_ref()
-            .is_some_and(|existing| existing.revision > record.revision)
-        {
-            return Ok(CachePut::Stale);
-        }
-
         let transaction = self.db.begin_write()?;
-        {
+        let outcome = {
             let mut records = transaction.open_table(MESSAGE_RECORDS)?;
             let mut index = transaction.open_table(MESSAGE_BY_SESSION)?;
-            if let Some(existing) = &existing {
-                if existing.order_ms != record.order_ms {
-                    index.remove(
-                        keys::message_by_session(
-                            server,
-                            session,
-                            existing.order_ms,
-                            &existing.message_id,
-                        )
-                        .as_slice(),
-                    )?;
+            // As in upsert_session, the staleness read happens inside the
+            // write transaction rather than before it.
+            let key = keys::message_record(server, session, &record.message_id);
+            let existing: Option<MessageRecord> = match records.get(key.as_slice())? {
+                Some(value) => Some(record::decode(
+                    "message_records",
+                    record::MESSAGE_VERSION,
+                    value.value(),
+                )?),
+                None => None,
+            };
+            if existing
+                .as_ref()
+                .is_some_and(|existing| existing.revision > record.revision)
+            {
+                CachePut::Stale
+            } else {
+                if let Some(existing) = &existing {
+                    if existing.order_ms != record.order_ms {
+                        index.remove(
+                            keys::message_by_session(
+                                server,
+                                session,
+                                existing.order_ms,
+                                &existing.message_id,
+                            )
+                            .as_slice(),
+                        )?;
+                    }
                 }
+                index.insert(
+                    keys::message_by_session(server, session, record.order_ms, &record.message_id)
+                        .as_slice(),
+                    PRESENT,
+                )?;
+                let bytes = record::encode(record::MESSAGE_VERSION, record)?;
+                records.insert(key.as_slice(), bytes.as_slice())?;
+                CachePut::Written
             }
-            index.insert(
-                keys::message_by_session(server, session, record.order_ms, &record.message_id)
-                    .as_slice(),
-                PRESENT,
-            )?;
-            let bytes = record::encode(record::MESSAGE_VERSION, record)?;
-            records.insert(
-                keys::message_record(server, session, &record.message_id).as_slice(),
-                bytes.as_slice(),
-            )?;
-        }
+        };
         transaction.commit()?;
-        Ok(CachePut::Written)
+        Ok(outcome)
     }
 
     /// Reads one cached message.
@@ -1018,15 +1050,25 @@ impl Store {
         let prefix = keys::message_prefix(server, session);
         let transaction = self.db.begin_read()?;
         let index = transaction.open_table(MESSAGE_BY_SESSION)?;
-        let mut messages = Vec::new();
+        let records = transaction.open_table(MESSAGE_RECORDS)?;
+        let mut message_ids = Vec::new();
         for entry in index.range(prefix.as_slice()..)? {
             let (key, _) = entry?;
             if !key.value().starts_with(&prefix) {
                 break;
             }
-            let message_id = decode_message_id_suffix(key.value(), prefix.len() + 8)?;
-            if let Some(record) = self.message(server, session, &message_id)? {
-                messages.push(record);
+            message_ids.push(decode_message_id_suffix(key.value(), prefix.len() + 8)?);
+        }
+        drop(index);
+        let mut messages = Vec::new();
+        for message_id in &message_ids {
+            let key = keys::message_record(server, session, message_id);
+            if let Some(value) = records.get(key.as_slice())? {
+                messages.push(record::decode(
+                    "message_records",
+                    record::MESSAGE_VERSION,
+                    value.value(),
+                )?);
             }
         }
         Ok(messages)
@@ -1068,7 +1110,7 @@ impl Store {
     /// Payloads and their indexes are removed in one transaction, so a crash
     /// cannot leave an index entry pointing at a missing payload.
     pub fn enforce_cache_budget(&self, max_bytes: u64) -> Result<u64, StorageError> {
-        let mut total = self.cache_bytes()?;
+        let total = self.cache_bytes()?;
         if total <= max_bytes {
             return Ok(total);
         }
@@ -1087,14 +1129,37 @@ impl Store {
         candidates.sort_by_key(|(observed, ..)| *observed);
 
         let transaction = self.db.begin_write()?;
-        {
+        let total = {
             let mut records = transaction.open_table(MESSAGE_RECORDS)?;
             let mut index = transaction.open_table(MESSAGE_BY_SESSION)?;
-            for (_, key, record, size) in candidates {
+            // Recompute the total and re-read each candidate inside the
+            // write transaction: a record updated after the scan must not
+            // be evicted, and the reported remainder must match the table.
+            let mut total = 0_u64;
+            for entry in records.iter()? {
+                let (key, value) = entry?;
+                total = total
+                    .saturating_add(key.value().len() as u64)
+                    .saturating_add(value.value().len() as u64);
+            }
+            for (_, key, record, _scanned_size) in candidates {
                 if total <= max_bytes {
                     break;
                 }
-                let session = SessionId::try_new(record.session_id.clone()).map_err(|_| {
+                let current = {
+                    let Some(value) = records.get(key.as_slice())? else {
+                        continue;
+                    };
+                    let size = key.len() as u64 + value.value().len() as u64;
+                    let current: MessageRecord =
+                        record::decode("message_records", record::MESSAGE_VERSION, value.value())?;
+                    (current, size)
+                };
+                let (current, size) = current;
+                if current != record {
+                    continue;
+                }
+                let session = SessionId::try_new(current.session_id.clone()).map_err(|_| {
                     StorageError::Corrupt {
                         table: "message_records",
                         reason: "session id is not valid",
@@ -1104,15 +1169,16 @@ impl Store {
                     keys::message_by_session(
                         server_of_key(&key),
                         &session,
-                        record.order_ms,
-                        &record.message_id,
+                        current.order_ms,
+                        &current.message_id,
                     )
                     .as_slice(),
                 )?;
                 records.remove(key.as_slice())?;
                 total = total.saturating_sub(size);
             }
-        }
+            total
+        };
         transaction.commit()?;
         Ok(total)
     }
@@ -1262,9 +1328,18 @@ impl Store {
         let transaction = self.db.begin_write()?;
         {
             let mut drafts = transaction.open_table(DRAFT_RECORDS)?;
-            write_newer_draft(&mut drafts, &key, &removal(revision))?;
-            let mut submissions = transaction.open_table(SUBMISSION_RECORDS)?;
-            delete_prefix(&mut submissions, &key)?;
+            let outcome = write_newer_draft(&mut drafts, &key, &removal(revision))?;
+            // Only delete submissions when the removal was actually written,
+            // or the stored draft is already a removal at the same or a
+            // newer revision. A stale discard must not wipe the settled
+            // history of a draft that is still alive.
+            let already_removed = outcome == CachePut::Stale
+                && stored_draft(&drafts, &key)?
+                    .is_some_and(|stored| stored.removed && stored.revision >= revision);
+            if outcome == CachePut::Written || already_removed {
+                let mut submissions = transaction.open_table(SUBMISSION_RECORDS)?;
+                delete_prefix(&mut submissions, &key)?;
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -1373,8 +1448,11 @@ impl Store {
                 None => None,
             };
             if stored.as_ref().map_or(0, |record| record.revision) == expected {
+                let Some(next_revision) = expected.checked_add(1) else {
+                    return Err(StorageError::Invalid { field: "revision" });
+                };
                 let next = PlanRecord {
-                    revision: expected + 1,
+                    revision: next_revision,
                     body: body.to_owned(),
                 };
                 let bytes = record::encode(record::PLAN_VERSION, &next)?;
@@ -1639,4 +1717,58 @@ fn server_of_key(key: &[u8]) -> ServerId {
     let taken = key.get(..16).unwrap_or_default();
     bytes[..taken.len()].copy_from_slice(taken);
     ServerId::from_uuid(uuid::Uuid::from_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_plan_at_u64_max_is_an_error_not_an_overflow() {
+        let path = std::env::temp_dir().join(format!("sandcat-plan-{}.redb", uuid::Uuid::new_v4()));
+        let store = Store::open(&path).expect("open");
+        let server = ServerId::new();
+        let session = SessionId::try_new("ses_1").expect("session");
+        // Seed a plan already at the maximum revision.
+        {
+            let transaction = store.db.begin_write().expect("write");
+            {
+                let mut table = transaction.open_table(PLAN_RECORDS).expect("table");
+                let record = PlanRecord {
+                    revision: u64::MAX,
+                    body: "last".into(),
+                };
+                let bytes = record::encode(record::PLAN_VERSION, &record).expect("encode");
+                table
+                    .insert(
+                        keys::session_record(server, &session).as_slice(),
+                        bytes.as_slice(),
+                    )
+                    .expect("insert");
+            }
+            transaction.commit().expect("commit");
+        }
+        let error = store
+            .put_plan(server, &session, u64::MAX, "overflow")
+            .expect_err("must not overflow");
+        assert!(matches!(error, StorageError::Invalid { field: "revision" }));
+        assert_eq!(
+            store
+                .plan(server, &session)
+                .expect("read")
+                .expect("present")
+                .body,
+            "last"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn validate_rejects_overlong_components() {
+        assert!(validate("location", &"x".repeat(65_535)).is_ok());
+        assert!(matches!(
+            validate("location", &"x".repeat(65_536)),
+            Err(StorageError::Invalid { field: "location" })
+        ));
+    }
 }

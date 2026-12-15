@@ -1216,3 +1216,101 @@ fn pending_unpair_blocks_blind_profile_writes_and_forget() {
         .expect("cancel");
     assert_eq!(store.profile(server).expect("read"), Some(profile));
 }
+
+#[test]
+fn a_stale_draft_discard_keeps_submissions_and_the_live_draft() {
+    let db = TestDb::new();
+    let store = db.open();
+    let server = ServerId::new();
+    store
+        .submit_draft(server, "ses_1", &sent("unknown", 5, 1))
+        .expect("submit");
+    // Newer typing lands after the submission.
+    store
+        .put_draft(server, "ses_1", &unsent("typing", 9))
+        .expect("newer draft");
+    // A delayed discard from revision 5 must not wipe the submission
+    // history while its draft survives.
+    store
+        .discard_session_drafts(server, "ses_1", 5)
+        .expect("discard");
+    assert_eq!(store.submissions(server, "ses_1").expect("read").len(), 1);
+    assert_eq!(
+        store.draft(server, "ses_1").expect("read"),
+        Some(unsent("typing", 9))
+    );
+    // A discard at a newer revision removes both.
+    store
+        .discard_session_drafts(server, "ses_1", 10)
+        .expect("discard");
+    assert!(store.submissions(server, "ses_1").expect("read").is_empty());
+    assert!(store.draft(server, "ses_1").expect("read").is_none());
+}
+
+#[test]
+fn overlong_key_components_are_rejected_not_clamped() {
+    let db = TestDb::new();
+    let store = db.open();
+    let server = ServerId::new();
+    let session = session("ses_1");
+    let long_location = "x".repeat(70_000);
+    let record = session_record("ses_1", "prj_1", &long_location, 1);
+    let error = store
+        .upsert_session(server, &record)
+        .expect_err("over-cap location must be rejected");
+    assert!(
+        matches!(error, StorageError::Invalid { field: "location" }),
+        "unexpected error: {error:?}"
+    );
+    assert!(store.session(server, &session).expect("read").is_none());
+    // A maximal-but-legal component still round-trips.
+    let legal = session_record("ses_2", "prj_1", &"y".repeat(65_535), 1);
+    store.upsert_session(server, &legal).expect("legal cap");
+    assert_eq!(
+        store
+            .sessions_in_project(server, "prj_1", &"y".repeat(65_535))
+            .expect("scan")
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .sessions_in_project(server, "prj_1", &"y".repeat(65_534))
+            .expect("scan")
+            .is_empty(),
+        "a shorter location must not prefix-match the longer one"
+    );
+}
+
+#[test]
+fn concurrent_stale_and_fresh_message_writes_keep_the_fresh_revision() {
+    for _ in 0..20 {
+        let db = TestDb::new();
+        let server = ServerId::new();
+        let session = session("ses_1");
+        let path = db.path.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run = |revision: u64, other: std::sync::Arc<std::sync::Barrier>| {
+            let store = Store::open(&path).expect("thread opens store");
+            other.wait();
+            store
+                .put_message(server, &session, &message("msg_1", "ses_1", 10, revision))
+                .expect("write")
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn({
+                let barrier = barrier.clone();
+                move || run(6, barrier)
+            });
+            let second = scope.spawn(move || run(9, barrier));
+            first.join().expect("first writer");
+            second.join().expect("second writer");
+        });
+        let store = db.open();
+        let stored = store
+            .message(server, &session, "msg_1")
+            .expect("read")
+            .expect("present");
+        assert_eq!(stored.revision, 9, "stale write overwrote fresh data");
+    }
+}
