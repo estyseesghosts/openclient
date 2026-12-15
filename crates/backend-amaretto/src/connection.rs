@@ -1668,24 +1668,33 @@ impl SessionBackend for AmarettoConnection {
 
     fn message<'a>(&'a self, message: &'a MessageKey) -> Pending<'a, HistoryRecord> {
         Box::pin(async move {
-            let sid = self.own_session(message.session())?;
-            let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-            let decoded = conversation::decode_events(message.session(), &attach.events);
+            // The attach replay window (HISTORY_REPLAY_LIMIT) is not
+            // the log: a message older than it is only reachable by
+            // paging the session history, which `history` reads in full.
             let wanted = message.message().as_str();
-            for record in decoded {
-                if let HistoryRecord::Entry(entry) = &record.record {
+            let is_wanted = |record: &HistoryRecord| match record {
+                HistoryRecord::Entry(entry) => {
                     let by_message = entry
                         .message()
                         .is_some_and(|message| message.native() == wanted);
-                    let by_item = entry.item().native() == wanted;
-                    if by_message || by_item {
-                        return Ok(record.record);
-                    }
+                    by_message || entry.item().native() == wanted
+                }
+                _ => false,
+            };
+            let mut query = HistoryQuery::default();
+            loop {
+                let page = self.history(message.session(), &query).await?;
+                if let Some(record) = page.records.into_iter().find(|record| is_wanted(record)) {
+                    return Ok(record);
+                }
+                match page.next {
+                    Some(next) => query.cursor = Some(next),
+                    None => break,
                 }
             }
             Err(BackendError::new(
                 ErrorKind::NotFound,
-                "amaretto has no such message in the replayed history",
+                "amaretto has no such message in the session history",
             ))
         })
     }
@@ -3345,6 +3354,48 @@ mod tests {
             Some("p-target".to_owned()),
             "a prompt the cache dropped is still open on the daemon"
         );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_older_than_the_replay_window_is_found_in_the_history() {
+        let mut session = SessionScenario::new(session_meta(SID));
+        for seq in 1..=2_100 {
+            session = session.event(user_message_event(seq, &format!("message {seq}")));
+        }
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        // The oldest message sits outside the 2000-event attach replay.
+        let first = connection
+            .history(
+                &key,
+                &HistoryQuery {
+                    limit: Some(1),
+                    order: None,
+                    cursor: None,
+                },
+            )
+            .await
+            .expect("first page");
+        let Some(HistoryRecord::Entry(entry)) = first.records.first() else {
+            panic!("the oldest record is a message entry");
+        };
+        let native = entry.item().native().to_owned();
+        let message = MessageKey::new(
+            key.clone(),
+            identity::MessageId::try_new(native).expect("message id"),
+        );
+        let found = connection
+            .message(&message)
+            .await
+            .expect("an older message is found by paging the history");
+        assert!(matches!(found, HistoryRecord::Entry(_)));
         daemon.shutdown().await;
     }
 }
