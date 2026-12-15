@@ -3,9 +3,9 @@
 The amaretto adapter now advertises models with variants,
 agents, MCP servers, goals, the queue inbox and file search.
 Each one is backed by a structured daemon frame and a test
-against the scriptable fake daemon, and the two surfaces
-amaretto cannot honestly answer, model switching and usage
-limits, stay unadvertised. The test file is
+against the scriptable fake daemon, and the one surface
+amaretto cannot honestly answer, usage limits, stays
+unadvertised. The test file is
 `crates/backend-amaretto/tests/catalog_surfaces.rs` unless a
 section names another one.
 
@@ -25,13 +25,15 @@ and `model_variants_ride_the_catalog_and_the_session_record`
 plus `status_variant_fills_a_session_record_without_a_suffix`
 pin both record paths.
 
-`Feature::ModelSelection` stays unadvertised. The client
-catalogue has no structured model-switch frame. There is a
-`/model` slash command, and driving it would mean sending
-human command text and trusting the reply, which is exactly
-the parsing this adapter refuses to do where a frame should
-exist. Session creation already accepts a variant-bearing
-model ref, so a variant can be chosen at birth today.
+`Feature::ModelSelection` is advertised over
+`session.model.set`, with the same deferred semantics as
+agent switching: the daemon records the selection and the
+core applies it with the next user message, so the reply
+names either the recorded reference or, when it equals the
+active one, the active reference. A reply naming anything
+else is a conflict rather than a silent success. Session
+creation also accepts a variant-bearing model ref, so a
+variant can be chosen at birth today.
 
 ## Agents and agent selection
 
