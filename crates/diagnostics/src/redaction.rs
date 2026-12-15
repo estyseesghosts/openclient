@@ -136,13 +136,14 @@ fn remove_userinfo(input: &str) -> String {
 /// log. It removes terminal escapes and URL userinfo, bounds the length,
 /// preserves the input's whitespace (including newlines and tabs, so
 /// multiline panic text stays multiline), and replaces recognized secret
-/// shapes: credential values after `authorization:`, `password:`,
-/// `token:` or `secret:`, `Basic`/`Bearer` credentials, values of
-/// deny-listed `key=value` pairs, and token-looking words (known prefixes
-/// and JWT-shaped strings). Shapeless prose secrets it cannot recognize do
-/// pass through unchanged: in `password is hunter2` nothing marks
-/// `hunter2` as the credential, so it survives. Callers must not treat
-/// this output as proof that no secret remains.
+/// shapes: credential values after a deny-listed key followed by a colon
+/// or equals sign (spaced or not), bare Bearer/Basic scheme credentials,
+/// values of deny-listed key=value pairs, and token-looking words (known
+/// prefixes and JWT-shaped strings). Shapeless prose secrets it cannot
+/// recognize do pass through unchanged: in 'password is hunter2' nothing
+/// marks 'hunter2' as the credential (the word 'is' is not an equals sign
+/// or a colon), so it survives. Callers must not treat this output as
+/// proof that no secret remains.
 #[must_use]
 pub fn redact_text(input: &str) -> String {
     let cleaned = remove_userinfo(&strip_controls(input));
@@ -163,34 +164,58 @@ pub fn redact_text(input: &str) -> String {
         let lowered = word.to_ascii_lowercase();
         let mut replaced = false;
 
-        if hide_next && is_punctuation_only(word) {
+        // The whitespace-separated token after this word, used to spot the
+        // spaced forms (`password = hunter2`, `api_key : hunter2`).
+        let next_word = {
+            let after = rest.trim_start();
+            let end = after
+                .find(|character: char| character.is_whitespace())
+                .unwrap_or(after.len());
+            &after[..end]
+        };
+        let next_is_separator = next_word == "=" || next_word == ":";
+
+        if hide_next && (is_punctuation_only(word) || word == ":" || word == "=") {
             output.push_str(word);
+            replaced = true;
+        } else if hide_next && word.starts_with('=') {
+            output.push('=');
+            output.push_str(REDACTED);
+            hide_next = false;
             replaced = true;
         } else if hide_next {
             output.push_str(REDACTED);
             hide_next = matches!(lowered.as_str(), "basic" | "bearer");
             replaced = true;
-        } else if lowered.starts_with("authorization:")
-            || lowered.starts_with("password:")
-            || lowered.starts_with("token:")
-            || lowered.starts_with("secret:")
-        {
-            let colon = word.find(':').map_or(word.len(), |at| at + 1);
-            output.push_str(&word[..colon]);
-            output.push_str(REDACTED);
-            hide_next = true;
-            replaced = true;
-        } else if matches!(lowered.as_str(), "bearer" | "basic") {
-            output.push_str(REDACTED);
-            hide_next = true;
-            replaced = true;
-        } else if let Some((key, _)) = word.split_once('=') {
+        } else if let Some((key, value)) = word.split_once(':') {
+            // `key:value`, `key:` and `Bearer:`/`Basic:` forms. Only a
+            // deny-listed key (or an auth scheme) hides its value; an
+            // ordinary `host:port` word stays readable.
+            let scheme = matches!(key.to_ascii_lowercase().as_str(), "bearer" | "basic");
+            if scheme || is_denied(key) {
+                output.push_str(&word[..word.len() - value.len()]);
+                output.push_str(REDACTED);
+                hide_next = value.is_empty();
+                replaced = true;
+            }
+        } else if let Some((key, value)) = word.split_once('=') {
             if is_denied(key) {
                 output.push_str(key);
                 output.push('=');
                 output.push_str(REDACTED);
+                hide_next = value.is_empty();
                 replaced = true;
             }
+        } else if matches!(lowered.as_str(), "bearer" | "basic") {
+            output.push_str(REDACTED);
+            hide_next = true;
+            replaced = true;
+        } else if is_denied(word) && next_is_separator {
+            // Spaced separator: keep the key and let the punctuation token
+            // pass, then hide the value that follows it.
+            output.push_str(word);
+            hide_next = true;
+            replaced = true;
         }
 
         if !replaced {
@@ -294,7 +319,7 @@ pub fn redact_json(value: &Value) -> Value {
                 if is_denied(key) {
                     continue;
                 }
-                clean.insert(key.clone(), redact_json(child));
+                clean.insert(redact_text(key), redact_json(child));
             }
             Value::Object(clean)
         }
@@ -435,5 +460,41 @@ mod tests {
         assert_eq!(first, second);
         assert!(!first.contains("super_secret"));
         assert_ne!(first, fingerprint("ses_other"));
+    }
+
+    #[test]
+    fn credential_key_colon_and_spaced_equals_forms_are_redacted() {
+        for (input, secret) in [
+            ("api_key: hunter2", "hunter2"),
+            ("api_key:hunter2", "hunter2"),
+            ("password = hunter2", "hunter2"),
+            ("password= hunter2", "hunter2"),
+            ("token: hunter2", "hunter2"),
+            ("Bearer: hunter2", "hunter2"),
+            ("Bearer:hunter2", "hunter2"),
+            ("Basic: hunter2", "hunter2"),
+            ("secret = hunter2 done", "hunter2"),
+        ] {
+            let redacted = redact_text(input);
+            assert!(!redacted.contains(secret), "{input} -> {redacted}");
+            assert!(redacted.contains("[redacted]"), "{input} -> {redacted}");
+        }
+        let plain = redact_text("the password policy and example.test:4096");
+        assert!(plain.contains("password policy"), "{plain}");
+        assert!(plain.contains("example.test:4096"), "{plain}");
+    }
+
+    #[test]
+    fn hostile_json_keys_are_redacted_and_bounded() {
+        let hostile = format!("theme\u{1b}[31m{}", "k".repeat(2_000));
+        let value = serde_json::json!({ hostile.clone(): "aqua-light", "ok": "fine" });
+        let clean = redact_json(&value);
+        let encoded = clean.to_string();
+        assert!(!encoded.contains(&"k".repeat(600)), "key was not bounded");
+        assert!(!encoded.contains("\u{1b}"), "escape survived in a key");
+        assert_eq!(clean["ok"], "fine");
+        for key in clean.as_object().expect("object").keys() {
+            assert!(key.chars().count() <= 513, "key too long");
+        }
     }
 }

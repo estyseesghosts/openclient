@@ -94,7 +94,9 @@ fn reaches_renderer(
         if !visited.insert(id.clone()) {
             continue;
         }
-        let name = names_by_id.get(&id)?;
+        let name = names_by_id
+            .get(&id)
+            .unwrap_or_else(|| panic!("package id {id} is missing from Cargo metadata names"));
         if RENDERER_PACKAGES.contains(&name.as_str()) {
             return Some(name.clone());
         }
@@ -178,7 +180,9 @@ fn openclient_application_packages_have_no_production_wire_dependency() {
             .as_array()
             .expect("package dependencies")
             .iter()
-            .filter(|dependency| dependency["kind"] != "dev" && dependency["optional"] != true)
+            // Optional dependencies count too: a feature enabling one would
+            // still pull the production wire crate into this package.
+            .filter(|dependency| dependency["kind"] != "dev")
             .filter_map(|dependency| dependency["name"].as_str())
             .filter(|name| {
                 [

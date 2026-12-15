@@ -5,6 +5,7 @@
 //! `crates/design-tokens` remains the source for product screens.
 
 /// An sRGB color with straight alpha.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rgba {
     /// Red channel.
@@ -32,6 +33,7 @@ impl Rgba {
     /// Builds an opaque color from `0xRRGGBB`.
     #[must_use]
     pub const fn hex(value: u32) -> Self {
+        debug_assert!(value <= 0xFF_FFFF, "hex takes a 24-bit 0xRRGGBB value");
         Self::new(
             ((value >> 16) & 0xFF) as u8,
             ((value >> 8) & 0xFF) as u8,
@@ -48,6 +50,7 @@ impl Rgba {
 }
 
 /// Semantic color roles.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Colors {
     /// Window background.
@@ -79,6 +82,7 @@ pub struct Colors {
 }
 
 /// Spacing, type and control metrics.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metrics {
     /// 4 px.
@@ -114,6 +118,7 @@ pub struct Metrics {
 }
 
 /// One complete semantic theme.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Theme {
     /// Display name.

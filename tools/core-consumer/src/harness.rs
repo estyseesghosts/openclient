@@ -522,7 +522,7 @@ pub(crate) async fn wait_for_form(
 pub(crate) async fn wait_handle_closed(handle: &ServerHandle) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        if handle.send(runtime::ServerCommand::Refresh).await.is_err() {
+        if handle.is_closed() {
             return;
         }
         assert!(

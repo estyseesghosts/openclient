@@ -13,6 +13,7 @@ use super::geist::Theme;
 use super::geist::GEIST_BLACK;
 
 /// The renderer a theme is chosen for.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Platform {
     /// GPUI + Silvestris desktop.
@@ -22,6 +23,7 @@ pub enum Platform {
 }
 
 /// Light or dark appearance.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Appearance {
     /// Light surface with dark text.
@@ -31,6 +33,7 @@ pub enum Appearance {
 }
 
 /// Visual family.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ThemeFamily {
     /// Aqua desktop family.

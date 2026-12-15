@@ -14,7 +14,10 @@ const MAX_LOCATION_BYTES: usize = 16 * 1024;
 const MAX_ALIAS_BYTES: usize = 256;
 
 fn validate_text(kind: &'static str, value: &str, max_bytes: usize) -> Result<(), IdentityError> {
-    if value.is_empty() {
+    // Identifiers, aliases and locations must carry some non-whitespace
+    // content. Exact spelling is otherwise preserved: a location may keep
+    // its trailing separator, but a blank-only value is never a location.
+    if value.trim().is_empty() {
         return Err(IdentityError::Empty { kind });
     }
     if value.len() > max_bytes {
@@ -40,6 +43,11 @@ pub struct ServerId(Uuid);
 
 impl ServerId {
     /// Generates a new random server identity.
+    ///
+    /// Deliberately not Default: a defaulted ServerId would silently
+    /// invent a fresh identity instead of failing closed, so callers
+    /// must name the new identity explicitly at profile creation.
+    #[allow(clippy::new_without_default)]
     #[must_use]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
@@ -88,12 +96,6 @@ impl<'de> Deserialize<'de> for ServerId {
     {
         let value = String::deserialize(deserializer)?;
         value.parse().map_err(serde::de::Error::custom)
-    }
-}
-
-impl Default for ServerId {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -377,13 +379,16 @@ mod tests {
 
     #[test]
     fn upstream_ids_deserialize_borrowed_and_escaped_strings_with_validation() {
-        let plain: MessageId = serde_json::from_str(r#""native-ä""#).unwrap();
-        let escaped: MessageId = serde_json::from_str(r#""native-\u00e4""#).unwrap();
-        let owned: MessageId = serde_json::from_value(serde_json::json!("native-ä")).unwrap();
+        let plain: MessageId =
+            serde_json::from_str(r#""native-ä""#).expect("plain id deserializes");
+        let escaped: MessageId =
+            serde_json::from_str(r#""native-\u00e4""#).expect("escaped id deserializes");
+        let owned: MessageId =
+            serde_json::from_value(serde_json::json!("native-ä")).expect("value id deserializes");
         assert_eq!(plain, escaped);
         assert_eq!(plain, owned);
         assert_eq!(
-            serde_json::to_value(plain).unwrap(),
+            serde_json::to_value(plain).expect("id serializes"),
             serde_json::json!("native-ä")
         );
         assert!(serde_json::from_str::<MessageId>(r#""bad\u0000id""#).is_err());
@@ -414,6 +419,26 @@ mod tests {
             LocationKey::try_new("/work/repo/").expect("trailing separator"),
             LocationKey::try_new("/work/repo/").expect("trailing separator")
         );
+    }
+
+    #[test]
+    fn whitespace_only_identifiers_are_rejected() {
+        for value in ["", " ", "   "] {
+            assert!(
+                SessionId::try_new(value).is_err(),
+                "whitespace-only session id must be rejected"
+            );
+            assert!(
+                ServerAlias::try_new(value).is_err(),
+                "alias must be rejected"
+            );
+            assert!(
+                LocationKey::try_new(value).is_err(),
+                "location must be rejected"
+            );
+        }
+        let location = LocationKey::try_new("/repo ").expect("location with content");
+        assert_eq!(location.as_str(), "/repo ");
     }
 
     #[test]

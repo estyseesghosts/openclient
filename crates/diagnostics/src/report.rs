@@ -1,8 +1,11 @@
-//! Bounded, secret-free diagnostic reports.
+//! Bounded diagnostic reports with best-effort redaction.
 //!
 //! A report contains an allowlisted event code, fingerprinted identifiers and
-//! a redacted summary. It never carries prompt bodies, tool output, credentials
-//! or raw server text. Use [`DiagnosticReport::to_json`] to write one to disk or
+//! a redacted summary. It carries no prompt bodies by design and scrubs
+//! recognized credential shapes, but redaction is best-effort: a shapeless
+//! prose secret can survive (see redact_text in the redaction module),
+//! so a report is not proof that no secret remains. Use
+//! [`DiagnosticReport::to_json`] to write one to disk or
 //! include it in a support bundle.
 
 use std::collections::BTreeMap;
