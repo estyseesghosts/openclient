@@ -21,6 +21,7 @@ use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::Prompt;
 use amaretto_proto::client::PromptKind;
 use amaretto_proto::client::PromptNotif;
+use amaretto_proto::client::ProviderStatus;
 use amaretto_proto::client::SessionAttachRes;
 use amaretto_proto::client::SessionCreateRes;
 use amaretto_proto::client::SessionDeleteRes;
@@ -523,7 +524,10 @@ async fn hello_catalog_sessions_and_commands() {
                 clients: 1,
                 active_cores: 0,
                 config_error: None,
-                providers: Vec::new(),
+                providers: vec![ProviderStatus {
+                    name: "opencode-go".to_owned(),
+                    auth_configured: true,
+                }],
                 uploads_in_flight: 0,
                 session_procs_running: 0,
                 children_running: 0,

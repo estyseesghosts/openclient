@@ -1890,7 +1890,9 @@ impl CatalogBackend for AmarettoConnection {
                 .iter()
                 .map(|model| {
                     let (provider, _) = catalog::split_model_ref(&model.model_ref);
-                    let enabled = auth.get(provider.as_str()).copied().unwrap_or(true);
+                    // A provider the daemon never reported has no
+                    // proven key, so its models stay disabled.
+                    let enabled = auth.get(provider.as_str()).copied().unwrap_or(false);
                     catalog::model_info(model, enabled)
                 })
                 .collect())

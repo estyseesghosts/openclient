@@ -1077,3 +1077,34 @@ async fn model_switch_is_recorded_with_its_variant_and_never_applied_at_once() {
         .expect("active model accepted");
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_whose_provider_the_daemon_never_reported_is_disabled() {
+    let scenario = Scenario::default()
+        .with_model(model_status("ghost/model", &[]))
+        .with_model(model_status("fake/plain", &[]))
+        .with_provider(ProviderStatus {
+            name: "fake".to_owned(),
+            auth_configured: true,
+        });
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let (_server, connection) = connect(&daemon).await;
+
+    let models = connection.catalogs().models(DIR).await.expect("models");
+    let ghost = models
+        .iter()
+        .find(|model| model.id == "model")
+        .expect("ghost model is listed");
+    assert!(
+        !ghost.enabled,
+        "a provider with no auth entry is not known to be configured"
+    );
+    let plain = models
+        .iter()
+        .find(|model| model.id == "plain")
+        .expect("plain model is listed");
+    assert!(
+        plain.enabled,
+        "a reported, authenticated provider stays enabled"
+    );
+}
