@@ -540,6 +540,13 @@ fn validate_endpoint(value: &str) -> Result<Url, RegistrationError> {
             reason: "URL has a query",
         });
     }
+    // The record names an origin, not a service-chosen subpath: calls
+    // must stay at the root the service advertises.
+    if !matches!(url.path(), "" | "/") {
+        return Err(RegistrationError::UnsafeEndpoint {
+            reason: "URL has a non-root path",
+        });
+    }
     if url.port().is_none() {
         return Err(RegistrationError::UnsafeEndpoint {
             reason: "URL has no explicit port",
@@ -839,6 +846,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn non_root_paths_are_rejected() {
+        for url in [
+            "http://127.0.0.1:4096/api",
+            "http://127.0.0.1:4096/api/v2",
+            "http://0.0.0.0:4096/service",
+        ] {
+            let text = format!(r#"{{"url":"{url}","pid":1}}"#);
+            let error = ServiceRegistration::parse(&text).expect_err("record should be rejected");
+            assert!(
+                matches!(error, RegistrationError::UnsafeEndpoint { .. }),
+                "expected unsafe endpoint for {url}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_root_path_is_accepted() {
+        let text = r#"{"url":"http://127.0.0.1:4096/","pid":1}"#;
+        let registration = parse(text);
+        assert_eq!(registration.url().as_str(), "http://127.0.0.1:4096/");
+    }
     #[test]
     fn non_http_schemes_are_rejected() {
         let error = ServiceRegistration::parse(r#"{"url":"ftp://127.0.0.1:4096","pid":1}"#)
