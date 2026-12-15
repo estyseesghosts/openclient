@@ -114,19 +114,27 @@ struct AttemptKey {
 
 struct RunningAttempt {
     key: AttemptKey,
-    sender: watch::Sender<Option<AttemptOutcome>>,
+    sender: Arc<watch::Sender<Option<AttemptOutcome>>>,
+    runner: Arc<dyn EnsureRunner>,
+    timeout: Duration,
 }
 
 /// Shares one in-progress ensure attempt across retries, windows and
 /// reconnect/bootstrap races.
 ///
 /// Attempts are keyed by command and registration source, so a caller never
-/// receives a result verified against somebody else's source. A caller asking
-/// for the other operation (start versus restart) against the same command
-/// and source waits for the running attempt to finish and then runs its own,
-/// rather than racing it. The attempt itself runs in a detached task owned by
-/// the coordinator: dropping or cancelling one caller's future never cancels
-/// the attempt, so a cancelled leader cannot wedge the slot for later callers.
+/// receives a result verified against somebody else's source. A caller only
+/// shares the leader's outcome when it asked for the same operation with
+/// the same runner and the same timeout. A caller asking for the other
+/// operation, or carrying different parameters, against the same command
+/// and source waits for the running attempt to finish and then runs its
+/// own, rather than racing it or inheriting the leader's parameters. The
+/// attempt itself runs in a detached task owned by the coordinator:
+/// dropping or cancelling one caller's future never cancels the attempt,
+/// so a cancelled leader cannot wedge the slot for later callers. Completion
+/// sends the outcome and removes the slot while holding the state lock, so
+/// a caller arriving as an attempt finishes either joins that attempt or
+/// starts strictly after it, never a second concurrent command.
 pub struct EnsureCoordinator {
     state: Arc<Mutex<Vec<RunningAttempt>>>,
 }
@@ -181,13 +189,24 @@ impl EnsureCoordinator {
         timeout: Duration,
     ) -> AttemptOutcome {
         loop {
-            let (mut receiver, join_other_operation) = {
+            let (mut receiver, run_own_after) = {
                 let mut running = self.state.lock().await;
                 let existing = running
                     .iter()
                     .find(|entry| entry.key.command == command && entry.key.source == source);
                 match existing {
-                    Some(entry) => (entry.sender.subscribe(), entry.key.operation != operation),
+                    Some(entry) => {
+                        // Share the leader's outcome only when this caller
+                        // asked for exactly what the leader is running.
+                        // Different parameters mean waiting for the leader
+                        // to finish and then running this caller's own
+                        // attempt, so nobody inherits a foreign runner or
+                        // timeout.
+                        let shares_leader = entry.key.operation == operation
+                            && Arc::ptr_eq(&entry.runner, &runner)
+                            && entry.timeout == timeout;
+                        (entry.sender.subscribe(), !shares_leader)
+                    }
                     None => {
                         let key = AttemptKey {
                             command: command.to_owned(),
@@ -195,35 +214,58 @@ impl EnsureCoordinator {
                             operation,
                         };
                         let (sender, receiver) = watch::channel(None);
+                        let sender = Arc::new(sender);
                         running.push(RunningAttempt {
                             key: key.clone(),
                             sender: sender.clone(),
+                            runner: runner.clone(),
+                            timeout,
                         });
                         drop(running);
                         let state = self.state.clone();
                         let command = command.to_owned();
                         let source = source.clone();
-                        let runner = runner.clone();
+                        let runner_for_attempt = runner.clone();
                         tokio::spawn(async move {
                             let outcome = Arc::new(
-                                Self::run_once(operation, command, source, runner, timeout).await,
+                                Self::run_once(
+                                    operation,
+                                    command,
+                                    source,
+                                    runner_for_attempt,
+                                    timeout,
+                                )
+                                .await,
                             );
-                            {
-                                let mut running = state.lock().await;
-                                running.retain(|entry| entry.key != key);
-                            }
-                            let _ = sender.send(Some(outcome));
+                            Self::finish_attempt(&state, &sender, outcome).await;
                         });
                         (receiver, false)
                     }
                 }
             };
             let outcome = await_outcome(&mut receiver).await;
-            if join_other_operation {
+            if run_own_after {
                 continue;
             }
             return outcome;
         }
+    }
+
+    /// Publishes an attempt's outcome and removes its slot atomically
+    /// under the state lock. Sending before releasing the lock means a
+    /// caller that finds the entry still receives this outcome, and a
+    /// caller that arrives afterwards finds no entry and starts strictly
+    /// after this attempt; there is no window in which the slot is gone
+    /// but the outcome has not been sent. Removal matches this attempt's
+    /// own sender, so a stale completion cannot evict a newer attempt.
+    async fn finish_attempt(
+        state: &Arc<Mutex<Vec<RunningAttempt>>>,
+        sender: &Arc<watch::Sender<Option<AttemptOutcome>>>,
+        outcome: AttemptOutcome,
+    ) {
+        let mut running = state.lock().await;
+        let _ = sender.send(Some(outcome));
+        running.retain(|entry| !Arc::ptr_eq(&entry.sender, sender));
     }
 
     async fn run_once(
@@ -336,16 +378,49 @@ fn run_service_command(command: &Path, arguments: &[&str], timeout: Duration) ->
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                join_readers_bounded(stdout, stderr);
                 return StartOutcome::TimedOut;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                join_readers_bounded(stdout, stderr);
                 return StartOutcome::Failed(format!("could not wait: {}", error.kind()));
             }
         }
     }
+}
+
+/// How long a killed command's reader threads may linger before their
+/// handles are dropped.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Joins reader threads with a bounded wait after the child was killed.
+/// A grandchild inheriting a pipe keeps its reader blocked past the kill;
+/// waiting without bound would hang the caller, so after the bound the
+/// handle is dropped and the thread is detached to finish on its own.
+fn join_readers_bounded(
+    stdout: Option<std::thread::JoinHandle<String>>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+) {
+    join_bounded(stdout);
+    join_bounded(stderr);
+}
+
+fn join_bounded(handle: Option<std::thread::JoinHandle<String>>) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + READER_JOIN_TIMEOUT;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Dropping a finished handle discards its result. Dropping a thread
+    // still blocked after the bound (a grandchild holding the pipe)
+    // detaches it here, explicitly, rather than leaking it by an
+    // incidental drop on an early return.
+    drop(handle);
 }
 
 fn read_bounded(stream: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -696,6 +771,184 @@ mod tests {
         let _ = restart.await.expect("restart task");
         assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
         assert_eq!(runner.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_joiner_with_a_different_runner_runs_its_own_attempt() {
+        let (leader_runner, release) = FakeRunner::gated();
+        *leader_runner.outcome.lock().expect("outcome") =
+            StartOutcome::Failed("leader failed".into());
+        let joiner_runner = Arc::new(FakeRunner::new(StartOutcome::Failed(
+            "joiner failed".into(),
+        )));
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let leader = {
+            let coordinator = coordinator.clone();
+            let runner = leader_runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let joiner = {
+            let coordinator = coordinator.clone();
+            let runner = joiner_runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            joiner_runner.starts.load(Ordering::SeqCst),
+            0,
+            "the joiner must wait for the leader, not race it"
+        );
+        release.send(()).expect("release");
+        let joiner_outcome = tokio::time::timeout(Duration::from_secs(5), joiner)
+            .await
+            .expect("joiner completes")
+            .expect("joiner task");
+        assert!(matches!(
+            &*joiner_outcome,
+            Err(EnsureFailure::StartFailed { reason }) if reason == "joiner failed"
+        ));
+        let leader_outcome = leader.await.expect("leader task");
+        assert!(matches!(
+            &*leader_outcome,
+            Err(EnsureFailure::StartFailed { reason }) if reason == "leader failed"
+        ));
+        assert_eq!(joiner_runner.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(leader_runner.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_joiner_with_a_different_timeout_runs_its_own_attempt() {
+        let (runner, release) = FakeRunner::gated();
+        *runner.outcome.lock().expect("outcome") = StartOutcome::Failed("boom".into());
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let leader = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let joiner = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_secs(5),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release.send(()).expect("release");
+        let _ = leader.await.expect("leader task");
+        let _ = joiner.await.expect("joiner task");
+        assert_eq!(
+            runner.starts.load(Ordering::SeqCst),
+            2,
+            "a different timeout must not silently inherit the leader's attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_arriving_as_an_attempt_finishes_receives_its_outcome() {
+        // White-box completion-race regression: hold the state lock, queue
+        // a late caller on it, then queue the finisher behind it. When the
+        // lock is released the caller subscribes to the finishing attempt
+        // and must receive its outcome; the finisher sends and removes the
+        // slot under the same lock acquisition, so there is no window in
+        // which the entry is gone but the outcome was never sent, which
+        // would have spawned a second concurrent start.
+        let runner = Arc::new(FakeRunner::new(StartOutcome::Failed(
+            "joiner must not run".into(),
+        ))) as Arc<dyn EnsureRunner>;
+        let coordinator = Arc::new(EnsureCoordinator::new());
+        let (sender, _receiver) = watch::channel(None);
+        let sender = Arc::new(sender);
+        {
+            let mut running = coordinator.state.lock().await;
+            running.push(RunningAttempt {
+                key: AttemptKey {
+                    command: PathBuf::from("opencode"),
+                    source: source(),
+                    operation: EnsureOperation::Start,
+                },
+                sender: sender.clone(),
+                runner: runner.clone(),
+                timeout: Duration::from_millis(50),
+            });
+        }
+        let leader_outcome: AttemptOutcome = Arc::new(Err(EnsureFailure::StartFailed {
+            reason: "leader failed".into(),
+        }));
+        let guard = coordinator.state.lock().await;
+        let late = {
+            let coordinator = coordinator.clone();
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .ensure(
+                        Path::new("opencode"),
+                        source(),
+                        runner,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let finisher = {
+            let state = coordinator.state.clone();
+            let sender = sender.clone();
+            let outcome = leader_outcome.clone();
+            tokio::spawn(async move {
+                EnsureCoordinator::finish_attempt(&state, &sender, outcome).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        drop(guard);
+        let late_outcome = tokio::time::timeout(Duration::from_secs(5), late)
+            .await
+            .expect("late caller completes")
+            .expect("late caller task");
+        finisher.await.expect("finisher task");
+        assert!(matches!(
+            &*late_outcome,
+            Err(EnsureFailure::StartFailed { reason }) if reason == "leader failed"
+        ));
+        assert!(!coordinator.is_running().await);
     }
 
     #[cfg(unix)]
