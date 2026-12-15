@@ -70,7 +70,7 @@ async fn main() -> ExitCode {
         result = run(options) => match result {
             Ok(code) => code,
             Err(error) => {
-                eprintln!("sandcat-cli: {error}");
+                eprintln!("sandcat-cli: {}", redacted(&error));
                 ExitCode::FAILURE
             }
         },
@@ -79,6 +79,13 @@ async fn main() -> ExitCode {
             ExitCode::from(130)
         }
     }
+}
+
+/// Text safe to print: server-supplied error reasons can carry credentials,
+/// and last_error is not guaranteed sanitized (a server notice reason is
+/// copied into it verbatim), so redact at this, the printing, boundary.
+fn redacted(error: &str) -> String {
+    diagnostics::redact_text(error)
 }
 
 async fn wait(
@@ -103,7 +110,7 @@ async fn wait(
         let reason = handle.snapshot().last_error.clone();
         format!(
             "timed out waiting for the server{}",
-            reason.map_or_else(String::new, |reason| format!(": {reason}"))
+            reason.map_or_else(String::new, |reason| format!(": {}", redacted(&reason)))
         )
     })?
 }
@@ -369,6 +376,7 @@ fn print_answer(options: &Options, session: &str, answer: &str) -> Result<(), St
 mod tests {
     use std::time::Duration;
 
+    use super::redacted;
     use super::with_deadline;
 
     #[tokio::test]
@@ -389,5 +397,18 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, Ok(7));
+    }
+
+    #[test]
+    fn printed_errors_are_redacted_before_they_reach_stderr() {
+        // Regression (audit #238): a last_error reason carrying credentials
+        // used to be interpolated into stderr verbatim.
+        let printed = redacted(
+            "connect failed password=hunter2 Bearer abcdef-secret-token https://opencode:swordfish@example.test:4096 token=tok_secretvalue",
+        );
+        for secret in ["hunter2", "abcdef-secret-token", "swordfish", "tok_secretvalue"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert!(printed.contains("[redacted]"), "{printed}");
     }
 }
