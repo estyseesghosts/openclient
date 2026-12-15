@@ -123,8 +123,8 @@ pub struct UserMessage {
     pub id: MessageId,
     /// Message timestamps.
     pub time: MessageTime,
-    /// Authored text.
-    #[serde(default)]
+    /// Authored text. Required by the pinned contract; a missing value is
+    /// a decode error, never empty authoritative text.
     pub text: String,
     /// Attachment descriptors. Attachments are loaded lazily, never eagerly.
     #[serde(default)]
@@ -138,8 +138,7 @@ pub struct TextMessage {
     pub id: MessageId,
     /// Message timestamps.
     pub time: MessageTime,
-    /// Text content.
-    #[serde(default)]
+    /// Text content. Required by the pinned contract.
     pub text: String,
     /// Optional server-supplied description.
     #[serde(default)]
@@ -157,8 +156,7 @@ pub struct SkillMessage {
     pub skill: String,
     /// Display name.
     pub name: String,
-    /// Activating text.
-    #[serde(default)]
+    /// Activating text. Required by the pinned contract.
     pub text: String,
 }
 
@@ -222,14 +220,13 @@ pub struct AssistantMessage {
     pub id: MessageId,
     /// Message timestamps.
     pub time: MessageTime,
-    /// Agent that produced the message.
-    #[serde(default)]
+    /// Agent that produced the message. The key is required by the pinned
+    /// contract (its value may still be null).
     pub agent: Option<String>,
-    /// Model that produced the message.
-    #[serde(default)]
+    /// Model that produced the message. The key is required by the pinned
+    /// contract (its value may still be null).
     pub model: Option<ModelRef>,
-    /// Ordered content parts.
-    #[serde(default)]
+    /// Ordered content parts. Required by the pinned contract.
     pub content: Vec<AssistantPart>,
     /// Finish reason.
     #[serde(default)]
@@ -288,16 +285,14 @@ pub enum AssistantPart {
 /// Assistant answer text.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TextPart {
-    /// Text content.
-    #[serde(default)]
+    /// Text content. Required by the pinned contract.
     pub text: String,
 }
 
 /// Assistant reasoning text.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ReasoningPart {
-    /// Reasoning text.
-    #[serde(default)]
+    /// Reasoning text. Required by the pinned contract.
     pub text: String,
     /// Reasoning timestamps.
     #[serde(default)]
@@ -336,8 +331,7 @@ pub struct ToolPart {
 pub enum ToolState {
     /// Arguments are still streaming.
     Streaming {
-        /// Partial argument text.
-        #[serde(default)]
+        /// Partial argument text. Required by the pinned contract.
         input: String,
     },
     /// Executing with parsed arguments.
@@ -354,22 +348,18 @@ pub enum ToolState {
 /// A running tool invocation.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolRunning {
-    /// Parsed arguments.
-    #[serde(default)]
+    /// Parsed arguments. Required by the pinned contract.
     pub input: serde_json::Value,
-    /// Progress metadata.
-    #[serde(default)]
+    /// Progress metadata. Required by the pinned contract.
     pub metadata: serde_json::Value,
 }
 
 /// A successfully completed tool invocation.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolCompleted {
-    /// Parsed arguments.
-    #[serde(default)]
+    /// Parsed arguments. Required by the pinned contract.
     pub input: serde_json::Value,
-    /// Bounded result content.
-    #[serde(default)]
+    /// Bounded result content. Required by the pinned contract.
     pub content: Vec<ToolContent>,
     /// Result metadata.
     #[serde(default)]
@@ -379,8 +369,7 @@ pub struct ToolCompleted {
 /// A failed tool invocation.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolError {
-    /// Parsed arguments.
-    #[serde(default)]
+    /// Parsed arguments. Required by the pinned contract.
     pub input: serde_json::Value,
     /// Structured failure.
     pub error: StructuredError,
@@ -525,6 +514,27 @@ mod tests {
         assert!(matches!(assistant.content[0], AssistantPart::Reasoning(_)));
         assert!(matches!(assistant.content[1], AssistantPart::Text(_)));
         assert!(matches!(assistant.content[2], AssistantPart::Tool(_)));
+    }
+
+    #[test]
+    fn missing_required_text_and_tool_fields_are_decode_errors() {
+        // A user message without its pinned-required text must not decode
+        // as plausible empty authoritative text.
+        assert!(serde_json::from_str::<Message>(
+            r#"{"id":"msg_7","type":"user","time":{"created":42.5}}"#
+        )
+        .is_err());
+        // A completed tool without pinned-required input/content must not
+        // decode as an empty successful result.
+        assert!(serde_json::from_str::<ToolState>(r#"{"status":"completed"}"#).is_err());
+        assert!(serde_json::from_str::<ToolState>(r#"{"status":"running","input":{}}"#).is_err());
+        // An assistant message without the pinned-required content parts.
+        assert!(serde_json::from_str::<Message>(
+            r#"{"id":"msg_8","type":"assistant","time":{"created":1.0},"agent":"build","model":{"id":"m","providerID":"p"}}"#
+        )
+        .is_err());
+        // Text parts carry pinned-required text.
+        assert!(serde_json::from_str::<AssistantPart>(r#"{"type":"text"}"#).is_err());
     }
 
     #[test]

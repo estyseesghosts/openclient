@@ -14,7 +14,8 @@ pub struct AgentInfo {
     pub id: String,
     /// Human-readable name.
     pub name: String,
-    /// Where the agent may be used.
+    /// Where the agent may be used. A missing mode decodes as
+    /// [`AgentMode::Unknown`]: neither selectable nor mentionable.
     #[serde(default)]
     pub mode: AgentMode,
     /// Whether the server hides it from ordinary pickers.
@@ -40,9 +41,10 @@ pub enum AgentMode {
     /// Selectable as the session's own agent.
     Primary,
     /// Both.
-    #[default]
     All,
-    /// A future mode this client does not interpret.
+    /// A future mode this client does not interpret, and the fail-closed
+    /// default for an agent that reports no mode at all.
+    #[default]
     #[serde(other)]
     Unknown,
 }
@@ -90,6 +92,15 @@ mod tests {
         assert_eq!(list.data[0].id, "build");
         assert_eq!(list.data[0].mode, AgentMode::Primary);
         assert!(!list.data[0].hidden);
+    }
+
+    #[test]
+    fn a_missing_mode_defaults_to_unknown_not_all() {
+        let raw = r#"{"data":[{"id":"mystery","name":"Mystery"}]}"#;
+        let list: AgentList = serde_json::from_str(raw).expect("agent catalog");
+        assert_eq!(list.data[0].mode, AgentMode::Unknown);
+        assert!(!list.data[0].mode.selectable());
+        assert!(!list.data[0].mode.mentionable());
     }
 
     #[test]

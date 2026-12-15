@@ -5,11 +5,18 @@
 //! `ModelRef` into its human-readable name; the catalog is presentation data,
 //! not identity.
 
+use serde::de::Error as _;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 
 /// One model entry from `GET /api/model`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+///
+/// At least one identifier (`modelID` or `id`) is required: an entry with
+/// neither is a decode error, never an enabled model with an empty ID. A
+/// missing `enabled` decodes as `false`, so an unconfirmed model is never
+/// treated as confirmed for a billable request.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelInfo {
     /// Upstream model identifier. The server sends both `modelID` and `id`;
     /// they are kept as separate optional fields so either spelling decodes.
@@ -27,8 +34,9 @@ pub struct ModelInfo {
     /// Model category; the session catalog only uses `chat`.
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
-    /// Whether the provider currently enables this model.
-    #[serde(default = "default_enabled")]
+    /// Whether the provider currently enables this model. Missing means
+    /// unconfirmed and decodes as `false`.
+    #[serde(default)]
     pub enabled: bool,
     /// Canonical provider identifier, when supplied.
     #[serde(default)]
@@ -41,8 +49,55 @@ pub struct ModelInfo {
     pub limit: Option<ModelLimit>,
 }
 
-fn default_enabled() -> bool {
-    true
+impl<'de> Deserialize<'de> for ModelInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(rename = "modelID", default)]
+            model_id: Option<String>,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(rename = "providerID")]
+            provider_id: String,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(rename = "type", default)]
+            kind: Option<String>,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            canonical: Option<String>,
+            #[serde(default)]
+            variants: Vec<ModelVariant>,
+            #[serde(default)]
+            limit: Option<ModelLimit>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        let has_identifier = [wire.model_id.as_deref(), wire.id.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|identifier| !identifier.is_empty());
+        if !has_identifier {
+            return Err(D::Error::custom(
+                "model entry has neither a modelID nor an id",
+            ));
+        }
+        Ok(Self {
+            model_id: wire.model_id,
+            id: wire.id,
+            provider_id: wire.provider_id,
+            name: wire.name,
+            kind: wire.kind,
+            enabled: wire.enabled,
+            canonical: wire.canonical,
+            variants: wire.variants,
+            limit: wire.limit,
+        })
+    }
 }
 
 /// One selectable model variant.
@@ -111,9 +166,26 @@ mod tests {
         let list: ModelList = serde_json::from_str(raw).expect("catalog");
         assert_eq!(list.data[0].model_id(), "legacy");
         assert!(list.data[0].name.is_none());
-        assert!(list.data[0].enabled, "missing enabled defaults to usable");
+        assert!(
+            !list.data[0].enabled,
+            "missing enabled is unconfirmed, never enabled"
+        );
         assert!(list.data[0].variants.is_empty());
         assert!(list.data[0].limit.is_none());
+    }
+
+    #[test]
+    fn an_entry_without_any_identifier_is_a_decode_error() {
+        assert!(serde_json::from_str::<ModelList>(r#"{"data":[{"providerID":"p"}]}"#).is_err());
+        assert!(serde_json::from_str::<ModelList>(
+            r#"{"data":[{"modelID":"","id":"","providerID":"p"}]}"#
+        )
+        .is_err());
+        // An explicitly enabled, identified entry still decodes as enabled.
+        let list: ModelList =
+            serde_json::from_str(r#"{"data":[{"modelID":"m","providerID":"p","enabled":true}]}"#)
+                .expect("identified enabled entry");
+        assert!(list.data[0].enabled);
     }
 
     #[test]
@@ -164,6 +236,9 @@ pub fn check_model(
     catalog: Option<&[ModelInfo]>,
 ) -> Result<(), ModelUnavailable> {
     let catalog = catalog.ok_or(ModelUnavailable::CatalogNotLoaded)?;
+    if model.id.is_empty() {
+        return Err(ModelUnavailable::Unknown);
+    }
     let listed = catalog
         .iter()
         .find(|entry| entry.provider_id == model.provider_id && entry.model_id() == model.id)
