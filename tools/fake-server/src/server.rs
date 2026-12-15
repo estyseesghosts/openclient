@@ -2960,7 +2960,7 @@ fn apply_diff_context(patch: &str, context: usize) -> String {
         if let Some((old_start, new_start, rest)) = parse_hunk_header(line) {
             // Trailing context of the previous hunk: keep the first `context`.
             pending.truncate(context);
-            body.extend(pending.drain(..));
+            body.append(&mut pending);
             flush(&mut out, &mut header, &mut body, old_count, new_count);
             old_count = 0;
             new_count = 0;
@@ -3006,7 +3006,7 @@ fn apply_diff_context(patch: &str, context: usize) -> String {
             continue;
         }
         // Other lines (for example the no-newline marker) ride along.
-        body.extend(pending.drain(..));
+        body.append(&mut pending);
         body.push(line.to_owned());
     }
     pending.truncate(context);
@@ -3163,7 +3163,7 @@ async fn cancel_inbox(
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn pending_form(items: &Vec<Value>, form_id: &str) -> bool {
+fn pending_form(items: &[Value], form_id: &str) -> bool {
     items
         .iter()
         .any(|item| item.get("id").and_then(Value::as_str) == Some(form_id))
