@@ -708,3 +708,11 @@ async fn an_account_change_is_reported() {
         .until(|change| matches!(change, ServerChange::AccountChanged))
         .await;
 }
+
+#[tokio::test]
+async fn an_empty_thread_history_survives_the_legacy_turns_refusal() {
+    // With the knob set the fake refuses turns/list for an empty thread and
+    // the backend falls back to reading the whole thread, as it did before.
+    let fixture = session_with_environment(&[("FAKE_CODEX_TURNS_LIST_UNSUPPORTED", "1")]).await;
+    assert!(fixture.history().await.is_empty());
+}

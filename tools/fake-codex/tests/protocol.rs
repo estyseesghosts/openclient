@@ -201,3 +201,45 @@ fn review_start_replies_with_the_started_turn_before_completing_it() {
         "the finished review turn is recorded: {listed}"
     );
 }
+
+#[test]
+fn turns_list_on_an_empty_thread_is_an_empty_page_by_default() {
+    let mut fake = Fake::spawn(&[]);
+    let thread = fake.thread();
+    fake.send(&format!(
+        r#"{{"id":2,"method":"thread/turns/list","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let page = fake.until("\"id\":2").pop().expect("the empty page");
+    assert!(
+        page.contains("\"data\":[]") && !page.contains("-32601"),
+        "an empty thread lists as an empty page: {page}"
+    );
+
+    // A thread with a finished turn still lists it.
+    fake.send(&format!(
+        r#"{{"id":3,"method":"turn/start","params":{{"threadId":"{thread}","input":[{{"type":"text","text":"hello"}}]}}}}"#
+    ));
+    fake.until("turn/completed");
+    fake.send(&format!(
+        r#"{{"id":4,"method":"thread/turns/list","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let page = fake.until("\"id\":4").pop().expect("the filled page");
+    assert!(
+        page.contains("echo: hello") && page.contains("\"status\":\"completed\""),
+        "the finished turn is listed: {page}"
+    );
+}
+
+#[test]
+fn turns_list_unsupported_knob_restores_the_legacy_refusal() {
+    let mut fake = Fake::spawn(&[("FAKE_CODEX_TURNS_LIST_UNSUPPORTED", "1")]);
+    let thread = fake.thread();
+    fake.send(&format!(
+        r#"{{"id":2,"method":"thread/turns/list","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let page = fake.until("\"id\":2").pop().expect("the legacy refusal");
+    assert!(
+        page.contains("\"code\":-32601"),
+        "the knob pins the old behavior: {page}"
+    );
+}

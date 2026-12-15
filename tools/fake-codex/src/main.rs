@@ -8,6 +8,8 @@
 //!
 //! `FAKE_CODEX_VERSION`, `FAKE_CODEX_SIGNED_OUT` and
 //! `FAKE_CODEX_CUSTOM_PROVIDER` change the handshake.
+//! `FAKE_CODEX_TURNS_LIST_UNSUPPORTED` makes `thread/turns/list` refuse an
+//! empty thread with `-32601`, the legacy behavior some tests still pin.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -377,8 +379,14 @@ impl Server {
                 }
                 let thread = self.thread(&thread_id).ok_or_else(missing)?;
                 if thread.turns.is_empty() {
-                    return Err(json!({ "code": -32601,
-                        "message": "list_turns is not supported yet" }));
+                    // An empty thread is an empty page, not an unsupported
+                    // method. The knob keeps the legacy refusal available
+                    // for tests that pin the backend fallback.
+                    if std::env::var_os("FAKE_CODEX_TURNS_LIST_UNSUPPORTED").is_some() {
+                        return Err(json!({ "code": -32601,
+                            "message": "list_turns is not supported yet" }));
+                    }
+                    return Ok(json!({ "data": [], "nextCursor": null }));
                 }
                 let mut data: Vec<_> = thread
                     .turns
