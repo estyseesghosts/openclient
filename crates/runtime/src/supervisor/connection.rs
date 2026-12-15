@@ -1,6 +1,6 @@
 //! Connection lifecycle: connect, reconnect scheduling and the event pump.
 
-use super::{fetch_sessions, AbortScope, Actor, Input};
+use super::{fetch_sessions, AbortScope, Actor, Input, ACTOR_NETWORK_TIMEOUT};
 use crate::snapshot::ConnectionStatus;
 use harness_api::BackendError;
 use harness_api::Connection;
@@ -70,9 +70,17 @@ impl Actor {
             }
         };
 
-        let info = match client.info().await {
-            Ok(info) => info,
-            Err(error) => {
+        let info = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.info()).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(error)) => {
+                self.handle_connect_failure(&error);
+                return;
+            }
+            Err(_) => {
+                let error = BackendError::new(
+                    ErrorKind::Timeout,
+                    "connecting timed out while reading server info",
+                );
                 self.handle_connect_failure(&error);
                 return;
             }
@@ -110,7 +118,14 @@ impl Actor {
         }
         self.persist_sessions().await;
 
-        match client.events().await {
+        let events = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.events()).await {
+            Ok(result) => result,
+            Err(_) => Err(BackendError::new(
+                ErrorKind::Timeout,
+                "connecting timed out while opening the event stream",
+            )),
+        };
+        match events {
             Ok(stream) => {
                 self.spawn_pump(stream);
                 self.connection.client = Some(client);

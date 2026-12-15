@@ -33,6 +33,9 @@ struct Tracked {
     phase: CompactionPhase,
     /// The inbox item, once the server named it. Its message reuses the id.
     input: Option<MessageId>,
+    /// The request that asked for this compaction, while its outcome is
+    /// still only `Requested`, so a dead task can be reaped by identity.
+    request: Option<super::RequestId>,
 }
 
 /// The latest compaction known for each session.
@@ -60,18 +63,54 @@ impl Compactions {
     }
 
     fn set(&mut self, session: SessionKey, phase: CompactionPhase, input: Option<MessageId>) {
-        let input = input.or_else(|| self.sessions.get(&session)?.input.clone());
-        self.sessions.insert(session, Tracked { phase, input });
+        let Some(existing) = self.sessions.get(&session) else {
+            self.sessions.insert(
+                session,
+                Tracked {
+                    phase,
+                    input,
+                    request: None,
+                },
+            );
+            return;
+        };
+        let input = input.or_else(|| existing.input.clone());
+        let request = (phase == CompactionPhase::Requested)
+            .then_some(existing.request)
+            .flatten();
+        self.sessions.insert(
+            session,
+            Tracked {
+                phase,
+                input,
+                request,
+            },
+        );
     }
 
-    fn begin_request(&mut self, session: SessionKey) {
+    fn begin_request(&mut self, session: SessionKey, request: super::RequestId) {
         self.sessions.insert(
             session,
             Tracked {
                 phase: CompactionPhase::Requested,
                 input: None,
+                request: Some(request),
             },
         );
+    }
+
+    /// Moves a dead task's still-`Requested` compaction to `Unknown`, where
+    /// the evidence read can resolve it.
+    pub(super) fn reap_request(&mut self, request: super::RequestId) -> bool {
+        let mut reaped = false;
+        for tracked in self.sessions.values_mut() {
+            if tracked.request == Some(request) && tracked.phase == CompactionPhase::Requested {
+                tracked.phase = CompactionPhase::Unknown;
+                tracked.request = None;
+                reaped = true;
+            }
+        }
+        reaped
     }
 
     /// Whether the request is still waiting for its acknowledgement, with no
@@ -182,7 +221,7 @@ impl Actor {
                 reason: "connection changed before the compaction request was known".into(),
             },
         );
-        self.compactions.begin_request(session.clone());
+        self.compactions.begin_request(session.clone(), id);
         self.spawn_scenario_request(id, slot, async move {
             // The inbox, not local memory, says whether one already waits:
             // another client may have asked.

@@ -112,10 +112,14 @@ impl Actor {
             }
             let binding = self.binding_for(key);
             let epoch = self.connection.epoch;
-            // Acquire (not merely ensure resident) so the view carries a
-            // generation the history-tail completion accepts; acquiring an
-            // already-active other session leaves its view retained.
-            let view = self.conversation.acquire(key.clone(), epoch, binding);
+            // A fresh resident view (not merely ensured resident) so the
+            // history-tail completion accepts its generation, without
+            // selecting the child: acquiring would replace the active view
+            // and every later publish would compute the displayed session's
+            // state from the child.
+            let view = self
+                .conversation
+                .ensure_resident_fresh(key.clone(), epoch, binding);
             let needs_tail = !view.history_loaded || view.history_error.is_some();
             self.conversation.lease(CHILD_VIEW_READER, key);
             self.children.watched.push(key.clone());

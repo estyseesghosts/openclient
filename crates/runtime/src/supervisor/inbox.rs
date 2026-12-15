@@ -237,6 +237,7 @@ impl Actor {
             }
             InboxStart::Dispatch { ticket } => {
                 let id = self.next_request();
+                self.interactions.inboxes.set_request(&session, id);
                 let mut settle = CallerSettlement::new(
                     completion,
                     InboxOutcome::Unavailable {

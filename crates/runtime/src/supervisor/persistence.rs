@@ -1,6 +1,6 @@
 //! Off-thread persistence offers for sessions and messages.
 
-use super::{now_ms, Actor, Completion};
+use super::{now_ms, Actor, Completion, ACTOR_STORAGE_TIMEOUT};
 use conversations::ConversationRevision;
 use harness_api::ItemId;
 use identity::SessionKey;
@@ -29,10 +29,23 @@ impl Actor {
                 archived: summary.archived,
                 revision: u64::try_from(summary.updated_ms.max(0)).unwrap_or(0),
             };
-            if let Err(error) = storage.cache_session(summary.key.server(), record).await {
-                self.connection.last_error =
-                    Some(format!("could not queue the session cache: {error}"));
-                break;
+            let cached = tokio::time::timeout(
+                ACTOR_STORAGE_TIMEOUT,
+                storage.cache_session(summary.key.server(), record),
+            )
+            .await;
+            match cached {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.connection.last_error =
+                        Some(format!("could not queue the session cache: {error}"));
+                    break;
+                }
+                Err(_) => {
+                    self.connection.last_error =
+                        Some("queueing the session cache timed out".into());
+                    break;
+                }
             }
         }
     }

@@ -24,15 +24,22 @@ use crate::commands::RevertOutcome;
 use crate::snapshot::RevertPhase;
 use crate::snapshot::SessionActivity;
 
+/// One session's revert phase and the request carrying it, when in flight.
+#[derive(Debug)]
+struct RevertEntry {
+    phase: RevertPhase,
+    request: Option<super::RequestId>,
+}
+
 /// Requests in flight or needing attention, by session.
 #[derive(Debug, Default)]
 pub(super) struct Reverts {
-    sessions: HashMap<SessionKey, RevertPhase>,
+    sessions: HashMap<SessionKey, RevertEntry>,
 }
 
 impl Reverts {
     pub(super) fn phase(&self, session: &SessionKey) -> Option<RevertPhase> {
-        self.sessions.get(session).cloned()
+        self.sessions.get(session).map(|entry| entry.phase.clone())
     }
 
     pub(super) fn forget(&mut self, session: &SessionKey) {
@@ -41,17 +48,57 @@ impl Reverts {
 
     fn in_flight(&self, session: &SessionKey) -> bool {
         matches!(
-            self.sessions.get(session),
+            self.sessions.get(session).map(|entry| &entry.phase),
             Some(RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing)
         )
+    }
+
+    /// Moves every in-flight phase to `Unknown`.
+    ///
+    /// Aborting the request tasks means no completion will ever arrive for
+    /// these phases, so leaving them in flight would refuse every later
+    /// revert for the session until deletion or restart. `Unknown` keeps the
+    /// doubt visible (and blocking) until a refresh reconciles it.
+    pub(super) fn abort_in_flight(&mut self, reason: &str) {
+        for entry in self.sessions.values_mut() {
+            if matches!(
+                entry.phase,
+                RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing
+            ) {
+                entry.phase = RevertPhase::Unknown {
+                    reason: reason.to_owned(),
+                };
+                entry.request = None;
+            }
+        }
+    }
+
+    /// Moves one dead task's in-flight phase to `Unknown`.
+    pub(super) fn reap_request(&mut self, request: super::RequestId, reason: &str) -> bool {
+        let mut reaped = false;
+        for entry in self.sessions.values_mut() {
+            if entry.request == Some(request)
+                && matches!(
+                    entry.phase,
+                    RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing
+                )
+            {
+                entry.phase = RevertPhase::Unknown {
+                    reason: reason.to_owned(),
+                };
+                entry.request = None;
+                reaped = true;
+            }
+        }
+        reaped
     }
 
     /// A fresh session list shows what the server holds, so a settled doubt or
     /// failure no longer applies.
     pub(super) fn reconciled(&mut self) {
-        self.sessions.retain(|_, phase| {
+        self.sessions.retain(|_, entry| {
             matches!(
-                phase,
+                entry.phase,
                 RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing
             )
         });
@@ -133,9 +180,15 @@ impl Actor {
             RevertAction::Commit { .. } => RevertPhase::Committing,
             RevertAction::Clear => RevertPhase::Clearing,
         };
-        self.reverts.sessions.insert(session.clone(), phase);
         let epoch = self.connection.epoch;
         let id = self.next_request();
+        self.reverts.sessions.insert(
+            session.clone(),
+            RevertEntry {
+                phase,
+                request: Some(id),
+            },
+        );
         let mut settle = CallerSettlement::new(
             completion,
             RevertOutcome::new(CommandOutcome::NotAdmitted {
@@ -194,12 +247,12 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             return false;
         };
-        match client.session(session).await {
-            Ok(info) => {
+        match tokio::time::timeout(super::ACTOR_NETWORK_TIMEOUT, client.session(session)).await {
+            Ok(Ok(info)) => {
                 self.set_staged(session, info.revert);
                 true
             }
-            Err(_) => false,
+            _ => false,
         }
     }
 
@@ -222,8 +275,11 @@ impl Actor {
             let reason = "connection changed before the revert step was known".to_owned();
             self.reverts.sessions.insert(
                 session,
-                RevertPhase::Unknown {
-                    reason: reason.clone(),
+                RevertEntry {
+                    phase: RevertPhase::Unknown {
+                        reason: reason.clone(),
+                    },
+                    request: None,
                 },
             );
             RevertOutcome::new(CommandOutcome::Unknown { reason })
@@ -276,8 +332,11 @@ impl Actor {
             );
             self.reverts.sessions.insert(
                 session.clone(),
-                RevertPhase::Unknown {
-                    reason: reason.clone(),
+                RevertEntry {
+                    phase: RevertPhase::Unknown {
+                        reason: reason.clone(),
+                    },
+                    request: None,
                 },
             );
             self.reread_revert(&session).await;
@@ -285,8 +344,11 @@ impl Actor {
         } else {
             self.reverts.sessions.insert(
                 session,
-                RevertPhase::Failed {
-                    reason: error.message.clone(),
+                RevertEntry {
+                    phase: RevertPhase::Failed {
+                        reason: error.message.clone(),
+                    },
+                    request: None,
                 },
             );
             CommandOutcome::Rejected {
@@ -309,5 +371,47 @@ impl Actor {
             self.reload_active(inputs).await;
         }
         self.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::Reverts;
+    use crate::snapshot::RevertPhase;
+
+    #[test]
+    fn aborted_revert_leaves_the_in_flight_phase_as_unknown() {
+        let server = ServerId::new();
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_revert").expect("session id"),
+        );
+        let mut reverts = Reverts::default();
+        for phase in [
+            RevertPhase::Staging,
+            RevertPhase::Committing,
+            RevertPhase::Clearing,
+        ] {
+            reverts.sessions.insert(
+                key.clone(),
+                super::RevertEntry {
+                    phase,
+                    request: None,
+                },
+            );
+            reverts.abort_in_flight("connection changed");
+            assert!(
+                matches!(reverts.phase(&key), Some(RevertPhase::Unknown { .. })),
+                "an aborted step must not stay in flight"
+            );
+            // A refresh reconciles the doubt away, so the next revert is
+            // not refused forever.
+            reverts.reconciled();
+            assert_eq!(reverts.phase(&key), None);
+        }
     }
 }

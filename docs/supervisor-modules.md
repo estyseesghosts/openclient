@@ -17,11 +17,24 @@ ownership and capabilities**, not separate locks or actors.
 | `supervisor/interactions.rs` | permission/form tickets, replies and pending reloads |
 | `supervisor/inbox.rs` | durable inbox reads/mutations and the active queue projection |
 | `supervisor/session_inbox.rs` | bounded per-session inbox freshness, ticket coalescing and invalidation |
-| `supervisor/session_view.rs` | the one detailed `ConversationView`, explicit acquire/release and the released-session ledger |
+| `supervisor/session_view.rs` | resident detailed `ConversationView`s by session, explicit acquire/ensure-resident/release, reader leases and the released-session ledger |
 | `supervisor/shells.rs` | shell watch/poll and live tails |
 | `supervisor/persistence.rs` | session/message cache offers and turn flush |
 | `supervisor/publish.rs` | projection refresh, revisions, session resource records and snapshot publication |
 | `supervisor/inspection.rs` | diff, item inspection, export and child listing |
+| `supervisor/child_activity.rs` | the bounded opt-in watch on running child sessions and its published activity facts |
+| `supervisor/client_queue.rs` | the client-owned prompt queue for harnesses without a server queue |
+| `supervisor/compaction.rs` | compaction requests and what the server has proved about them |
+| `supervisor/generation.rs` | transient side questions and their typed outcomes |
+| `supervisor/goals.rs` | native goal readback and session-scoped goal updates |
+| `supervisor/job_control.rs` | explicit cancellation of one known background job |
+| `supervisor/live.rs` | ephemeral per-session live state folded from live events |
+| `supervisor/location_catalogs.rs` | model, agent, command and MCP catalogs cached per location |
+| `supervisor/read_receipt.rs` | read receipts scoped to one observed idle transition |
+| `supervisor/requests.rs` | request lifetime, concurrency classes, counters and caller settlement |
+| `supervisor/revert.rs` | staged reverts: stage, commit and clear, with `Unknown` for unconfirmed steps |
+| `supervisor/shell.rs` | `!` shell commands and the server's background-job list |
+| `supervisor/turn_work.rs` | the latest plan and file changes per session, from live events only |
 | `supervisor/tests.rs` | actor-internal unit tests |
 
 ## Session state lifetime
@@ -32,7 +45,7 @@ Session data is split into three categories with different owners:
 |---|---|---|
 | Lightweight record | `SessionCatalog` plus `SessionResource` records published in every snapshot | survives selection; pruned with the catalog |
 | Operation state | `InboxStates`, one bounded snapshot per explicitly read session | reused while the epoch and binding match; invalidated on move, delete, enqueue or reconnect |
-| Detailed transcript | `ConversationView`, exactly one acquired session | materialized for the selected session, released when another is selected |
+| Detailed transcript | Resident `ConversationView`s keyed by `SessionKey` | one selected view plus leased views (detail subscriptions, shell polling, child watches); unleased views are evicted oldest-first under the residency budget, eight views and 32 MiB by default |
 
 `SessionResource` reports `TranscriptState::{Summarized, Materialized,
 Released}`, `InboxState::{NotLoaded, Loading, Loaded, Stale, Unavailable}`,
@@ -40,11 +53,13 @@ queued count only when authoritative, pending permission/form counts, unresolved
 work and action readiness. A released transcript is not retained merely because
 its summary is still listed; opening it again reloads a bounded tail.
 
-The detailed view names its exact `SessionKey`, connection epoch and binding.
+Each resident view names its exact `SessionKey`, connection epoch and binding.
 A history page is applied only to the view that owns the same session and
-request ticket, so a page that arrives after a switch cannot attach elsewhere.
-Releasing a view drops its store, projection, rows, diff cache and delivery
-bookkeeping; cache rows in redb and session-qualified drafts are untouched.
+request ticket, so a page that arrives after a switch cannot attach elsewhere,
+and a background reader (a watched child, a detail subscription) holds its
+view resident without becoming the selected view. Evicting a view drops its
+store, projection, rows, diff cache and delivery bookkeeping; cache rows in
+redb and session-qualified drafts are untouched.
 
 ## Import boundary
 

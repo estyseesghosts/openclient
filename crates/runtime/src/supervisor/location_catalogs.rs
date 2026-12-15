@@ -28,6 +28,8 @@ pub(super) struct Slot<T> {
     pub(super) status: CatalogStatus,
     pub(super) items: Arc<[T]>,
     pub(super) in_flight: bool,
+    /// The request carrying the read, so a dead task can be reaped.
+    pub(super) request: Option<super::RequestId>,
 }
 
 impl<T> Default for Slot<T> {
@@ -36,6 +38,7 @@ impl<T> Default for Slot<T> {
             status: CatalogStatus::Unloaded,
             items: Arc::from(Vec::new()),
             in_flight: false,
+            request: None,
         }
     }
 }
@@ -43,14 +46,26 @@ impl<T> Default for Slot<T> {
 impl<T> Slot<T> {
     /// Marks a read as started. Previously loaded items stay visible but the
     /// status no longer claims they are current.
-    pub(super) fn begin(&mut self) {
+    pub(super) fn begin(&mut self, request: super::RequestId) {
         self.in_flight = true;
+        self.request = Some(request);
         self.status = CatalogStatus::Loading;
+    }
+
+    /// Settles a dead task's read as failed, leaving other reads alone.
+    fn reap(&mut self, request: super::RequestId) -> bool {
+        if self.request == Some(request) && self.in_flight {
+            self.finish(Err("the catalog read failed before completion".into()));
+            true
+        } else {
+            false
+        }
     }
 
     /// Applies one read. A failure keeps the last loaded items.
     pub(super) fn finish(&mut self, result: Result<Vec<T>, String>) {
         self.in_flight = false;
+        self.request = None;
         match result {
             Ok(items) => {
                 self.items = Arc::from(items);
@@ -69,6 +84,7 @@ impl<T> Slot<T> {
 
     fn forget_connection(&mut self) {
         self.in_flight = false;
+        self.request = None;
         self.status = CatalogStatus::Unloaded;
     }
 }
@@ -148,6 +164,21 @@ impl LocationCatalogs {
         self.changed = true;
     }
 
+    /// Settles every slot whose read died with `request`.
+    pub(super) fn reap_request(&mut self, request: super::RequestId) -> bool {
+        let mut reaped = false;
+        for entry in self.entries.values_mut() {
+            reaped |= entry.models.reap(request);
+            reaped |= entry.agents.reap(request);
+            reaped |= entry.commands.reap(request);
+            reaped |= entry.mcp.reap(request);
+        }
+        if reaped {
+            self.changed = true;
+        }
+        reaped
+    }
+
     /// Rebuilds the published views when something changed.
     pub(super) fn take_views(&mut self) -> Option<Arc<[LocationCatalog]>> {
         if !self.changed {
@@ -183,10 +214,10 @@ mod tests {
     fn a_failed_read_keeps_loaded_items_and_reports_failure() {
         let mut cache = LocationCatalogs::default();
         let slot = &mut cache.entry("/a").commands;
-        slot.begin();
+        slot.begin(super::super::requests::RequestId(1));
         slot.finish(Ok(vec![]));
         assert_eq!(slot.status, CatalogStatus::Loaded);
-        slot.begin();
+        slot.begin(super::super::requests::RequestId(1));
         slot.finish(Err("boom".into()));
         assert_eq!(
             slot.status,
@@ -199,7 +230,10 @@ mod tests {
     #[test]
     fn eviction_spares_the_requested_and_in_flight_locations() {
         let mut cache = LocationCatalogs::default();
-        cache.entry("/busy").models.begin();
+        cache
+            .entry("/busy")
+            .models
+            .begin(super::super::requests::RequestId(1));
         for index in 0..MAX_CACHED_LOCATIONS + 4 {
             cache.entry(&format!("/idle/{index}"));
         }
@@ -219,7 +253,10 @@ mod tests {
     #[test]
     fn identical_text_with_different_separators_is_a_different_location() {
         let mut cache = LocationCatalogs::default();
-        cache.entry("C:\\repo").models.begin();
+        cache
+            .entry("C:\\repo")
+            .models
+            .begin(super::super::requests::RequestId(1));
         assert!(cache.get("C:/repo").is_none(), "paths are compared exactly");
     }
 }

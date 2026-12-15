@@ -830,15 +830,25 @@ struct InteractionState {
     permissions: Arc<[PermissionView]>,
     forms: Arc<[FormView]>,
     location_forms: Arc<[crate::snapshot::LocationFormView]>,
-    /// Locations whose form list is currently in flight, so one refresh does
-    /// not queue duplicates.
-    location_forms_requested: std::collections::BTreeSet<String>,
+    /// Locations whose form list is currently in flight, by request id, so
+    /// one refresh does not queue duplicates and a dead read can be reaped.
+    location_forms_requested: std::collections::BTreeMap<String, RequestId>,
+    /// Interaction replies in flight, by request id, so a dead task's
+    /// `answering` reservation in the store can be released by identity.
+    answering: HashMap<RequestId, AnsweringRequest>,
     /// Counts pending-input changes learned from events and settled replies.
     /// A list requested before such a change may not describe it, so it must
     /// not be allowed to remove or resurrect requests.
     live_changes: u64,
     /// Per-session pending list read tickets, change counters and statuses.
     pending_reads: HashMap<SessionKey, SessionPendingReads>,
+}
+
+/// One interaction reply in flight and the store reservation it owns.
+pub(super) enum AnsweringRequest {
+    Permission(PermissionKey, u64),
+    Form(FormKey, u64),
+    LocationForm(::interactions::LocationFormKey, u64),
 }
 
 /// Read bookkeeping for one session's permission and form lists.
@@ -850,6 +860,37 @@ struct SessionPendingReads {
     ticket: u64,
     changes: u64,
     status: crate::snapshot::PendingReads,
+    /// The read currently in flight, if any. A second request while one is
+    /// running coalesces into `again` instead of spawning another task that
+    /// would queue unboundedly behind a saturated bulk pool.
+    in_flight: Option<RequestId>,
+    /// A request arrived while a read was in flight; one follow-up read is
+    /// owed when the current one settles.
+    again: bool,
+}
+
+impl SessionPendingReads {
+    /// Claims the single read slot for `id`, or reports that one is taken.
+    fn claim(&mut self, id: RequestId) -> bool {
+        if self.in_flight.is_some() {
+            self.again = true;
+            false
+        } else {
+            self.in_flight = Some(id);
+            true
+        }
+    }
+
+    /// Releases the read slot for `id` and reports whether a follow-up read
+    /// is owed. A stale completion never releases a newer read's slot.
+    fn settle(&mut self, id: RequestId) -> bool {
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
+            std::mem::take(&mut self.again)
+        } else {
+            false
+        }
+    }
 }
 
 /// Shell watch/poll state and published live tails.
@@ -1049,6 +1090,16 @@ pub const SCENARIO_CONCURRENCY: usize = 8;
 /// Scenario requests allowed to wait locally before a typed overload.
 pub const SCENARIO_PENDING_LIMIT: usize = 64;
 
+/// Deadline for network work the actor awaits inline (the connect barrier
+/// and direct reads), matching the adapters' own request budgets. Without
+/// it one hung call freezes command, input and completion processing, and
+/// `Shutdown` sits unprocessed in the mailbox behind it.
+pub(super) const ACTOR_NETWORK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Deadline for storage work the actor awaits inline. A wedged storage
+/// worker must surface as an error, not freeze the actor.
+pub(super) const ACTOR_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Reliable completion queue. Every operation acknowledgement has a reserved
 /// path here; bounded capacity applies backpressure instead of dropping.
 const COMPLETION_QUEUE: usize = 256;
@@ -1073,8 +1124,8 @@ const MAX_SESSION_PAGES: usize = 10;
 
 /// Lists every session by following the server's page cursor.
 ///
-/// The cap keeps a misbehaving server from making discovery unbounded; twenty
-/// thousand sessions is far beyond the product target, and hitting the cap
+/// The cap keeps a misbehaving server from making discovery unbounded; ten
+/// pages of two hundred is far beyond the product target, and hitting the cap
 /// still leaves a usable, explicitly partial list.
 async fn fetch_sessions(
     client: &dyn Connection,
@@ -1088,7 +1139,16 @@ async fn fetch_sessions(
             cursor: cursor.clone(),
             parent: None,
         };
-        let page = client.list_sessions(&query).await?;
+        let page =
+            match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query)).await {
+                Ok(page) => page?,
+                Err(_) => {
+                    return Err(harness_api::BackendError::new(
+                        harness_api::ErrorKind::Timeout,
+                        "listing sessions timed out",
+                    ));
+                }
+            };
         sessions.extend(
             page.sessions
                 .into_iter()
@@ -1123,7 +1183,16 @@ async fn fetch_children(
             cursor: cursor.clone(),
             parent: Some(parent.session().clone()),
         };
-        let page = client.list_sessions(&query).await?;
+        let page =
+            match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query)).await {
+                Ok(page) => page?,
+                Err(_) => {
+                    return Err(harness_api::BackendError::new(
+                        harness_api::ErrorKind::Timeout,
+                        "listing sessions timed out",
+                    ));
+                }
+            };
         sessions.extend(
             page.sessions
                 .into_iter()

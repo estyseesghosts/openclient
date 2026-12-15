@@ -205,6 +205,45 @@ fn stale_targets_and_reconciliation_are_distinct() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_joins_the_actor_and_publishes_stopped() {
+    use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct FailingConnector;
+
+    impl Connector for FailingConnector {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            Err(BackendError::decode("no server in tests"))
+        }
+    }
+
+    let handle = super::spawn(super::SupervisorConfig {
+        server: ServerId::new(),
+        connection: super::ConnectionSpec {
+            connector: Arc::new(FailingConnector),
+        },
+        initial_session: None,
+        storage: None,
+        residency: super::ResidencyBudget::default(),
+    });
+    handle.shutdown().await;
+    assert_eq!(
+        handle.snapshot().status,
+        crate::snapshot::ConnectionStatus::Stopped,
+        "a joined shutdown publishes Stopped rather than leaving Connecting"
+    );
+    // A second shutdown is a no-op, not a hang.
+    handle.shutdown().await;
+}
+
 mod steer_background {
     use std::collections::BTreeSet;
 
@@ -257,6 +296,26 @@ mod steer_background {
         watch.arm(running(&[]));
         assert!(watch.observe(&running(&["sh_1"])));
         assert!(!watch.observe(&running(&["sh_2"])));
+    }
+
+    #[test]
+    fn pending_read_claim_coalesces_until_the_running_read_settles() {
+        use super::super::requests::RequestId;
+        use super::super::SessionPendingReads;
+
+        let mut reads = SessionPendingReads::default();
+        assert!(reads.claim(RequestId(1)));
+        assert!(!reads.claim(RequestId(2)), "second read coalesces");
+        assert!(!reads.settle(RequestId(2)), "a stale id releases nothing");
+        assert!(
+            reads.settle(RequestId(1)),
+            "the running read owes a follow-up"
+        );
+        assert!(
+            !reads.settle(RequestId(1)),
+            "the follow-up is owed only once"
+        );
+        assert!(reads.claim(RequestId(3)));
     }
 
     #[test]

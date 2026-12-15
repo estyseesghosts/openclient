@@ -134,11 +134,13 @@ impl Actor {
         self.publish_inbox();
 
         if let Some(storage) = self.storage.clone() {
-            match storage
-                .latest_message_revision(key.server(), key.session().clone())
-                .await
+            match tokio::time::timeout(
+                super::ACTOR_STORAGE_TIMEOUT,
+                storage.latest_message_revision(key.server(), key.session().clone()),
+            )
+            .await
             {
-                Ok(latest) => {
+                Ok(Ok(latest)) => {
                     if let Some(view) = self
                         .conversation
                         .view_for_mut(&key)
@@ -147,9 +149,13 @@ impl Actor {
                         view.cache_sequence = seed.max(latest);
                     }
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     self.connection.last_error =
                         Some(format!("could not read the cache sequence: {error}"));
+                }
+                Err(_) => {
+                    self.connection.last_error =
+                        Some("reading the cache sequence timed out".into());
                 }
             }
         }
