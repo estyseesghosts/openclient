@@ -89,12 +89,17 @@ impl NavigationCoordinator {
     }
 
     /// Captures the state a create or fork may navigate from.
+    ///
+    /// A route belonging to another server can never become eligible for
+    /// this server's action, so it is captured as no route rather than
+    /// encoding an impossible intent.
     pub fn begin_action(
         &mut self,
         server: ServerId,
         route: Option<SessionKey>,
         epoch: ConnectionEpoch,
     ) -> NavigationIntent {
+        let route = route.filter(|route| route.server() == server);
         self.route.begin_action(server, route, epoch)
     }
 
@@ -164,6 +169,24 @@ mod tests {
             !navigation.eligible(&intent, server, ConnectionEpoch::new(1)),
             "A -> B -> A must not let the old completion navigate"
         );
+    }
+
+    #[test]
+    fn an_action_for_another_server_captures_no_foreign_route() {
+        let first = ServerId::new();
+        let second = ServerId::new();
+        let mut navigation = NavigationCoordinator::new();
+        let foreign = session(first, "ses_a");
+        let intent = navigation.begin_action(second, Some(foreign), ConnectionEpoch::new(1));
+        assert_eq!(intent.server, second);
+        assert_eq!(
+            intent.route, None,
+            "a foreign route is permanently ineligible"
+        );
+
+        let own = session(second, "ses_b");
+        let intent = navigation.begin_action(second, Some(own.clone()), ConnectionEpoch::new(1));
+        assert_eq!(intent.route, Some(own));
     }
 
     #[test]
