@@ -453,12 +453,20 @@ impl Server {
                         items: Vec::new(),
                     });
                 let started = json!({ "id": turn, "status": "inProgress" });
+                // A real review runs asynchronously. Answer with the started
+                // turn first, then report its start, and complete it only
+                // after the answer has had time to land. Completing inline
+                // would put turn/completed ahead of the reply on the wire,
+                // and the backend would never mark the review turn active.
+                send(json!({ "id": id, "result":
+                    { "reviewThreadId": thread_id, "turn": started } }));
                 notify(
                     "turn/started",
                     json!({ "threadId": thread_id, "turn": started }),
                 );
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 self.finish(&thread_id, "completed");
-                json!({ "reviewThreadId": thread_id, "turn": started })
+                Value::Null
             }
             "turn/interrupt" => {
                 let target = text(&params, "turnId");

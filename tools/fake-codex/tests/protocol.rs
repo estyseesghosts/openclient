@@ -162,3 +162,42 @@ fn goal_methods_refuse_an_unknown_thread_and_name_a_missing_goal() {
         "the goal clears: {cleared}"
     );
 }
+
+#[test]
+fn review_start_replies_with_the_started_turn_before_completing_it() {
+    let mut fake = Fake::spawn(&[]);
+    let thread = fake.thread();
+    fake.send(&format!(
+        r#"{{"id":2,"method":"review/start","params":{{"threadId":"{thread}","delivery":"inline","target":{{"type":"uncommittedChanges"}}}}}}"#
+    ));
+    // A real review is asynchronous: the answer naming the in-progress turn
+    // reaches the client ahead of turn/completed, so the backend's
+    // active-marking path runs before the turn finishes.
+    let mut reply: Option<String> = None;
+    let mut completed = false;
+    for _ in 0..16 {
+        let line = fake.next();
+        if line.contains("\"id\":2") && line.contains("\"result\"") {
+            reply = Some(line.clone());
+        }
+        if line.contains("turn/completed") {
+            completed = true;
+            break;
+        }
+    }
+    let reply = reply.expect("the review reply lands before turn/completed");
+    assert!(completed, "the review turn completes afterwards");
+    assert!(
+        reply.contains("\"status\":\"inProgress\"")
+            && reply.contains(&format!("\"reviewThreadId\":\"{thread}\"")),
+        "the reply carries the started turn: {reply}"
+    );
+    fake.send(&format!(
+        r#"{{"id":3,"method":"thread/turns/list","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let listed = fake.until("\"id\":3").pop().expect("the turns reply");
+    assert!(
+        listed.contains("\"status\":\"completed\""),
+        "the finished review turn is recorded: {listed}"
+    );
+}
