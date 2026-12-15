@@ -42,12 +42,16 @@ pub fn manual_server_id(store: &Store) -> Result<Option<ServerId>, ProfileError>
 /// The endpoint and credential are deliberately absent from this function:
 /// changing either must not change the identity.
 pub fn ensure_manual_server_id(store: &Store) -> Result<ServerId, ProfileError> {
-    if let Some(server) = manual_server_id(store)? {
-        return Ok(server);
-    }
-    let server = ServerId::new();
-    store.put_preference(MANUAL_SERVER_PREFERENCE, &server.to_string())?;
-    Ok(server)
+    // Audit #162: create-if-absent inside one write transaction. The old
+    // read, mint, unconditional overwrite let two first launches bind
+    // under different ids, orphaning the loser. update_preference reads
+    // and writes atomically, so every racer adopts the winner.
+    let candidate = ServerId::new();
+    let stored = store.update_preference(MANUAL_SERVER_PREFERENCE, |existing| {
+        Some(existing.unwrap_or_else(|| candidate.to_string()))
+    })?;
+    let value = stored.expect("update_preference returns the stored value");
+    ServerId::from_str(&value).map_err(|_| ProfileError::InvalidServerId { value })
 }
 
 /// Replaces the manual identity with a new one.
@@ -103,18 +107,30 @@ pub fn pair_manual_at(
 ) -> Result<ResolvedServer, ProfileError> {
     crate::require_opencode(store, server)?;
     let endpoint = ServerEndpoint::parse(endpoint, security)?;
+    if endpoint.is_plaintext() && !is_loopback(endpoint.base().as_str()) {
+        return Err(ProfileError::Unavailable {
+            reason: "refusing plain HTTP to a non-loopback host".to_owned(),
+        });
+    }
     let lock = store.lock_profile_operations()?;
     let snapshot = store.profile_snapshot(server)?;
     let previous = snapshot.profile.as_ref();
     let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
     let password = password.filter(|secret| !secret.is_empty());
     let auth_ref = password.as_ref().map(|_| reference.as_str().to_owned());
+    // Audit #172: a supplied alias is validated through ServerAlias.
+    let supplied_alias = match alias {
+        Some(value) if !value.trim().is_empty() => Some(crate::validated_alias(&value)?),
+        _ => None,
+    };
     let profile = ServerProfile {
         codex: None,
         amaretto: None,
         harness: storage_redb::HarnessKind::OpenCode,
-        alias: alias
-            .filter(|value| !value.trim().is_empty())
+        // Audit #173: re-pairing preserves the existing alias and pairing
+        // time when the caller supplies neither, like the pairing path.
+        alias: supplied_alias
+            .or_else(|| previous.and_then(|profile| profile.alias.clone()))
             .or_else(|| Some(default_alias(&endpoint))),
         endpoint: endpoint.base().to_string().trim_end_matches('/').to_owned(),
         local: false,
@@ -122,7 +138,7 @@ pub fn pair_manual_at(
         local_source: None,
         auth_ref,
         allow_plaintext: security == TransportSecurity::AllowPlaintext,
-        paired_at_ms: now_ms(),
+        paired_at_ms: previous.map_or_else(now_ms, |profile| profile.paired_at_ms),
     };
     crate::journal_credentials(store, &reference, previous)?;
     crate::pairing::commit(secrets, &reference, password.as_ref(), || {
@@ -155,7 +171,10 @@ pub fn pair_manual_at(
 /// Resolves a previously paired remote profile from storage.
 ///
 /// Plaintext is accepted only when the stored endpoint is loopback; a remote
-/// endpoint must be HTTPS. A credential reference that no longer has a secret
+/// endpoint must be HTTPS. The stored allow_plaintext flag never widens
+/// this beyond loopback (audit #161): a tampered or migrated record must
+/// not be able to turn a remote endpoint into cleartext carrying the
+/// credential. A credential reference that no longer has a secret
 /// fails closed instead of connecting unauthenticated.
 pub fn resolve_manual(
     store: &Store,
@@ -170,7 +189,7 @@ pub fn resolve_manual(
     if profile.local || profile.local_installation.is_some() || profile.local_source.is_some() {
         return Ok(None);
     }
-    let security = if profile.allow_plaintext || is_loopback(&profile.endpoint) {
+    let security = if is_loopback(&profile.endpoint) {
         TransportSecurity::AllowPlaintext
     } else {
         TransportSecurity::TlsOnly
@@ -216,7 +235,10 @@ fn is_loopback(endpoint: &str) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(name)) => {
+            name.eq_ignore_ascii_case("localhost")
+                || name.to_ascii_lowercase().ends_with(".localhost")
+        }
         None => false,
     }
 }
@@ -279,6 +301,26 @@ mod tests {
             ensure_manual_server_id(&store).expect("second identity")
         };
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn concurrent_first_use_adopts_one_manual_identity() {
+        // Regression for audit #162. Races are timing dependent on the old
+        // read-mint-overwrite code; the atomic create-if-absent makes the
+        // single winner deterministic.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let winners: Vec<ServerId> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ensure_manual_server_id(&store).expect("identity")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread joins"))
+                .collect()
+        });
+        assert!(winners.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(manual_server_id(&store).expect("read"), Some(winners[0]));
     }
 
     #[test]
@@ -445,6 +487,79 @@ mod tests {
     }
 
     #[test]
+    fn invalid_alias_is_refused_and_nothing_is_stored() {
+        // Regression for audit #172.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let result = pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://example.test",
+            TransportSecurity::TlsOnly,
+            None,
+            Some("bad\nalias".into()),
+        );
+        assert!(matches!(
+            result,
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
+        assert!(store.profile(server).expect("read").is_none());
+        let oversized = pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://example.test",
+            TransportSecurity::TlsOnly,
+            None,
+            Some("x".repeat(257)),
+        );
+        assert!(matches!(
+            oversized,
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
+    }
+
+    #[test]
+    fn re_pairing_preserves_alias_and_pairing_time_when_caller_supplies_neither() {
+        // Regression for audit #173.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let seeded = ServerProfile {
+            codex: None,
+            amaretto: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: Some("Keep me".into()),
+            endpoint: "https://old.example.test".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: None,
+            allow_plaintext: false,
+            paired_at_ms: 42,
+        };
+        store.put_profile(server, &seeded).expect("seed");
+        pair_manual_at(
+            &store,
+            &secrets,
+            server,
+            "https://new.example.test",
+            TransportSecurity::TlsOnly,
+            None,
+            None,
+        )
+        .expect("re-pair");
+        let stored = store.profile(server).expect("read").expect("profile");
+        assert_eq!(stored.alias.as_deref(), Some("Keep me"));
+        assert_eq!(stored.paired_at_ms, 42);
+        assert_eq!(stored.endpoint, "https://new.example.test");
+    }
+
+    #[test]
     fn credential_read_discards_a_profile_changed_during_lookup() {
         struct RacingStore<'a> {
             inner: MemorySecretStore,
@@ -518,6 +633,58 @@ mod tests {
                 storage_redb::StorageError::ProfileChanged
             ))
         ));
+    }
+
+    #[test]
+    fn stored_plaintext_flag_never_permits_cleartext_to_a_remote_host() {
+        // Regression for audit #161: a stored allow_plaintext flag must not
+        // turn a remote HTTP endpoint into a plaintext connection.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let secrets = MemorySecretStore::new();
+        let server = ServerId::new();
+        let stored = ServerProfile {
+            codex: None,
+            amaretto: None,
+            harness: storage_redb::HarnessKind::OpenCode,
+            alias: None,
+            endpoint: "http://example.test:4096".into(),
+            local: false,
+            local_installation: None,
+            local_source: None,
+            auth_ref: None,
+            allow_plaintext: true,
+            paired_at_ms: 1,
+        };
+        store.put_profile(server, &stored).expect("profile");
+        assert!(resolve_manual(&store, &secrets, server).is_err());
+        // The same record over HTTPS, and a loopback HTTP record even
+        // without the flag, still resolve.
+        let mut https = stored.clone();
+        https.endpoint = "https://example.test:4096".into();
+        https.allow_plaintext = false;
+        store
+            .compare_and_put_profile(
+                server,
+                &store.profile_snapshot(server).expect("snapshot"),
+                &https,
+            )
+            .expect("https profile");
+        assert!(resolve_manual(&store, &secrets, server)
+            .expect("resolve https")
+            .is_some());
+        let mut loopback = https;
+        loopback.endpoint = "http://127.0.0.1:4096".into();
+        store
+            .compare_and_put_profile(
+                server,
+                &store.profile_snapshot(server).expect("snapshot"),
+                &loopback,
+            )
+            .expect("loopback profile");
+        assert!(resolve_manual(&store, &secrets, server)
+            .expect("resolve loopback")
+            .is_some());
     }
 
     #[test]

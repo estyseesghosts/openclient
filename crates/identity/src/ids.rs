@@ -391,6 +391,19 @@ mod tests {
     }
 
     #[test]
+    fn location_trailing_separator_is_preserved_exactly() {
+        // Audit #176 is documented behavior, pinned here rather than fixed
+        // in identity semantics: /repo and /repo/ are different keys. Any
+        // normalization belongs at the adapter boundary where the harness
+        // spelling is known to vary, not in LocationKey itself.
+        let bare = LocationKey::try_new("/repo").expect("location");
+        let slashed = LocationKey::try_new("/repo/").expect("location");
+        assert_eq!(bare.as_str(), "/repo");
+        assert_eq!(slashed.as_str(), "/repo/");
+        assert_ne!(bare, slashed);
+    }
+
+    #[test]
     fn locations_preserve_host_spelling() {
         let windows = LocationKey::try_new(r"C:\Work\Repo").expect("windows location");
         let unix = LocationKey::try_new("/work/repo").expect("unix location");

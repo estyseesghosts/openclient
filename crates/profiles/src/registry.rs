@@ -157,7 +157,13 @@ pub fn rename_server(store: &Store, server: ServerId, alias: &str) -> Result<boo
         return Ok(false);
     };
     let alias = alias.trim();
-    profile.alias = (!alias.is_empty()).then(|| alias.to_owned());
+    // Audit #172: validate through ServerAlias instead of storing any
+    // trimmed string. A blank name still clears the alias.
+    profile.alias = if alias.is_empty() {
+        None
+    } else {
+        Some(crate::validated_alias(alias)?)
+    };
     store.compare_and_put_profile(server, &snapshot, &profile)?;
     Ok(true)
 }
@@ -574,6 +580,27 @@ mod tests {
         let reference = |server| SecretRef::for_server(server, CredentialSlot::AuthToken);
         assert!(secrets.get(&reference(gone)).expect("read").is_none());
         assert!(secrets.get(&reference(kept)).expect("read").is_some());
+    }
+
+    #[test]
+    fn rename_refuses_an_invalid_alias_and_keeps_the_old_one() {
+        // Regression for audit #172.
+        let directory = TempDir::new().expect("directory");
+        let store = Store::open(&directory.path().join("profiles.redb")).expect("open");
+        let server = ServerId::new();
+        store
+            .put_profile(server, &profile("https://a.test:443", 1))
+            .expect("profile");
+        assert!(matches!(
+            rename_server(&store, server, "bad\nalias"),
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
+        assert!(matches!(
+            rename_server(&store, server, &"x".repeat(257)),
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
+        let listed = stored_servers(&store).expect("list");
+        assert_eq!(listed[0].alias(), Some("https://a.test:443"));
     }
 
     #[test]

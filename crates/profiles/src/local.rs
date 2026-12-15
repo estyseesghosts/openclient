@@ -270,6 +270,12 @@ pub enum ProfileError {
         /// Profile that needs an explicit binding.
         server: ServerId,
     },
+    /// A supplied server alias failed validation.
+    #[error("the server alias is invalid: {reason}")]
+    InvalidAlias {
+        /// Safe explanation.
+        reason: String,
+    },
     /// The stored preference is not a `ServerId`.
     #[error("the stored local server identifier is invalid: {value}")]
     InvalidServerId {
@@ -315,12 +321,15 @@ pub enum ProfileError {
 
 /// Returns the local profile's `ServerId`, creating and persisting one on first use.
 pub fn ensure_local_server_id(store: &Store) -> Result<ServerId, ProfileError> {
-    if let Some(value) = store.preference(LOCAL_SERVER_PREFERENCE)? {
-        return ServerId::from_str(&value).map_err(|_| ProfileError::InvalidServerId { value });
-    }
-    let server = ServerId::new();
-    store.put_preference(LOCAL_SERVER_PREFERENCE, &server.to_string())?;
-    Ok(server)
+    // Audit #162: create-if-absent inside one write transaction, so
+    // simultaneous first launches adopt one winner instead of each
+    // overwriting the preference under a different identity.
+    let candidate = ServerId::new();
+    let stored = store.update_preference(LOCAL_SERVER_PREFERENCE, |existing| {
+        Some(existing.unwrap_or_else(|| candidate.to_string()))
+    })?;
+    let value = stored.expect("update_preference returns the stored value");
+    ServerId::from_str(&value).map_err(|_| ProfileError::InvalidServerId { value })
 }
 
 /// Discovers the registered local service and resolves `server` against it.
@@ -396,7 +405,9 @@ pub fn resolve_stored_local(
     resolve_stored_local_at(store, secrets, server, None)
 }
 
-/// Resolves a local profile under an explicit state root.
+/// Resolves a local profile under an explicit state root. The root also
+/// rebuilds a migrated profile's stored source path (audit #180); its
+/// channel is preserved.
 pub fn resolve_stored_local_at(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -411,6 +422,30 @@ pub fn resolve_stored_local_at(
         let Some(source) = source_from_record(record) else {
             return Err(ProfileError::TrustChanged { server });
         };
+        // Audit #180: an explicit state root applies to migrated profiles
+        // too. The stored source keeps its channel (the trust decision),
+        // but its absolute path is rebuilt under the given root; a root
+        // that finds no candidate on that channel resolves as absent,
+        // and a rebuilt path rebinds and persists the new location.
+        if let Some(root) = state_root {
+            let candidates = discover_all_local_candidates_at(Some(root))?;
+            let Some(candidate) = candidates
+                .into_iter()
+                .find(|candidate| candidate.channel() == source.channel())
+            else {
+                return Ok(None);
+            };
+            if candidate.source() == &source {
+                return resolve_local(
+                    store,
+                    secrets,
+                    candidate.registration(),
+                    server,
+                    BindingPolicy::ExistingOnly,
+                );
+            }
+            return rebind_local_source(store, secrets, server, candidate.source());
+        }
         return match discover_local_candidate_for_source(&source)? {
             Some(candidate) => resolve_local(
                 store,

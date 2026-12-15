@@ -23,8 +23,8 @@ use storage_redb::Store;
 use crate::ProfileError;
 use crate::StoredServer;
 
-/// Parts of variable names that mark a secret. Profiles hold none.
-const SECRET_MARKERS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"];
+// Variable names that mark a secret are refused by
+// crate::is_secret_variable_name. Profiles hold none.
 
 /// Why a Codex profile was refused.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -70,8 +70,7 @@ fn validate(request: &CodexRequest) -> Result<CodexLaunchRecord, CodexProfileErr
         if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
             return Err(CodexProfileError::VariableName);
         }
-        let upper = name.to_ascii_uppercase();
-        if SECRET_MARKERS.iter().any(|marker| upper.contains(marker)) {
+        if crate::is_secret_variable_name(name) {
             return Err(CodexProfileError::SecretVariable(name.clone()));
         }
     }
@@ -227,6 +226,45 @@ mod tests {
         set_codex_autoconnect(&store, first, true).unwrap();
         assert!(codex_autoconnect(&store, first).unwrap());
         assert!(!codex_autoconnect(&store, second).unwrap());
+    }
+
+    #[test]
+    fn an_invalid_alias_is_refused() {
+        // Regression for audit #172: codex creation goes through the same
+        // validated unique_alias path as pairing.
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("profiles.redb")).unwrap();
+        let request = CodexRequest {
+            alias: Some("bad\nalias".into()),
+            ..CodexRequest::default()
+        };
+        assert!(matches!(
+            add_codex_profile(&store, &request),
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
+        assert!(codex_profiles(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn widened_secret_names_are_refused_without_refusing_legitimate_names() {
+        // Regression for audit #177. SESSION_COOKIE and MY_AUTH carried a
+        // secret past the old five-marker substring list.
+        for refused in ["SESSION_COOKIE", "MY_AUTH", "APP_SESSIONID", "AUTH_TOKEN"] {
+            let mut request = CodexRequest::default();
+            request.environment.insert(refused.into(), "x".into());
+            assert!(
+                matches!(
+                    validate(&request),
+                    Err(CodexProfileError::SecretVariable(_))
+                ),
+                "{refused}"
+            );
+        }
+        for allowed in ["AUTHOR_NAME", "KEYSTONE", "CODEX_HOME"] {
+            let mut request = CodexRequest::default();
+            request.environment.insert(allowed.into(), "x".into());
+            assert!(validate(&request).is_ok(), "{allowed}");
+        }
     }
 
     #[test]

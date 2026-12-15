@@ -21,8 +21,8 @@ use storage_redb::Store;
 use crate::ProfileError;
 use crate::StoredServer;
 
-/// Parts of variable names that mark a secret. Profiles hold none.
-const SECRET_MARKERS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"];
+// Variable names that mark a secret are refused by
+// crate::is_secret_variable_name. Profiles hold none.
 
 /// Why an Amaretto profile was refused.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -74,8 +74,7 @@ fn validate(request: &AmarettoRequest) -> Result<AmarettoLaunchRecord, AmarettoP
         if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
             return Err(AmarettoProfileError::VariableName);
         }
-        let upper = name.to_ascii_uppercase();
-        if SECRET_MARKERS.iter().any(|marker| upper.contains(marker)) {
+        if crate::is_secret_variable_name(name) {
             return Err(AmarettoProfileError::SecretVariable(name.clone()));
         }
     }
@@ -210,6 +209,29 @@ mod tests {
         assert!(amaretto_connector(&store, ServerId::new())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn widened_secret_names_are_refused() {
+        // Audit #177 applies to Amaretto profiles too; they share the
+        // same persisted-environment shape as Codex profiles.
+        let directory = tempfile::tempdir().unwrap();
+        let mut request = AmarettoRequest {
+            alias: None,
+            socket: directory.path().join("amaretto.sock"),
+            working_directory: directory.path().to_path_buf(),
+            environment: BTreeMap::new(),
+        };
+        request
+            .environment
+            .insert("SESSION_COOKIE".into(), "x".into());
+        assert!(matches!(
+            validate(&request),
+            Err(AmarettoProfileError::SecretVariable(_))
+        ));
+        request.environment.clear();
+        request.environment.insert("AUTHOR_NAME".into(), "x".into());
+        assert!(validate(&request).is_ok());
     }
 
     #[test]
