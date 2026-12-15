@@ -1880,6 +1880,7 @@ impl Connection for AmarettoConnection {
                 | Feature::Jobs
                 | Feature::BackgroundTools
                 | Feature::Shell
+                | Feature::PermissionPolicy
         )
     }
 
@@ -2301,6 +2302,9 @@ impl InboxBackend for AmarettoConnection {
 }
 
 impl InspectionBackend for AmarettoConnection {
+    fn goal_model(&self) -> GoalModel {
+        GoalModel::Rounds
+    }
     fn permission_policy<'a>(
         &'a self,
         directory: &'a str,

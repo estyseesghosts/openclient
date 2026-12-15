@@ -181,7 +181,6 @@ pub struct RevertState {
 /// supplied by the client, or a server-side `file:`/media reference chosen
 /// explicitly. `source` distinguishes inline bytes from a URI reference.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct PromptFileAttachment {
     /// Reference the server resolves.
     pub uri: String,
@@ -428,4 +427,19 @@ pub struct UsageLimit {
     pub used_percent: u8,
     /// When it resets, in seconds since the epoch.
     pub resets_at: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PromptFileAttachment;
+
+    #[test]
+    fn unknown_fields_on_a_prompt_file_attachment_are_ignored_not_fatal() {
+        let attachment: PromptFileAttachment = serde_json::from_value(serde_json::json!({
+            "uri": "file:///tmp/x.png",
+            "futureField": {"anything": true}
+        }))
+        .expect("a newer harness field must not break draft deserialization");
+        assert_eq!(attachment.uri, "file:///tmp/x.png");
+    }
 }

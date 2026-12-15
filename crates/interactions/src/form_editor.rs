@@ -96,15 +96,30 @@ pub struct FormEditorState {
 
 impl FormEditorState {
     /// Opens an editor for `form` under its qualified `key`.
-    #[must_use]
-    pub fn new(key: FormKey, form: &FormInfo) -> Self {
-        Self::with_key(FormEditorKey::Session(key), form)
+    ///
+    /// Rejects a payload whose own session or form id disagrees with
+    /// the key, so an adapter mismatch cannot silently edit and answer
+    /// under the wrong qualified session.
+    pub fn new(key: FormKey, form: &FormInfo) -> Result<Self, InteractionError> {
+        if form.session_id != *key.session().session() {
+            return Err(InteractionError::WrongSession);
+        }
+        if form.id != *key.id() {
+            return Err(InteractionError::WrongForm);
+        }
+        Ok(Self::with_key(FormEditorKey::Session(key), form))
     }
 
     /// Opens an editor for a location-owned form.
-    #[must_use]
-    pub fn new_location(key: LocationFormKey, form: &FormInfo) -> Self {
-        Self::with_key(FormEditorKey::Location(key), form)
+    ///
+    /// Rejects a payload whose form id disagrees with the key. A
+    /// location form's payload session is the wire placeholder, not an
+    /// owner, so only its id is checked here.
+    pub fn new_location(key: LocationFormKey, form: &FormInfo) -> Result<Self, InteractionError> {
+        if form.id != *key.id() {
+            return Err(InteractionError::WrongForm);
+        }
+        Ok(Self::with_key(FormEditorKey::Location(key), form))
     }
 
     fn with_key(key: FormEditorKey, form: &FormInfo) -> Self {
@@ -457,7 +472,7 @@ mod tests {
 
     #[test]
     fn fields_keep_server_order() {
-        let editor = FormEditorState::new(key(), &form(TYPED));
+        let editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         let keys: Vec<&str> = editor
             .fields()
             .iter()
@@ -483,7 +498,7 @@ mod tests {
               ]
             }"#,
         );
-        let mut editor = FormEditorState::new(key(), &form);
+        let mut editor = FormEditorState::new(key(), &form).expect("editor matches its key");
         assert_eq!(editor.visible_fields().unwrap().len(), 1);
         editor.set_boolean("advanced", true).unwrap();
         assert_eq!(editor.visible_fields().unwrap().len(), 2);
@@ -510,7 +525,7 @@ mod tests {
                          "when":[{"key":"undeclared","op":"invalid","value":true}]}]
             }"#,
         );
-        let mut editor = FormEditorState::new(key(), &form);
+        let mut editor = FormEditorState::new(key(), &form).expect("editor matches its key");
         assert_eq!(
             editor.begin_submit(),
             Err(InteractionError::InvalidCondition {
@@ -534,7 +549,7 @@ mod tests {
               ]
             }"#,
         );
-        let mut editor = FormEditorState::new(key(), &form);
+        let mut editor = FormEditorState::new(key(), &form).expect("editor matches its key");
         assert_eq!(
             editor.value("scope"),
             Some(&FormValue::Selection("local".into()))
@@ -562,7 +577,7 @@ mod tests {
 
     #[test]
     fn typed_setters_build_the_wire_answer() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor
             .set_text("title", "hello".into())
             .expect("text should be accepted");
@@ -604,7 +619,7 @@ mod tests {
 
     #[test]
     fn toggle_multiselect_adds_then_removes_an_option() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor
             .toggle_multiselect("flags", "a".into())
             .expect("first toggle should add");
@@ -626,7 +641,7 @@ mod tests {
 
     #[test]
     fn a_setter_rejects_the_wrong_field_kind() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         assert_eq!(
             editor.set_boolean("title", true),
             Err(InteractionError::WrongType {
@@ -644,7 +659,7 @@ mod tests {
 
     #[test]
     fn selections_must_be_declared_options() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         assert_eq!(
             editor.set_selection("mode", "turbo".into()),
             Err(InteractionError::InvalidOption {
@@ -674,7 +689,7 @@ mod tests {
                         {"value":"reject","label":"Reject"}]}
           ]
         }"#;
-        let mut editor = FormEditorState::new(key(), &form(body));
+        let mut editor = FormEditorState::new(key(), &form(body)).expect("editor matches its key");
         assert!(editor.unsupported_fields().next().is_none());
         assert_eq!(
             editor.set_selection("answer", "maybe".into()),
@@ -702,7 +717,8 @@ mod tests {
                         {"value":"reject","label":"Reject"}]}
           ]
         }"#;
-        let mut editor = FormEditorState::new(key(), &form(custom_body));
+        let mut editor =
+            FormEditorState::new(key(), &form(custom_body)).expect("editor matches its key");
         editor
             .set_text("answer", "my own answer".into())
             .expect("custom text should be accepted");
@@ -729,7 +745,7 @@ mod tests {
                         {"value":"reject","label":"Reject"}]}
           ]
         }"#;
-        let mut editor = FormEditorState::new(key(), &form(body));
+        let mut editor = FormEditorState::new(key(), &form(body)).expect("editor matches its key");
         assert_eq!(editor.set_text("answer", "maybe".into()), Ok(()));
         let expected = InteractionError::InvalidOption {
             key: "answer".into(),
@@ -742,7 +758,7 @@ mod tests {
 
     #[test]
     fn a_missing_required_field_blocks_submission() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         assert_eq!(
             editor.begin_submit(),
             Err(InteractionError::MissingField {
@@ -755,7 +771,7 @@ mod tests {
 
     #[test]
     fn an_empty_required_field_blocks_submission() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor
             .set_text("title", "   ".into())
             .expect("text should be accepted");
@@ -769,7 +785,7 @@ mod tests {
 
     #[test]
     fn begin_submit_validates_and_guards_duplicate_dispatch() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor
             .set_text("title", "ok".into())
             .expect("text should be accepted");
@@ -788,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_failed_dispatch_allows_a_retry_then_settles() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor
             .set_text("title", "ok".into())
             .expect("text should be accepted");
@@ -805,7 +821,7 @@ mod tests {
 
     #[test]
     fn cancel_makes_the_editor_read_only() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor.cancel();
         assert_eq!(editor.submission(), FormSubmissionState::Cancelled);
         assert_eq!(
@@ -824,7 +840,7 @@ mod tests {
             {"key":"future","type":"future-picker","required":true}
           ]
         }"#;
-        let mut editor = FormEditorState::new(key(), &form(body));
+        let mut editor = FormEditorState::new(key(), &form(body)).expect("editor matches its key");
         let unsupported: Vec<(&str, &str)> = editor.unsupported_fields().collect();
         assert_eq!(unsupported, [("future", "future-picker")]);
         assert_eq!(
@@ -853,7 +869,7 @@ mod tests {
             {"key":"shown","type":"string","required":true}
           ]
         }"#;
-        let mut editor = FormEditorState::new(key(), &form(body));
+        let mut editor = FormEditorState::new(key(), &form(body)).expect("editor matches its key");
         editor
             .set_text("shown", "yes".into())
             .expect("text should be accepted");
@@ -866,12 +882,27 @@ mod tests {
 
     #[test]
     fn clear_removes_a_choice_before_submission() {
-        let mut editor = FormEditorState::new(key(), &form(TYPED));
+        let mut editor = FormEditorState::new(key(), &form(TYPED)).expect("editor matches its key");
         editor
             .set_selection("mode", "fast".into())
             .expect("selection should be accepted");
         editor.clear("mode").expect("clear should succeed");
         assert!(editor.value("mode").is_none());
         assert!(!editor.answer().contains_key("mode"));
+    }
+    #[test]
+    fn an_editor_whose_form_names_another_session_is_rejected() {
+        let body = r#"{
+          "id": "frm_other",
+          "sessionID": "ses_someone_else",
+          "title": "Foreign",
+          "fields": [{"key":"title","type":"string","required":true}]
+        }"#;
+        let foreign = form(body);
+        // key() names ses_editor/frm_editor; the payload names another
+        // session and another form, so construction must refuse it.
+        let error =
+            FormEditorState::new(key(), &foreign).expect_err("mismatched editor must be rejected");
+        assert_eq!(error, InteractionError::WrongSession);
     }
 }

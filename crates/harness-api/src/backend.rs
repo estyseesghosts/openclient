@@ -630,6 +630,18 @@ pub trait JobBackend: Send + Sync {
     fn cancel<'a>(&'a self, _job: &'a str) -> Pending<'a, ()> {
         unsupported("cancelling jobs")
     }
+    /// Cancels one job named by qualified target.
+    ///
+    /// Job ids alone are a bare-string convention and repeat across
+    /// sessions on some harnesses, so a caller that captured a
+    /// session passes its target alongside the id. The default
+    /// delegates to the bare-id cancel for harnesses whose job ids
+    /// are globally unique; harnesses whose ids repeat override this
+    /// and address the job in the target session, refusing a
+    /// qualified id that names a different session.
+    fn cancel_at<'a>(&'a self, _target: &'a OperationTarget, job: &'a str) -> Pending<'a, ()> {
+        self.cancel(job)
+    }
     /// Moves the session's running tools to the background.
     fn background_tools<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
         unsupported("backgrounding tools")
@@ -705,13 +717,17 @@ pub trait RewindBackend: Send + Sync {
     /// Stages a rewind with explicit options. The staged mode is
     /// recorded with the stage, so a plain `commit` after a
     /// reconnect keeps it. Adapters whose rewind has no such
-    /// options delegate to `stage` and ignore them.
+    /// options report unsupported for non-default options rather than
+    /// silently discarding them by delegating to the plain stage.
     fn stage_with_options<'a>(
         &'a self,
         target: &'a OperationTarget,
         boundary: &'a MessageId,
-        _options: RewindOptions,
+        options: RewindOptions,
     ) -> Pending<'a, RevertState> {
+        if options != RewindOptions::default() {
+            return unsupported("rewind options");
+        }
         self.stage(target, boundary)
     }
     /// Makes a staged rewind permanent. Resolves to the session the rewind
@@ -725,13 +741,16 @@ pub trait RewindBackend: Send + Sync {
     /// [`BackendError::rewind_conflict`]: the error names the
     /// blocking files in its `conflicts` field, nothing was forked
     /// or restored, and the stage is kept so the caller can retry
-    /// with `force` set. Adapters without such options delegate
-    /// to `commit` and ignore them.
+    /// with `force` set. Adapters without such options report
+    /// unsupported for non-default options instead of ignoring them.
     fn commit_with_options<'a>(
         &'a self,
         target: &'a OperationTarget,
-        _options: RewindOptions,
+        options: RewindOptions,
     ) -> Pending<'a, Option<SessionId>> {
+        if options != RewindOptions::default() {
+            return unsupported("rewind commit options");
+        }
         self.commit(target)
     }
     /// Discards a staged rewind.
@@ -779,12 +798,28 @@ pub trait InspectionBackend: Send + Sync {
         unsupported("goals")
     }
 
+    /// How this harness measures a native goal, as reported by the
+    /// adapter implementing this trait. Defaults to GoalModel::None
+    /// so an adapter that reports nothing never inherits another
+    /// harness' measurements.
+    fn goal_model(&self) -> GoalModel {
+        GoalModel::None
+    }
+
     /// Reads the native goal with harness-specific progress measurements.
+    ///
+    /// The default delegates to goal only when the adapter reports
+    /// GoalModel::Rounds; a token-accounted or unreported harness must
+    /// override this instead of having round counts it never measured
+    /// reported for it.
     fn native_goal<'a>(
         &'a self,
         session: &'a SessionKey,
         directory: &'a str,
     ) -> Pending<'a, Option<crate::NativeGoal>> {
+        if self.goal_model() != GoalModel::Rounds {
+            return unsupported("native goals");
+        }
         Box::pin(async move {
             self.goal(session, directory)
                 .await
@@ -824,7 +859,6 @@ pub const FEATURES: [Feature; 26] = [
     Feature::Fork,
     Feature::ModelSelection,
     Feature::AgentSelection,
-    Feature::CollaborationMode,
     Feature::Models,
     Feature::Agents,
     Feature::Commands,
@@ -846,6 +880,7 @@ pub const FEATURES: [Feature; 26] = [
     Feature::NativeReview,
     Feature::HistoryRevert,
     Feature::UsageLimits,
+    Feature::PermissionPolicy,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -859,8 +894,6 @@ pub enum Feature {
     ModelSelection,
     /// Pinning a session agent.
     AgentSelection,
-    /// A native collaboration mode, distinct from a local plan document.
-    CollaborationMode,
     /// The model catalog.
     Models,
     /// The agent catalog.
@@ -903,6 +936,9 @@ pub enum Feature {
     HistoryRevert,
     /// Account usage limits.
     UsageLimits,
+    /// The permission policy applied at one location, as reported
+    /// by InspectionBackend::permission_policy.
+    PermissionPolicy,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1144,10 +1180,23 @@ pub trait Connection: SessionBackend {
 #[cfg(test)]
 mod tests {
     use super::AttachmentKind;
+    use super::BackendError;
+    use super::ErrorKind;
+    use super::Feature;
     use super::GoalModel;
+    use super::InspectionBackend;
+    use super::JobBackend;
     use super::MentionDialect;
+    use super::MessageId;
+    use super::OperationTarget;
+    use super::Pending;
     use super::PromptPolicy;
+    use super::RewindBackend;
     use super::RewindModel;
+    use super::RewindOptions;
+    use super::ServerId;
+    use super::SessionId;
+    use super::SessionKey;
 
     #[test]
     fn the_default_policy_refuses_attachments_and_sends_plain_text() {
@@ -1189,5 +1238,157 @@ mod tests {
         assert!(!RewindModel::ForkCheckpoint.stages_files());
         assert!(RewindModel::HistoryRevert.is_supported());
         assert!(GoalModel::Tokens.is_supported());
+    }
+
+    fn poll_ready<T>(mut future: Pending<'_, T>) -> Result<T, BackendError> {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        for _ in 0..100 {
+            if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                return result;
+            }
+        }
+        panic!("future did not complete");
+    }
+
+    fn session_key() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_1").expect("session id"),
+        )
+    }
+
+    struct GoalFake(GoalModel);
+
+    impl InspectionBackend for GoalFake {
+        fn goal_model(&self) -> GoalModel {
+            self.0
+        }
+
+        fn goal<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _directory: &'a str,
+        ) -> Pending<'a, Option<crate::session_values::GoalState>> {
+            Box::pin(async move {
+                Ok(Some(crate::session_values::GoalState {
+                    id: "g1".to_owned(),
+                    objective: "ship".to_owned(),
+                    status: crate::session_values::GoalStatus::Active,
+                    reason: None,
+                    rounds: 3,
+                    max_rounds: 10,
+                }))
+            })
+        }
+    }
+
+    #[test]
+    fn the_default_native_goal_only_reports_rounds_it_measured() {
+        let key = session_key();
+        for model in [GoalModel::None, GoalModel::Tokens] {
+            let error = poll_ready(GoalFake(model).native_goal(&key, "/repo"))
+                .expect_err("non-rounds model must not be labelled Rounds");
+            assert_eq!(error.kind, ErrorKind::Incompatible, "{model:?}");
+        }
+        let goal = poll_ready(GoalFake(GoalModel::Rounds).native_goal(&key, "/repo"))
+            .expect("rounds model")
+            .expect("goal present");
+        assert!(matches!(goal, crate::NativeGoal::Rounds(_)));
+    }
+
+    struct RewindFake {
+        stages: std::sync::atomic::AtomicUsize,
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RewindBackend for RewindFake {
+        fn stage<'a>(
+            &'a self,
+            _target: &'a OperationTarget,
+            _boundary: &'a MessageId,
+        ) -> Pending<'a, crate::session_values::RevertState> {
+            self.stages
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(crate::session_values::RevertState {
+                    message_id: MessageId::try_new("msg_1").expect("message id"),
+                    snapshot: None,
+                    files: Vec::new(),
+                    files_mode: Default::default(),
+                })
+            })
+        }
+
+        fn commit<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, Option<SessionId>> {
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(None) })
+        }
+    }
+
+    #[test]
+    fn non_default_rewind_options_are_not_silently_ignored_by_default() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let fake = RewindFake {
+            stages: std::sync::atomic::AtomicUsize::new(0),
+            commits: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let target = OperationTarget::new(
+            session_key(),
+            identity::BindingRevision::new(1),
+            identity::ConnectionEpoch::new(1),
+        );
+        let boundary = MessageId::try_new("msg_1").expect("message id");
+        let error = poll_ready(fake.stage_with_options(
+            &target,
+            &boundary,
+            RewindOptions::conversation_only(),
+        ))
+        .expect_err("conversation-only stage must not silently restore files");
+        assert_eq!(error.kind, ErrorKind::Incompatible);
+        assert_eq!(fake.stages.load(SeqCst), 0);
+        let error = poll_ready(fake.commit_with_options(&target, RewindOptions::restoring(true)))
+            .expect_err("forced commit must not silently drop force");
+        assert_eq!(error.kind, ErrorKind::Incompatible);
+        assert_eq!(fake.commits.load(SeqCst), 0);
+        poll_ready(fake.stage_with_options(&target, &boundary, RewindOptions::default()))
+            .expect("default options delegate to the plain stage");
+        assert_eq!(fake.stages.load(SeqCst), 1);
+    }
+
+    struct JobFake {
+        cancelled: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl JobBackend for JobFake {
+        fn cancel<'a>(&'a self, job: &'a str) -> Pending<'a, ()> {
+            self.cancelled.lock().expect("lock").push(job.to_owned());
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn cancel_at_carries_the_owning_target_to_the_adapter() {
+        let fake = JobFake {
+            cancelled: std::sync::Mutex::new(Vec::new()),
+        };
+        let target = OperationTarget::new(
+            session_key(),
+            identity::BindingRevision::new(1),
+            identity::ConnectionEpoch::new(1),
+        );
+        poll_ready(fake.cancel_at(&target, "job-1")).expect("cancel delegates by default");
+        assert_eq!(fake.cancelled.lock().expect("lock").as_slice(), ["job-1"]);
+    }
+
+    #[test]
+    fn every_feature_is_listed_and_permission_policy_is_backed() {
+        assert!(super::FEATURES.contains(&Feature::PermissionPolicy));
+        assert_eq!(super::FEATURES.len(), 26);
+        let mut listed = super::FEATURES.to_vec();
+        listed.sort_by_key(|feature| format!("{feature:?}"));
+        listed.dedup();
+        assert_eq!(listed.len(), super::FEATURES.len());
     }
 }

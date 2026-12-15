@@ -1100,6 +1100,48 @@ async fn cancel_with_duplicate_job_ids_refuses_instead_of_guessing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_at_uses_the_target_session_for_a_repeated_bare_job_id() {
+    let a = SessionScenario::new(session_meta(SID)).job(running_shell_job("p1", "sleep in a"));
+    let b = SessionScenario::new(session_meta(OTHER)).job(running_shell_job("p1", "sleep in b"));
+    let daemon = FakeDaemon::start(Scenario::default().with_session(a).with_session(b))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session_a = key(server, SID);
+    let session_b = key(server, OTHER);
+    let jobs = connection.jobs();
+    let _ = jobs.list(&session_a).await.expect("list a");
+    let _ = jobs.list(&session_b).await.expect("list b");
+
+    // A qualified id naming the other session is refused against
+    // this target instead of killing across sessions.
+    let error = jobs
+        .cancel_at(&target(&session_a), &format!("{OTHER}#p1"))
+        .await
+        .expect_err("cross-session qualified cancel");
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(
+        daemon
+            .received_of_type(amaretto_proto::client::SESSION_JOBS_KILL)
+            .len(),
+        0
+    );
+
+    jobs.cancel_at(&target(&session_b), "p1")
+        .await
+        .expect("targeted cancel");
+    let kills = daemon.received_of_type(amaretto_proto::client::SESSION_JOBS_KILL);
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0].sid.as_deref(), Some(OTHER));
+    let listed_a = jobs.list(&session_a).await.expect("relist a");
+    assert_eq!(
+        listed_job(&listed_a, &format!("{SID}#p1")).status,
+        "running"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_and_delete_refused_by_another_client_reattach() {
     let daemon = FakeDaemon::start(Scenario::default().with_session(two_turn_events()))
         .await
