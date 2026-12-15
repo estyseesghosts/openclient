@@ -78,10 +78,9 @@ impl Fake {
     }
 
     /// Starts a thread and returns its generated id.
-    #[allow(dead_code)]
     fn thread(&mut self) -> String {
         self.send(r#"{"id":1,"method":"thread/start","params":{"cwd":"/work"}}"#);
-        let reply = self.until("\"thread\":").pop().expect("the start reply");
+        let reply = self.until("\"id\":1").pop().expect("the start reply");
         extract_id(&reply)
     }
 }
@@ -94,7 +93,6 @@ impl Drop for Fake {
 }
 
 /// The first quoted `id` value in a line.
-#[allow(dead_code)]
 fn extract_id(line: &str) -> String {
     let start = line.find("\"id\":\"").expect("a quoted id in the line") + "\"id\":\"".len();
     let end = line[start..].find('"').expect("the id closes") + start;
@@ -111,5 +109,56 @@ fn turn_start_on_an_unknown_thread_replies_with_thread_not_found() {
     assert!(
         reply.contains("\"code\":-32600") && reply.contains("thread not found"),
         "an unknown thread is refused like every sibling method: {reply}"
+    );
+}
+
+#[test]
+fn goal_methods_refuse_an_unknown_thread_and_name_a_missing_goal() {
+    let mut fake = Fake::spawn(&[]);
+    let refused = |fake: &Fake, id: u32, message: &str| {
+        let reply = fake
+            .until(&format!("\"id\":{id}"))
+            .pop()
+            .expect("the goal reply");
+        assert!(
+            reply.contains("\"code\":-32600") && reply.contains(message),
+            "expected {message}: {reply}"
+        );
+    };
+    fake.send(r#"{"id":2,"method":"thread/goal/get","params":{"threadId":"missing"}}"#);
+    refused(&fake, 2, "thread not found");
+    fake.send(
+        r#"{"id":3,"method":"thread/goal/set","params":{"threadId":"missing","origin":"user","objective":"orphan"}}"#,
+    );
+    refused(&fake, 3, "thread not found");
+    fake.send(
+        r#"{"id":4,"method":"thread/goal/clear","params":{"threadId":"missing","origin":"user"}}"#,
+    );
+    refused(&fake, 4, "thread not found");
+
+    let thread = fake.thread();
+    // A status-only set on a thread with no goal names the goal, not the thread.
+    fake.send(&format!(
+        r#"{{"id":6,"method":"thread/goal/set","params":{{"threadId":"{thread}","origin":"user","status":"paused"}}}}"#
+    ));
+    refused(&fake, 6, "goal not found");
+
+    fake.send(&format!(
+        r#"{{"id":7,"method":"thread/goal/set","params":{{"threadId":"{thread}","origin":"user","objective":"ship it","tokenBudget":500}}}}"#
+    ));
+    let set = fake.until("\"id\":7").pop().expect("the set reply");
+    assert!(set.contains("ship it"), "the goal is set: {set}");
+    fake.send(&format!(
+        r#"{{"id":8,"method":"thread/goal/get","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let get = fake.until("\"id\":8").pop().expect("the get reply");
+    assert!(get.contains("ship it"), "the goal reads back: {get}");
+    fake.send(&format!(
+        r#"{{"id":9,"method":"thread/goal/clear","params":{{"threadId":"{thread}","origin":"user"}}}}"#
+    ));
+    let cleared = fake.until("\"id\":9").pop().expect("the clear reply");
+    assert!(
+        cleared.contains("\"cleared\":true"),
+        "the goal clears: {cleared}"
     );
 }

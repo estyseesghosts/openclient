@@ -314,8 +314,12 @@ impl Server {
             "thread/read" | "thread/resume" => {
                 json!({ "thread": self.thread(&thread_id).ok_or_else(missing)?.value() })
             }
-            "thread/goal/get" => json!({ "goal": self.goals.get(&thread_id) }),
+            "thread/goal/get" => {
+                self.thread(&thread_id).ok_or_else(missing)?;
+                json!({ "goal": self.goals.get(&thread_id) })
+            }
             "thread/goal/set" | "thread/goal/clear" => {
+                self.thread(&thread_id).ok_or_else(missing)?;
                 if text(&params, "origin") != "user" {
                     return Err(json!({ "code": -32600, "message": "user origin required" }));
                 }
@@ -336,7 +340,10 @@ impl Server {
                             }),
                         );
                     }
-                    let goal = self.goals.get_mut(&thread_id).ok_or_else(missing)?;
+                    let goal = self
+                        .goals
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| json!({ "code": -32600, "message": "goal not found" }))?;
                     if let Some(status) = params.get("status") {
                         goal["status"] = status.clone();
                     }
