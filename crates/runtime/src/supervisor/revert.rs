@@ -386,7 +386,10 @@ mod tests {
     #[test]
     fn aborted_revert_leaves_the_in_flight_phase_as_unknown() {
         let server = ServerId::new();
-        let key = SessionKey::new(server, SessionId::try_new("ses_revert").expect("session id"));
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_revert").expect("session id"),
+        );
         let mut reverts = Reverts::default();
         for phase in [
             RevertPhase::Staging,

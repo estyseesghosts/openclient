@@ -1139,17 +1139,16 @@ async fn fetch_sessions(
             cursor: cursor.clone(),
             parent: None,
         };
-        let page = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query))
-            .await
-        {
-            Ok(page) => page?,
-            Err(_) => {
-                return Err(harness_api::BackendError::new(
-                    harness_api::ErrorKind::Timeout,
-                    "listing sessions timed out",
-                ));
-            }
-        };
+        let page =
+            match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query)).await {
+                Ok(page) => page?,
+                Err(_) => {
+                    return Err(harness_api::BackendError::new(
+                        harness_api::ErrorKind::Timeout,
+                        "listing sessions timed out",
+                    ));
+                }
+            };
         sessions.extend(
             page.sessions
                 .into_iter()
@@ -1184,17 +1183,16 @@ async fn fetch_children(
             cursor: cursor.clone(),
             parent: Some(parent.session().clone()),
         };
-        let page = match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query))
-            .await
-        {
-            Ok(page) => page?,
-            Err(_) => {
-                return Err(harness_api::BackendError::new(
-                    harness_api::ErrorKind::Timeout,
-                    "listing sessions timed out",
-                ));
-            }
-        };
+        let page =
+            match tokio::time::timeout(ACTOR_NETWORK_TIMEOUT, client.list_sessions(&query)).await {
+                Ok(page) => page?,
+                Err(_) => {
+                    return Err(harness_api::BackendError::new(
+                        harness_api::ErrorKind::Timeout,
+                        "listing sessions timed out",
+                    ));
+                }
+            };
         sessions.extend(
             page.sessions
                 .into_iter()

@@ -230,7 +230,10 @@ mod tests {
     #[test]
     fn eviction_spares_the_requested_and_in_flight_locations() {
         let mut cache = LocationCatalogs::default();
-        cache.entry("/busy").models.begin(super::super::requests::RequestId(1));
+        cache
+            .entry("/busy")
+            .models
+            .begin(super::super::requests::RequestId(1));
         for index in 0..MAX_CACHED_LOCATIONS + 4 {
             cache.entry(&format!("/idle/{index}"));
         }
@@ -250,7 +253,10 @@ mod tests {
     #[test]
     fn identical_text_with_different_separators_is_a_different_location() {
         let mut cache = LocationCatalogs::default();
-        cache.entry("C:\\repo").models.begin(super::super::requests::RequestId(1));
+        cache
+            .entry("C:\\repo")
+            .models
+            .begin(super::super::requests::RequestId(1));
         assert!(cache.get("C:/repo").is_none(), "paths are compared exactly");
     }
 }

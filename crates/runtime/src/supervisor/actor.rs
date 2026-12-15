@@ -114,7 +114,7 @@ impl Actor {
                 forms: Arc::from(Vec::new()),
                 location_forms: Arc::from(Vec::new()),
                 location_forms_requested: std::collections::BTreeMap::new(),
-            answering: HashMap::new(),
+                answering: HashMap::new(),
             },
             conversation: ConversationState::new(),
             ledger: SessionLedger::default(),
@@ -573,7 +573,9 @@ impl Actor {
                         .permission_answer_failed_if(&key, generation);
                 }
                 super::AnsweringRequest::Form(key, generation) => {
-                    self.interactions.store.form_answer_failed_if(&key, generation);
+                    self.interactions
+                        .store
+                        .form_answer_failed_if(&key, generation);
                 }
                 super::AnsweringRequest::LocationForm(key, generation) => {
                     self.interactions
@@ -598,10 +600,9 @@ impl Actor {
         cleared |= self.interactions.location_forms_requested.len() != locations_before;
         // An in-flight revert whose task died becomes `Unknown`, never a
         // permanent refusal.
-        cleared |= self.reverts.reap_request(
-            id,
-            "the revert step failed before its result was known",
-        );
+        cleared |= self
+            .reverts
+            .reap_request(id, "the revert step failed before its result was known");
         cleared
     }
 
@@ -1290,7 +1291,9 @@ impl Actor {
                 self.complete_catalogs(completion);
             }
             completion @ Completion::SessionDiff { .. } => self.complete_session_diff(completion),
-            completion @ Completion::ShellOutput { .. } => self.complete_shell_output(id, completion),
+            completion @ Completion::ShellOutput { .. } => {
+                self.complete_shell_output(id, completion)
+            }
             completion @ Completion::Inspection { .. } => self.complete_inspection(completion),
             completion @ (Completion::Background { .. } | Completion::CommandRun { .. }) => {
                 self.complete_action(completion, inputs).await;

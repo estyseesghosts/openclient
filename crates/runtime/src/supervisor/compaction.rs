@@ -75,8 +75,17 @@ impl Compactions {
             return;
         };
         let input = input.or_else(|| existing.input.clone());
-        let request = (phase == CompactionPhase::Requested).then_some(existing.request).flatten();
-        self.sessions.insert(session, Tracked { phase, input, request });
+        let request = (phase == CompactionPhase::Requested)
+            .then_some(existing.request)
+            .flatten();
+        self.sessions.insert(
+            session,
+            Tracked {
+                phase,
+                input,
+                request,
+            },
+        );
     }
 
     fn begin_request(&mut self, session: SessionKey, request: super::RequestId) {
@@ -95,9 +104,7 @@ impl Compactions {
     pub(super) fn reap_request(&mut self, request: super::RequestId) -> bool {
         let mut reaped = false;
         for tracked in self.sessions.values_mut() {
-            if tracked.request == Some(request)
-                && tracked.phase == CompactionPhase::Requested
-            {
+            if tracked.request == Some(request) && tracked.phase == CompactionPhase::Requested {
                 tracked.phase = CompactionPhase::Unknown;
                 tracked.request = None;
                 reaped = true;

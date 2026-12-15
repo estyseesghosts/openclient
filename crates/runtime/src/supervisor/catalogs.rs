@@ -157,9 +157,7 @@ impl Actor {
             match kind {
                 CatalogKind::Models => (entry.models.in_flight, entry.models.status.clone()),
                 CatalogKind::Agents => (entry.agents.in_flight, entry.agents.status.clone()),
-                CatalogKind::Commands => {
-                    (entry.commands.in_flight, entry.commands.status.clone())
-                }
+                CatalogKind::Commands => (entry.commands.in_flight, entry.commands.status.clone()),
                 CatalogKind::Mcp => (entry.mcp.in_flight, entry.mcp.status.clone()),
             }
         };

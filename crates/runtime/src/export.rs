@@ -270,9 +270,9 @@ async fn write_pages(
     let created = tokio::task::spawn_blocking(move || std::fs::File::create(&create_path))
         .await
         .map_err(|error| format!("the export create task failed: {error}"))?;
-    let file = Arc::new(Mutex::new(
-        created.map_err(|error| format!("could not create the temporary export: {error}"))?,
-    ));
+    let file = Arc::new(Mutex::new(created.map_err(|error| {
+        format!("could not create the temporary export: {error}")
+    })?));
     let mut written = 0_usize;
     let mut seen_messages: HashSet<harness_api::MessageId> = HashSet::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -607,7 +607,10 @@ mod tests {
         ));
         std::fs::write(&path, "partial").expect("seed partial file");
         drop(PartialFileGuard::new(path.clone()));
-        assert!(!path.exists(), "an aborted export leaves no .partial behind");
+        assert!(
+            !path.exists(),
+            "an aborted export leaves no .partial behind"
+        );
 
         std::fs::write(&path, "complete").expect("seed completed file");
         let mut guard = PartialFileGuard::new(path.clone());

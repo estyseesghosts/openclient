@@ -60,7 +60,11 @@ pub(super) fn replaced_instance(pending_generation: Option<u64>, reserved: u64) 
 
 impl Actor {
     /// Applies a typed permission or form reply outcome.
-    pub(super) fn complete_interaction_reply(&mut self, id: super::RequestId, completion: Completion) {
+    pub(super) fn complete_interaction_reply(
+        &mut self,
+        id: super::RequestId,
+        completion: Completion,
+    ) {
         self.interactions.answering.remove(&id);
         match completion {
             Completion::PermissionReply {

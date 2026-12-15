@@ -784,10 +784,7 @@ mod stale_poll_tests {
     #[test]
     fn a_stale_poll_completion_keeps_the_new_polls_entry_and_page() {
         let server = ServerId::new();
-        let session = SessionKey::new(
-            server,
-            SessionId::try_new("ses_shell").expect("session id"),
-        );
+        let session = SessionKey::new(server, SessionId::try_new("ses_shell").expect("session id"));
         let key = (session, "sh_1".to_owned());
         let mut actor = test_actor(server);
         let mut poll = ShellPoll::new();
@@ -824,21 +821,21 @@ mod stale_poll_tests {
     #[test]
     fn reaping_a_dead_request_clears_only_its_own_reservations() {
         let server = ServerId::new();
-        let dead = SessionKey::new(
-            server,
-            SessionId::try_new("ses_dead").expect("session id"),
-        );
-        let live = SessionKey::new(
-            server,
-            SessionId::try_new("ses_live").expect("session id"),
-        );
+        let dead = SessionKey::new(server, SessionId::try_new("ses_dead").expect("session id"));
+        let live = SessionKey::new(server, SessionId::try_new("ses_live").expect("session id"));
         let mut actor = test_actor(server);
         actor.jobs.in_flight.insert(dead.clone(), RequestId(7));
         actor.jobs.in_flight.insert(live.clone(), RequestId(8));
         let shell_key = (live.clone(), "sh_live".to_owned());
-        actor.shell.in_flight.insert(shell_key.clone(), RequestId(8));
+        actor
+            .shell
+            .in_flight
+            .insert(shell_key.clone(), RequestId(8));
         let dead_shell = (dead.clone(), "sh_dead".to_owned());
-        actor.shell.in_flight.insert(dead_shell.clone(), RequestId(7));
+        actor
+            .shell
+            .in_flight
+            .insert(dead_shell.clone(), RequestId(7));
 
         assert!(actor.clear_dead_request(RequestId(7)));
         assert!(
@@ -851,6 +848,9 @@ mod stale_poll_tests {
         );
         assert!(!actor.shell.in_flight.contains_key(&dead_shell));
         assert_eq!(actor.shell.in_flight.get(&shell_key), Some(&RequestId(8)));
-        assert!(!actor.clear_dead_request(RequestId(7)), "reaping is idempotent");
+        assert!(
+            !actor.clear_dead_request(RequestId(7)),
+            "reaping is idempotent"
+        );
     }
 }

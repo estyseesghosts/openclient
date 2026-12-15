@@ -307,11 +307,16 @@ mod steer_background {
         assert!(reads.claim(RequestId(1)));
         assert!(!reads.claim(RequestId(2)), "second read coalesces");
         assert!(!reads.settle(RequestId(2)), "a stale id releases nothing");
-        assert!(reads.settle(RequestId(1)), "the running read owes a follow-up");
-        assert!(!reads.settle(RequestId(1)), "the follow-up is owed only once");
+        assert!(
+            reads.settle(RequestId(1)),
+            "the running read owes a follow-up"
+        );
+        assert!(
+            !reads.settle(RequestId(1)),
+            "the follow-up is owed only once"
+        );
         assert!(reads.claim(RequestId(3)));
     }
-
 
     #[test]
     fn disarming_on_idle_or_reconnect_clears_the_intent() {

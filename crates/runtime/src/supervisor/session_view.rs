@@ -690,7 +690,11 @@ mod tests {
         let parent = session(server, "ses_parent");
         let child = session(server, "ses_child");
         let mut state = ConversationState::new();
-        state.acquire(parent.clone(), ConnectionEpoch::new(1), BindingRevision::new(1));
+        state.acquire(
+            parent.clone(),
+            ConnectionEpoch::new(1),
+            BindingRevision::new(1),
+        );
         let parent_generation = state.view().expect("parent view").generation;
 
         let view = state.ensure_resident_fresh(
