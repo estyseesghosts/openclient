@@ -241,20 +241,31 @@ async fn a_failed_turn_exits_nonzero() {
 }
 
 #[tokio::test]
-async fn a_remote_session_requires_an_absolute_cwd() {
+async fn environment_url_excludes_explicit_server_flags() {
     let fake = FakeServer::start(config(false, "succeeded", &["answer"]))
         .await
         .expect("fake server");
     let data = TempDir::new().expect("temporary directory");
-    let child = cli(
-        &fake,
-        &data,
-        &["--remote", "named", "--cwd", "relative", "--print", "hi"],
+    for flags in [
+        vec!["--remote", "named"],
+        vec!["--local"],
+        vec!["--start-server"],
+    ] {
+        let mut args = flags;
+        args.extend(["hi"]);
+        let child = cli(&fake, &data, &args);
+        let output = finish(child).await;
+        let (_, stderr) = text(&output);
+        assert!(!output.status.success(), "stderr: {stderr}");
+        assert!(
+            stderr.contains("SANDCAT_SERVER_URL") && stderr.contains("exclude each other"),
+            "stderr: {stderr}"
+        );
+    }
+    assert!(
+        fake.state().lock().await.admitted_prompts.is_empty(),
+        "a conflicting invocation must never reach the server"
     );
-    let output = finish(child).await;
-    let (_, stderr) = text(&output);
-    assert!(!output.status.success());
-    assert!(stderr.contains("absolute"), "stderr: {stderr}");
 }
 
 #[tokio::test]

@@ -85,11 +85,24 @@ fn from_environment(url: &str, remote: bool) -> Result<Connection, String> {
     })
 }
 
+/// Whether an environment URL may be used alongside the choices already
+/// made on the command line. An explicit flag wins by being an error, never
+/// by being silently ignored: the environment is ambient, the flag was typed.
+fn environment_url_allowed(options: &Options) -> Result<(), String> {
+    if options.remote.is_some() || options.local || options.start_server {
+        return Err(
+            "SANDCAT_SERVER_URL and --remote/--local/--start-server exclude each other".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn resolve(options: &Options) -> Result<Connection, String> {
     if let Some(url) = std::env::var("SANDCAT_SERVER_URL")
         .ok()
         .filter(|value| !value.is_empty())
     {
+        environment_url_allowed(options)?;
         return from_environment(&url, options.remote.is_some());
     }
     let path = data_directory()?.join("profiles.redb");
@@ -212,5 +225,33 @@ const fn permission(start: bool) -> profiles::StartPermission {
         profiles::StartPermission::Allowed
     } else {
         profiles::StartPermission::Forbidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::environment_url_allowed;
+    use crate::args::Options;
+
+    #[test]
+    fn environment_url_excludes_explicit_server_flags() {
+        assert_eq!(environment_url_allowed(&Options::default()), Ok(()));
+        for options in [
+            Options {
+                remote: Some("named".to_owned()),
+                ..Options::default()
+            },
+            Options {
+                local: true,
+                ..Options::default()
+            },
+            Options {
+                start_server: true,
+                ..Options::default()
+            },
+        ] {
+            let error = environment_url_allowed(&options).expect_err("conflict is an error");
+            assert!(error.contains("exclude each other"), "{error}");
+        }
     }
 }
