@@ -14,13 +14,28 @@ pub fn permission_request(value: &wire::PermissionRequest) -> domain::Permission
         resources: value.resources.clone(),
         save: value.save.clone(),
         message: value.message.clone(),
-        decisions: vec![
-            domain::PermissionReply::Once,
-            domain::PermissionReply::Always,
-            domain::PermissionReply::Reject,
-        ],
-        // OpenCode `always` persists a rule (the wire `save` scopes).
-        remember_scope: Some(domain::PermissionScope::Persistent),
+        // OpenCode persists a rule for an always reply only when the
+        // request save list scopes something; with an empty list always
+        // would behave as a one-time allow, so it is not offered and no
+        // persistent scope is promised.
+        decisions: if value.save.is_empty() {
+            vec![
+                domain::PermissionReply::Once,
+                domain::PermissionReply::Reject,
+            ]
+        } else {
+            vec![
+                domain::PermissionReply::Once,
+                domain::PermissionReply::Always,
+                domain::PermissionReply::Reject,
+            ]
+        },
+        remember_scope: if value.save.is_empty() {
+            None
+        } else {
+            // OpenCode always persists a rule (the wire save scopes).
+            Some(domain::PermissionScope::Persistent)
+        },
     }
 }
 
@@ -46,11 +61,25 @@ pub fn form_info(value: &wire::FormInfo) -> domain::FormInfo {
         id: value.id.clone(),
         session_id: value.session_id.clone(),
         title: value.title.clone(),
-        fields: value.fields.iter().map(form_field).collect(),
+        fields: {
+            let kinds: std::collections::HashMap<&str, &str> = value
+                .fields
+                .iter()
+                .map(|field| (field.key.as_str(), field.kind.as_str()))
+                .collect();
+            value
+                .fields
+                .iter()
+                .map(|field| form_field(field, &kinds))
+                .collect()
+        },
     }
 }
 
-fn form_field(value: &wire::FormField) -> domain::FormField {
+fn form_field(
+    value: &wire::FormField,
+    kinds: &std::collections::HashMap<&str, &str>,
+) -> domain::FormField {
     domain::FormField {
         key: value.key.clone(),
         kind: value.kind.clone(),
@@ -74,7 +103,10 @@ fn form_field(value: &wire::FormField) -> domain::FormField {
             .unwrap_or(false),
         when: match value.extra.get("when") {
             None => Vec::new(),
-            Some(Value::Array(conditions)) => conditions.iter().map(form_condition).collect(),
+            Some(Value::Array(conditions)) => conditions
+                .iter()
+                .map(|condition| form_condition(condition, kinds))
+                .collect(),
             Some(_) => vec![domain::FormCondition::Invalid],
         },
         default: value
@@ -82,6 +114,13 @@ fn form_field(value: &wire::FormField) -> domain::FormField {
             .get("default")
             .and_then(|default| form_default(&value.kind, default)),
         custom: value.extra.get("custom").and_then(Value::as_bool) == Some(true),
+        // An external field names where the user acknowledges it;
+        // dropping the URL strands them.
+        url: value
+            .extra
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
@@ -107,7 +146,10 @@ fn form_default(kind: &str, value: &Value) -> Option<domain::AnswerValue> {
     }
 }
 
-fn form_condition(condition: &Value) -> domain::FormCondition {
+fn form_condition(
+    condition: &Value,
+    kinds: &std::collections::HashMap<&str, &str>,
+) -> domain::FormCondition {
     use domain::AnswerValue;
     use domain::FormCondition;
 
@@ -121,10 +163,24 @@ fn form_condition(condition: &Value) -> domain::FormCondition {
     let value = match value {
         Value::String(text) => AnswerValue::Text(text.clone()),
         Value::Bool(value) => AnswerValue::Boolean(*value),
-        Value::Number(value) => match (value.as_i64(), value.as_f64()) {
-            (Some(integer), _) => AnswerValue::Integer(integer),
-            (None, Some(number)) => AnswerValue::Number(number),
-            _ => return FormCondition::Invalid,
+        // Type the condition from the referenced field kind: a number
+        // field integral default is Number(2.0), and an Integer(2)
+        // condition would never equal it.
+        Value::Number(value) => match kinds.get(key) {
+            Some(&"integer") => match (value.as_i64(), value.as_f64()) {
+                (Some(integer), _) => AnswerValue::Integer(integer),
+                (None, Some(number)) => AnswerValue::Integer(number as i64),
+                _ => return FormCondition::Invalid,
+            },
+            Some(&"number") => match value.as_f64() {
+                Some(number) => AnswerValue::Number(number),
+                None => return FormCondition::Invalid,
+            },
+            _ => match (value.as_i64(), value.as_f64()) {
+                (Some(integer), _) => AnswerValue::Integer(integer),
+                (None, Some(number)) => AnswerValue::Number(number),
+                _ => return FormCondition::Invalid,
+            },
         },
         _ => return FormCondition::Invalid,
     };
@@ -157,4 +213,94 @@ pub fn wire_form_answer(value: &domain::FormAnswer) -> wire::FormAnswer {
             (key.clone(), value)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::form_info;
+    use super::permission_request;
+
+    fn request(save: Vec<&str>) -> harness_api::PermissionRequest {
+        let wire: protocol_v2::PermissionRequest = serde_json::from_value(json!({
+            "id": "perm_1",
+            "sessionID": "ses_1",
+            "action": "shell",
+            "resources": ["/tmp/x"],
+            "save": save,
+        }))
+        .expect("wire request decodes");
+        permission_request(&wire)
+    }
+
+    #[test]
+    fn always_offered_only_when_the_server_can_save() {
+        let saved = request(vec!["/tmp/**"]);
+        assert!(saved
+            .decisions
+            .contains(&harness_api::PermissionReply::Always));
+        assert_eq!(
+            saved.remember_scope,
+            Some(harness_api::PermissionScope::Persistent)
+        );
+
+        let unsavable = request(vec![]);
+        assert!(
+            !unsavable
+                .decisions
+                .contains(&harness_api::PermissionReply::Always),
+            "an empty save list cannot persist an always reply"
+        );
+        assert_eq!(unsavable.remember_scope, None);
+        assert_eq!(
+            unsavable.decisions,
+            vec![
+                harness_api::PermissionReply::Once,
+                harness_api::PermissionReply::Reject
+            ]
+        );
+    }
+
+    #[test]
+    fn condition_values_take_the_referenced_field_kind() {
+        let wire: protocol_v2::FormInfo = serde_json::from_value(json!({
+            "id": "frm_1",
+            "sessionID": "ses_1",
+            "title": "t",
+            "fields": [
+                {"key": "count", "type": "number"},
+                {"key": "shown", "type": "boolean", "title": "Shown",
+                 "when": [{"key": "count", "op": "eq", "value": 2}]}
+            ]
+        }))
+        .expect("wire form decodes");
+        let form = form_info(&wire);
+        assert_eq!(
+            form.fields[1].when,
+            vec![harness_api::FormCondition::Equal {
+                key: "count".to_owned(),
+                value: harness_api::AnswerValue::Number(2.0),
+            }],
+            "an integral condition on a number field compares as a number"
+        );
+    }
+
+    #[test]
+    fn external_field_url_survives_translation() {
+        let wire: protocol_v2::FormInfo = serde_json::from_value(json!({
+            "id": "frm_1",
+            "sessionID": "ses_1",
+            "title": "t",
+            "fields": [
+                {"key": "ack", "type": "external", "url": "https://example.test/ack"}
+            ]
+        }))
+        .expect("wire form decodes");
+        let form = form_info(&wire);
+        assert_eq!(
+            form.fields[0].url.as_deref(),
+            Some("https://example.test/ack")
+        );
+    }
 }

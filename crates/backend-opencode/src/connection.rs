@@ -215,6 +215,10 @@ fn wire_order(order: domain::PageOrder) -> transport::SessionOrder {
 
 struct Events {
     server: ServerId,
+    client: OpenCodeClient,
+    /// Sessions whose history tail was already refetched to seed tool
+    /// names this stream never heard named.
+    seeded: std::collections::HashSet<String>,
     stream: transport::EventStream,
     /// Stateful translator remembering tool names so only execute
     /// targets derive children live.
@@ -222,6 +226,65 @@ struct Events {
     /// Server events translated from one envelope but not yet
     /// handed out: one envelope can carry more than one change.
     pending: std::collections::VecDeque<domain::ServerEvent>,
+}
+
+impl Events {
+    /// Refetches one session tail (once per stream) and seeds the
+    /// names of its still-running tools, so execute children derive
+    /// live even when this stream attached or reconnected mid-turn,
+    /// after the naming event. Best-effort: a failed refetch leaves
+    /// the gate closed and the idle history re-read still reconciles.
+    async fn seed_session(&mut self, session_id: &str) {
+        if !self.seeded.insert(session_id.to_owned()) {
+            return;
+        }
+        let Ok(session) = identity::SessionId::try_new(session_id) else {
+            return;
+        };
+        let key = SessionKey::new(self.server, session);
+        let Ok(page) = self
+            .client
+            .list_raw_messages(
+                &key,
+                &transport::MessageQuery {
+                    limit: Some(50),
+                    order: Some(transport::SessionOrder::Descending),
+                    cursor: None,
+                    kind: None,
+                },
+            )
+            .await
+        else {
+            return;
+        };
+        for row in &page.data {
+            let Ok(domain::HistoryRecord::Entry(entry)) = history_record(&key, row) else {
+                continue;
+            };
+            let Some(message) = entry.message() else {
+                continue;
+            };
+            let domain::EntryContent::Assistant(assistant) = &entry.content else {
+                continue;
+            };
+            for part in &assistant.parts {
+                let domain::ContentPart::Tool(tool) = part else {
+                    continue;
+                };
+                if matches!(
+                    tool.state,
+                    domain::ToolState::Running { .. } | domain::ToolState::Streaming { .. }
+                ) {
+                    self.translator.seed_tool_name(
+                        session_id,
+                        message.native(),
+                        &tool.id,
+                        &tool.name,
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl domain::EventSource for Events {
@@ -233,6 +296,35 @@ impl domain::EventSource for Events {
             let next = self.stream.next().await?;
             if let Ok(envelope) = &next {
                 record::record_envelope(envelope);
+                // Only a metadata-bearing tool event whose name this
+                // stream never learned triggers the refetch; other
+                // events flow straight through (a gated history read
+                // must never stall the pump behind unrelated events).
+                if matches!(
+                    envelope.kind.as_str(),
+                    "session.tool.progress" | "session.tool.success" | "session.tool.failed"
+                ) {
+                    let session_id = envelope
+                        .data
+                        .get("sessionID")
+                        .and_then(serde_json::Value::as_str);
+                    let message_id = envelope
+                        .data
+                        .get("assistantMessageID")
+                        .and_then(serde_json::Value::as_str);
+                    let tool_id = envelope.data.get("id").and_then(serde_json::Value::as_str);
+                    if let (Some(session_id), Some(message_id), Some(tool_id)) =
+                        (session_id, message_id, tool_id)
+                    {
+                        if !self
+                            .translator
+                            .knows_tool_name(session_id, message_id, tool_id)
+                        {
+                            let session_id = session_id.to_owned();
+                            self.seed_session(&session_id).await;
+                        }
+                    }
+                }
             }
             match next.map(|envelope| self.translator.server_event(self.server, &envelope)) {
                 Ok(events) => {
@@ -259,9 +351,12 @@ impl domain::SessionBackend for OpenCodeConnection {
 
     fn events(&self) -> Pending<'_, Box<dyn domain::EventSource>> {
         let server = self.server;
+        let client = self.client.clone();
         call(self.client.event_stream(), move |stream| {
             Ok(Box::new(Events {
                 server,
+                client,
+                seeded: std::collections::HashSet::new(),
                 stream,
                 translator: server_events::ServerEventTranslator::new(),
                 pending: std::collections::VecDeque::new(),
@@ -679,7 +774,7 @@ impl domain::JobBackend for OpenCodeConnection {
                 .into_iter()
                 .map(|job| domain::JobInfo {
                     id: job.id,
-                    session_id: None,
+                    session_id: Some(job.session_id),
                     kind: job.kind,
                     status: job.status,
                     title: job.title,

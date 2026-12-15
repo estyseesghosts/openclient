@@ -290,6 +290,9 @@ pub struct JobInfo {
     pub id: String,
     /// `shell`, `subagent` and others.
     pub kind: String,
+    /// Owning session, reported on every wire job.
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionId,
     /// `running`, `completed`, `error` or `cancelled`.
     pub status: String,
     /// Display title.

@@ -10,6 +10,7 @@
 //! transcript data: it is a debugging capture, not a log.
 
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -21,13 +22,25 @@ pub const RECORD_ENV: &str = "OPENCLIENT_RECORD_EVENTS";
 /// Environment variable restricting capture to one session ID.
 pub const RECORD_SESSION_ENV: &str = "OPENCLIENT_RECORD_SESSION";
 
+/// Opens the capture file for appending. A non-empty existing file is
+/// the operator's data from an earlier run: recording refuses it
+/// outright instead of truncating it once per process.
+fn open_recorder(path: &std::path::Path) -> Option<File> {
+    if let Ok(metadata) = std::fs::metadata(path) {
+        if metadata.len() > 0 {
+            return None;
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
 fn recorder() -> Option<&'static Mutex<File>> {
     static RECORDER: OnceLock<Option<Mutex<File>>> = OnceLock::new();
     RECORDER
         .get_or_init(|| {
             let path = std::env::var_os(RECORD_ENV)?;
             let path = std::path::PathBuf::from(path);
-            File::create(path).ok().map(Mutex::new)
+            open_recorder(&path).map(Mutex::new)
         })
         .as_ref()
 }
@@ -102,5 +115,28 @@ mod tests {
             serde_json::from_str(lines[0]).expect("recorded line is an envelope");
         assert_eq!(recorded.id, "evt_record_1");
         assert_eq!(recorded.kind, "session.text.delta");
+    }
+    #[test]
+    fn recorder_refuses_a_nonempty_existing_file() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "openclient-record-refuse-{}.jsonl",
+            std::process::id()
+        ));
+        let mut file = std::fs::File::create(&path).expect("seed file");
+        file.write_all(b"operator data\n").expect("seed content");
+        drop(file);
+        assert!(
+            super::open_recorder(&path).is_none(),
+            "a non-empty existing capture is refused, not truncated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("seed survives"),
+            "operator data\n"
+        );
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create(&path).expect("empty seed");
+        assert!(super::open_recorder(&path).is_some());
+        let _ = std::fs::remove_file(&path);
     }
 }

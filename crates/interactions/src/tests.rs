@@ -189,6 +189,7 @@ fn required_form_fields_must_be_answered_and_declared() {
         when: Vec::new(),
         default: None,
         custom: false,
+        url: None,
     }];
 
     assert!(validate_form_answer(&fields, &FormAnswer::new()).is_err());
@@ -221,6 +222,7 @@ fn unsupported_required_field_kind_fails_loudly() {
         when: Vec::new(),
         default: None,
         custom: false,
+        url: None,
     }];
     let mut answer = FormAnswer::new();
     answer.insert("future".into(), AnswerValue::Text("value".into()));
@@ -320,6 +322,7 @@ fn field(key: &str, kind: &str, required: bool) -> FormField {
         when: Vec::new(),
         default: None,
         custom: false,
+        url: None,
     }
 }
 

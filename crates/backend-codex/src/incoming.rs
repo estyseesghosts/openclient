@@ -716,6 +716,7 @@ fn questions(id: &str, session: &SessionId, params: &Value) -> Option<FormInfo> 
                 when: Vec::new(),
                 default: None,
                 custom: false,
+                url: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -777,6 +778,7 @@ fn elicitation(id: &str, session: &SessionId, params: &Value) -> Option<FormInfo
                 when: Vec::new(),
                 default: None,
                 custom: false,
+                url: None,
             }
         })
         .collect();

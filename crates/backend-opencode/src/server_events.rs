@@ -63,6 +63,17 @@ impl ServerEventTranslator {
         Self::default()
     }
 
+    /// Seeds a running tool target name learned from a history refetch,
+    /// for streams that attached after the naming event.
+    pub(crate) fn seed_tool_name(&mut self, session: &str, message: &str, tool: &str, name: &str) {
+        self.tracking.seed(session, message, tool, name);
+    }
+
+    /// Whether this stream has already heard the target tool name.
+    pub(crate) fn knows_tool_name(&self, session: &str, message: &str, tool: &str) -> bool {
+        self.tracking.knows(session, message, tool)
+    }
+
     /// Translates one envelope, learning tool names as they arrive.
     #[must_use]
     pub fn server_event(&mut self, server: ServerId, envelope: &EventEnvelope) -> Vec<ServerEvent> {
@@ -362,6 +373,54 @@ fn change(event: DecodedEvent) -> ServerChange {
         | DecodedEvent::ToolFailed { session_id, .. } => ServerChange::ToolFinished {
             session: session_id,
         },
+        // Pinned agent/model switches made elsewhere: re-reading the
+        // session list is how the new selection reaches the snapshot.
+        DecodedEvent::AgentSelected { .. } | DecodedEvent::ModelSelected { .. } => {
+            ServerChange::Reload
+        }
+        DecodedEvent::RetryScheduled {
+            session_id,
+            attempt,
+            at,
+            error,
+            ..
+        } => ServerChange::SessionStatus {
+            session: session_id,
+            status: SessionStatus::Retry {
+                attempt,
+                message: error.message,
+                next_ms: at,
+            },
+        },
+        DecodedEvent::StepStarted { session_id, .. } => ServerChange::SessionExecution {
+            session: session_id,
+            phase: ExecutionPhase::Started,
+        },
+        DecodedEvent::StepEnded {
+            session_id, finish, ..
+        } => ServerChange::SessionExecution {
+            session: session_id,
+            phase: if finish == "error" {
+                ExecutionPhase::Failed
+            } else {
+                ExecutionPhase::Succeeded
+            },
+        },
+        DecodedEvent::StepFailed { session_id, .. } => ServerChange::SessionExecution {
+            session: session_id,
+            phase: ExecutionPhase::Failed,
+        },
+        DecodedEvent::StepStreamed { session_id, .. }
+        | DecodedEvent::StepFirstToken { session_id, .. } => ServerChange::SessionStatus {
+            session: session_id,
+            status: SessionStatus::Busy,
+        },
+        // Lifetime counters move only on a step boundary; a reload
+        // re-reads them instead of letting the display go stale.
+        DecodedEvent::UsageUpdated { .. } => ServerChange::Reload,
+        // Compaction summary text streams here; reloading re-reads the
+        // session so the text does not sit stale until the end event.
+        DecodedEvent::CompactionDelta { .. } => ServerChange::Reload,
         DecodedEvent::LocationShutdown | DecodedEvent::FilesystemChanged => ServerChange::Reload,
         DecodedEvent::Unknown { kind } => ServerChange::Unknown(kind),
         _ => ServerChange::Other,
@@ -661,5 +720,154 @@ mod tests {
         assert!(matches!(&event.change, ServerChange::Unknown(_kind)));
         assert!(event.content.is_none());
         assert!(!format!("{event:?}").contains("private content"));
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+    use serde_json::json;
+
+    fn feed_one(
+        translator: &mut ServerEventTranslator,
+        kind: &str,
+        data: serde_json::Value,
+    ) -> ServerEvent {
+        let envelope: EventEnvelope =
+            serde_json::from_value(json!({"id": "evt_audit", "type": kind, "data": data})).unwrap();
+        let mut events = translator.server_event(ServerId::new(), &envelope);
+        assert_eq!(events.len(), 1, "{kind} yields one server event");
+        events.remove(0)
+    }
+
+    fn fresh() -> ServerEventTranslator {
+        ServerEventTranslator::new()
+    }
+
+    #[test]
+    fn pinned_agent_model_retry_and_step_events_are_mapped() {
+        let mut t = fresh();
+        let event = feed_one(
+            &mut t,
+            "session.agent.selected",
+            json!({"sessionID": "ses_1", "agent": "plan"}),
+        );
+        assert_eq!(
+            event.change,
+            ServerChange::Reload,
+            "agent switch elsewhere refreshes"
+        );
+        let event = feed_one(
+            &mut t,
+            "session.model.selected",
+            json!({"sessionID": "ses_1", "model": {"id": "m1", "providerID": "p1"}}),
+        );
+        assert_eq!(
+            event.change,
+            ServerChange::Reload,
+            "model switch elsewhere refreshes"
+        );
+        let event = feed_one(
+            &mut t,
+            "session.retry.scheduled",
+            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "attempt": 2, "at": 456, "error": {"type": "provider", "message": "busy"}}),
+        );
+        assert!(
+            matches!(event.change, ServerChange::SessionStatus { status: SessionStatus::Retry { attempt: 2, ref message, next_ms: 456 }, .. } if message == "busy"),
+            "got {:?}",
+            event.change
+        );
+        let event = feed_one(
+            &mut t,
+            "session.step.started",
+            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "agent": "build", "model": {"id": "m1", "providerID": "p1"}, "started": 1}),
+        );
+        assert!(matches!(
+            event.change,
+            ServerChange::SessionExecution {
+                phase: ExecutionPhase::Started,
+                ..
+            }
+        ));
+        let event = feed_one(
+            &mut t,
+            "session.step.ended",
+            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "finish": "stop", "cost": 0.5, "tokens": {"input": 1, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}}),
+        );
+        assert!(matches!(
+            event.change,
+            ServerChange::SessionExecution {
+                phase: ExecutionPhase::Succeeded,
+                ..
+            }
+        ));
+        let event = feed_one(
+            &mut t,
+            "session.step.failed",
+            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "error": {"type": "provider", "message": "nope"}}),
+        );
+        assert!(matches!(
+            event.change,
+            ServerChange::SessionExecution {
+                phase: ExecutionPhase::Failed,
+                ..
+            }
+        ));
+        let event = feed_one(
+            &mut t,
+            "session.step.streamed",
+            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1"}),
+        );
+        assert!(matches!(
+            event.change,
+            ServerChange::SessionStatus {
+                status: SessionStatus::Busy,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn usage_and_compaction_delta_trigger_reload() {
+        let mut t = fresh();
+        let event = feed_one(
+            &mut t,
+            "session.usage.updated",
+            json!({"sessionID": "ses_1", "cost": 1.5, "tokens": {"input": 10, "output": 5, "reasoning": 1, "cache": {"read": 2, "write": 0}}}),
+        );
+        assert_eq!(event.change, ServerChange::Reload);
+        let event = feed_one(
+            &mut t,
+            "session.compaction.delta",
+            json!({"sessionID": "ses_1", "text": "summary so far"}),
+        );
+        assert_eq!(event.change, ServerChange::Reload);
+    }
+
+    #[test]
+    fn seeded_execute_name_derives_children_without_input_started() {
+        let mut t = fresh();
+        t.seed_tool_name("ses_test", "msg_1", "call_1", "execute");
+        let envelope: EventEnvelope = serde_json::from_value(json!({
+            "id": "evt_seeded", "type": "session.tool.progress",
+            "data": {"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1",
+                     "metadata": {"toolCalls": [{"tool": "read", "status": "completed", "input": {"path": "a.rs"}}]}}
+        })).unwrap();
+        let events = t.server_event(ServerId::new(), &envelope);
+        let has_children = events.iter().any(|event| {
+            matches!(
+                event
+                    .content
+                    .as_ref()
+                    .and_then(|c| c.event.as_ref().ok())
+                    .and_then(|m| m.as_ref())
+                    .map(|tr| tr.change()),
+                Some(harness_api::ConversationChange::ToolChildrenReplaced { .. })
+            )
+        });
+        assert!(
+            has_children,
+            "a name seeded from a history refetch derives children"
+        );
     }
 }

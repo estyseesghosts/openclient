@@ -852,6 +852,21 @@ impl ToolTracking {
         self.diagnostics.retain(|(key, _, _)| key.0 != session);
     }
 
+    /// Seeds a running target name from a history tail refetch, for
+    /// streams that attached or reconnected after the target input-started
+    /// event named it.
+    pub(crate) fn knows(&self, session: &str, message: &str, tool: &str) -> bool {
+        self.names
+            .contains_key(&(session.to_owned(), message.to_owned(), tool.to_owned()))
+    }
+
+    pub(crate) fn seed(&mut self, session: &str, message: &str, tool: &str, name: &str) {
+        self.names.insert(
+            (session.to_owned(), message.to_owned(), tool.to_owned()),
+            name.to_owned(),
+        );
+    }
+
     fn evict_target(&mut self, key: &ToolNameKey) {
         self.names.remove(key);
         self.diagnostics.retain(|(seen, _, _)| seen != key);
@@ -1139,6 +1154,23 @@ pub(crate) fn translate_decoded_event(
                 known.as_deref(),
                 &mut tracking.diagnostics,
             )?;
+            if let Some(metadata) = envelope
+                .data
+                .get("metadata")
+                .filter(|metadata| !metadata.is_null())
+            {
+                // The settle carries no metadata slot, so the final
+                // metadata (an edit diff, a bash exit) rides a progress
+                // update emitted before the settle; the store keeps the
+                // running metadata across the settle instead of nulling it.
+                extras.insert(
+                    0,
+                    domain::ConversationChange::ToolProgress {
+                        target: tool_target(server, session_id, message_id, tool_call_id)?,
+                        metadata: data(metadata)?,
+                    },
+                );
+            }
             tracking.evict_target(&key);
             (
                 session_id,
@@ -1168,6 +1200,23 @@ pub(crate) fn translate_decoded_event(
                 known.as_deref(),
                 &mut tracking.diagnostics,
             )?;
+            if let Some(metadata) = envelope
+                .data
+                .get("metadata")
+                .filter(|metadata| !metadata.is_null())
+            {
+                // The settle carries no metadata slot, so the final
+                // metadata (an edit diff, a bash exit) rides a progress
+                // update emitted before the settle; the store keeps the
+                // running metadata across the settle instead of nulling it.
+                extras.insert(
+                    0,
+                    domain::ConversationChange::ToolProgress {
+                        target: tool_target(server, session_id, message_id, tool_call_id)?,
+                        metadata: data(metadata)?,
+                    },
+                );
+            }
             tracking.evict_target(&key);
             (
                 session_id,
@@ -1209,9 +1258,19 @@ pub(crate) fn translate_decoded_event(
     // applying a settle preserves the children field, so installing
     // children after it is safe, and the envelope's ServerChange
     // then rides the event that carries its native identity.
-    let mut events = Vec::with_capacity(extras.len() + 1);
+    // A settle final-metadata progress update must land while the call
+    // is still running (the store keeps running metadata across the
+    // settle), so progress companions precede the settle and the
+    // remaining companions (derived children) follow it.
+    let (progress, companions): (Vec<_>, Vec<_>) = extras
+        .into_iter()
+        .partition(|extra| matches!(extra, domain::ConversationChange::ToolProgress { .. }));
+    let mut events = Vec::with_capacity(progress.len() + companions.len() + 1);
+    for extra in progress {
+        events.push(domain::ConversationEvent::new(None, extra).map_err(identity_error)?);
+    }
     events.push(domain::ConversationEvent::new(Some(id), change).map_err(identity_error)?);
-    for extra in extras {
+    for extra in companions {
         events.push(domain::ConversationEvent::new(None, extra).map_err(identity_error)?);
     }
     Ok(events)
@@ -1658,6 +1717,10 @@ mod tests {
         );
         assert!(matches!(
             success.first().map(|event| event.change()),
+            Some(domain::ConversationChange::ToolProgress { .. })
+        ));
+        assert!(matches!(
+            success.get(1).map(|event| event.change()),
             Some(domain::ConversationChange::ToolSucceeded { .. })
         ));
         assert!(matches!(
@@ -1670,7 +1733,8 @@ mod tests {
         let host = host_tool(store.message(&item).expect("entry in store"));
         assert!(
             matches!(&host.state, domain::ToolState::Completed { metadata, .. }
-            if *metadata == domain::DataValue::Null)
+            if matches!(metadata, domain::DataValue::Object(fields) if fields.contains_key("toolCalls"))),
+            "the final settle metadata survives on the completed call"
         );
         let names: Vec<&str> = host
             .children
@@ -1818,5 +1882,51 @@ mod tests {
         assert!(
             matches!(result[0].change(), domain::ConversationChange::Diagnostic(detail) if detail.excerpt().contains("retained"))
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn non_execute_settle_metadata_rides_progress_before_the_settle() {
+        let server = ServerId::new();
+        let mut tracking = ToolTracking::default();
+        let mut translate = |id: &str, kind: &str, data: Value| {
+            let envelope: protocol_v2::EventEnvelope =
+                serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
+            let decoded = envelope.decode().unwrap();
+            translate_decoded_event(server, &envelope, &decoded, &mut tracking).unwrap()
+        };
+        translate(
+            "evt_started",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "name": "bash"}),
+        );
+        let events = translate(
+            "evt_success",
+            "session.tool.success",
+            json!({
+                "sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash",
+                "content": [{"type": "text", "text": "done"}], "executed": true,
+                "metadata": {"exit": 3, "diff": "patch text"}
+            }),
+        );
+        assert_eq!(
+            events.len(),
+            2,
+            "progress then settle, no children for bash"
+        );
+        assert!(matches!(
+            events[0].change(),
+            domain::ConversationChange::ToolProgress { metadata, .. }
+                if matches!(metadata, domain::DataValue::Object(fields) if fields.get("exit") == Some(&domain::DataValue::Signed(3)))
+        ));
+        assert!(matches!(
+            events[1].change(),
+            domain::ConversationChange::ToolSucceeded { .. }
+        ));
     }
 }

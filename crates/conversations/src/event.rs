@@ -232,16 +232,27 @@ impl ConversationStore {
                         executed,
                     } => {
                         let tool = self.tool_mut(target)?;
-                        let input = match &tool.state {
-                            ToolState::Running { input, .. }
-                            | ToolState::Completed { input, .. } => input.clone(),
-                            _ => DataValue::Null,
+                        let (input, metadata) = match &tool.state {
+                            ToolState::Running {
+                                input, metadata, ..
+                            } => (input.clone(), metadata.clone()),
+                            ToolState::Completed {
+                                input, metadata, ..
+                            } => (input.clone(), metadata.clone()),
+                            ToolState::Error {
+                                input, metadata, ..
+                            } => (input.clone(), metadata.clone()),
+                            _ => (DataValue::Null, DataValue::Null),
                         };
                         tool.executed = *executed;
+                        // A settle with no metadata slot of its own must not
+                        // erase the running metadata: live adapters emit the
+                        // final metadata as a progress update just before
+                        // settling, and history carries it on the part.
                         tool.state = ToolState::Completed {
                             input,
                             content: content.clone(),
-                            metadata: DataValue::Null,
+                            metadata,
                         };
                         true
                     }
@@ -252,17 +263,24 @@ impl ConversationStore {
                         executed,
                     } => {
                         let tool = self.tool_mut(target)?;
-                        let input = match &tool.state {
-                            ToolState::Running { input, .. }
-                            | ToolState::Completed { input, .. } => input.clone(),
-                            _ => DataValue::Null,
+                        let (input, metadata) = match &tool.state {
+                            ToolState::Running {
+                                input, metadata, ..
+                            } => (input.clone(), metadata.clone()),
+                            ToolState::Completed {
+                                input, metadata, ..
+                            } => (input.clone(), metadata.clone()),
+                            ToolState::Error {
+                                input, metadata, ..
+                            } => (input.clone(), metadata.clone()),
+                            _ => (DataValue::Null, DataValue::Null),
                         };
                         tool.executed = *executed;
                         tool.state = ToolState::Error {
                             input,
                             error: error.clone(),
                             content: content.clone(),
-                            metadata: DataValue::Null,
+                            metadata,
                         };
                         true
                     }

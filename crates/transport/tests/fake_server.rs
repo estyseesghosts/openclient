@@ -1099,3 +1099,365 @@ async fn a_tls_only_endpoint_refuses_a_plaintext_server_without_falling_back() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn permission_reply_is_not_found_once_settled_or_unknown() {
+    let server = FakeServer::start(config()).await.expect("fake server");
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let client = client_for(&server, server_id, epoch);
+    let target = target(server_id, epoch);
+
+    client
+        .reply_permission(
+            &target,
+            &PermissionId::try_new("per_shared").expect("permission id"),
+            PermissionReply::Once,
+        )
+        .await
+        .expect("first reply settles");
+    let again = client
+        .reply_permission(
+            &target,
+            &PermissionId::try_new("per_shared").expect("permission id"),
+            PermissionReply::Once,
+        )
+        .await
+        .expect_err("an answered request is gone");
+    assert_eq!(again.kind, ApiErrorKind::NotFound);
+    let unknown = client
+        .reply_permission(
+            &target,
+            &PermissionId::try_new("per_nope").expect("permission id"),
+            PermissionReply::Once,
+        )
+        .await
+        .expect_err("unknown request");
+    assert_eq!(unknown.kind, ApiErrorKind::NotFound);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn form_reply_and_cancel_distinguish_settled_from_unknown() {
+    let server = FakeServer::start(config()).await.expect("fake server");
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let client = client_for(&server, server_id, epoch);
+    let target = target(server_id, epoch);
+    let form = identity::FormId::try_new("frm_shared").expect("form id");
+    let mut answer = serde_json::Map::new();
+    answer.insert("choice".into(), json!("first"));
+
+    client
+        .reply_form(&target, &form, answer)
+        .await
+        .expect("first reply settles");
+    let again = client
+        .reply_form(&target, &form, serde_json::Map::new())
+        .await
+        .expect_err("settled form");
+    assert_eq!(
+        again.kind,
+        ApiErrorKind::Conflict,
+        "settled form is a conflict"
+    );
+    let cancel = client
+        .cancel_form(&target, &form, None)
+        .await
+        .expect_err("cancel settled form");
+    assert_eq!(cancel.kind, ApiErrorKind::Conflict);
+    let unknown = client
+        .reply_form(
+            &target,
+            &identity::FormId::try_new("frm_nope").expect("form id"),
+            serde_json::Map::new(),
+        )
+        .await
+        .expect_err("unknown form");
+    assert_eq!(unknown.kind, ApiErrorKind::NotFound);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_agents_and_resume_are_echoed() {
+    let server = FakeServer::start(config()).await.expect("fake server");
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let client = client_for(&server, server_id, epoch);
+    let target = target(server_id, epoch);
+    client
+        .send_prompt(
+            &target,
+            &PromptDraft {
+                text: "delegate".into(),
+                agents: vec![protocol_v2::PromptAgentAttachment {
+                    name: "review".into(),
+                    mention: None,
+                }],
+                resume: Some(false),
+                ..PromptDraft::default()
+            },
+        )
+        .await
+        .expect("admit prompt");
+    let state = server.state();
+    let locked = state.lock().await;
+    let admitted = &locked.admitted_prompts[0];
+    assert_eq!(admitted["payload"]["agents"][0]["name"], "review");
+    assert_eq!(admitted["payload"]["resume"], false);
+    drop(locked);
+    server.shutdown();
+}
+
+async fn raw_post_status(server: &FakeServer, path: &str, body: serde_json::Value) -> u16 {
+    let addr = server.base_url().trim_start_matches("http://").to_owned();
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || raw_post_status_blocking(addr, &path, body))
+        .await
+        .expect("raw post task")
+}
+
+fn raw_post_status_blocking(addr: String, path: &str, body: serde_json::Value) -> u16 {
+    use std::io::Read;
+    use std::io::Write;
+    let payload = body.to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect fake");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut buffer = [0u8; 4096];
+    let read = stream.read(&mut buffer).expect("read response");
+    let response = String::from_utf8_lossy(&buffer[..read]).into_owned();
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("status line")
+}
+
+#[tokio::test]
+async fn prompt_client_id_reuse_across_sessions_conflicts() {
+    let mut settings = config();
+    settings.password = None;
+    settings.sessions.push(json!({
+        "id": "ses_other",
+        "projectID": "prj_shared",
+        "time": {"created": 1.0, "updated": 2.0},
+        "location": {"directory": "/srv/repo"}
+    }));
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let body = json!({"id": "msg_client_1", "text": "hello"});
+    let first = raw_post_status(&server, "/api/session/ses_shared/prompt", body.clone()).await;
+    assert_eq!(first, 200);
+    let cross = raw_post_status(&server, "/api/session/ses_other/prompt", body.clone()).await;
+    assert_eq!(
+        cross, 409,
+        "the same client id in another session conflicts"
+    );
+    let again = raw_post_status(&server, "/api/session/ses_shared/prompt", body).await;
+    assert_eq!(
+        again, 200,
+        "same-session retry returns the original admission"
+    );
+    let state = server.state();
+    let locked = state.lock().await;
+    assert_eq!(
+        locked.admitted_prompts.len(),
+        1,
+        "nothing was admitted twice"
+    );
+    drop(locked);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_miss_is_empty_and_context_trims_around_changes() {
+    let mut settings = config();
+    settings.diffs.insert(
+        "ses_shared".into(),
+        vec![json!({"file": "latest.rs", "patch": "+latest", "additions": 1, "deletions": 0})],
+    );
+    settings.diffs.insert(
+        "ses_shared:msg_a:msg_b".into(),
+        vec![json!({
+            "file": "b.rs",
+            "patch": "@@ -1,5 +1,5 @@\n ctx1\n ctx2\n-old\n+new\n ctx3\n ctx4\n",
+            "additions": 1, "deletions": 1
+        })],
+    );
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let a = identity::MessageId::try_new("msg_a").expect("message id");
+    let b = identity::MessageId::try_new("msg_b").expect("message id");
+    let miss = identity::MessageId::try_new("msg_other").expect("message id");
+
+    let boundary = client
+        .session_diff(&key, Some(&a), Some(&b), Some(0))
+        .await
+        .expect("boundary diff");
+    assert_eq!(boundary[0].file, "b.rs");
+    assert!(
+        !boundary[0].patch.contains("ctx"),
+        "context 0 keeps no unchanged lines: {}",
+        boundary[0].patch
+    );
+    assert!(boundary[0].patch.contains("-old"));
+    assert!(boundary[0].patch.contains("+new"));
+
+    let wrong = client
+        .session_diff(&key, Some(&a), Some(&miss), None)
+        .await
+        .expect("unknown boundary");
+    assert!(
+        wrong.is_empty(),
+        "a wrong boundary never returns the session-wide diff"
+    );
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn shell_output_reports_truncation_for_a_cut_buffer() {
+    let mut settings = config();
+    settings
+        .shell_outputs
+        .insert("sh_cut".into(), "first\nsecond\n".into());
+    settings.shell_truncated.push("sh_cut".into());
+    settings
+        .shell_outputs
+        .insert("sh_full".into(), "whole\n".into());
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let cut = client
+        .shell_output(&key, None, "sh_cut", None, None)
+        .await
+        .expect("cut shell output");
+    assert!(cut.truncated, "the retained buffer was cut");
+    let full = client
+        .shell_output(&key, None, "sh_full", None, None)
+        .await
+        .expect("full shell output");
+    assert!(!full.truncated);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn message_pages_default_to_fifty_without_a_clamp() {
+    let mut settings = config();
+    let many: Vec<serde_json::Value> = (0..60)
+        .map(|index| json!({"id": format!("msg_{index}"), "type": "user", "time": {"created": 1.0}, "text": "hi"}))
+        .collect();
+    settings.messages.insert("ses_shared".into(), many);
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let page = client
+        .list_raw_messages(
+            &key,
+            &MessageQuery {
+                limit: None,
+                order: None,
+                cursor: None,
+                kind: None,
+            },
+        )
+        .await
+        .expect("default page");
+    assert_eq!(page.data.len(), 50, "the real default page size is 50");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn events_without_ids_get_unique_ids() {
+    let server = FakeServer::start(config()).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let mut stream = client.event_stream().await.expect("subscribe");
+    let _connected = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("connected before timeout")
+        .expect("connected event")
+        .expect("decode connected");
+
+    server
+        .state()
+        .emit(json!({"type": "session.text.delta", "data": {"sessionID": "ses_shared", "assistantMessageID": "msg_assistant", "ordinal": 0, "delta": "one"}}))
+        .await
+        .expect("emit first");
+    server
+        .state()
+        .emit(json!({"type": "session.text.delta", "data": {"sessionID": "ses_shared", "assistantMessageID": "msg_assistant", "ordinal": 0, "delta": "two"}}))
+        .await
+        .expect("emit second");
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("event before timeout")
+            .expect("event")
+            .expect("decode envelope");
+        ids.push(event.id);
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "id-less events must not share one id: {ids:?}"
+    );
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn goal_pause_without_a_goal_is_admitted_not_rejected() {
+    let mut settings = config();
+    settings.goal_commands = true;
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let client = client_for(&server, server_id, epoch);
+    let target = target(server_id, epoch);
+
+    client
+        .run_command(&target, "goal", "pause", &[], &[], None)
+        .await
+        .expect("the real plugin admits the command; readback surfaces the failure");
+    let state = server.state();
+    let locked = state.lock().await;
+    assert_eq!(locked.command_runs.len(), 1);
+    assert!(locked.config.goals.is_empty(), "no goal was invented");
+    drop(locked);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn job_listing_carries_the_wire_session_id() {
+    let mut settings = config();
+    settings.shell_commands.push("cargo test".into());
+    let server = FakeServer::start(settings).await.expect("fake server");
+    let server_id = ServerId::new();
+    let client = client_for(&server, server_id, ConnectionEpoch::new(1));
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let jobs = client.list_jobs(&key).await.expect("list jobs");
+    assert_eq!(jobs[0].session_id.as_str(), "ses_shared");
+    server.shutdown();
+}
