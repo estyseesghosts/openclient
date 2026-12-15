@@ -515,6 +515,27 @@ fn settle_open_children(children: &mut [ToolCall]) -> bool {
     changed
 }
 
+/// The diagnostic event for a script call dropped past the
+/// per-parent cap, matching batch's `script-children-overflow`.
+fn script_overflow_event(
+    session: &SessionKey,
+    event: &Event,
+    created: Option<f64>,
+    message: &MessageId,
+    synthetic: &str,
+) -> ServerEvent {
+    ServerEvent {
+        created,
+        change: ServerChange::Other,
+        content: Some(LiveTranslator::content_update(
+            session,
+            event,
+            message.clone(),
+            ConversationChange::Diagnostic(diagnostic("script-children-overflow", synthetic)),
+        )),
+    }
+}
+
 /// The running child a script-call-started event opens: the same
 /// shape the batch projector builds from `tool_part`, marked
 /// executed because the live `"started"` fact is what the old
@@ -554,7 +575,7 @@ fn settle_script_child(
     children: &mut Vec<ToolCall>,
     synthetic: &str,
     payload: &ScriptCallResultPayload,
-) {
+) -> bool {
     let synthesized = synthesized_input(
         &canonical_name(&payload.name),
         &payload.ui.summary,
@@ -562,12 +583,12 @@ fn settle_script_child(
     );
     if let Some(child) = children.iter_mut().find(|child| child.id == synthetic) {
         apply_script_result(child, payload, synthesized);
-        return;
+        return true;
     }
     if children.len() >= MAX_SCRIPT_CHILDREN_PER_PARENT {
-        // Past the cap the call is dropped, as in batch; the parent
-        // replacement emitted for this event simply omits it.
-        return;
+        // Past the cap the call is dropped, as in batch; the caller
+        // emits the overflow diagnostic for it.
+        return false;
     }
     let metadata = tool_metadata(
         &payload.name,
@@ -592,6 +613,7 @@ fn settle_script_child(
     };
     apply_script_result(&mut child, payload, synthesized);
     children.push(child);
+    true
 }
 
 /// Settles one running script-internal call in place from its result
@@ -1883,20 +1905,39 @@ impl LiveTranslator {
                 };
                 let message = parent.message.clone();
                 let key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
-                let children = self.script_children.entry(key).or_default();
-                if !children.iter().any(|child| child.id == synthetic)
-                    && children.len() < MAX_SCRIPT_CHILDREN_PER_PARENT
+                let dropped = {
+                    let children = self.script_children.entry(key.clone()).or_default();
+                    if children.iter().any(|child| child.id == synthetic) {
+                        false
+                    } else if children.len() >= MAX_SCRIPT_CHILDREN_PER_PARENT {
+                        true
+                    } else {
+                        children.push(script_started_child(&payload, &synthetic));
+                        false
+                    }
+                };
+                let current: &[ToolCall] =
+                    self.script_children.get(&key).map_or(&[], Vec::as_slice);
+                let primary = match Self::children_change(&parent, &payload.parent_call_id, current)
                 {
-                    children.push(script_started_child(&payload, &synthetic));
-                }
-                match Self::children_change(&parent, &payload.parent_call_id, children) {
                     Ok(change) => ServerEvent {
                         created,
                         change: ServerChange::Other,
-                        content: Some(Self::content_update(session, event, message, change)),
+                        content: Some(Self::content_update(
+                            session,
+                            event,
+                            message.clone(),
+                            change,
+                        )),
                     },
                     Err(_) => plain(ServerChange::Other),
+                };
+                if dropped {
+                    self.pending.push_back(script_overflow_event(
+                        session, event, created, &message, &synthetic,
+                    ));
                 }
+                primary
             }
             amaretto_proto::events::SCRIPT_CALL_RESULT => {
                 let Some(payload) = payload_of::<ScriptCallResultPayload>(event) else {
@@ -1917,18 +1958,33 @@ impl LiveTranslator {
                 self.script_settled.insert(settled_key);
                 let message = parent.message.clone();
                 let key = (sid.as_str().to_owned(), payload.parent_call_id.clone());
-                let children = self.script_children.entry(key).or_default();
-                settle_script_child(children, &synthetic, &payload);
-                match Self::children_change(&parent, &payload.parent_call_id, children) {
-                    Ok(change) => ServerEvent {
-                        created,
-                        change: self
-                            .turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
-                            .unwrap_or(ServerChange::ToolFinished { session: sid }),
-                        content: Some(Self::content_update(session, event, message, change)),
-                    },
-                    Err(_) => plain(ServerChange::Other),
+                let (primary, dropped) = {
+                    let children = self.script_children.entry(key).or_default();
+                    let applied = settle_script_child(children, &synthetic, &payload);
+                    let primary =
+                        match Self::children_change(&parent, &payload.parent_call_id, children) {
+                            Ok(change) => ServerEvent {
+                                created,
+                                change: self
+                                    .turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
+                                    .unwrap_or(ServerChange::ToolFinished { session: sid }),
+                                content: Some(Self::content_update(
+                                    session,
+                                    event,
+                                    message.clone(),
+                                    change,
+                                )),
+                            },
+                            Err(_) => plain(ServerChange::Other),
+                        };
+                    (primary, !applied)
+                };
+                if dropped {
+                    self.pending.push_back(script_overflow_event(
+                        session, event, created, &message, &synthetic,
+                    ));
                 }
+                primary
             }
             amaretto_proto::events::TURN_STARTED => {
                 if let Some(payload) = payload_of::<TurnStartedPayload>(event) {
@@ -1960,6 +2016,8 @@ impl LiveTranslator {
                     .filter(|(owner, _)| owner == &ended_sid)
                     .map(|(_, parent)| parent.clone())
                     .collect();
+                let mut parents = parents;
+                parents.sort();
                 for parent_call_id in parents {
                     let key = (ended_sid.clone(), parent_call_id.clone());
                     let Some(loc) = self.tools.get(&key).cloned() else {
@@ -2953,6 +3011,66 @@ mod tests {
                 .any(|kind| kind == "script-children-overflow"),
             "overflow is diagnosed, not silent: {:?}",
             diagnostics(&records)
+        );
+    }
+
+    #[test]
+    fn live_script_children_past_the_cap_are_dropped_with_diagnostics() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        let overflow = MAX_SCRIPT_CHILDREN_PER_PARENT as i64;
+        for index in 0..(overflow + 2) {
+            translator.translate(
+                &key,
+                &script_started(
+                    4 + index,
+                    &format!("sc-{index}"),
+                    "read_file",
+                    "src/main.rs",
+                ),
+            );
+        }
+        let parent_key = (key.session().as_str().to_owned(), "call_1".to_owned());
+        assert_eq!(
+            translator.script_children.get(&parent_key).map(Vec::len),
+            Some(MAX_SCRIPT_CHILDREN_PER_PARENT)
+        );
+        let queued: Vec<ServerEvent> = translator.take_pending().into_iter().collect();
+        assert_eq!(queued.len(), 2, "one diagnostic per dropped start");
+        for event in &queued {
+            assert!(matches!(
+                content_change(event),
+                ConversationChange::Diagnostic(detail) if detail.kind() == "script-children-overflow"
+            ));
+        }
+        // A result for a call that was never admitted past the cap
+        // is dropped the same way, not synthesised into the list.
+        translator.translate(
+            &key,
+            &script_result(
+                4 + overflow + 2,
+                "sc-new",
+                "read_file",
+                false,
+                "body",
+                "1 lines",
+                "",
+            ),
+        );
+        let queued: Vec<ServerEvent> = translator.take_pending().into_iter().collect();
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            content_change(&queued[0]),
+            ConversationChange::Diagnostic(detail) if detail.kind() == "script-children-overflow"
+        ));
+        let children = translator
+            .script_children
+            .get(&parent_key)
+            .expect("children");
+        assert!(
+            !children.iter().any(|child| child.id == "call_1/s-1/sc-new"),
+            "the past-cap result was not synthesised into the list"
         );
     }
 
