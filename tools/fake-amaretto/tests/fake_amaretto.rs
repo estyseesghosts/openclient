@@ -8,6 +8,7 @@ use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EventNotif;
 use amaretto_proto::client::HelloReq;
 use amaretto_proto::client::HelloRes;
+use amaretto_proto::client::HistoryDirection;
 use amaretto_proto::client::ModelStatus;
 use amaretto_proto::client::Prompt;
 use amaretto_proto::client::PromptKind;
@@ -18,6 +19,8 @@ use amaretto_proto::client::SessionCreateReq;
 use amaretto_proto::client::SessionCreateRes;
 use amaretto_proto::client::SessionForkReq;
 use amaretto_proto::client::SessionForkRes;
+use amaretto_proto::client::SessionHistoryReq;
+use amaretto_proto::client::SessionHistoryRes;
 use amaretto_proto::client::SessionInputReq;
 use amaretto_proto::client::SessionListReq;
 use amaretto_proto::client::SessionListRes;
@@ -1027,5 +1030,71 @@ async fn replay_plus_live_interleaving_then_disconnect_reconnect_replay_window()
     assert_eq!(seqs, vec![1, 2, 3, 4]);
     assert_eq!(attach.live.blocks.len(), 1);
     assert_eq!(attach.live.blocks[0].text, "while gone");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_and_attach_pages_cut_at_the_byte_budget() {
+    let session = SessionScenario::new(session_meta("s-1"));
+    let (daemon, mut client) = daemon_with(session).await;
+    // Eight ~1 MiB events: count paging alone would return all
+    // eight in one page, the real daemon's 6 MiB budget does not.
+    for _ in 0..8 {
+        daemon.append_event(
+            "s-1",
+            amaretto_proto::events::USER_MESSAGE,
+            serde_json::json!({"content": [{"type": "text", "text": "x".repeat(1024 * 1024)}], "steer": false}),
+        );
+    }
+    let reply = client
+        .request(
+            20,
+            amaretto_proto::client::SESSION_HISTORY,
+            Some("s-1"),
+            serde_json::to_value(SessionHistoryReq {
+                direction: HistoryDirection::Newer,
+                cursor: None,
+                limit: 500,
+            })
+            .expect("history body"),
+        )
+        .await;
+    assert_eq!(reply.body["ok"], serde_json::json!(true), "{reply:?}");
+    let page: SessionHistoryRes =
+        serde_json::from_value(reply.body["result"].clone()).expect("history result");
+    assert!(page.has_more, "a page cut for size must say more remain");
+    assert!(
+        page.events.len() < 8,
+        "the byte budget cuts before the count limit: {} events",
+        page.events.len()
+    );
+    assert!(
+        serde_json::to_string(&page.events)
+            .expect("page serializes")
+            .len()
+            <= 6 * 1024 * 1024,
+        "the page fits the 6 MiB budget"
+    );
+    assert_eq!(page.events.first().expect("first event").seq, 1);
+
+    let attach = client.attach("s-1", 2000).await;
+    assert!(
+        attach.events.len() < 8,
+        "attach drops the oldest replay past the budget: {} events",
+        attach.events.len()
+    );
+    assert!(
+        attach.events.first().expect("first kept event").seq > 1,
+        "the dropped events are the oldest ones"
+    );
+    let notice = client.next("attach drop notice").await;
+    assert_eq!(notice.t, amaretto_proto::client::NOTICE);
+    assert!(
+        notice.body["text"]
+            .as_str()
+            .expect("notice text")
+            .contains("older history not shown"),
+        "{notice:?}"
+    );
     daemon.shutdown().await;
 }
