@@ -272,3 +272,25 @@ fn deleting_an_unknown_thread_is_refused() {
         "the deleted thread is gone: {reply}"
     );
 }
+
+#[test]
+fn an_ask_approval_carries_a_distinctive_string_id() {
+    let mut fake = Fake::spawn(&[]);
+    let thread = fake.thread();
+    fake.send(&format!(
+        r#"{{"id":2,"method":"turn/start","params":{{"threadId":"{thread}","input":[{{"type":"text","text":"ASK"}}]}}}}"#
+    ));
+    let request = fake
+        .until("requestApproval")
+        .pop()
+        .expect("the approval request");
+    assert!(
+        request.contains("\"id\":\"approval-") && !request.contains("\"id\":0"),
+        "the approval id cannot collide with a numeric client id: {request}"
+    );
+    let approval = extract_id(&request);
+    fake.send(&format!(
+        r#"{{"id":"{approval}","result":{{"decision":"decline"}}}}"#
+    ));
+    fake.until("turn/completed");
+}

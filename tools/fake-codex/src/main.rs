@@ -167,7 +167,7 @@ impl Server {
         if words.contains("CRASH") {
             std::process::exit(3);
         } else if words.contains("ASK") {
-            let id = json!(0);
+            let id = json!(self.id("approval"));
             send(
                 json!({ "id": id, "method": "item/commandExecution/requestApproval",
                 "params": { "threadId": thread, "turnId": turn_id, "itemId": "cmd",
