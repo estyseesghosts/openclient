@@ -1,31 +1,48 @@
 ﻿# core-consumer dependency evidence (cleanup-4 Task 13)
 
-Generated with `cargo tree -p core-consumer -e normal --locked --depth 1` on
-Windows, November 27, 2026.
+Generated with `cargo tree -p core-consumer -e normal --locked --depth 1`
+on 2026-12-15. Paths are relative to the repository root.
 
-## Direct public dependencies (depth 1)
+## Direct dependencies (depth 1)
 
 ```text
-core-consumer v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\tools\core-consumer)
-├── client-core v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\client-core)
-├── fake-opencode v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\tools\fake-server)
-├── identity v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\identity)
-├── interactions v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\interactions)
-├── presentation v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\presentation)
-├── protocol-v2 v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\protocol-v2)
-├── runtime v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\runtime)
+core-consumer v0.2.2 (tools/core-consumer)
+├── backend-opencode v0.2.2 (crates/backend-opencode)
+├── client-core v0.2.2 (crates/client-core)
+├── fake-opencode v0.2.2 (tools/fake-server)
+├── harness-api v0.2.2 (crates/harness-api)
+├── identity v0.2.2 (crates/identity)
+├── interactions v0.2.2 (crates/interactions)
+├── presentation v0.2.2 (crates/presentation)
+├── protocol-v2 v0.2.2 (crates/protocol-v2)
+├── runtime v0.2.2 (crates/runtime)
 ├── serde_json v1.0.154
-├── storage-redb v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\storage-redb)
+├── storage-redb v0.2.2 (crates/storage-redb)
 ├── tokio v1.54.1
-└── transport v0.1.8 (C:\Users\terezi\workdir\opencode-stuff\sandcat\crates\transport)
+└── transport v0.2.2 (crates/transport)
 ```
+
+Dev-dependencies are `sha2` and `tempfile`, used only by the integration
+tests under `tools/core-consumer/tests/`.
+
+`fake-opencode` is a normal dependency of this crate, not a dev-dependency.
+The scenario harness in `src/` (fixtures, server construction and fault
+injection) is compiled into the library and the binary that runs the
+conformance suite, so moving it to dev-dependencies would stop the binary
+from building. It is test-support machinery for the suite, but it is not
+test-gated in Cargo terms, and no production consumer should link it.
+
+`backend-opencode` and `harness-api` are direct dependencies too. The
+consumer wires the OpenCode connector and decodes history through
+`backend-opencode`, and builds drafts and answers through `harness-api`.
+Any copy of the earlier list that omitted them was wrong in that direction.
 
 ## Forbidden renderer search
 
 Command:
 
 ```sh
-cargo tree -p core-consumer -e normal --locked | Select-String -Pattern 'gpui|silvestris|makepad|ratatui|apps/desktop'
+cargo tree -p core-consumer -e normal --locked | grep -E 'gpui|silvestris|makepad|ratatui|apps/desktop'
 ```
 
 Result: no matches.
@@ -35,7 +52,9 @@ Result: no matches.
 Margarita-rs needs the shared non-renderer stack only:
 
 ```text
+backend-opencode
 client-core
+harness-api
 identity
 interactions
 presentation
@@ -45,5 +64,7 @@ storage-redb
 transport
 ```
 
-`fake-opencode` is a test-only dependency of the conformance consumer. The
-desktop application, GPUI, Silvestris, Makepad and Ratatui are not required.
+`fake-opencode` is excluded from that set. It exists so the conformance
+suite can run against a deterministic server, and a production client
+talks to a real server instead. The desktop application, GPUI, Silvestris,
+Makepad and Ratatui are not required either.

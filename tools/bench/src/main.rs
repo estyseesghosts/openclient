@@ -43,11 +43,36 @@ struct Iterations(usize);
 
 impl Iterations {
     fn from_env() -> Self {
-        let value = std::env::var("SANDCAT_BENCH_ITERATIONS")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or(64);
-        Self(value.max(1))
+        let raw = std::env::var("SANDCAT_BENCH_ITERATIONS").ok();
+        let (iterations, warning) = Self::parse(raw.as_deref());
+        if let Some(warning) = warning {
+            eprintln!(
+                "warning: SANDCAT_BENCH_ITERATIONS {warning}; using {} iterations",
+                iterations.0
+            );
+        }
+        iterations
+    }
+
+    /// Parses an optional iteration count, returning the fallback and a
+    /// warning describing it whenever the supplied value cannot be used
+    /// as given. Absence of a value is not a fallback.
+    fn parse(raw: Option<&str>) -> (Self, Option<String>) {
+        const DEFAULT_ITERATIONS: usize = 64;
+        match raw {
+            None => (Self(DEFAULT_ITERATIONS), None),
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(count) if count > 0 => (Self(count), None),
+                Ok(_) => (
+                    Self(1),
+                    Some(format!("{raw:?} is not positive and was clamped to 1")),
+                ),
+                Err(error) => (
+                    Self(DEFAULT_ITERATIONS),
+                    Some(format!("{raw:?} is not a valid count ({error})")),
+                ),
+            },
+        }
     }
 }
 
@@ -467,6 +492,15 @@ fn redaction_document(count: usize) -> Value {
     Value::Array(entries)
 }
 
+/// Builds a fresh projection and refreshes it once, so every call pays the
+/// cold projection cost. Reusing one projection across iterations would let
+/// revision-matched rows hit the cache and measure only the warm walk.
+fn cold_projection_refresh(store: &ConversationStore) -> projection::Projection {
+    let mut projection = projection::Projection::new(session());
+    let _ = projection.refresh(store);
+    projection
+}
+
 /// Runs every benchmark and returns the measured stats.
 fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
     let mut results = Vec::new();
@@ -515,9 +549,8 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
     }));
 
     let store = conversation(10_000);
-    let mut projection = projection::Projection::new(session());
     results.push(measure("projection_refresh_10k", iterations, || {
-        let _ = projection.refresh(&store);
+        std::hint::black_box(cold_projection_refresh(&store).items().len());
     }));
 
     for (scale, name) in [
@@ -530,9 +563,8 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
         store
             .apply_snapshot(ticket, coding_messages(scale))
             .expect("same session");
-        let mut projection = projection::Projection::new(session());
         results.push(measure(name, iterations, || {
-            let _ = projection.refresh(&store);
+            std::hint::black_box(cold_projection_refresh(&store).items().len());
         }));
     }
 
@@ -711,7 +743,7 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
         "the fixture must be one mergeable tool run"
     );
     results.push(measure("merge_tool_run_1k", iterations, || {
-        let _ = merge_projection.refresh(&merge_store);
+        std::hint::black_box(cold_projection_refresh(&merge_store).items().len());
     }));
 
     (results, work)
@@ -735,7 +767,8 @@ fn report(results: &[Stats], work: WorkCounts) -> Value {
     serde_json::json!({
         "schema_version": 1,
         "workload": "headless deterministic core paths; renderer frame timing not measured",
-        "rust_version": env!("CARGO_PKG_RUST_VERSION"),
+        "rust_version": env!("SANDCAT_BENCH_RUSTC_VERSION"),
+        "rust_msrv": env!("CARGO_PKG_RUST_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
@@ -781,6 +814,59 @@ mod tests {
         assert!(stats.p50_ns <= stats.p95_ns);
         assert!(stats.p95_ns <= stats.p99_ns);
         assert!(stats.p99_ns <= stats.max_ns);
+    }
+
+    #[test]
+    fn invalid_iteration_counts_fall_back_with_a_warning() {
+        let (iterations, warning) = Iterations::parse(Some("not-a-number"));
+        assert_eq!(iterations, Iterations(64));
+        assert!(warning.is_some(), "the fallback must be reported");
+
+        let (iterations, warning) = Iterations::parse(Some("0"));
+        assert_eq!(iterations, Iterations(1));
+        assert!(warning.is_some(), "the clamp must be reported");
+
+        let (iterations, warning) = Iterations::parse(Some("12"));
+        assert_eq!(iterations, Iterations(12));
+        assert!(warning.is_none());
+
+        let (iterations, warning) = Iterations::parse(None);
+        assert_eq!(iterations, Iterations(64));
+        assert!(
+            warning.is_none(),
+            "an absent value is the default, not a fallback"
+        );
+    }
+
+    #[test]
+    fn cold_projection_refresh_recomputes_every_message_on_every_call() {
+        let store = super::conversation(4);
+        for _ in 0..2 {
+            let projection = super::cold_projection_refresh(&store);
+            assert_eq!(
+                projection.recomputed_last(),
+                4,
+                "a reused projection would recompute zero messages on repeats"
+            );
+            assert_eq!(projection.items().len(), 4);
+        }
+    }
+
+    #[test]
+    fn report_records_the_build_toolchain_not_the_manifest_msrv() {
+        let reported = super::report(&[], super::WorkCounts::default());
+        let toolchain = reported["rust_version"]
+            .as_str()
+            .expect("report names the toolchain as a string");
+        assert!(
+            toolchain.starts_with("rustc "),
+            "expected a full rustc version line, got {toolchain:?}"
+        );
+        assert_eq!(
+            reported["rust_msrv"].as_str(),
+            Some(env!("CARGO_PKG_RUST_VERSION")),
+            "the declared minimum stays available under its own name"
+        );
     }
 
     #[test]

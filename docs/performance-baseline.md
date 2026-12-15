@@ -30,7 +30,12 @@ fixture construction is not included.
 | `redact_settings_1k` | 1.03 | 1.18 | 1.45 | 1.45 |
 
 `projection_refresh_10k` recomputes a full projection over 10,000 canonical
-messages. It is deliberately reported as-is: the current projector preserves
+messages. Each iteration builds a fresh projection, so the samples measure
+the cold recompute rather than revision-matched cache reuse; the same holds
+for `coding_refresh_*` and `merge_tool_run_1k`. Samples published before
+that fix reused one projection across iterations and mostly measured the
+warm walk, so they are not comparable with fresh runs of those workloads.
+It is deliberately reported as-is: the current projector preserves
 row identity and avoids re-projecting unchanged messages, but it still walks
 the full message list to build the next item vector. This is a known cost and
 the reason renderer work must be driven by the returned `ChangeSet` rather than
