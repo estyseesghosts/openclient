@@ -453,13 +453,53 @@ async fn a_lagged_broadcast_subscriber_recovers_the_latest_snapshot() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let lagged = tokio::time::timeout(Duration::from_secs(10), updates.recv())
-        .await
-        .expect("the lagged delivery must arrive instead of hanging");
-    assert!(
-        matches!(lagged, Err(broadcast::error::RecvError::Lagged(_))),
-        "the test must actually outrun the broadcast buffer"
-    );
+    // `registry.snapshot` reads the supervisor watch directly, so the
+    // settled check above can pass before the forwarder has forwarded
+    // the final values. Keep driving forwards past capacity (refilling
+    // the observed buffer between attempts) until the lag is actually
+    // delivered to this receiver, instead of assuming one batch did it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut lagged = false;
+    while !lagged {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the receiver never lagged after {index} emits"
+        );
+        for _ in 0..20 {
+            let status = if index.is_multiple_of(2) {
+                "busy"
+            } else {
+                "idle"
+            };
+            fake.state()
+                .emit(serde_json::json!({
+                    "id": format!("evt_lag_{index}"),
+                    "created": 10.0 + f64::from(index),
+                    "type": "session.status",
+                    "data": {
+                        "sessionID": "ses_shared",
+                        "status": {"type": status}
+                    }
+                }))
+                .await
+                .expect("emit status past capacity");
+            index += 1;
+        }
+        while updates.len() < 256 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the broadcast buffer never refilled after {index} emits"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        match tokio::time::timeout(Duration::from_secs(1), updates.recv()).await {
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => lagged = true,
+            Ok(Ok(_)) => {}
+            Ok(Err(broadcast::error::RecvError::Closed)) => panic!("registry updates closed"),
+            Err(_) => {}
+        }
+    }
+    assert!(lagged, "the test must actually outrun the broadcast buffer");
     assert_eq!(
         registry.snapshot(id).expect("latest").status,
         ConnectionStatus::Ready

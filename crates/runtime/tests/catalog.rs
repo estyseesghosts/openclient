@@ -1156,6 +1156,16 @@ async fn an_activity_change_during_a_list_response_wins() {
         })
     })
     .await;
+    // B must be observed busy before the post-release sentinel toggles
+    // it idle; otherwise the sentinel predicate (B idle) is already
+    // satisfied by the initial snapshot and proves nothing.
+    wait_for(&mut updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == "ses_b"
+                && summary.activity == runtime::SessionActivity::Busy
+        })
+    })
+    .await;
 
     let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
