@@ -657,7 +657,7 @@ mod plain_fork {
             model: None,
             pending_agent: None,
             pending_model: None,
-            cost: 0.0,
+            cost: None,
             tokens: harness_api::Usage::default(),
             outcome: None,
             title: Some("plain".into()),

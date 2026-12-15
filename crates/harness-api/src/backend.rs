@@ -233,8 +233,9 @@ pub struct SessionRecord {
     /// Model switch recorded but not yet in effect: the reference
     /// the next user message applies. `None` when none is pending.
     pub pending_model: Option<ModelRef>,
-    /// Accumulated cost in US dollars.
-    pub cost: f64,
+    /// Accumulated cost in US dollars, when the harness reports one.
+    /// `None` means not reported, never a reported zero.
+    pub cost: Option<f64>,
     /// Accumulated token usage.
     pub tokens: Usage,
     /// Outcome of the last execution.
@@ -362,8 +363,8 @@ pub struct Generated {
     pub text: String,
     /// Token usage counted toward the session.
     pub tokens: Usage,
-    /// Cost in US dollars.
-    pub cost: f64,
+    /// Cost in US dollars, when the harness reports one.
+    pub cost: Option<f64>,
 }
 
 /// The next live event, or `None` once the stream ends.

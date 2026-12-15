@@ -232,7 +232,7 @@ pub(crate) fn session_record(
         model,
         pending_agent,
         pending_model,
-        cost: status.and_then(|status| status.cost_usd).unwrap_or(0.0),
+        cost: status.and_then(|status| status.cost_usd),
         tokens,
         outcome: None,
         title: meta.title.clone(),

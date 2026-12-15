@@ -163,8 +163,8 @@ pub enum SideQuestionOutcome {
         text: String,
         /// Token usage counted toward the session.
         tokens: harness_api::Usage,
-        /// Cost in US dollars.
-        cost: f64,
+        /// Cost in US dollars, when the harness reports one.
+        cost: Option<f64>,
     },
     /// A local rule refused the request before dispatch.
     Refused {

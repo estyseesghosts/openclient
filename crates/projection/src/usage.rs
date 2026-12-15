@@ -257,8 +257,9 @@ pub struct ModelContextLimit {
 pub struct UsageSnapshot {
     /// Lifetime server totals for the session.
     pub lifetime: Usage,
-    /// Lifetime server-reported cost in US dollars.
-    pub cost: f64,
+    /// Lifetime server-reported cost in US dollars. `None` means the
+    /// server did not report a cost, which is not a reported zero.
+    pub cost: Option<f64>,
     /// Occupancy at the latest step.
     pub context: Context,
     /// Message-derived figures.
@@ -274,7 +275,7 @@ pub struct UsageSnapshot {
 pub fn usage_snapshot(
     messages: &MessageUsage,
     lifetime: &Usage,
-    cost: f64,
+    cost: Option<f64>,
     models: &[ModelContextLimit],
     loaded_only: bool,
     stale: bool,
@@ -401,7 +402,7 @@ mod tests {
             input: 9_999.0,
             ..Usage::default()
         };
-        let snapshot = usage_snapshot(&usage, &lifetime, 0.5, &catalog(), false, false);
+        let snapshot = usage_snapshot(&usage, &lifetime, Some(0.5), &catalog(), false, false);
         let Context::Measured {
             tokens,
             limit,
@@ -418,7 +419,7 @@ mod tests {
     #[test]
     fn a_model_without_a_limit_has_tokens_but_no_percentage() {
         let usage = read(&[user("msg_u1"), step("msg_a1", "new", 1.0, &[])]);
-        let snapshot = usage_snapshot(&usage, &Usage::default(), 0.0, &catalog(), true, false);
+        let snapshot = usage_snapshot(&usage, &Usage::default(), None, &catalog(), true, false);
         assert!(matches!(
             snapshot.context,
             Context::Measured {
@@ -440,7 +441,7 @@ mod tests {
         assert_eq!(done.latest_step, None);
         assert_eq!(done.since_compaction, Some(0.0));
         assert_eq!(done.last_compaction_ms, Some(7.0));
-        let snapshot = usage_snapshot(&done, &Usage::default(), 0.0, &catalog(), false, false);
+        let snapshot = usage_snapshot(&done, &Usage::default(), None, &catalog(), false, false);
         assert_eq!(snapshot.context, Context::AwaitingStep);
     }
 
@@ -450,8 +451,9 @@ mod tests {
         absent.as_object_mut().expect("object").remove("tokens");
         let usage = read(&[user("msg_u1"), absent, step("msg_a2", "old", -1.0, &[])]);
         assert_eq!(usage.latest_step, None);
-        let snapshot = usage_snapshot(&usage, &Usage::default(), 0.0, &catalog(), false, false);
+        let snapshot = usage_snapshot(&usage, &Usage::default(), None, &catalog(), false, false);
         assert_eq!(snapshot.context, Context::Unknown);
+        assert_eq!(snapshot.cost, None, "unreported cost is absent, never zero");
     }
 
     #[test]
