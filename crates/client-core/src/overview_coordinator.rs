@@ -57,7 +57,7 @@ impl OverviewCoordinator {
                     .localities
                     .get(&snapshot.server)
                     .copied()
-                    .unwrap_or(ServerLocality::Local),
+                    .unwrap_or(ServerLocality::Unknown),
             })
             .collect();
         self.overview.refresh(&inputs)
