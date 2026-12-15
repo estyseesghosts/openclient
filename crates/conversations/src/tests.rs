@@ -1243,3 +1243,27 @@ fn failed_gap_delta_rolls_back_pads_on_a_preexisting_entry() {
         Err(ConversationError::OrdinalTooLarge)
     );
 }
+
+#[test]
+fn removing_an_unknown_entry_tombstones_without_an_update_record() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let ticket = store.snapshot_ticket();
+    let outcome = store
+        .apply_event(&event(
+            &s,
+            "remove-ghost",
+            ConversationChange::EntryRemoved(item(&s, "ghost")),
+        ))
+        .unwrap();
+    assert!(matches!(outcome, EventOutcome::Changed { .. }));
+    assert!(
+        store.drain_changes().is_empty(),
+        "a tombstone for an absent item is not an entry update"
+    );
+    // The tombstone still blocks the stale page that carried the item.
+    store
+        .apply_snapshot(ticket, vec![user(&s, "ghost", "stale")])
+        .unwrap();
+    assert_eq!(store.messages().count(), 0);
+}

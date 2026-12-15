@@ -175,8 +175,13 @@ impl ConversationStore {
                             self.part_ordinals
                                 .retain(|(part_item, _), _| part_item != item);
                             self.record_full_rebuild();
+                            true
+                        } else {
+                            // Absent: only the tombstone is recorded (see
+                            // the caller). No entry changed, so no update
+                            // record is owed.
+                            false
                         }
-                        true
                     }
                     ConversationChange::TextStarted { target, kind } => {
                         self.ensure_part(target, *kind)?
@@ -380,6 +385,18 @@ impl ConversationStore {
             }
             self.touch(id);
             self.record_updated(id);
+            Ok(EventOutcome::Changed {
+                revision: self.revision,
+            })
+        } else if !existed_before
+            && matches!(event.change(), ConversationChange::EntryRemoved(_))
+        {
+            // Tombstone-only removal of a never-seen item: advance the
+            // revision so the tombstone orders after earlier snapshot
+            // tickets, and record it, but emit no updated entry and no
+            // payload touch for a row that never existed here.
+            self.bump_revision();
+            self.record_removal(id);
             Ok(EventOutcome::Changed {
                 revision: self.revision,
             })
