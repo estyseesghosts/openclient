@@ -108,6 +108,8 @@ pub struct FakeConfig {
     pub commands: Vec<Value>,
     /// Retained shell output keyed by server shell id.
     pub shell_outputs: HashMap<String, String>,
+    /// Shell ids whose retained output was cut, reported as truncated.
+    pub shell_truncated: Vec<String>,
     /// Artificial delay before answering any request.
     pub request_delay: Option<Duration>,
     /// If set, `GET /api/info` fails with this status.
@@ -234,6 +236,7 @@ impl Default for FakeConfig {
             diffs_failure: None,
             commands: Vec::new(),
             shell_outputs: HashMap::new(),
+            shell_truncated: Vec::new(),
             request_delay: None,
             info_failure: None,
             prompt_gate: None,
@@ -559,8 +562,13 @@ impl FakeConfig {
         permissions.insert("ses_child_running".into(), vec![json!({
             "id": "perm_1", "sessionID": "ses_child_running",
             "action": "shell", "resources": ["/home/terezi/workdir/acceptance/crates/cache/target"],
-            "save": ["once", "always"],
+            "save": ["/home/terezi/workdir/acceptance/crates/cache/target/**"],
             "message": "Run cargo test in the acceptance project?"
+        }), json!({
+            "id": "perm_2", "sessionID": "ses_child_running",
+            "action": "shell", "resources": ["/home/terezi/workdir/acceptance/crates/cache/target"],
+            "save": [],
+            "message": "Run the formatter? It cannot be remembered."
         })]);
         let mut forms = HashMap::new();
         forms.insert(
@@ -837,10 +845,32 @@ impl FakeServerState {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let id = event
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("evt_fake");
+        let id = event.get("id").and_then(Value::as_str).map_or_else(
+            || {
+                static NEXT_FAKE_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                format!(
+                    "evt_fake_{}",
+                    NEXT_FAKE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                )
+            },
+            str::to_owned,
+        );
+        // The generated id rides inside the payload too: the envelope
+        // contract requires it there, not only on the SSE id line.
+        let owned;
+        let event = if event.get("id").is_none() {
+            owned = {
+                let mut copy = event.clone();
+                if let Some(object) = copy.as_object_mut() {
+                    object.insert("id".into(), json!(id));
+                }
+                copy
+            };
+            &owned
+        } else {
+            event
+        };
         let data = serde_json::to_string(event).map_err(Box::new)?;
         Ok(format!("id: {id}\nevent: {kind}\ndata: {data}\n\n"))
     }
@@ -1223,7 +1253,7 @@ async fn list_sessions(
             sessions.retain(|session| session["parentID"] == parent);
         }
     }
-    let (data, cursor) = page_of(sessions, &query, false);
+    let (data, cursor) = page_of(sessions, &query, false, 200);
     let gate = state.config.sessions_gate.clone();
     drop(state);
     if let Some(gate) = gate {
@@ -1461,14 +1491,18 @@ async fn run_command(
                 state.config.goals.remove(&session_id);
             }
             "pause" | "resume" => {
-                let Some(goal) = state.config.goals.get_mut(&session_id) else {
-                    return StatusCode::BAD_REQUEST.into_response();
-                };
-                goal["status"] = if text == "pause" {
-                    json!("paused")
-                } else {
-                    json!("active")
-                };
+                // The real plugin admits the command (204) and fails
+                // inside execution when there is no goal; the backend
+                // readback then reports the unconfirmed change. A bare
+                // 400 here exercised a rejection the real server never
+                // sends, so admit and leave the goal untouched.
+                if let Some(goal) = state.config.goals.get_mut(&session_id) {
+                    goal["status"] = if text == "pause" {
+                        json!("paused")
+                    } else {
+                        json!("active")
+                    };
+                }
             }
             _ => {
                 let objective = text
@@ -1573,7 +1607,7 @@ async fn list_messages(
                 .is_some_and(|value| value == kind)
         });
     }
-    let (data, mut cursor) = page_of(messages, &query, true);
+    let (data, mut cursor) = page_of(messages, &query, true, 50);
     if let Some(next) = &state.config.messages_next_cursor_override {
         cursor["next"] = Value::String(next.clone());
     }
@@ -1625,6 +1659,12 @@ struct PromptBody {
     delivery: Option<String>,
     #[serde(default)]
     files: Vec<Value>,
+    #[serde(default)]
+    agents: Vec<Value>,
+    #[serde(default)]
+    resume: Option<bool>,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1685,13 +1725,41 @@ async fn prompt(
             &session_id,
         );
     }
-    let inbox_id = format!("msg_inbox_{}", state.admitted_prompts.len() + 1);
+    if let Some(client_id) = &body.id {
+        if let Some(existing) = state
+            .admitted_prompts
+            .iter()
+            .find(|admitted| admitted.get("id").and_then(Value::as_str) == Some(client_id))
+        {
+            if existing.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str()) {
+                // Same-session retry of one client id: the original
+                // admission stands, nothing is admitted twice.
+                let existing = existing.clone();
+                return Json(json!({ "data": existing })).into_response();
+            }
+            let conflict = json!({
+                "_tag": "ConflictError",
+                "id": client_id,
+                "message": format!("ConflictError: prompt id {client_id} already admitted elsewhere")
+            });
+            return (StatusCode::CONFLICT, Json(conflict)).into_response();
+        }
+    }
+    let inbox_id = body
+        .id
+        .clone()
+        .unwrap_or_else(|| format!("msg_inbox_{}", state.admitted_prompts.len() + 1));
     let admitted = json!({
         "id": inbox_id,
         "sessionID": session_id,
         "time": {"created": 1.0},
         "type": "user",
-        "payload": {"text": body.text, "files": body.files},
+        "payload": {
+            "text": body.text,
+            "files": body.files,
+            "agents": body.agents,
+            "resume": body.resume,
+        },
         "delivery": body.delivery.unwrap_or_else(|| "queue".into())
     });
     state.admitted_prompts.push(admitted.clone());
@@ -2394,6 +2462,16 @@ async fn list_jobs(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(jobs) = state.config.session_jobs.get(&session) {
+        let jobs: Vec<Value> = jobs
+            .iter()
+            .map(|job| {
+                let mut job = job.clone();
+                if job.get("sessionID").is_none() {
+                    job["sessionID"] = json!(session);
+                }
+                job
+            })
+            .collect();
         return Json(json!({ "data": jobs })).into_response();
     }
     let jobs: Vec<Value> = state
@@ -2403,7 +2481,7 @@ async fn list_jobs(
         .enumerate()
         .map(|(index, command)| {
             json!({"id": format!("job_{index}"), "kind": "shell", "status": "running",
-                "command": command})
+                "sessionID": session, "command": command})
         })
         .collect();
     Json(json!({ "data": jobs })).into_response()
@@ -2589,6 +2667,25 @@ async fn reply_permission(
         );
     }
     let _ = body.message;
+    // A real server answers 404 once a request is no longer pending:
+    // unknown and already-answered requests alike.
+    let pending = state
+        .config
+        .permissions
+        .get(&session_id)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("id").and_then(Value::as_str) == Some(request_id.as_str()))
+        });
+    if !pending {
+        return not_found(
+            "PermissionNotFoundError",
+            "requestID",
+            &request_id,
+            &session_id,
+        );
+    }
     // A real server stops listing a request once it is answered.
     remove_by_id(&mut state.config.permissions, &session_id, &request_id);
     state.permission_replies.push((request_id, body.decision));
@@ -2775,9 +2872,7 @@ async fn switch_model(
 #[derive(Deserialize, Default)]
 struct DiffQuery {
     from: Option<String>,
-    #[allow(dead_code)]
     to: Option<String>,
-    #[allow(dead_code)]
     context: Option<String>,
 }
 
@@ -2832,10 +2927,111 @@ async fn shell_output(
             "output": &output[start..end],
             "cursor": end,
             "size": size,
-            "truncated": false
+            "truncated": state.config.shell_truncated.contains(&shell_id)
         }
     }))
     .into_response()
+}
+
+/// Trims each hunk to `context` unchanged lines around its changes,
+/// recomputing the hunk header counts, as the real diff endpoint does.
+fn apply_diff_context(patch: &str, context: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut header: Option<(u64, u64, String)> = None;
+    let mut body: Vec<String> = Vec::new();
+    let mut old_count = 0u64;
+    let mut new_count = 0u64;
+    fn flush(
+        out: &mut Vec<String>,
+        header: &mut Option<(u64, u64, String)>,
+        body: &mut Vec<String>,
+        old_count: u64,
+        new_count: u64,
+    ) {
+        if let Some((old_start, new_start, rest)) = header.take() {
+            out.push(format!(
+                "@@ -{old_start},{old_count} +{new_start},{new_count} @@{rest}"
+            ));
+            out.append(body);
+        }
+    }
+    let (mut pending, mut seen_change) = (Vec::<String>::new(), false);
+    for line in patch.lines() {
+        if let Some((old_start, new_start, rest)) = parse_hunk_header(line) {
+            // Trailing context of the previous hunk: keep the first `context`.
+            pending.truncate(context);
+            body.extend(pending.drain(..));
+            flush(&mut out, &mut header, &mut body, old_count, new_count);
+            old_count = 0;
+            new_count = 0;
+            seen_change = false;
+            header = Some((old_start, new_start, rest));
+            continue;
+        }
+        if header.is_none() {
+            out.push(line.to_owned());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(' ') {
+            let _ = rest;
+            pending.push(line.to_owned());
+            continue;
+        }
+        if line.starts_with('+') || line.starts_with('-') {
+            if seen_change {
+                // Middle run: keep up to `context` lines at each end.
+                if pending.len() > 2 * context {
+                    let tail: Vec<String> = pending.split_off(pending.len() - context);
+                    pending.truncate(context);
+                    pending.extend(tail);
+                }
+            } else {
+                // Leading run: keep the last `context` lines.
+                if pending.len() > context {
+                    pending.drain(..pending.len() - context);
+                }
+                seen_change = true;
+            }
+            for kept in pending.drain(..) {
+                body.push(kept);
+                old_count += 1;
+                new_count += 1;
+            }
+            body.push(line.to_owned());
+            if line.starts_with('+') {
+                new_count += 1;
+            } else {
+                old_count += 1;
+            }
+            continue;
+        }
+        // Other lines (for example the no-newline marker) ride along.
+        body.extend(pending.drain(..));
+        body.push(line.to_owned());
+    }
+    pending.truncate(context);
+    body.extend(pending);
+    flush(&mut out, &mut header, &mut body, old_count, new_count);
+    let mut result = out.join("\n");
+    if patch.ends_with('\n') && !result.is_empty() {
+        result.push('\n');
+    }
+    result
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u64, u64, String)> {
+    let mut segments = line.split("@@");
+    if !segments.next()?.is_empty() {
+        return None;
+    }
+    let inner = segments.next()?.trim();
+    let rest = segments.next().unwrap_or("");
+    let mut ranges = inner.split_whitespace();
+    let old = ranges.next()?.strip_prefix('-')?;
+    let old_start: u64 = old.split(',').next()?.parse().ok()?;
+    let new = ranges.next()?.strip_prefix('+')?;
+    let new_start: u64 = new.split(',').next()?.parse().ok()?;
+    Some((old_start, new_start, rest.to_owned()))
 }
 
 async fn session_diff(
@@ -2864,16 +3060,28 @@ async fn session_diff(
             &session_id,
         );
     }
-    let key = query
-        .from
-        .map_or_else(|| session_id.clone(), |from| format!("{session_id}:{from}"));
-    let items = state
-        .config
-        .diffs
-        .get(&key)
-        .or_else(|| state.config.diffs.get(&session_id))
-        .cloned()
-        .unwrap_or_default();
+    // Keyed on the requested boundary: a miss is an empty diff, never
+    // the session-wide one. The session-wide entry answers only a
+    // request that names no boundary.
+    let key = match (&query.from, &query.to) {
+        (Some(from), Some(to)) => format!("{session_id}:{from}:{to}"),
+        (Some(from), None) => format!("{session_id}:{from}"),
+        (None, Some(to)) => format!("{session_id}::{to}"),
+        (None, None) => session_id.clone(),
+    };
+    let mut items = state.config.diffs.get(&key).cloned().unwrap_or_default();
+    if let Some(context) = query
+        .context
+        .as_deref()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        for item in &mut items {
+            if let Some(patch) = item.get("patch").and_then(Value::as_str) {
+                let patch = apply_diff_context(patch, context);
+                item["patch"] = json!(patch);
+            }
+        }
+    }
     Json(json!({ "data": items })).into_response()
 }
 
@@ -2955,6 +3163,21 @@ async fn cancel_inbox(
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn pending_form(items: &Vec<Value>, form_id: &str) -> bool {
+    items
+        .iter()
+        .any(|item| item.get("id").and_then(Value::as_str) == Some(form_id))
+}
+
+fn form_already_settled(form_id: &str) -> Response {
+    let body = json!({
+        "_tag": "FormAlreadySettledError",
+        "id": form_id,
+        "message": format!("FormAlreadySettledError: {form_id}")
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 #[derive(Deserialize)]
 struct FormReplyBody {
     answer: Value,
@@ -2979,6 +3202,26 @@ async fn reply_form(
                 "GlobalFormWithoutLocation",
             );
         };
+        let pending = state
+            .config
+            .location_forms
+            .get(&directory)
+            .is_some_and(|items| pending_form(items, &form_id));
+        if !pending {
+            let settled = state
+                .location_form_replies
+                .iter()
+                .any(|(dir, id, _)| dir == &directory && id == &form_id)
+                || state
+                    .location_form_cancels
+                    .iter()
+                    .any(|(dir, id)| dir == &directory && id == &form_id);
+            return if settled {
+                form_already_settled(&form_id)
+            } else {
+                not_found("FormNotFoundError", "id", &form_id, &session_id)
+            };
+        }
         if let Some(items) = state.config.location_forms.get_mut(&directory) {
             items.retain(|item| item.get("id").and_then(Value::as_str) != Some(&form_id));
         }
@@ -2994,6 +3237,23 @@ async fn reply_form(
             &session_id,
             &session_id,
         );
+    }
+    let pending = state
+        .config
+        .forms
+        .get(&session_id)
+        .is_some_and(|items| pending_form(items, &form_id));
+    if !pending {
+        let settled = state.form_replies.iter().any(|(id, _)| id == &form_id)
+            || state
+                .form_cancels
+                .iter()
+                .any(|(ses, id)| ses == &session_id && id == &form_id);
+        return if settled {
+            form_already_settled(&form_id)
+        } else {
+            not_found("FormNotFoundError", "id", &form_id, &session_id)
+        };
     }
     remove_by_id(&mut state.config.forms, &session_id, &form_id);
     state.form_replies.push((form_id, body.answer));
@@ -3018,6 +3278,26 @@ async fn cancel_form(
                 "GlobalFormWithoutLocation",
             );
         };
+        let pending = state
+            .config
+            .location_forms
+            .get(&directory)
+            .is_some_and(|items| pending_form(items, &form_id));
+        if !pending {
+            let settled = state
+                .location_form_replies
+                .iter()
+                .any(|(dir, id, _)| dir == &directory && id == &form_id)
+                || state
+                    .location_form_cancels
+                    .iter()
+                    .any(|(dir, id)| dir == &directory && id == &form_id);
+            return if settled {
+                form_already_settled(&form_id)
+            } else {
+                not_found("FormNotFoundError", "id", &form_id, &session_id)
+            };
+        }
         if let Some(items) = state.config.location_forms.get_mut(&directory) {
             items.retain(|item| item.get("id").and_then(Value::as_str) != Some(&form_id));
         }
@@ -3032,6 +3312,24 @@ async fn cancel_form(
             &session_id,
         );
     }
+    let pending = state
+        .config
+        .forms
+        .get(&session_id)
+        .is_some_and(|items| pending_form(items, &form_id));
+    if !pending {
+        let settled = state.form_replies.iter().any(|(id, _)| id == &form_id)
+            || state
+                .form_cancels
+                .iter()
+                .any(|(ses, id)| ses == &session_id && id == &form_id);
+        return if settled {
+            form_already_settled(&form_id)
+        } else {
+            not_found("FormNotFoundError", "id", &form_id, &session_id)
+        };
+    }
+    remove_by_id(&mut state.config.forms, &session_id, &form_id);
     state.form_cancels.push((session_id, form_id));
     StatusCode::NO_CONTENT.into_response()
 }
@@ -3164,13 +3462,19 @@ struct PageQuery {
 /// `cursor_on_last_page` reproduces the message endpoint, which encodes a
 /// `next` cursor from the last row of every non-empty page even when the page
 /// reached the end. Clients must not read a present cursor as "more rows".
-fn page_of(items: Vec<Value>, query: &PageQuery, cursor_on_last_page: bool) -> (Vec<Value>, Value) {
+fn page_of(
+    items: Vec<Value>,
+    query: &PageQuery,
+    cursor_on_last_page: bool,
+    default_limit: usize,
+) -> (Vec<Value>, Value) {
+    // No upper clamp: the real handlers take the requested limit as-is.
     let limit = query
         .limit
         .as_deref()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(200)
-        .clamp(1, 200);
+        .filter(|value| *value > 0)
+        .unwrap_or(default_limit);
     let offset = query
         .cursor
         .as_deref()
