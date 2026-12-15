@@ -2,8 +2,8 @@
 //!
 //! The canonical projector stays the source of truth for messages, tool
 //! boundaries and identity. This module builds the *rows a reader sees*:
-//! ordinary content, compact routine summaries, change summaries, running work
-//! and shells. Presentation rows own stable identities derived from their first
+//! ordinary content, compact routine summaries (with their change entries),
+//! running work and shells. Presentation rows own stable identities derived from their first
 //! canonical source, so growing a group refreshes one row instead of replacing
 //! the list.
 //!
@@ -174,10 +174,9 @@ pub enum ListPlan {
 pub enum PresentationKind {
     /// One canonical message or marker.
     Content,
-    /// Compact summary of routine successful activity.
+    /// Compact summary of routine successful activity, carrying any
+    /// edit entries in its burst.
     Routine,
-    /// Compact summary of edits.
-    Change,
     /// One separately visible activity call (delegation, failure, running).
     Activity,
     /// One server-owned shell message.
@@ -189,7 +188,6 @@ impl PresentationKind {
         match self {
             Self::Content => "content",
             Self::Routine => "routine",
-            Self::Change => "change",
             Self::Activity => "activity",
             Self::Shell => "shell",
         }
@@ -312,10 +310,7 @@ impl PresentationRow {
     pub fn is_activity(&self) -> bool {
         matches!(
             self.kind,
-            PresentationKind::Routine
-                | PresentationKind::Change
-                | PresentationKind::Activity
-                | PresentationKind::Shell
+            PresentationKind::Routine | PresentationKind::Activity | PresentationKind::Shell
         )
     }
 

@@ -371,9 +371,8 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
         }
         ToolState::Completed { content, .. } => {
             let mut preview = crate::preview::BoundedPreview::new(BODY_CHARS);
-            let mut first = true;
             for part in content {
-                append_content_bounded(&mut preview, part, &mut first);
+                append_content_bounded(&mut preview, part);
             }
             let (body, truncated) = preview.finish();
             (ItemStatus::Completed, body, true, truncated)
@@ -382,9 +381,8 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
             let mut preview = crate::preview::BoundedPreview::new(BODY_CHARS);
             preview.push_str(&error.message);
             preview.push_char('\n');
-            let mut first = false;
             for part in content {
-                append_content_bounded(&mut preview, part, &mut first);
+                append_content_bounded(&mut preview, part);
             }
             let (body, truncated) = preview.finish();
             (ItemStatus::Failed, body, true, truncated)
@@ -439,15 +437,12 @@ pub fn sanitize_terminal_text(text: &str) -> String {
     out
 }
 
-fn append_content_bounded(
-    output: &mut crate::preview::BoundedPreview,
-    part: &ToolContent,
-    first: &mut bool,
-) {
-    if !*first {
+fn append_content_bounded(output: &mut crate::preview::BoundedPreview, part: &ToolContent) {
+    // Separators key on the accumulated text, exactly as the unbounded
+    // builder did: an empty leading part must not leave a stray newline.
+    if !output.is_empty() {
         output.push_char('\n');
     }
-    *first = false;
     match part {
         ToolContent::Text(text) => output.push_str(text),
         ToolContent::File { name, mime, .. } => output.push_str(&format!(
@@ -881,6 +876,43 @@ mod tests {
             .lines
             .iter()
             .all(|line| line.old_line.is_none() && line.new_line.is_none()));
+    }
+
+    #[test]
+    fn a_huge_completed_body_is_bounded_and_its_tail_never_read() {
+        // The bound is observable here, not just in the final length: a
+        // 2M-char first part fills the budget on its own, so the tail
+        // marker part contributes nothing. Concatenate-then-clip would
+        // also drop the tail, but only after copying the whole body;
+        // the bounded builder stops consuming parts once full.
+        let mut tool = edit("read", serde_json::json!({ "filePath": "big.rs" }));
+        tool.state = ToolState::Completed {
+            input: value(serde_json::json!({ "filePath": "big.rs" })),
+            content: vec![
+                ToolContent::Text("x".repeat(2_000_000)),
+                ToolContent::Text("TAILMARKER".into()),
+            ],
+            metadata: DataValue::Null,
+        };
+        let child = build_child(&tool, TranscriptItemId::from_encoded("huge"));
+        assert!(child.truncated);
+        assert_eq!(child.body.chars().count(), BODY_CHARS);
+        assert!(!child.body.contains("TAILMARKER"));
+    }
+
+    #[test]
+    fn an_empty_leading_part_adds_no_separator() {
+        let mut tool = edit("read", serde_json::json!({ "filePath": "a.rs" }));
+        tool.state = ToolState::Completed {
+            input: value(serde_json::json!({ "filePath": "a.rs" })),
+            content: vec![
+                ToolContent::Text(String::new()),
+                ToolContent::Text("hello".into()),
+            ],
+            metadata: DataValue::Null,
+        };
+        let child = build_child(&tool, TranscriptItemId::from_encoded("empty-first"));
+        assert_eq!(child.body, "hello");
     }
 
     #[test]

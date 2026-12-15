@@ -27,6 +27,10 @@ impl BoundedPreview {
         self.remaining == 0
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
     /// Marks the preview as incomplete because input remains unread.
     pub(crate) fn mark_truncated(&mut self) {
         self.truncated = true;
