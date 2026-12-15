@@ -315,12 +315,15 @@ pub enum ProfileError {
 
 /// Returns the local profile's `ServerId`, creating and persisting one on first use.
 pub fn ensure_local_server_id(store: &Store) -> Result<ServerId, ProfileError> {
-    if let Some(value) = store.preference(LOCAL_SERVER_PREFERENCE)? {
-        return ServerId::from_str(&value).map_err(|_| ProfileError::InvalidServerId { value });
-    }
-    let server = ServerId::new();
-    store.put_preference(LOCAL_SERVER_PREFERENCE, &server.to_string())?;
-    Ok(server)
+    // Audit #162: create-if-absent inside one write transaction, so
+    // simultaneous first launches adopt one winner instead of each
+    // overwriting the preference under a different identity.
+    let candidate = ServerId::new();
+    let stored = store.update_preference(LOCAL_SERVER_PREFERENCE, |existing| {
+        Some(existing.unwrap_or_else(|| candidate.to_string()))
+    })?;
+    let value = stored.expect("update_preference returns the stored value");
+    ServerId::from_str(&value).map_err(|_| ProfileError::InvalidServerId { value })
 }
 
 /// Discovers the registered local service and resolves `server` against it.

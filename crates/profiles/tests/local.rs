@@ -102,6 +102,25 @@ fn auth_reference(fixture: &Fixture, server: ServerId) -> SecretRef {
 }
 
 #[test]
+fn concurrent_first_use_adopts_one_local_identity() {
+    // Regression for audit #162, same shape as the manual identity.
+    let fixture = Fixture::new();
+    let winners: Vec<ServerId> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| ensure_local_server_id(&fixture.store).expect("identity"))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread joins"))
+            .collect()
+    });
+    assert!(winners.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(ensure_local_server_id(&fixture.store).expect("reuse"), winners[0]);
+}
+
+#[test]
 fn first_use_binds_persists_and_reconnects() {
     let fixture = Fixture::new();
     fixture.write_record(FIRST);

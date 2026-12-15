@@ -42,12 +42,16 @@ pub fn manual_server_id(store: &Store) -> Result<Option<ServerId>, ProfileError>
 /// The endpoint and credential are deliberately absent from this function:
 /// changing either must not change the identity.
 pub fn ensure_manual_server_id(store: &Store) -> Result<ServerId, ProfileError> {
-    if let Some(server) = manual_server_id(store)? {
-        return Ok(server);
-    }
-    let server = ServerId::new();
-    store.put_preference(MANUAL_SERVER_PREFERENCE, &server.to_string())?;
-    Ok(server)
+    // Audit #162: create-if-absent inside one write transaction. The old
+    // read, mint, unconditional overwrite let two first launches bind
+    // under different ids, orphaning the loser. update_preference reads
+    // and writes atomically, so every racer adopts the winner.
+    let candidate = ServerId::new();
+    let stored = store.update_preference(MANUAL_SERVER_PREFERENCE, |existing| {
+        Some(existing.unwrap_or_else(|| candidate.to_string()))
+    })?;
+    let value = stored.expect("update_preference returns the stored value");
+    ServerId::from_str(&value).map_err(|_| ProfileError::InvalidServerId { value })
 }
 
 /// Replaces the manual identity with a new one.
@@ -290,6 +294,26 @@ mod tests {
             ensure_manual_server_id(&store).expect("second identity")
         };
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn concurrent_first_use_adopts_one_manual_identity() {
+        // Regression for audit #162. Races are timing dependent on the old
+        // read-mint-overwrite code; the atomic create-if-absent makes the
+        // single winner deterministic.
+        let (_directory, path) = fixture();
+        let store = Store::open(&path).expect("open");
+        let winners: Vec<ServerId> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ensure_manual_server_id(&store).expect("identity")))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread joins"))
+                .collect()
+        });
+        assert!(winners.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(manual_server_id(&store).expect("read"), Some(winners[0]));
     }
 
     #[test]
