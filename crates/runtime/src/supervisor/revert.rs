@@ -46,6 +46,25 @@ impl Reverts {
         )
     }
 
+    /// Moves every in-flight phase to `Unknown`.
+    ///
+    /// Aborting the request tasks means no completion will ever arrive for
+    /// these phases, so leaving them in flight would refuse every later
+    /// revert for the session until deletion or restart. `Unknown` keeps the
+    /// doubt visible (and blocking) until a refresh reconciles it.
+    pub(super) fn abort_in_flight(&mut self, reason: &str) {
+        for phase in self.sessions.values_mut() {
+            if matches!(
+                phase,
+                RevertPhase::Staging | RevertPhase::Committing | RevertPhase::Clearing
+            ) {
+                *phase = RevertPhase::Unknown {
+                    reason: reason.to_owned(),
+                };
+            }
+        }
+    }
+
     /// A fresh session list shows what the server holds, so a settled doubt or
     /// failure no longer applies.
     pub(super) fn reconciled(&mut self) {
@@ -309,5 +328,38 @@ impl Actor {
             self.reload_active(inputs).await;
         }
         self.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::Reverts;
+    use crate::snapshot::RevertPhase;
+
+    #[test]
+    fn aborted_revert_leaves_the_in_flight_phase_as_unknown() {
+        let server = ServerId::new();
+        let key = SessionKey::new(server, SessionId::try_new("ses_revert").expect("session id"));
+        let mut reverts = Reverts::default();
+        for phase in [
+            RevertPhase::Staging,
+            RevertPhase::Committing,
+            RevertPhase::Clearing,
+        ] {
+            reverts.sessions.insert(key.clone(), phase);
+            reverts.abort_in_flight("connection changed");
+            assert!(
+                matches!(reverts.phase(&key), Some(RevertPhase::Unknown { .. })),
+                "an aborted step must not stay in flight"
+            );
+            // A refresh reconciles the doubt away, so the next revert is
+            // not refused forever.
+            reverts.reconciled();
+            assert_eq!(reverts.phase(&key), None);
+        }
     }
 }

@@ -528,6 +528,17 @@ impl Actor {
         }
         self.requests.history_dirty.clear();
         self.requests.history_retry_attempts.clear();
+        // Aborted tasks never deliver completions, so state that only a
+        // completion could clear must be cleared here: an in-flight revert
+        // becomes `Unknown` instead of wedging the session, and a location
+        // whose form list was being read may be asked again.
+        self.reverts
+            .abort_in_flight("connection changed before the revert step was known");
+        self.interactions.location_forms_requested.clear();
+        for reads in self.interactions.pending_reads.values_mut() {
+            reads.in_flight = None;
+            reads.again = false;
+        }
         self.reset_catalog_refresh();
     }
 
@@ -881,6 +892,24 @@ impl Actor {
             return;
         }
         let epoch = self.connection.epoch;
+        let id = self.next_request();
+        // Coalesce per session: a read is already running, so this request
+        // is owed a follow-up (see `again`) rather than a second task queued
+        // behind the bulk pool. The follow-up is spawned when the running
+        // read settles in `complete_pending`. Claiming must precede the
+        // ticket bump, or a coalesced request would invalidate the running
+        // read it coalesced into.
+        let claimed = {
+            let reads = self
+                .interactions
+                .pending_reads
+                .entry(session.clone())
+                .or_default();
+            reads.claim(id)
+        };
+        if !claimed {
+            return;
+        }
         let reads = self
             .interactions
             .pending_reads
@@ -889,7 +918,6 @@ impl Actor {
         reads.ticket += 1;
         let ticket = reads.ticket;
         let observed_changes = reads.changes;
-        let id = self.next_request();
         self.spawn_bulk_request(id, async move {
             let permissions = client.interactions().permissions(&session).await;
             let forms = client.interactions().forms(&session).await;
@@ -1151,7 +1179,7 @@ impl Actor {
             completion @ (Completion::SwitchAgent { .. } | Completion::SwitchModel { .. }) => {
                 self.complete_switch(completion);
             }
-            completion @ Completion::Pending { .. } => self.complete_pending(completion),
+            completion @ Completion::Pending { .. } => self.complete_pending(id, completion),
         }
     }
 
@@ -1240,7 +1268,7 @@ impl Actor {
     }
 
     /// Applies the authoritative pending-interaction overlay.
-    pub(super) fn complete_pending(&mut self, completion: Completion) {
+    pub(super) fn complete_pending(&mut self, id: RequestId, completion: Completion) {
         match completion {
             Completion::Pending {
                 epoch,
@@ -1250,11 +1278,17 @@ impl Actor {
                 permissions,
                 forms,
             } => {
-                let Some(reads) = self.interactions.pending_reads.get(&session) else {
+                let Some(reads) = self.interactions.pending_reads.get_mut(&session) else {
                     return;
                 };
+                if ticket != reads.ticket {
+                    // A newer read owns the slot; this stale completion must
+                    // not release it.
+                    return;
+                }
+                let owed = reads.settle(id);
+                let changed = observed_changes != reads.changes;
                 if epoch != self.connection.epoch
-                    || ticket != reads.ticket
                     || !self
                         .sessions
                         .all
@@ -1263,7 +1297,7 @@ impl Actor {
                 {
                     return;
                 }
-                if observed_changes != reads.changes {
+                if changed {
                     // A newer event or reply overtook this read. Re-read rather
                     // than let the older list remove or resurrect a request.
                     if let Some(client) = self.connection.client.clone() {
@@ -1271,8 +1305,15 @@ impl Actor {
                     }
                     return;
                 }
-                self.apply_pending(session, permissions, forms);
+                self.apply_pending(session.clone(), permissions, forms);
                 self.publish();
+                if owed {
+                    // A request arrived while this read was in flight; the
+                    // list just applied may already be behind it.
+                    if let Some(client) = self.connection.client.clone() {
+                        self.spawn_pending(client, session);
+                    }
+                }
             }
             _ => unreachable!("complete_pending received another completion"),
         }

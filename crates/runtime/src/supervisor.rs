@@ -850,6 +850,37 @@ struct SessionPendingReads {
     ticket: u64,
     changes: u64,
     status: crate::snapshot::PendingReads,
+    /// The read currently in flight, if any. A second request while one is
+    /// running coalesces into `again` instead of spawning another task that
+    /// would queue unboundedly behind a saturated bulk pool.
+    in_flight: Option<RequestId>,
+    /// A request arrived while a read was in flight; one follow-up read is
+    /// owed when the current one settles.
+    again: bool,
+}
+
+impl SessionPendingReads {
+    /// Claims the single read slot for `id`, or reports that one is taken.
+    fn claim(&mut self, id: RequestId) -> bool {
+        if self.in_flight.is_some() {
+            self.again = true;
+            false
+        } else {
+            self.in_flight = Some(id);
+            true
+        }
+    }
+
+    /// Releases the read slot for `id` and reports whether a follow-up read
+    /// is owed. A stale completion never releases a newer read's slot.
+    fn settle(&mut self, id: RequestId) -> bool {
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
+            std::mem::take(&mut self.again)
+        } else {
+            false
+        }
+    }
 }
 
 /// Shell watch/poll state and published live tails.
@@ -1073,8 +1104,8 @@ const MAX_SESSION_PAGES: usize = 10;
 
 /// Lists every session by following the server's page cursor.
 ///
-/// The cap keeps a misbehaving server from making discovery unbounded; twenty
-/// thousand sessions is far beyond the product target, and hitting the cap
+/// The cap keeps a misbehaving server from making discovery unbounded; ten
+/// pages of two hundred is far beyond the product target, and hitting the cap
 /// still leaves a usable, explicitly partial list.
 async fn fetch_sessions(
     client: &dyn Connection,
