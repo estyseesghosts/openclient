@@ -1253,7 +1253,8 @@ async fn list_sessions(
             sessions.retain(|session| session["parentID"] == parent);
         }
     }
-    let (data, cursor) = page_of(sessions, &query, false, 200);
+    // The real session listing defaults to 50, not 200.
+    let (data, cursor) = page_of(sessions, &query, false, 50);
     let gate = state.config.sessions_gate.clone();
     drop(state);
     if let Some(gate) = gate {
@@ -1496,12 +1497,18 @@ async fn run_command(
                 // readback then reports the unconfirmed change. A bare
                 // 400 here exercised a rejection the real server never
                 // sends, so admit and leave the goal untouched.
+                // Only the valid source state transitions, like the real
+                // plugin: pause needs an active goal, resume a paused
+                // one. Anything else (paused->paused, complete->active)
+                // leaves the goal untouched so tests cannot falsely
+                // confirm a no-op.
                 if let Some(goal) = state.config.goals.get_mut(&session_id) {
-                    goal["status"] = if text == "pause" {
-                        json!("paused")
-                    } else {
-                        json!("active")
-                    };
+                    let status = goal.get("status").and_then(Value::as_str);
+                    match (text, status) {
+                        ("pause", Some("active")) => goal["status"] = json!("paused"),
+                        ("resume", Some("paused")) => goal["status"] = json!("active"),
+                        _ => {}
+                    }
                 }
             }
             _ => {
@@ -2904,11 +2911,7 @@ async fn shell_output(
     while start < size && !output.is_char_boundary(start) {
         start += 1;
     }
-    let limit = query
-        .get("limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(16 * 1024)
-        .max(1);
+    let limit = shell_limit(query.get("limit"));
     let mut end = start.saturating_add(limit).min(size);
     while end > start && !output.is_char_boundary(end) {
         end -= 1;
@@ -3059,6 +3062,13 @@ async fn session_diff(
             &session_id,
             &session_id,
         );
+    }
+    // The real server rejects boundaries that name no turn of this
+    // session; a known turn with no recorded diff stays an empty 200.
+    for boundary in [&query.from, &query.to].into_iter().flatten() {
+        if !turn_is_known(&state.config, &session_id, boundary) {
+            return not_found("MessageNotFoundError", "messageID", boundary, &session_id);
+        }
     }
     // Keyed on the requested boundary: a miss is an empty diff, never
     // the session-wide one. The session-wide entry answers only a
@@ -3444,6 +3454,36 @@ fn not_found(tag: &'static str, field: &'static str, id: &str, session_id: &str)
     (StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
+/// A diff boundary is known when it names a configured message of
+/// the session or appears in a configured diff key for it
+/// (sessionID:from:to). Anything else is rejected by the real
+/// server with MessageNotFoundError.
+fn turn_is_known(config: &FakeConfig, session_id: &str, boundary: &str) -> bool {
+    let in_messages = config
+        .messages
+        .get(session_id)
+        .into_iter()
+        .flatten()
+        .any(|message| message.get("id").and_then(Value::as_str) == Some(boundary));
+    in_messages
+        || config.diffs.keys().any(|key| {
+            key.strip_prefix(session_id)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(|segments| segments.split(':').any(|segment| segment == boundary))
+        })
+}
+
+/// Shell page size: absent or unparseable means the fake's page
+/// budget; zero or negative means an empty page, as on the real
+/// endpoint. The limit is never clamped up to one byte.
+fn shell_limit(raw: Option<&String>) -> usize {
+    match raw.and_then(|value| value.parse::<i64>().ok()) {
+        Some(limit) if limit > 0 => limit as usize,
+        Some(_) => 0,
+        None => 16 * 1024,
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct PageQuery {
     limit: Option<String>,
@@ -3498,3 +3538,35 @@ fn scripted_failure(status: u16) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     error_response(status, "_tag", "ScriptedFailure")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::shell_limit;
+    use super::turn_is_known;
+    use crate::server::FakeConfig;
+
+    #[test]
+    fn shell_limit_zero_and_negative_are_empty_pages() {
+        assert_eq!(shell_limit(Some(&"0".to_owned())), 0);
+        assert_eq!(shell_limit(Some(&"-3".to_owned())), 0);
+        assert_eq!(shell_limit(Some(&"7".to_owned())), 7);
+        assert_eq!(shell_limit(None), 16 * 1024);
+        assert_eq!(shell_limit(Some(&"bogus".to_owned())), 16 * 1024);
+    }
+
+    #[test]
+    fn turn_is_known_from_messages_or_diff_keys_only() {
+        let mut config = FakeConfig::default();
+        config.messages.insert(
+            "ses_1".into(),
+            vec![serde_json::json!({"id": "msg_user"})],
+        );
+        config.diffs.insert("ses_1:msg_a:msg_b".into(), vec![]);
+        assert!(turn_is_known(&config, "ses_1", "msg_user"));
+        assert!(turn_is_known(&config, "ses_1", "msg_a"));
+        assert!(turn_is_known(&config, "ses_1", "msg_b"));
+        assert!(!turn_is_known(&config, "ses_1", "msg_other"));
+        assert!(!turn_is_known(&config, "ses_elsewhere", "msg_user"));
+    }
+}
+
