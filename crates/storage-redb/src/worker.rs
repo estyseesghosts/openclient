@@ -614,9 +614,7 @@ impl StorageWorker {
                 .map_err(|_| StorageError::Worker("worker already stopped".into()))?;
             let stats = response
                 .await
-                .map_err(|_| {
-                    StorageError::Worker("worker stopped before shutdown".into())
-                })??;
+                .map_err(|_| StorageError::Worker("worker stopped before shutdown".into()))??;
             Ok::<WorkerStats, StorageError>(stats)
         }
         .await;
@@ -953,9 +951,10 @@ impl Pending {
             let dropped = match key {
                 PendingKey::Session(server, session) => {
                     match self.sessions.get(&(server, session.clone())) {
-                        Some((_, size, current)) if *current == seq => {
-                            self.sessions.remove(&(server, session)).map(|(_, size, _)| size)
-                        }
+                        Some((_, size, current)) if *current == seq => self
+                            .sessions
+                            .remove(&(server, session))
+                            .map(|(_, size, _)| size),
                         _ => None,
                     }
                 }
@@ -1031,11 +1030,7 @@ impl Pending {
             metrics.coalesced.fetch_add(1, Ordering::Relaxed);
         }
         self.bytes = self.bytes.saturating_add(size);
-        let seq = self.track_arrival(PendingKey::Message(
-            key.0,
-            key.1.clone(),
-            key.2.clone(),
-        ));
+        let seq = self.track_arrival(PendingKey::Message(key.0, key.1.clone(), key.2.clone()));
         self.messages.insert(key, (record, size, seq));
         metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
         metrics
@@ -1079,8 +1074,10 @@ impl Pending {
                 session.clone(),
                 record.message_id.clone(),
             ));
-            self.messages
-                .insert((server, session, record.message_id.clone()), (record, size, seq));
+            self.messages.insert(
+                (server, session, record.message_id.clone()),
+                (record, size, seq),
+            );
         }
         metrics.pending_bytes.store(self.bytes, Ordering::Relaxed);
         metrics

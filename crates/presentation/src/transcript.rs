@@ -1703,18 +1703,10 @@ mod tests {
         let mut by_path = edit("c1", "other.rs", 1);
         assert_ne!(base_material, material(&by_path));
         let mut by_hidden = edit("c1", "file.rs", 1);
-        by_hidden
-            .diff
-            .as_mut()
-            .expect("diff")
-            .hidden = 3;
+        by_hidden.diff.as_mut().expect("diff").hidden = 3;
         assert_ne!(base_material, material(&by_hidden));
         let mut by_numbered = edit("c1", "file.rs", 1);
-        by_numbered
-            .diff
-            .as_mut()
-            .expect("diff")
-            .numbered = true;
+        by_numbered.diff.as_mut().expect("diff").numbered = true;
         assert_ne!(base_material, material(&by_numbered));
         by_path.diff = None;
         assert_ne!(base_material, material(&by_path));

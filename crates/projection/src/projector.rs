@@ -2310,8 +2310,8 @@ mod tests {
 
     #[test]
     fn tool_group_revision_moves_with_diff_preview_fields() {
-        use crate::tools::DiffPreview;
         use crate::tools::DiffLine;
+        use crate::tools::DiffPreview;
         let session = session();
         let message = MessageKey::new(
             session.clone(),

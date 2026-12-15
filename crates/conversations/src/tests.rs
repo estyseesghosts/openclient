@@ -1161,14 +1161,19 @@ fn authoritative_insert_indexes_parts_so_a_delta_extends_the_same_part() {
             None,
         )
         .unwrap();
-    store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
+    store
+        .apply_event(&delta(&s, "evt_delta", 0, " continued"))
+        .unwrap();
     assert_eq!(assistant_text(&store), Some("answer continued"));
-    let EntryContent::Assistant(assistant) =
-        &store.message(&item(&s, "msg_1")).unwrap().content
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
     else {
         panic!("assistant");
     };
-    assert_eq!(assistant.parts.len(), 1, "delta must extend the indexed part");
+    assert_eq!(
+        assistant.parts.len(),
+        1,
+        "delta must extend the indexed part"
+    );
 }
 
 #[test]
@@ -1182,7 +1187,9 @@ fn replaced_and_started_new_entries_index_their_parts() {
             ConversationChange::EntryReplaced(assistant(&s, "msg_1", "answer")),
         ))
         .unwrap();
-    store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
+    store
+        .apply_event(&delta(&s, "evt_delta", 0, " continued"))
+        .unwrap();
     assert_eq!(assistant_text(&store), Some("answer continued"));
 
     let mut store = ConversationStore::new(s.clone());
@@ -1193,7 +1200,9 @@ fn replaced_and_started_new_entries_index_their_parts() {
             ConversationChange::EntryStarted(assistant(&s, "msg_1", "answer")),
         ))
         .unwrap();
-    store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
+    store
+        .apply_event(&delta(&s, "evt_delta", 0, " continued"))
+        .unwrap();
     assert_eq!(assistant_text(&store), Some("answer continued"));
 }
 
@@ -1229,8 +1238,7 @@ fn failed_gap_delta_rolls_back_pads_on_a_preexisting_entry() {
         store.apply_event(&gapped),
         Err(ConversationError::OrdinalTooLarge)
     );
-    let EntryContent::Assistant(assistant) =
-        &store.message(&item(&s, "msg_1")).unwrap().content
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
     else {
         panic!("assistant");
     };
@@ -1292,6 +1300,8 @@ fn seen_history_overflow_blocks_appends_until_reconciliation() {
             vec![assistant(&s, "msg_1", "answer")],
         )
         .unwrap();
-    store.apply_event(&delta(&s, "evt_overflow", 0, " continued")).unwrap();
+    store
+        .apply_event(&delta(&s, "evt_overflow", 0, " continued"))
+        .unwrap();
     assert_eq!(assistant_text(&store), Some("answer continued"));
 }

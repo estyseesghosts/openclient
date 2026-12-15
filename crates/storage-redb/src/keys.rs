@@ -33,8 +33,7 @@ fn push_component(buffer: &mut Vec<u8>, value: &str) {
         MAX_COMPONENT_BYTES,
         value.len()
     );
-    let length =
-        u16::try_from(value.len()).expect("component length validated against u16 cap");
+    let length = u16::try_from(value.len()).expect("component length validated against u16 cap");
     buffer.extend_from_slice(&length.to_be_bytes());
     buffer.extend_from_slice(value.as_bytes());
 }

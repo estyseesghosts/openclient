@@ -404,9 +404,7 @@ impl ConversationStore {
             Ok(EventOutcome::Changed {
                 revision: self.revision,
             })
-        } else if !existed_before
-            && matches!(event.change(), ConversationChange::EntryRemoved(_))
-        {
+        } else if !existed_before && matches!(event.change(), ConversationChange::EntryRemoved(_)) {
             // Tombstone-only removal of a never-seen item: advance the
             // revision so the tombstone orders after earlier snapshot
             // tickets, and record it, but emit no updated entry and no

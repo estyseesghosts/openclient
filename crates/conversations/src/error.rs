@@ -30,6 +30,8 @@ pub enum ConversationError {
     InternalIndex,
     #[error("snapshot ticket predates retained removal history; request a new snapshot")]
     StaleSnapshot,
-    #[error("seen-event history overflowed; reconciliation is required before further streamed appends")]
+    #[error(
+        "seen-event history overflowed; reconciliation is required before further streamed appends"
+    )]
     SeenHistoryOverflow,
 }
