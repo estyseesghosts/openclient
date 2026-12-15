@@ -502,7 +502,10 @@ mod tests {
             None,
             Some("bad\nalias".into()),
         );
-        assert!(matches!(result, Err(crate::ProfileError::InvalidAlias { .. })));
+        assert!(matches!(
+            result,
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
         assert!(store.profile(server).expect("read").is_none());
         let oversized = pair_manual_at(
             &store,
@@ -513,7 +516,10 @@ mod tests {
             None,
             Some("x".repeat(257)),
         );
-        assert!(matches!(oversized, Err(crate::ProfileError::InvalidAlias { .. })));
+        assert!(matches!(
+            oversized,
+            Err(crate::ProfileError::InvalidAlias { .. })
+        ));
     }
 
     #[test]

@@ -252,7 +252,13 @@ mod tests {
         for refused in ["SESSION_COOKIE", "MY_AUTH", "APP_SESSIONID", "AUTH_TOKEN"] {
             let mut request = CodexRequest::default();
             request.environment.insert(refused.into(), "x".into());
-            assert!(matches!(validate(&request), Err(CodexProfileError::SecretVariable(_))), "{refused}");
+            assert!(
+                matches!(
+                    validate(&request),
+                    Err(CodexProfileError::SecretVariable(_))
+                ),
+                "{refused}"
+            );
         }
         for allowed in ["AUTHOR_NAME", "KEYSTONE", "CODEX_HOME"] {
             let mut request = CodexRequest::default();

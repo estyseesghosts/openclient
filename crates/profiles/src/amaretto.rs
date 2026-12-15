@@ -222,8 +222,13 @@ mod tests {
             working_directory: directory.path().to_path_buf(),
             environment: BTreeMap::new(),
         };
-        request.environment.insert("SESSION_COOKIE".into(), "x".into());
-        assert!(matches!(validate(&request), Err(AmarettoProfileError::SecretVariable(_))));
+        request
+            .environment
+            .insert("SESSION_COOKIE".into(), "x".into());
+        assert!(matches!(
+            validate(&request),
+            Err(AmarettoProfileError::SecretVariable(_))
+        ));
         request.environment.clear();
         request.environment.insert("AUTHOR_NAME".into(), "x".into());
         assert!(validate(&request).is_ok());

@@ -89,24 +89,21 @@ pub(crate) fn is_secret_variable_name(name: &str) -> bool {
         "BEARER",
         "SESSIONID",
     ];
-    const SECRET_ENDINGS: [&str; 6] = [
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "CREDENTIAL",
-        "COOKIE",
-    ];
+    const SECRET_ENDINGS: [&str; 6] =
+        ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "COOKIE"];
     let upper = name.to_ascii_uppercase();
     if upper == "SESSIONID" || upper.contains("SESSION_ID") {
         return true;
     }
-    upper.split('_').filter(|segment| !segment.is_empty()).any(|segment| {
-        SECRET_SEGMENTS.contains(&segment)
-            || SECRET_ENDINGS.iter().any(|ending| {
-                segment.len() > ending.len() && segment.ends_with(ending)
-            })
-    })
+    upper
+        .split('_')
+        .filter(|segment| !segment.is_empty())
+        .any(|segment| {
+            SECRET_SEGMENTS.contains(&segment)
+                || SECRET_ENDINGS
+                    .iter()
+                    .any(|ending| segment.len() > ending.len() && segment.ends_with(ending))
+        })
 }
 
 fn require_opencode(

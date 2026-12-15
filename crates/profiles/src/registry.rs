@@ -588,7 +588,9 @@ mod tests {
         let directory = TempDir::new().expect("directory");
         let store = Store::open(&directory.path().join("profiles.redb")).expect("open");
         let server = ServerId::new();
-        store.put_profile(server, &profile("https://a.test:443", 1)).expect("profile");
+        store
+            .put_profile(server, &profile("https://a.test:443", 1))
+            .expect("profile");
         assert!(matches!(
             rename_server(&store, server, "bad\nalias"),
             Err(crate::ProfileError::InvalidAlias { .. })

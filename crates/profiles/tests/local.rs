@@ -107,9 +107,7 @@ fn concurrent_first_use_adopts_one_local_identity() {
     let fixture = Fixture::new();
     let winners: Vec<ServerId> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..8)
-            .map(|_| {
-                scope.spawn(|| ensure_local_server_id(&fixture.store).expect("identity"))
-            })
+            .map(|_| scope.spawn(|| ensure_local_server_id(&fixture.store).expect("identity")))
             .collect();
         handles
             .into_iter()
@@ -117,7 +115,10 @@ fn concurrent_first_use_adopts_one_local_identity() {
             .collect()
     });
     assert!(winners.windows(2).all(|pair| pair[0] == pair[1]));
-    assert_eq!(ensure_local_server_id(&fixture.store).expect("reuse"), winners[0]);
+    assert_eq!(
+        ensure_local_server_id(&fixture.store).expect("reuse"),
+        winners[0]
+    );
 }
 
 #[test]
@@ -667,10 +668,17 @@ fn migrated_profile_is_rebuilt_under_the_given_state_root() {
     .expect("resolve under the given root")
     .expect("the service exists under the given root");
     assert_eq!(resolved.server(), server);
-    let stored = fixture.store.profile(server).expect("read").expect("profile");
+    let stored = fixture
+        .store
+        .profile(server)
+        .expect("read")
+        .expect("profile");
     let source = stored.local_source.expect("source persists");
     assert_eq!(source.channel, "local");
-    assert_eq!(source.path, fixture.registration().path().display().to_string());
+    assert_eq!(
+        source.path,
+        fixture.registration().path().display().to_string()
+    );
 }
 
 #[test]
