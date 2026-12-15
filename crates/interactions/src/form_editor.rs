@@ -901,8 +901,8 @@ mod tests {
         let foreign = form(body);
         // key() names ses_editor/frm_editor; the payload names another
         // session and another form, so construction must refuse it.
-        let error = FormEditorState::new(key(), &foreign)
-            .expect_err("mismatched editor must be rejected");
+        let error =
+            FormEditorState::new(key(), &foreign).expect_err("mismatched editor must be rejected");
         assert_eq!(error, InteractionError::WrongSession);
     }
 }
