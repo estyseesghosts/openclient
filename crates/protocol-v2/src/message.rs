@@ -220,11 +220,13 @@ pub struct AssistantMessage {
     pub id: MessageId,
     /// Message timestamps.
     pub time: MessageTime,
-    /// Agent that produced the message. The key is required by the pinned
-    /// contract (its value may still be null).
+    /// Agent that produced the message, or None when unknown. The pin
+    /// requires the key but its value may be null; an absent key collapses
+    /// to the same None (audit2 #59 parity walk in operations.rs).
     pub agent: Option<String>,
-    /// Model that produced the message. The key is required by the pinned
-    /// contract (its value may still be null).
+    /// Model that produced the message, or None when unknown. The pin
+    /// requires the key but its value may be null; an absent key collapses
+    /// to the same None (audit2 #59 parity walk in operations.rs).
     pub model: Option<ModelRef>,
     /// Ordered content parts. Required by the pinned contract.
     pub content: Vec<AssistantPart>,

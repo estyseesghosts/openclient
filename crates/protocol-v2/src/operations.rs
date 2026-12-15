@@ -337,6 +337,53 @@ mod tests {
         }
     }
 
+    const MANIFEST: &[(&str, &[&str], &[&str])] = &[
+        ("Session.Message.User", &[], &["text"]),
+        ("Session.Message.Synthetic", &[], &["text"]),
+        ("Session.Message.System", &[], &["text"]),
+        ("Session.Message.Skill", &[], &["text", "skill", "name"]),
+        (
+            "Session.Message.Assistant",
+            &[],
+            &["agent", "model", "content"],
+        ),
+        ("Session.Message.Assistant.Text", &[], &["text"]),
+        ("Session.Message.Assistant.Reasoning", &[], &["text"]),
+        ("Session.Message.ToolState.Streaming", &[], &["input"]),
+        (
+            "Session.Message.ToolState.Running",
+            &[],
+            &["input", "metadata"],
+        ),
+        (
+            "Session.Message.ToolState.Completed",
+            &[],
+            &["input", "content"],
+        ),
+        ("Session.Message.ToolState.Error", &[], &["input", "error"]),
+        ("session.text.ended", &["data"], &["text"]),
+        ("session.reasoning.ended", &["data"], &["text"]),
+        ("session.tool.input.ended", &["data"], &["text"]),
+        ("session.tool.called", &["data"], &["input", "executed"]),
+        ("session.tool.progress", &["data"], &["metadata"]),
+        ("session.tool.success", &["data"], &["content", "executed"]),
+        ("session.tool.failed", &["data"], &["executed"]),
+        ("session.inbox.enqueued", &["data"], &["item"]),
+        ("form.replied", &["data"], &["answer"]),
+        (
+            "Model.Info",
+            &[],
+            &["id", "modelID", "providerID", "enabled"],
+        ),
+        ("Agent.Info", &[], &["mode"]),
+        (
+            "TokenUsage.Info",
+            &[],
+            &["input", "output", "reasoning", "cache"],
+        ),
+        ("TokenUsage.Info", &["cache"], &["read", "write"]),
+    ];
+
     #[test]
     fn pinned_required_fields_match_the_wire_contract_manifest() {
         // The wire types decode several payload fields as required (no
@@ -346,52 +393,6 @@ mod tests {
         // into a defaulted one (audit #107 family). The third element of
         // each entry is the schema-relative path below `properties`
         // (`data` for event payloads, `cache` for token counts).
-        const MANIFEST: &[(&str, &[&str], &[&str])] = &[
-            ("Session.Message.User", &[], &["text"]),
-            ("Session.Message.Synthetic", &[], &["text"]),
-            ("Session.Message.System", &[], &["text"]),
-            ("Session.Message.Skill", &[], &["text", "skill", "name"]),
-            (
-                "Session.Message.Assistant",
-                &[],
-                &["agent", "model", "content"],
-            ),
-            ("Session.Message.Assistant.Text", &[], &["text"]),
-            ("Session.Message.Assistant.Reasoning", &[], &["text"]),
-            ("Session.Message.ToolState.Streaming", &[], &["input"]),
-            (
-                "Session.Message.ToolState.Running",
-                &[],
-                &["input", "metadata"],
-            ),
-            (
-                "Session.Message.ToolState.Completed",
-                &[],
-                &["input", "content"],
-            ),
-            ("Session.Message.ToolState.Error", &[], &["input", "error"]),
-            ("session.text.ended", &["data"], &["text"]),
-            ("session.reasoning.ended", &["data"], &["text"]),
-            ("session.tool.input.ended", &["data"], &["text"]),
-            ("session.tool.called", &["data"], &["input", "executed"]),
-            ("session.tool.progress", &["data"], &["metadata"]),
-            ("session.tool.success", &["data"], &["content", "executed"]),
-            ("session.tool.failed", &["data"], &["executed"]),
-            ("session.inbox.enqueued", &["data"], &["item"]),
-            ("form.replied", &["data"], &["answer"]),
-            (
-                "Model.Info",
-                &[],
-                &["id", "modelID", "providerID", "enabled"],
-            ),
-            ("Agent.Info", &[], &["mode"]),
-            (
-                "TokenUsage.Info",
-                &[],
-                &["input", "output", "reasoning", "cache"],
-            ),
-            ("TokenUsage.Info", &["cache"], &["read", "write"]),
-        ];
 
         let bytes = fs::read(fixture("openapi.json")).expect("read active pin");
         let openapi: serde_json::Value = serde_json::from_slice(&bytes).expect("parse active pin");
@@ -425,6 +426,306 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn json_without(base: &str, field: &str) -> String {
+        let mut value: serde_json::Value =
+            serde_json::from_str(base).expect("test base payload must be valid JSON");
+        value
+            .as_object_mut()
+            .expect("test base payload must be an object")
+            .remove(field);
+        value.to_string()
+    }
+
+    fn assert_missing_field<T>(label: &str, base: &str, field: &str)
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let decoded: Result<T, _> = serde_json::from_str(base);
+        assert!(decoded.is_ok(), "{label} base payload must decode");
+        let missing = json_without(base, field);
+        assert!(
+            serde_json::from_str::<T>(&missing).is_err(),
+            "{label} without pinned-required {field} must be a decode error"
+        );
+    }
+
+    fn assert_event_missing_field(label: &str, kind: &str, data: &serde_json::Value, field: &str) {
+        let envelope = |data: serde_json::Value| crate::EventEnvelope {
+            id: "evt_1".to_owned(),
+            created: None,
+            kind: kind.to_owned(),
+            location: None,
+            durable: None,
+            metadata: None,
+            data,
+        };
+        assert!(
+            envelope(data.clone()).decode().is_ok(),
+            "{label} base payload must decode"
+        );
+        let mut missing = data.clone();
+        missing
+            .as_object_mut()
+            .expect("event test payload must be an object")
+            .remove(field);
+        assert!(
+            envelope(missing).decode().is_err(),
+            "{label} without pinned-required {field} must be a decode error"
+        );
+    }
+
+    #[test]
+    fn rust_dtos_require_the_pinned_fields_or_document_the_relaxation() {
+        // audit2 #59: the pin test above proves the OpenAPI pin requires
+        // these fields; this walk proves the Rust DTOs still require
+        // them too, entry by entry against the same MANIFEST. Two
+        // entries are deliberate relaxations, asserted explicitly below
+        // instead of pretending the DTO requires what it defaults:
+        // ModelInfo (providerID plus at least one non-empty identifier;
+        // enabled defaults to false) and AgentInfo.mode (defaults to
+        // Unknown, neither selectable nor mentionable) and
+        // AssistantMessage.agent/model (absent key collapses to the same
+        // None as an explicit null).
+        let dto_names: BTreeSet<&str> = [
+            "Session.Message.User",
+            "Session.Message.Synthetic",
+            "Session.Message.System",
+            "Session.Message.Skill",
+            "Session.Message.Assistant",
+            "Session.Message.Assistant.Text",
+            "Session.Message.Assistant.Reasoning",
+            "Session.Message.ToolState.Streaming",
+            "Session.Message.ToolState.Running",
+            "Session.Message.ToolState.Completed",
+            "Session.Message.ToolState.Error",
+            "session.text.ended",
+            "session.reasoning.ended",
+            "session.tool.input.ended",
+            "session.tool.called",
+            "session.tool.progress",
+            "session.tool.success",
+            "session.tool.failed",
+            "session.inbox.enqueued",
+            "form.replied",
+            "Model.Info",
+            "Agent.Info",
+            "TokenUsage.Info",
+        ]
+        .into_iter()
+        .collect();
+        let manifest_names: BTreeSet<&str> = MANIFEST.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(
+            dto_names, manifest_names,
+            "DTO parity walk must cover every manifest schema"
+        );
+
+        // Message families (Session.Message.*).
+        assert_missing_field::<crate::message::Message>(
+            "Session.Message.User",
+            r#"{"type":"user","id":"msg_1","time":{"created":1.0},"text":"hi"}"#,
+            "text",
+        );
+        assert_missing_field::<crate::message::Message>(
+            "Session.Message.Synthetic",
+            r#"{"type":"synthetic","id":"msg_1","time":{"created":1.0},"text":"hi"}"#,
+            "text",
+        );
+        assert_missing_field::<crate::message::Message>(
+            "Session.Message.System",
+            r#"{"type":"system","id":"msg_1","time":{"created":1.0},"text":"hi"}"#,
+            "text",
+        );
+        for field in ["text", "skill", "name"] {
+            assert_missing_field::<crate::message::Message>(
+                "Session.Message.Skill",
+                r#"{"type":"skill","id":"msg_1","time":{"created":1.0},"text":"hi","skill":"s","name":"n"}"#,
+                field,
+            );
+        }
+        assert_missing_field::<crate::message::Message>(
+            "Session.Message.Assistant",
+            r#"{"type":"assistant","id":"msg_1","time":{"created":1.0},"agent":null,"model":null,"content":[]}"#,
+            "content",
+        );
+        // agent/model are the documented relaxation for this entry: the
+        // pin requires the keys, but their values may be null (unknown),
+        // so the DTO collapses an absent key and an explicit null to the
+        // same None with no authoritative information lost. Many
+        // synthetic assistant payloads in this workspace omit the keys.
+        for dropped in ["agent", "model"] {
+            let base = r#"{"type":"assistant","id":"msg_1","time":{"created":1.0},"agent":null,"model":null,"content":[]}"#;
+            let decoded: crate::message::Message =
+                serde_json::from_str(&json_without(base, dropped))
+                    .unwrap_or_else(|_| panic!("missing {dropped} must decode as None"));
+            assert!(matches!(decoded, crate::message::Message::Assistant(_)));
+        }
+        assert_missing_field::<crate::message::AssistantPart>(
+            "Session.Message.Assistant.Text",
+            r#"{"type":"text","text":"hi"}"#,
+            "text",
+        );
+        assert_missing_field::<crate::message::AssistantPart>(
+            "Session.Message.Assistant.Reasoning",
+            r#"{"type":"reasoning","text":"hi"}"#,
+            "text",
+        );
+        assert_missing_field::<crate::message::ToolState>(
+            "Session.Message.ToolState.Streaming",
+            r#"{"status":"streaming","input":"x"}"#,
+            "input",
+        );
+        for field in ["input", "metadata"] {
+            assert_missing_field::<crate::message::ToolState>(
+                "Session.Message.ToolState.Running",
+                r#"{"status":"running","input":{},"metadata":{}}"#,
+                field,
+            );
+        }
+        for field in ["input", "content"] {
+            assert_missing_field::<crate::message::ToolState>(
+                "Session.Message.ToolState.Completed",
+                r#"{"status":"completed","input":{},"content":[]}"#,
+                field,
+            );
+        }
+        for field in ["input", "error"] {
+            assert_missing_field::<crate::message::ToolState>(
+                "Session.Message.ToolState.Error",
+                r#"{"status":"error","input":{},"error":{"type":"boom","message":"bad"}}"#,
+                field,
+            );
+        }
+
+        // Event payloads, walked through the public EventEnvelope decode
+        // so no event-internal type has to become visible here.
+        let text_ended = serde_json::json!({
+            "sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0, "text": "hi"
+        });
+        let tool_input_ended = serde_json::json!({
+            "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1", "text": "hi"
+        });
+        let tool_called = serde_json::json!({
+            "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1", "input": {}, "executed": true
+        });
+        let tool_progress = serde_json::json!({
+            "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1", "metadata": {}
+        });
+        let tool_succeeded = serde_json::json!({
+            "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1", "content": [], "executed": true
+        });
+        let tool_failed = serde_json::json!({
+            "sessionID": "ses_1", "assistantMessageID": "msg_1", "id": "call_1", "error": {"type": "boom", "message": "bad"}, "executed": false
+        });
+        let inbox_enqueued = serde_json::json!({
+            "sessionID": "ses_1", "inboxID": "msg_1", "item": {}
+        });
+        let form_replied = serde_json::json!({
+            "id": "frm_1", "sessionID": "ses_1", "answer": {}
+        });
+        let events: &[(&str, &str, &serde_json::Value, &[&str])] = &[
+            (
+                "session.text.ended",
+                "session.text.ended",
+                &text_ended,
+                &["text"],
+            ),
+            (
+                "session.reasoning.ended",
+                "session.reasoning.ended",
+                &text_ended,
+                &["text"],
+            ),
+            (
+                "session.tool.input.ended",
+                "session.tool.input.ended",
+                &tool_input_ended,
+                &["text"],
+            ),
+            (
+                "session.tool.called",
+                "session.tool.called",
+                &tool_called,
+                &["input", "executed"],
+            ),
+            (
+                "session.tool.progress",
+                "session.tool.progress",
+                &tool_progress,
+                &["metadata"],
+            ),
+            (
+                "session.tool.success",
+                "session.tool.success",
+                &tool_succeeded,
+                &["content", "executed"],
+            ),
+            (
+                "session.tool.failed",
+                "session.tool.failed",
+                &tool_failed,
+                &["executed"],
+            ),
+            (
+                "session.inbox.enqueued",
+                "session.inbox.enqueued",
+                &inbox_enqueued,
+                &["item"],
+            ),
+            ("form.replied", "form.replied", &form_replied, &["answer"]),
+        ];
+        for (label, kind, data, fields) in events {
+            for field in *fields {
+                assert_event_missing_field(label, kind, data, field);
+            }
+        }
+
+        // TokenUsage.Info, including the nested cache object.
+        for field in ["input", "output", "reasoning", "cache"] {
+            assert_missing_field::<crate::session::TokenUsage>(
+                "TokenUsage.Info",
+                r#"{"input":1,"output":2,"reasoning":3,"cache":{"read":4,"write":5}}"#,
+                field,
+            );
+        }
+        for field in ["read", "write"] {
+            assert_missing_field::<crate::session::TokenCache>(
+                "TokenUsage.Info cache",
+                r#"{"read":4,"write":5}"#,
+                field,
+            );
+        }
+
+        // Model.Info: providerID is hard-required in the DTO; the other
+        // pin-required fields are the deliberate relaxation documented
+        // on ModelInfo, pinned here so it cannot drift silently.
+        let model_base = r#"{"id":"m","modelID":"m","providerID":"p","enabled":true}"#;
+        assert_missing_field::<crate::model::ModelInfo>("Model.Info", model_base, "providerID");
+        let without_enabled: crate::model::ModelInfo =
+            serde_json::from_str(&json_without(model_base, "enabled"))
+                .expect("missing enabled decodes as unconfirmed");
+        assert!(!without_enabled.enabled);
+        for dropped in ["id", "modelID"] {
+            let entry: crate::model::ModelInfo =
+                serde_json::from_str(&json_without(model_base, dropped))
+                    .unwrap_or_else(|_| panic!("missing {dropped} alone must still decode"));
+            assert_eq!(entry.model_id(), "m");
+        }
+        let neither = json_without(&json_without(model_base, "id"), "modelID");
+        assert!(
+            serde_json::from_str::<crate::model::ModelInfo>(&neither).is_err(),
+            "Model.Info without either identifier must be a decode error"
+        );
+
+        // Agent.Info: mode is relaxed to Unknown (never selectable or
+        // mentionable), asserted here rather than required of the DTO.
+        let agent: crate::agent::AgentInfo =
+            serde_json::from_str(r#"{"id":"build","name":"Build"}"#)
+                .expect("agent without mode decodes as Unknown");
+        assert_eq!(agent.mode, crate::agent::AgentMode::Unknown);
+        assert!(!agent.mode.selectable());
+        assert!(!agent.mode.mentionable());
     }
 
     #[test]
