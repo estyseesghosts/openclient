@@ -14,16 +14,21 @@
 //! **Fail closed.** [`SecretServiceStore::open`] probes the service with a
 //! lookup. A missing `secret-tool`, no D-Bus session (SSH, a container, a bare
 //! TTY), a locked collection the user declines to unlock, or any other error
-//! makes `open` fail. There is no plaintext fallback: callers report the
+//! makes `open` fail. Every call is also bounded by a timeout: a hung
+//! tool reports Unavailable instead of blocking forever. There is no
+//! plaintext fallback: callers report the
 //! error, and pairing a remote server stays possible only for the current
 //! process through [`crate::MemorySecretStore`] if the client offers that.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::secret::SecretRef;
 use crate::secret::SecretStore;
@@ -34,11 +39,15 @@ use crate::secret::SecretString;
 const SERVICE: &str = "sandcat";
 /// Reference used by the capability probe. It is never written.
 const PROBE_REFERENCE: &str = "sandcat-capability-probe";
+/// Upper bound for one `secret-tool` call. A locked collection or a hung
+/// session bus otherwise blocks pairing and startup forever.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A Secret Service backed [`SecretStore`].
 #[derive(Clone, Debug)]
 pub struct SecretServiceStore {
     program: PathBuf,
+    timeout: Duration,
 }
 
 impl SecretServiceStore {
@@ -53,6 +62,7 @@ impl SecretServiceStore {
     pub fn open_with_program(program: impl Into<PathBuf>) -> Result<Self, SecretStoreError> {
         let store = Self {
             program: program.into(),
+            timeout: CALL_TIMEOUT,
         };
         store.lookup(PROBE_REFERENCE).map_err(|error| match error {
             SecretStoreError::Backend { message, .. } => SecretStoreError::Unavailable {
@@ -89,12 +99,57 @@ impl SecretServiceStore {
                     message: error.to_string(),
                 })?;
         }
-        child
-            .wait_with_output()
-            .map_err(|error| SecretStoreError::Backend {
-                operation,
-                message: error.to_string(),
-            })
+        // A locked collection or a hung session bus must not block pairing
+        // or startup forever. Poll for exit and kill the child at the
+        // deadline; a timeout is Unavailable, never a silent miss.
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SecretStoreError::Unavailable {
+                            reason: format!(
+                                "{} did not answer within {:?}",
+                                self.program.display(),
+                                self.timeout
+                            ),
+                        });
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+                }
+                Err(error) => {
+                    return Err(SecretStoreError::Backend {
+                        operation,
+                        message: error.to_string(),
+                    });
+                }
+            }
+        };
+        let mut stdout = Vec::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            pipe.read_to_end(&mut stdout)
+                .map_err(|error| SecretStoreError::Backend {
+                    operation,
+                    message: error.to_string(),
+                })?;
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_end(&mut stderr)
+                .map_err(|error| SecretStoreError::Backend {
+                    operation,
+                    message: error.to_string(),
+                })?;
+        }
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     /// Reads one item.

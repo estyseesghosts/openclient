@@ -185,6 +185,29 @@ fn a_failure_after_open_is_reported_without_secret_material() {
     assert!(!rendered.contains("do-not-echo"));
 }
 
+#[test]
+fn a_hung_secret_tool_times_out_as_unavailable() {
+    let _scripts = exclusive_scripts();
+    let directory = TempDir::new().expect("temporary directory");
+    let tool = script(directory.path(), "sleep 5");
+    let store = SecretServiceStore {
+        program: tool,
+        timeout: std::time::Duration::from_millis(200),
+    };
+    let reference = SecretRef::for_server(identity::ServerId::new(), CredentialSlot::AuthToken);
+
+    let started = std::time::Instant::now();
+    let error = store.get(&reference).expect_err("a hung tool must fail");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the call was not bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(error, SecretStoreError::Unavailable { .. }),
+        "expected Unavailable, got {error:?}"
+    );
+}
 /// Talks to the real session keyring. Opt-in, because it writes (and then
 /// removes) one item in the user's default collection:
 /// `SANDCAT_SECRET_SERVICE_TEST=1 cargo test -p platform-api secret_service`.
