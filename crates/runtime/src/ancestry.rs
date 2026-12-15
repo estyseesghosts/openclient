@@ -139,6 +139,40 @@ pub struct AncestryVerifier {
     permits: Arc<Semaphore>,
 }
 
+fn remove_if_named(state: &mut State, session: &SessionKey, cell: &Arc<OnceCell<Lookup>>) {
+    if state
+        .in_flight
+        .get(session)
+        .is_some_and(|naming| Arc::ptr_eq(naming, cell))
+    {
+        state.in_flight.remove(session);
+    }
+}
+
+/// Caches proven evidence only while the map still names this read's cell.
+///
+/// Returns false and caches nothing when an invalidation removed the cell
+/// while the read was in flight, so a later lookup re-reads instead of
+/// reusing evidence the caller was told was forgotten.
+fn insert_proven(
+    state: &mut State,
+    session: &SessionKey,
+    cell: &Arc<OnceCell<Lookup>>,
+    epoch: ConnectionEpoch,
+    link: Link,
+) -> bool {
+    let current = state
+        .in_flight
+        .get(session)
+        .is_some_and(|naming| Arc::ptr_eq(naming, cell));
+    if !current {
+        return false;
+    }
+    state.in_flight.remove(session);
+    state.evidence.insert(session.clone(), (epoch, link));
+    true
+}
+
 impl AncestryVerifier {
     /// Creates a verifier over one server's supervisor.
     #[must_use]
@@ -224,9 +258,12 @@ impl AncestryVerifier {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        // A poisoned lock only means another caller panicked mid-update; the
-        // maps are still structurally valid, and evidence is re-checked by
-        // epoch on every use.
+        // Poison recovery is a documented exception to the style guide's
+        // no-reach-inside rule; see adr/0006-ancestry-poison-recovery.md. A
+        // poisoned lock only means another caller panicked mid-update; the
+        // maps stay structurally valid, evidence is re-checked by epoch on
+        // every use, and insertion after an invalidation is generation-gated
+        // in `insert_proven`.
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -256,25 +293,25 @@ impl AncestryVerifier {
             .await
             .clone();
         let mut state = self.lock();
-        if state
-            .in_flight
-            .get(session)
-            .is_some_and(|current| Arc::ptr_eq(current, &cell))
-        {
-            state.in_flight.remove(session);
-        }
         match lookup {
             Lookup::Proven {
                 epoch: proven,
                 link,
             } if proven == epoch => {
-                state
-                    .evidence
-                    .insert(session.clone(), (proven, link.clone()));
+                // An invalidate()/clear() during the read removed this cell
+                // from the map, so its evidence must not be cached again:
+                // the caller was told that evidence was forgotten.
+                insert_proven(&mut state, session, &cell, proven, link.clone());
                 Ok(link)
             }
-            Lookup::Proven { .. } => Err(UnresolvedReason::Replaced),
-            Lookup::Unresolved(reason) => Err(reason),
+            Lookup::Proven { .. } => {
+                remove_if_named(&mut state, session, &cell);
+                Err(UnresolvedReason::Replaced)
+            }
+            Lookup::Unresolved(reason) => {
+                remove_if_named(&mut state, session, &cell);
+                Err(reason)
+            }
         }
     }
 
@@ -307,5 +344,66 @@ impl AncestryVerifier {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{insert_proven, Link, Lookup, State};
+    use identity::ConnectionEpoch;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+    use std::sync::Arc;
+    use tokio::sync::OnceCell;
+
+    fn key() -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_child").expect("session id"),
+        )
+    }
+
+    #[test]
+    fn evidence_landing_after_invalidation_is_not_cached() {
+        let session = key();
+        let cell: Arc<OnceCell<Lookup>> = Arc::new(OnceCell::new());
+        let mut state = State {
+            evidence: std::collections::HashMap::new(),
+            in_flight: std::collections::HashMap::from([(session.clone(), cell.clone())]),
+        };
+        // Simulate invalidate() while the read is gated in flight.
+        state.in_flight.remove(&session);
+        state.evidence.remove(&session);
+        assert!(!insert_proven(
+            &mut state,
+            &session,
+            &cell,
+            ConnectionEpoch::INITIAL,
+            Link::Parent(None),
+        ));
+        assert!(
+            state.evidence.is_empty(),
+            "invalidated evidence must not resurrect into the cache"
+        );
+    }
+
+    #[test]
+    fn evidence_is_cached_while_the_cell_is_still_named() {
+        let session = key();
+        let cell: Arc<OnceCell<Lookup>> = Arc::new(OnceCell::new());
+        let mut state = State {
+            evidence: std::collections::HashMap::new(),
+            in_flight: std::collections::HashMap::from([(session.clone(), cell.clone())]),
+        };
+        assert!(insert_proven(
+            &mut state,
+            &session,
+            &cell,
+            ConnectionEpoch::INITIAL,
+            Link::Parent(None),
+        ));
+        assert!(state.evidence.contains_key(&session));
+        assert!(state.in_flight.is_empty());
     }
 }

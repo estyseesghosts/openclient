@@ -61,6 +61,9 @@ impl Actor {
                 reconnect_pending: false,
                 reconnect_attempt: 0,
                 last_error: None,
+                dial_permits: Arc::new(tokio::sync::Semaphore::new(
+                    super::connection::MAX_CONCURRENT_DIALS,
+                )),
                 diagnostics: VecDeque::new(),
                 diagnosed_kinds: std::collections::HashSet::new(),
             },

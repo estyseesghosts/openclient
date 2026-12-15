@@ -5,9 +5,11 @@ use crate::commands::InteractionReplyOutcome;
 use crate::commands::InteractionReplyStale;
 use ::interactions::FormKey;
 use ::interactions::InteractionError;
+use ::interactions::LocationFormKey;
 use ::interactions::PermissionKey;
 use harness_api::BackendError;
 use harness_api::PermissionReply;
+use identity::ConnectionEpoch;
 use identity::OperationTarget;
 use tokio::sync::oneshot;
 
@@ -58,6 +60,13 @@ pub(super) fn replaced_instance(pending_generation: Option<u64>, reserved: u64) 
     pending_generation.is_some_and(|generation| generation != reserved)
 }
 
+/// Which pending-entry store a reserved reply settles against.
+enum ReplyTarget {
+    Permission(PermissionKey),
+    Form(FormKey),
+    LocationForm(LocationFormKey),
+}
+
 impl Actor {
     /// Applies a typed permission or form reply outcome.
     pub(super) fn complete_interaction_reply(
@@ -74,56 +83,12 @@ impl Actor {
                 result,
                 completion,
             } => {
-                let outcome = if epoch != self.connection.epoch {
-                    // The connection advanced after the reply was reserved; the
-                    // answer belongs to a replaced generation.
-                    InteractionReplyOutcome::Stale {
-                        reason: InteractionReplyStale::StaleConnection,
-                    }
-                } else {
-                    let current = self
-                        .interactions
-                        .store
-                        .permission(&key)
-                        .map(|pending| pending.generation);
-                    match result {
-                        Ok(())
-                        | Err(BackendError {
-                            kind: harness_api::ErrorKind::Conflict,
-                            ..
-                        }) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                // Success, or the request was already settled,
-                                // means it is no longer actionable.
-                                self.interactions
-                                    .store
-                                    .remove_permission_if(&key, generation);
-                                self.note_pending_change(key.session());
-                                self.connection.last_error = None;
-                                InteractionReplyOutcome::Settled
-                            }
-                        }
-                        Err(error) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                if error.kind != harness_api::ErrorKind::Unknown {
-                                    self.interactions
-                                        .store
-                                        .permission_answer_failed_if(&key, generation);
-                                }
-                                self.connection.last_error = Some(error.message.clone());
-                                classify_reply_transport_error(&error)
-                            }
-                        }
-                    }
-                };
+                let outcome = self.settle_interaction_reply(
+                    ReplyTarget::Permission(key),
+                    epoch,
+                    generation,
+                    result,
+                );
                 let _ = completion.send(outcome);
                 self.publish();
             }
@@ -134,50 +99,12 @@ impl Actor {
                 result,
                 completion,
             } => {
-                let outcome = if epoch != self.connection.epoch {
-                    InteractionReplyOutcome::Stale {
-                        reason: InteractionReplyStale::StaleConnection,
-                    }
-                } else {
-                    let current = self
-                        .interactions
-                        .store
-                        .form(&key)
-                        .map(|pending| pending.generation);
-                    match result {
-                        Ok(())
-                        | Err(BackendError {
-                            kind: harness_api::ErrorKind::Conflict,
-                            ..
-                        }) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                self.interactions.store.remove_form_if(&key, generation);
-                                self.note_pending_change(key.session());
-                                self.connection.last_error = None;
-                                InteractionReplyOutcome::Settled
-                            }
-                        }
-                        Err(error) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                if error.kind != harness_api::ErrorKind::Unknown {
-                                    self.interactions
-                                        .store
-                                        .form_answer_failed_if(&key, generation);
-                                }
-                                self.connection.last_error = Some(error.message.clone());
-                                classify_reply_transport_error(&error)
-                            }
-                        }
-                    }
-                };
+                let outcome = self.settle_interaction_reply(
+                    ReplyTarget::Form(key),
+                    epoch,
+                    generation,
+                    result,
+                );
                 let _ = completion.send(outcome);
                 self.publish();
             }
@@ -188,50 +115,12 @@ impl Actor {
                 result,
                 completion,
             } => {
-                let outcome = if epoch != self.connection.epoch {
-                    InteractionReplyOutcome::Stale {
-                        reason: InteractionReplyStale::StaleConnection,
-                    }
-                } else {
-                    let current = self
-                        .interactions
-                        .store
-                        .location_form(&key)
-                        .map(|pending| pending.generation);
-                    match result {
-                        Ok(())
-                        | Err(BackendError {
-                            kind: harness_api::ErrorKind::Conflict,
-                            ..
-                        }) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                self.interactions
-                                    .store
-                                    .remove_location_form_if(&key, generation);
-                                self.interactions.live_changes += 1;
-                                self.connection.last_error = None;
-                                InteractionReplyOutcome::Settled
-                            }
-                        }
-                        Err(error) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                self.interactions
-                                    .store
-                                    .location_form_answer_failed_if(&key, generation);
-                                self.connection.last_error = Some(error.message.clone());
-                                classify_reply_transport_error(&error)
-                            }
-                        }
-                    }
-                };
+                let outcome = self.settle_interaction_reply(
+                    ReplyTarget::LocationForm(key),
+                    epoch,
+                    generation,
+                    result,
+                );
                 let _ = completion.send(outcome);
                 self.publish();
             }
@@ -242,50 +131,12 @@ impl Actor {
                 result,
                 completion,
             } => {
-                let outcome = if epoch != self.connection.epoch {
-                    InteractionReplyOutcome::Stale {
-                        reason: InteractionReplyStale::StaleConnection,
-                    }
-                } else {
-                    let current = self
-                        .interactions
-                        .store
-                        .location_form(&key)
-                        .map(|pending| pending.generation);
-                    match result {
-                        Ok(())
-                        | Err(BackendError {
-                            kind: harness_api::ErrorKind::Conflict,
-                            ..
-                        }) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                self.interactions
-                                    .store
-                                    .remove_location_form_if(&key, generation);
-                                self.interactions.live_changes += 1;
-                                self.connection.last_error = None;
-                                InteractionReplyOutcome::Settled
-                            }
-                        }
-                        Err(error) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                self.interactions
-                                    .store
-                                    .location_form_answer_failed_if(&key, generation);
-                                self.connection.last_error = Some(error.message.clone());
-                                classify_reply_transport_error(&error)
-                            }
-                        }
-                    }
-                };
+                let outcome = self.settle_interaction_reply(
+                    ReplyTarget::LocationForm(key),
+                    epoch,
+                    generation,
+                    result,
+                );
                 let _ = completion.send(outcome);
                 self.publish();
             }
@@ -296,54 +147,124 @@ impl Actor {
                 result,
                 completion,
             } => {
-                let outcome = if epoch != self.connection.epoch {
-                    InteractionReplyOutcome::Stale {
-                        reason: InteractionReplyStale::StaleConnection,
-                    }
-                } else {
-                    let current = self
-                        .interactions
-                        .store
-                        .form(&key)
-                        .map(|pending| pending.generation);
-                    match result {
-                        Ok(())
-                        | Err(BackendError {
-                            kind: harness_api::ErrorKind::Conflict,
-                            ..
-                        }) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                self.interactions.store.remove_form_if(&key, generation);
-                                self.note_pending_change(key.session());
-                                self.connection.last_error = None;
-                                InteractionReplyOutcome::Settled
-                            }
-                        }
-                        Err(error) => {
-                            if replaced_instance(current, generation) {
-                                InteractionReplyOutcome::Stale {
-                                    reason: InteractionReplyStale::Replaced,
-                                }
-                            } else {
-                                if error.kind != harness_api::ErrorKind::Unknown {
-                                    self.interactions
-                                        .store
-                                        .form_answer_failed_if(&key, generation);
-                                }
-                                self.connection.last_error = Some(error.message.clone());
-                                classify_reply_transport_error(&error)
-                            }
-                        }
-                    }
-                };
+                let outcome = self.settle_interaction_reply(
+                    ReplyTarget::Form(key),
+                    epoch,
+                    generation,
+                    result,
+                );
                 let _ = completion.send(outcome);
                 self.publish();
             }
             _ => unreachable!("complete_interaction_reply received another completion"),
+        }
+    }
+
+    /// Settles one reserved reply against the store entry it reserved.
+    ///
+    /// This is the one place the reply state machine lives: a replaced
+    /// instance is stale, success or an already-settled conflict removes
+    /// the entry, and any other failure marks the answer failed unless
+    /// the error kind is Unknown (the answer may have landed, so the
+    /// entry must not be marked failed). That Unknown rule applies to
+    /// every reply kind, location forms included.
+    fn settle_interaction_reply(
+        &mut self,
+        target: ReplyTarget,
+        epoch: ConnectionEpoch,
+        generation: u64,
+        result: Result<(), BackendError>,
+    ) -> InteractionReplyOutcome {
+        if epoch != self.connection.epoch {
+            // The connection advanced after the reply was reserved; the
+            // answer belongs to a replaced generation.
+            return InteractionReplyOutcome::Stale {
+                reason: InteractionReplyStale::StaleConnection,
+            };
+        }
+        let current = match &target {
+            ReplyTarget::Permission(key) => self
+                .interactions
+                .store
+                .permission(key)
+                .map(|pending| pending.generation),
+            ReplyTarget::Form(key) => self
+                .interactions
+                .store
+                .form(key)
+                .map(|pending| pending.generation),
+            ReplyTarget::LocationForm(key) => self
+                .interactions
+                .store
+                .location_form(key)
+                .map(|pending| pending.generation),
+        };
+        match result {
+            Ok(())
+            | Err(BackendError {
+                kind: harness_api::ErrorKind::Conflict,
+                ..
+            }) => {
+                if replaced_instance(current, generation) {
+                    InteractionReplyOutcome::Stale {
+                        reason: InteractionReplyStale::Replaced,
+                    }
+                } else {
+                    // Success, or the request was already settled, means
+                    // it is no longer actionable.
+                    match &target {
+                        ReplyTarget::Permission(key) => {
+                            self.interactions
+                                .store
+                                .remove_permission_if(key, generation);
+                            let session = key.session().clone();
+                            self.note_pending_change(&session);
+                        }
+                        ReplyTarget::Form(key) => {
+                            self.interactions.store.remove_form_if(key, generation);
+                            let session = key.session().clone();
+                            self.note_pending_change(&session);
+                        }
+                        ReplyTarget::LocationForm(key) => {
+                            self.interactions
+                                .store
+                                .remove_location_form_if(key, generation);
+                            self.interactions.live_changes += 1;
+                        }
+                    }
+                    self.connection.last_error = None;
+                    InteractionReplyOutcome::Settled
+                }
+            }
+            Err(error) => {
+                if replaced_instance(current, generation) {
+                    InteractionReplyOutcome::Stale {
+                        reason: InteractionReplyStale::Replaced,
+                    }
+                } else {
+                    if error.kind != harness_api::ErrorKind::Unknown {
+                        match &target {
+                            ReplyTarget::Permission(key) => {
+                                self.interactions
+                                    .store
+                                    .permission_answer_failed_if(key, generation);
+                            }
+                            ReplyTarget::Form(key) => {
+                                self.interactions
+                                    .store
+                                    .form_answer_failed_if(key, generation);
+                            }
+                            ReplyTarget::LocationForm(key) => {
+                                self.interactions
+                                    .store
+                                    .location_form_answer_failed_if(key, generation);
+                            }
+                        }
+                    }
+                    self.connection.last_error = Some(error.message.clone());
+                    classify_reply_transport_error(&error)
+                }
+            }
         }
     }
 

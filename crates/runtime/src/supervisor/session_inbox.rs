@@ -274,11 +274,21 @@ impl InboxStates {
 
     fn evict(&mut self, protected: &SessionKey) {
         while self.entries.len() > RETAINED_INBOXES {
+            // Prefer a settled victim; only when every other entry is
+            // loading evict the least recently used anyway, so the
+            // documented bound is hard. An evicted loading entry settles
+            // as Superseded when its read lands.
             let victim = self
                 .entries
                 .iter()
                 .filter(|(key, entry)| *key != protected && entry.state != InboxState::Loading)
                 .min_by_key(|(_, entry)| entry.last_used)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|(key, _)| *key != protected)
+                        .min_by_key(|(_, entry)| entry.last_used)
+                })
                 .map(|(key, _)| key.clone());
             match victim {
                 Some(victim) => {
@@ -535,5 +545,23 @@ mod tests {
             Some(Delivery::Steer)
         ));
         assert!(states.entry(&session).is_none());
+    }
+
+    #[test]
+    fn the_inbox_bound_holds_even_when_every_entry_is_loading() {
+        let mut states = InboxStates::default();
+        let server = ServerId::new();
+        let protected = session(server, "ses_newest");
+        for index in 0..RETAINED_INBOXES + 4 {
+            let key = session(server, &format!("ses_loading_{index}"));
+            // start() dispatches a read, leaving the entry Loading.
+            let _ = states.start(&key, ConnectionEpoch::INITIAL, BindingRevision::INITIAL);
+        }
+        let _ = states.start(
+            &protected,
+            ConnectionEpoch::INITIAL,
+            BindingRevision::INITIAL,
+        );
+        assert_eq!(states.len(), RETAINED_INBOXES);
     }
 }

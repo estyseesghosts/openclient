@@ -131,11 +131,16 @@ impl LocationCatalogs {
         }
         self.order.push_back(location.to_owned());
         while self.entries.len() > MAX_CACHED_LOCATIONS {
-            let Some(index) = self
+            // Prefer an idle victim; only when every other entry is in
+            // flight evict the least recently used one anyway, so the
+            // documented bound is hard rather than exceeded. An orphaned
+            // read simply recreates its entry when it settles.
+            let index = self
                 .order
                 .iter()
                 .position(|known| known != location && !self.entries[known].in_flight())
-            else {
+                .or_else(|| self.order.iter().position(|known| known != location));
+            let Some(index) = index else {
                 break;
             };
             if let Some(evicted) = self.order.remove(index) {
@@ -248,6 +253,29 @@ mod tests {
         assert!(cache
             .get(&format!("/idle/{}", MAX_CACHED_LOCATIONS + 3))
             .is_some());
+    }
+
+    #[test]
+    fn the_location_bound_holds_even_when_every_entry_is_in_flight() {
+        let mut cache = LocationCatalogs::default();
+        for index in 0..MAX_CACHED_LOCATIONS + 4 {
+            let location = format!("/busy/{index}");
+            cache
+                .entry(&location)
+                .models
+                .begin(super::super::requests::RequestId(1));
+        }
+        assert_eq!(
+            cache.entries.len(),
+            MAX_CACHED_LOCATIONS,
+            "the bound is hard even with no idle victim"
+        );
+        assert!(
+            cache
+                .get(&format!("/busy/{}", MAX_CACHED_LOCATIONS + 3))
+                .is_some(),
+            "the requested location is retained"
+        );
     }
 
     #[test]

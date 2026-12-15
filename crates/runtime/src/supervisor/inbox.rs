@@ -161,7 +161,10 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ = completion.send(InboxMutationOutcome::Failed {
+                    // The mutation was dispatched before the epoch changed,
+                    // so it may have been applied; report Unknown, not
+                    // Failed, so a caller does not blindly retry it.
+                    let _ = completion.send(InboxMutationOutcome::Unknown {
                         reason: "connection changed before the inbox mutation settled".into(),
                     });
                     return;
@@ -184,6 +187,12 @@ impl Actor {
                             }
                         }
                         InboxMutationOutcome::Succeeded
+                    }
+                    Err(error) if error.kind.admission_unknown() => {
+                        self.connection.last_error = Some(error.message.clone());
+                        InboxMutationOutcome::Unknown {
+                            reason: error.message,
+                        }
                     }
                     Err(error) => {
                         self.connection.last_error = Some(error.message.clone());

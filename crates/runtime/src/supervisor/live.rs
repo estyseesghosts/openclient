@@ -37,6 +37,13 @@ const MAX_TOOL_TAILS: usize = 16;
 const MAX_TASK_ACTIVITIES: usize = 8;
 /// Maximum retained transient command outputs per session.
 const MAX_COMMAND_OUTPUTS: usize = 16;
+/// Maximum retained bytes of one command-output body, keeping the tail
+/// like streamed block text.
+const MAX_COMMAND_OUTPUT_BODY_BYTES: usize = 256 * 1024;
+/// Maximum retained bytes of one command-output title.
+const MAX_COMMAND_OUTPUT_TITLE_BYTES: usize = 4 * 1024;
+/// Maximum retained text bytes across one command-output metadata.
+const MAX_COMMAND_OUTPUT_META_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
 pub(super) struct LiveStates {
@@ -153,12 +160,15 @@ impl LiveStates {
                 if state.command_outputs.len() >= MAX_COMMAND_OUTPUTS {
                     state.command_outputs.remove(0);
                 }
+                let mut meta = meta.clone();
+                let mut meta_budget = MAX_COMMAND_OUTPUT_META_BYTES;
+                cap_data_value(&mut meta, &mut meta_budget);
                 state.command_outputs.push(CommandOutputView {
                     turn: turn.map(ToOwned::to_owned),
                     kind: kind.clone(),
-                    title: title.clone(),
-                    body: body.clone(),
-                    meta: meta.clone(),
+                    title: cap_tail_owned(title, MAX_COMMAND_OUTPUT_TITLE_BYTES),
+                    body: cap_tail_owned(body, MAX_COMMAND_OUTPUT_BODY_BYTES),
+                    meta,
                 });
             }
             _ => {}
@@ -219,6 +229,38 @@ fn text_block(state: &mut LiveState, block_index: u32, kind: LiveBlockKind) -> &
         }
     };
     &mut state.blocks[position]
+}
+
+fn cap_tail_owned(text: &str, max_bytes: usize) -> String {
+    cap_tail(text, max_bytes).to_owned()
+}
+
+fn cap_data_value(value: &mut harness_api::DataValue, budget: &mut usize) {
+    use harness_api::DataValue;
+    match value {
+        DataValue::Text(text) => {
+            let kept = cap_tail(text, (*budget).min(text.len())).to_owned();
+            *budget = budget.saturating_sub(kept.len());
+            *text = kept;
+        }
+        DataValue::Sequence(items) => {
+            for item in items {
+                if *budget == 0 {
+                    break;
+                }
+                cap_data_value(item, budget);
+            }
+        }
+        DataValue::Object(fields) => {
+            for item in fields.values_mut() {
+                if *budget == 0 {
+                    break;
+                }
+                cap_data_value(item, budget);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn cap_block(text: &mut String) {
@@ -408,6 +450,35 @@ mod tests {
         assert!(state.task_activities.is_empty());
         states.forget(&session);
         assert!(states.get(&session).is_none());
+    }
+
+    #[test]
+    fn command_output_bodies_titles_and_meta_are_byte_capped() {
+        let mut states = LiveStates::default();
+        let session = key();
+        let sid = SessionId::try_new("ses_live").expect("session id");
+        let body = "x".repeat(MAX_COMMAND_OUTPUT_BODY_BYTES + 100);
+        states.apply(
+            session.clone(),
+            &ServerChange::CommandOutput {
+                session: sid,
+                turn: None,
+                kind: harness_api::CommandOutputKind::Text,
+                title: "t".repeat(MAX_COMMAND_OUTPUT_TITLE_BYTES + 10),
+                body,
+                meta: harness_api::DataValue::Text("m".repeat(10_000)),
+            },
+        );
+        let state = states.get(&session).expect("live state");
+        assert_eq!(state.command_outputs.len(), 1);
+        assert!(state.command_outputs[0].body.len() <= MAX_COMMAND_OUTPUT_BODY_BYTES);
+        assert!(state.command_outputs[0].title.len() <= MAX_COMMAND_OUTPUT_TITLE_BYTES);
+        match &state.command_outputs[0].meta {
+            harness_api::DataValue::Text(text) => {
+                assert!(text.len() <= MAX_COMMAND_OUTPUT_META_BYTES)
+            }
+            other => panic!("meta text expected, got {other:?}"),
+        }
     }
 
     #[test]

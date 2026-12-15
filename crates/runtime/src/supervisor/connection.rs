@@ -63,7 +63,8 @@ impl Actor {
         let connector = self.connection.spec.connector.clone();
         let server = self.config.server;
         let epoch = self.connection.epoch;
-        let client = match Self::dial(connector, server, epoch, deadline).await {
+        let dial_permits = self.connection.dial_permits.clone();
+        let client = match Self::dial(dial_permits, connector, server, epoch, deadline).await {
             Ok(client) => client,
             Err(error) => {
                 // Surface the connector's real failure (for an
@@ -190,17 +191,29 @@ impl Actor {
     /// request, but a Unix-socket dial can still block on a full listen
     /// backlog and cannot be aborted mid-call, so it runs on a blocking
     /// thread under the connect deadline instead of freezing the actor.
+    ///
+    /// A dial that times out cannot be aborted, so the blocking call
+    /// continues in a detached task holding one dial permit. At most
+    /// [`MAX_CONCURRENT_DIALS`] dials (live or abandoned) exist at once;
+    /// beyond that a dial fails fast with a timeout rather than spawning
+    /// another potentially permanent blocking-pool thread. Connectors
+    /// should still self-timeout; this bound only limits accumulation.
     async fn dial(
+        dial_permits: Arc<tokio::sync::Semaphore>,
         connector: Arc<dyn harness_api::Connector>,
         server: identity::ServerId,
         epoch: identity::ConnectionEpoch,
         deadline: Instant,
     ) -> Result<Arc<dyn Connection>, BackendError> {
-        let dial = tokio::task::spawn_blocking(move || connector.connect(server, epoch));
+        let permit = try_acquire_dial_permit(&dial_permits)?;
+        let dial = tokio::spawn(async move {
+            let _permit = permit;
+            tokio::task::spawn_blocking(move || connector.connect(server, epoch)).await
+        });
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, dial).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(join_error)) => Err(BackendError::new(
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(join_error))) | Ok(Err(join_error)) => Err(BackendError::new(
                 ErrorKind::Transport,
                 format!("connector task failed: {join_error}"),
             )),
@@ -313,5 +326,44 @@ impl Actor {
             .abort_loading(self.connection.epoch);
         self.publish_inbox();
         self.schedule_reconnect();
+    }
+}
+
+/// Most concurrent dials per supervisor, counting abandoned ones whose
+/// blocking connector call has not returned yet.
+pub(super) const MAX_CONCURRENT_DIALS: usize = 4;
+
+/// Takes one dial permit, or fails fast when the abandoned-dial bound is
+/// already reached.
+fn try_acquire_dial_permit(
+    permits: &Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, BackendError> {
+    permits.clone().try_acquire_owned().map_err(|_| {
+        BackendError::new(
+            ErrorKind::Timeout,
+            "too many dials already in progress; not dialing again",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{try_acquire_dial_permit, MAX_CONCURRENT_DIALS};
+
+    #[test]
+    fn the_dial_permit_bound_fails_fast_once_exhausted() {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DIALS));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DIALS {
+            held.push(try_acquire_dial_permit(&permits).expect("permit within the bound"));
+        }
+        let refused = try_acquire_dial_permit(&permits)
+            .expect_err("one more dial must be refused at the bound");
+        assert_eq!(refused.kind, harness_api::ErrorKind::Timeout);
+        drop(held.pop());
+        assert!(
+            try_acquire_dial_permit(&permits).is_ok(),
+            "a returned permit allows dialing again"
+        );
     }
 }

@@ -18,7 +18,6 @@ use harness_api::ConversationEntry;
 use harness_api::DataValue;
 use harness_api::Diagnostic;
 use harness_api::EntryContent;
-use harness_api::FileDiff;
 use harness_api::HistoryQuery;
 use harness_api::HistoryRecord;
 use harness_api::PageOrder;
@@ -551,21 +550,6 @@ fn now_ms() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         })
-}
-
-/// Helper kept here so canonical exports can include a diff section without
-/// teaching the renderer about session turns.
-#[allow(dead_code)]
-pub(crate) fn render_diff_section(files: &[FileDiff]) -> String {
-    let mut output = String::new();
-    for file in files {
-        let _ = writeln!(
-            output,
-            "- `{}` +{} −{}",
-            file.file, file.additions, file.deletions
-        );
-    }
-    output
 }
 
 #[cfg(test)]

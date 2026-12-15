@@ -113,6 +113,14 @@ impl Compactions {
         reaped
     }
 
+    /// Whether the tracked request still owns this session. A completion
+    /// from a request an event has superseded must not mutate state.
+    fn names(&self, session: &SessionKey, request: super::RequestId) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|tracked| tracked.request == Some(request))
+    }
+
     /// Whether the request is still waiting for its acknowledgement, with no
     /// event having reported anything newer.
     fn awaiting_acknowledgement(&self, session: &SessionKey) -> bool {
@@ -241,6 +249,7 @@ impl Actor {
                 Err(error) => Ok(CompactionRequest::NotSent(error.message)),
             };
             Completion::Compact {
+                request: id,
                 epoch,
                 session,
                 completion: settle.take_sender(),
@@ -256,6 +265,7 @@ impl Actor {
         inputs: &mut mpsc::Receiver<Input>,
     ) {
         let Completion::Compact {
+            request,
             epoch,
             session,
             completion,
@@ -265,6 +275,7 @@ impl Actor {
             unreachable!("complete_compact received another completion");
         };
         let awaiting = self.compactions.awaiting_acknowledgement(&session);
+        let current = self.compactions.names(&session, request);
         let mut reconcile = false;
         let outcome = if epoch != self.connection.epoch {
             CommandOutcome::Unknown {
@@ -283,14 +294,18 @@ impl Actor {
                     CommandOutcome::Succeeded
                 }
                 Ok(CompactionRequest::AlreadyPending(input)) => {
-                    self.compactions
-                        .set(session.clone(), CompactionPhase::Requested, input);
+                    if awaiting {
+                        self.compactions
+                            .set(session.clone(), CompactionPhase::Requested, input);
+                    }
                     CommandOutcome::NotAdmitted {
                         reason: "A compaction is already pending.".into(),
                     }
                 }
                 Ok(CompactionRequest::NotSent(reason)) => {
-                    self.compactions.forget(&session);
+                    if current {
+                        self.compactions.forget(&session);
+                    }
                     CommandOutcome::NotAdmitted { reason }
                 }
                 Err(error) if error.kind.admission_unknown() => {
@@ -307,7 +322,9 @@ impl Actor {
                     }
                 }
                 Err(error) => {
-                    self.compactions.forget(&session);
+                    if current {
+                        self.compactions.forget(&session);
+                    }
                     CommandOutcome::Rejected {
                         reason: error.message,
                     }
@@ -444,4 +461,33 @@ pub(super) enum CompactionRequest {
     Queued(InboxCompaction),
     AlreadyPending(Option<MessageId>),
     NotSent(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::Compactions;
+    use crate::snapshot::CompactionPhase;
+
+    #[test]
+    fn only_the_named_request_owns_the_session_until_an_event_supersedes_it() {
+        let server = ServerId::new();
+        let key = SessionKey::new(
+            server,
+            SessionId::try_new("ses_compact").expect("session id"),
+        );
+        let request = super::super::requests::RequestId(7);
+        let mut compactions = Compactions::default();
+        compactions.begin_request(key.clone(), request);
+        assert!(compactions.names(&key, request));
+        assert!(!compactions.names(&key, super::super::requests::RequestId(3)));
+        // A CompactionStarted event supersedes the request: its late
+        // completion must no longer be treated as current.
+        compactions.set(key.clone(), CompactionPhase::Running, None);
+        assert!(!compactions.names(&key, request));
+        assert_eq!(compactions.phase(&key), Some(CompactionPhase::Running));
+    }
 }

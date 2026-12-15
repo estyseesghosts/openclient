@@ -98,8 +98,16 @@ impl Actor {
             let Some(native_message) = message.message() else {
                 return;
             };
-            let Some(entry) = serde_json::to_value(message).ok() else {
-                return;
+            let entry = match serde_json::to_value(message) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    // Like an enqueue failure below, a serialization
+                    // failure must not drop the message silently.
+                    self.connection.last_error = Some(format!(
+                        "could not serialize a message for the local cache: {error}"
+                    ));
+                    return;
+                }
             };
             // Older records hold the server's message object, which has no
             // `format` key. The cache is advisory, so neither is rewritten.

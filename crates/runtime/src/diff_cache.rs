@@ -1,6 +1,8 @@
 //! Bounded cache of settled session diffs.
 //!
-//! The key is the full `(session, from, to)` range. Only explicitly settled
+//! The key is the full `(session, from, to, context)` range. The context
+//! changes the returned hunks, so different contexts never share an entry.
+//! Only explicitly settled
 //! ranges are stored; the newest/volatile turn is always refreshed from the
 //! server by the caller.
 //!
@@ -19,7 +21,12 @@ use identity::SessionKey;
 pub(crate) const MAX_ENTRIES: usize = 128;
 
 /// One qualified diff range.
-pub(crate) type DiffKey = (SessionKey, Option<MessageId>, Option<MessageId>);
+pub(crate) type DiffKey = (
+    SessionKey,
+    Option<MessageId>,
+    Option<MessageId>,
+    Option<u32>,
+);
 
 /// The sole owner of server-derived settled diffs.
 #[derive(Default)]
@@ -45,11 +52,12 @@ impl DiffCache {
             .entries
             .capacity()
             .saturating_mul(std::mem::size_of::<(DiffKey, Vec<FileDiff>)>() + 1);
-        for ((session, from, to), files) in &self.entries {
+        for ((session, from, to, context), files) in &self.entries {
             bytes = bytes.saturating_add(session.session().as_str().len());
             for id in [from, to].into_iter().flatten() {
                 bytes = bytes.saturating_add(id.as_str().len());
             }
+            bytes = bytes.saturating_add(context.map_or(0, |value| value.to_string().len()));
             bytes = bytes.saturating_add(
                 files
                     .capacity()
@@ -108,7 +116,12 @@ mod tests {
     #[test]
     fn retained_byte_estimate_includes_large_patch_payloads() {
         let mut cache = DiffCache::new();
-        let key = (session(ServerId::new(), "ses_1"), Some(message("m1")), None);
+        let key = (
+            session(ServerId::new(), "ses_1"),
+            Some(message("m1")),
+            None,
+            None,
+        );
         cache.remember(key.clone(), Vec::new());
         let empty_range_bytes = cache.estimated_retained_bytes();
         let patch = "x".repeat(2 * 1024 * 1024);
@@ -133,7 +146,12 @@ mod tests {
     #[test]
     fn settled_ranges_are_retained_and_looked_up_by_full_range() {
         let mut cache = DiffCache::new();
-        let key = (session(ServerId::new(), "ses_1"), Some(message("m1")), None);
+        let key = (
+            session(ServerId::new(), "ses_1"),
+            Some(message("m1")),
+            None,
+            None,
+        );
         cache.remember(key.clone(), Vec::new());
         assert!(cache.get(&key).is_some());
         assert_eq!(cache.len(), 1);
@@ -150,13 +168,14 @@ mod tests {
                     session.clone(),
                     Some(message(&format!("from_{index}"))),
                     None,
+                    None,
                 ),
                 Vec::new(),
             );
         }
         assert_eq!(cache.len(), MAX_ENTRIES);
 
-        let newest = (session.clone(), Some(message("newest")), None);
+        let newest = (session.clone(), Some(message("newest")), None, None);
         cache.remember(newest.clone(), Vec::new());
         assert_eq!(
             cache.len(),
@@ -172,12 +191,19 @@ mod tests {
         let server = ServerId::new();
         let first = session(server, "ses_1");
         let second = session(server, "ses_2");
-        cache.remember((first.clone(), Some(message("m1")), None), Vec::new());
-        cache.remember((second.clone(), Some(message("m2")), None), Vec::new());
+        cache.remember((first.clone(), Some(message("m1")), None, None), Vec::new());
+        cache.remember(
+            (second.clone(), Some(message("m2")), None, None),
+            Vec::new(),
+        );
         cache.clear();
         assert_eq!(cache.len(), 0);
-        assert!(cache.get(&(first, Some(message("m1")), None)).is_none());
-        assert!(cache.get(&(second, Some(message("m2")), None)).is_none());
+        assert!(cache
+            .get(&(first, Some(message("m1")), None, None))
+            .is_none());
+        assert!(cache
+            .get(&(second, Some(message("m2")), None, None))
+            .is_none());
     }
 
     #[test]
@@ -187,17 +213,31 @@ mod tests {
         let second = session(ServerId::new(), "ses_1");
         let range = (Some(message("m1")), Some(message("m2")));
         cache.remember(
-            (first.clone(), range.0.clone(), range.1.clone()),
+            (first.clone(), range.0.clone(), range.1.clone(), None),
             Vec::new(),
         );
         cache.remember(
-            (second.clone(), range.0.clone(), range.1.clone()),
+            (second.clone(), range.0.clone(), range.1.clone(), None),
             Vec::new(),
         );
         assert_eq!(cache.len(), 2);
         assert!(cache
-            .get(&(first, range.0.clone(), range.1.clone()))
+            .get(&(first, range.0.clone(), range.1.clone(), None))
             .is_some());
-        assert!(cache.get(&(second, range.0, range.1)).is_some());
+        assert!(cache.get(&(second, range.0, range.1, None)).is_some());
+    }
+
+    #[test]
+    fn different_contexts_never_share_a_cached_range() {
+        let mut cache = DiffCache::new();
+        let server = ServerId::new();
+        let session = session(server, "ses_1");
+        let wide = (session.clone(), Some(message("m1")), None, Some(3));
+        let narrow = (session.clone(), Some(message("m1")), None, Some(0));
+        cache.remember(wide.clone(), Vec::new());
+        assert!(cache.get(&wide).is_some());
+        assert!(cache.get(&narrow).is_none());
+        cache.remember(narrow.clone(), Vec::new());
+        assert_eq!(cache.len(), 2);
     }
 }

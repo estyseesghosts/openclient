@@ -12,7 +12,9 @@ use tokio::sync::oneshot;
 
 impl Actor {
     pub(super) async fn refresh(&mut self, inputs: &mut mpsc::Receiver<Input>) {
-        self.reverts.reconciled();
+        // Revert doubt is cleared only when a session-list read succeeds
+        // (see the Sessions completion in sessions.rs); a refresh that
+        // cannot read must keep blocking further revert steps.
         if self.connection.client.is_none() {
             self.connect(inputs).await;
             return;
@@ -223,7 +225,7 @@ impl Actor {
             let _ = completion.send(Err(block.message().to_owned()));
             return;
         }
-        let agents = match self.target_catalog(&target, |entry| &entry.agents) {
+        let agents = match self.target_catalog(&target, "agent", |entry| &entry.agents) {
             Ok(agents) => agents,
             Err(reason) => {
                 let _ = completion.send(Err(reason));
@@ -289,7 +291,7 @@ impl Actor {
             let _ = completion.send(Err(block.message().to_owned()));
             return;
         }
-        let models = match self.target_catalog(&target, |entry| &entry.models) {
+        let models = match self.target_catalog(&target, "model", |entry| &entry.models) {
             Ok(models) => models,
             Err(reason) => {
                 let _ = completion.send(Err(reason));
@@ -494,12 +496,13 @@ impl Actor {
     fn target_catalog<T>(
         &mut self,
         target: &OperationTarget,
+        kind: &str,
         slot: impl Fn(&super::location_catalogs::Entry) -> &super::location_catalogs::Slot<T>,
     ) -> Result<Arc<[T]>, String> {
         let Some(location) = self.location_of(target.session()) else {
             return Err("the session is not in the catalog".into());
         };
-        self.location_catalog(location, slot)
+        self.location_catalog(location, kind, slot)
     }
 
     /// One catalog of a location when it is loaded; otherwise starts its
@@ -507,6 +510,7 @@ impl Actor {
     pub(super) fn location_catalog<T>(
         &mut self,
         location: String,
+        kind: &str,
         slot: impl Fn(&super::location_catalogs::Entry) -> &super::location_catalogs::Slot<T>,
     ) -> Result<Arc<[T]>, String> {
         let loaded = self
@@ -520,6 +524,8 @@ impl Actor {
             return Ok(items);
         }
         self.load_location_catalogs(location);
-        Err("the model list for this location is not loaded yet".into())
+        Err(format!(
+            "the {kind} list for this location is not loaded yet"
+        ))
     }
 }

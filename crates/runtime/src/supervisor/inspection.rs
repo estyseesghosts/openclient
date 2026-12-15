@@ -29,7 +29,7 @@ impl Actor {
             return;
         }
         if from.is_some() {
-            let key = (target.session().clone(), from.clone(), to.clone());
+            let key = (target.session().clone(), from.clone(), to.clone(), context);
             if let Some(files) = self
                 .conversation
                 .view_for(target.session())
@@ -69,6 +69,7 @@ impl Actor {
                 session,
                 from,
                 to,
+                context,
                 completion,
                 result,
             }
@@ -231,6 +232,7 @@ impl Actor {
                 session,
                 from,
                 to,
+                context,
                 completion,
                 result,
             } => {
@@ -247,7 +249,8 @@ impl Actor {
                             .record(harness_api::Feature::Diff, true);
                         if from.is_some() {
                             if let Some(view) = self.conversation.view_for_mut(&session) {
-                                view.diff_cache.remember((session, from, to), files.clone());
+                                view.diff_cache
+                                    .remember((session, from, to, context), files.clone());
                             }
                         }
                         DiffOutcome::Loaded { files }

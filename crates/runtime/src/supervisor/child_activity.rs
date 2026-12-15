@@ -43,10 +43,13 @@ impl Actor {
             return;
         }
         if !enabled {
+            // Disabling a parent that is not the watched one must not tear
+            // down the current watch; only the watched parent's disable
+            // releases its subscriptions.
             if self.children.parent.as_ref() == Some(&parent) {
                 self.children.parent = None;
+                self.release_child_watch();
             }
-            self.release_child_watch();
             return;
         }
         if self.children.parent.as_ref() != Some(&parent) {

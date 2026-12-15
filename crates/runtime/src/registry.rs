@@ -195,7 +195,8 @@ impl ServerRegistry {
         Ok(server)
     }
 
-    /// Registered server identities in registration order.
+    /// Registered server identities in `ServerId` order (the map's key
+    /// order), not registration order.
     pub fn servers(&self) -> impl Iterator<Item = ServerId> + '_ {
         self.servers.keys().copied()
     }
@@ -307,19 +308,19 @@ fn validate_target(
     if target.expected_connection() != snapshot.epoch {
         return Err(RegistryError::StaleTarget { server });
     }
-    if let Some(summary) = snapshot
+    // Fail closed: a target whose session is absent from the catalog has
+    // no authoritative binding to validate against, so it must not route.
+    match snapshot
         .sessions
         .iter()
         .find(|summary| summary.key == *target.session())
     {
-        if summary.binding != target.expected_binding() {
-            return Err(RegistryError::StaleBinding {
-                server,
-                session: target.session().clone(),
-            });
-        }
+        Some(summary) if summary.binding == target.expected_binding() => Ok(()),
+        _ => Err(RegistryError::StaleBinding {
+            server,
+            session: target.session().clone(),
+        }),
     }
-    Ok(())
 }
 
 /// The target a session-scoped command carries, when it carries one.
@@ -510,5 +511,82 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn a_target_whose_session_is_absent_from_the_snapshot_fails_closed() {
+        use identity::BindingRevision;
+        use identity::ConnectionEpoch;
+        use identity::OperationTarget;
+        use identity::ServerId;
+        use identity::SessionId;
+        use identity::SessionKey;
+
+        use super::validate_target;
+        use super::RegistryError;
+        use crate::ServerCommand;
+
+        let server = ServerId::new();
+        let session = SessionKey::new(
+            server,
+            SessionId::try_new("ses_missing").expect("session id"),
+        );
+        let target = OperationTarget::new(
+            session.clone(),
+            BindingRevision::INITIAL,
+            ConnectionEpoch::INITIAL,
+        );
+        let snapshot = crate::ServerSnapshot {
+            server,
+            epoch: identity::ConnectionEpoch::INITIAL,
+            status: crate::ConnectionStatus::Connecting,
+            version: None,
+            server_now_ms: 0,
+            sessions: std::sync::Arc::from(Vec::new()),
+            resources: std::sync::Arc::from(Vec::new()),
+            models: std::sync::Arc::from(Vec::new()),
+            agents: std::sync::Arc::from(Vec::new()),
+            commands: std::sync::Arc::from(Vec::new()),
+            mcp_servers: std::sync::Arc::from(Vec::new()),
+            location_catalogs: std::sync::Arc::from(Vec::new()),
+            capabilities: crate::Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
+            inbox: std::sync::Arc::from(Vec::new()),
+            active: None,
+            compaction: None,
+            goal: Default::default(),
+            jobs: Default::default(),
+            queue: None,
+            turn_work: None,
+            live: None,
+            live_revision: 0,
+            revert_phase: None,
+            permissions: std::sync::Arc::from(Vec::new()),
+            location_forms: std::sync::Arc::from(Vec::new()),
+            forms: std::sync::Arc::from(Vec::new()),
+            shell_outputs: std::sync::Arc::from(Vec::new()),
+            last_error: None,
+            diagnostics: std::sync::Arc::from(Vec::new()),
+            child_activity: std::collections::BTreeMap::new(),
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        };
+
+        let error = validate_target(&target, &ServerCommand::Refresh, &snapshot)
+            .expect_err("an absent session has no binding to validate");
+        assert!(matches!(
+            error,
+            RegistryError::StaleBinding {
+                session: ref failed,
+                ..
+            } if *failed == session
+        ));
     }
 }

@@ -37,6 +37,9 @@ pub(super) struct ShellPoll {
     due: Instant,
     /// Current backoff interval.
     interval: Duration,
+    /// When this poll was first retained, for bounded eviction of
+    /// finished polls.
+    inserted: Instant,
 }
 
 impl ShellPoll {
@@ -49,6 +52,7 @@ impl ShellPoll {
             truncated: false,
             due: Instant::now(),
             interval: Duration::from_millis(500),
+            inserted: Instant::now(),
         }
     }
 
@@ -73,6 +77,33 @@ const SHELL_POLL_LIMIT: u64 = 16 * 1024;
 /// Most shells polled at once across every observed session. Further running
 /// shells wait for a slot; none is polled per render.
 const MAX_WATCHED_SHELLS: usize = 16;
+
+/// Most finished-shell polls retained in observed sessions. Finished tails
+/// stay visible up to this bound; the oldest finished poll is evicted first,
+/// so a long-lived session cannot grow retained shell state without limit.
+const MAX_RETAINED_SHELL_POLLS: usize = 64;
+
+/// Evicts oldest finished (unwatched) polls until the retained bound holds.
+/// Watched polls are never evicted here; they are bounded separately by
+/// MAX_WATCHED_SHELLS.
+fn bound_finished_polls(
+    polls: &mut std::collections::HashMap<(SessionKey, String), ShellPoll>,
+    watch: &std::collections::HashMap<(SessionKey, String), ()>,
+) {
+    while polls.len() > MAX_RETAINED_SHELL_POLLS {
+        let victim = polls
+            .iter()
+            .filter(|(key, _)| !watch.contains_key(*key))
+            .min_by_key(|(_, poll)| poll.inserted)
+            .map(|(key, _)| key.clone());
+        match victim {
+            Some(victim) => {
+                polls.remove(&victim);
+            }
+            None => break,
+        }
+    }
+}
 
 /// Trims a rolling tail at a UTF-8 boundary.
 fn bound_shell_tail(tail: &mut String) {
@@ -383,6 +414,7 @@ impl Actor {
                 .entry(key.clone())
                 .or_insert_with(ShellPoll::new);
         }
+        bound_finished_polls(&mut self.shell.polls, &self.shell.watch);
         let now = Instant::now();
         let mut due = Vec::new();
         for key in &running {
@@ -676,6 +708,44 @@ mod retained_bytes_tests {
             "poll buffers and both published copies must contribute"
         );
         assert_eq!(state.estimated_retained_bytes(&second), 0);
+    }
+}
+
+#[cfg(test)]
+mod poll_bound_tests {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::{bound_finished_polls, ShellPoll, MAX_RETAINED_SHELL_POLLS};
+
+    #[test]
+    fn oldest_finished_polls_are_evicted_first_and_watched_kept() {
+        let server = ServerId::new();
+        let session = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+        let mut polls: HashMap<(SessionKey, String), ShellPoll> = HashMap::new();
+        let base = Instant::now();
+        for index in 0..MAX_RETAINED_SHELL_POLLS + 4 {
+            let mut poll = ShellPoll::new();
+            poll.inserted = base + Duration::from_millis(index as u64);
+            polls.insert((session.clone(), format!("sh_{index}")), poll);
+        }
+        let watched_name = format!("sh_{}", MAX_RETAINED_SHELL_POLLS + 3);
+        let watched_key = (session.clone(), watched_name);
+        let watch = HashMap::from([(watched_key.clone(), ())]);
+        bound_finished_polls(&mut polls, &watch);
+        assert_eq!(polls.len(), MAX_RETAINED_SHELL_POLLS);
+        assert!(
+            polls.contains_key(&watched_key),
+            "watched poll must be kept"
+        );
+        assert!(
+            !polls.contains_key(&(session.clone(), "sh_0".to_owned())),
+            "oldest finished poll evicted first"
+        );
     }
 }
 

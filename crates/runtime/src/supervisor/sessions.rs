@@ -110,7 +110,9 @@ impl Actor {
         // its variant; the server would otherwise substitute or bill another.
         if let Some(model) = &model {
             let checked = self
-                .location_catalog(directory.as_str().to_owned(), |entry| &entry.models)
+                .location_catalog(directory.as_str().to_owned(), "model", |entry| {
+                    &entry.models
+                })
                 .and_then(|models| {
                     harness_api::check_model(model, Some(&models)).map_err(|why| why.to_string())
                 });
@@ -694,6 +696,11 @@ impl Actor {
                             listing.complete,
                             started_generation,
                         );
+                        // The list was actually replaced, so settled revert
+                        // doubt no longer applies. Clearing it here, not in
+                        // refresh(), keeps Unknown blocking when this read
+                        // fails or never runs.
+                        self.reverts.reconciled();
                         self.ledger
                             .retain(self.sessions.all.iter().map(|summary| summary.key.clone()));
                         self.persist_sessions().await;

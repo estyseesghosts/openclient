@@ -417,6 +417,7 @@ enum Completion {
         result: Result<(), BackendError>,
     },
     Compact {
+        request: RequestId,
         epoch: ConnectionEpoch,
         session: SessionKey,
         completion: oneshot::Sender<CommandOutcome>,
@@ -522,6 +523,7 @@ enum Completion {
         session: SessionKey,
         from: Option<MessageId>,
         to: Option<MessageId>,
+        context: Option<u32>,
         completion: oneshot::Sender<DiffOutcome>,
         result: Result<Vec<FileDiff>, BackendError>,
     },
@@ -655,6 +657,12 @@ struct ConnectionState {
     reconnect_pending: bool,
     reconnect_attempt: u32,
     last_error: Option<String>,
+    /// Permits bounding concurrent dials, including dials abandoned by a
+    /// timeout whose blocking connector call may never return. An
+    /// abandoned dial holds its permit until the blocking call finishes,
+    /// so repeated timeouts cannot accumulate blocking-pool threads
+    /// without limit; a dial that finds no permit fails fast instead.
+    dial_permits: Arc<tokio::sync::Semaphore>,
     /// Bounded benign diagnostics (oldest first); see
     /// [`crate::snapshot::Diagnostic`]. Kept out of `last_error` so an
     /// unrecognized event never reads as a failure.
