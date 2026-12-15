@@ -32,6 +32,27 @@ use runtime::SubmissionOutcome;
 /// Exit status when the server needs a decision this client cannot give.
 const NEEDS_INPUT: u8 = 3;
 
+/// How long --print waits for one turn before giving up. A turn can
+/// legitimately run for minutes, so this is far longer than the 30-second
+/// connection waits above; it exists so a stalled server cannot hang the
+/// command forever. Ctrl-C still stops the wait at any point.
+const PRINT_WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Runs a future under a deadline, reporting the timeout message when it
+/// expires instead of waiting forever.
+async fn with_deadline<F>(
+    limit: Duration,
+    timeout_message: String,
+    future: F,
+) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(limit, future)
+        .await
+        .map_err(|_| timeout_message)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let options = match args::parse(std::env::args().skip(1)) {
@@ -264,30 +285,61 @@ async fn run(options: Options) -> Result<ExitCode, String> {
     }
 
     let observer = TurnObserver::new(message);
+    let outcome = with_deadline(
+        PRINT_WAIT_TIMEOUT,
+        format!(
+            "timed out waiting for the answer from session {}; it keeps running on the server",
+            key.session().as_str()
+        ),
+        wait_for_turn(&handle, &key, &observer),
+    )
+    .await??;
+    match outcome {
+        TurnWait::Answered(answer) => {
+            print_answer(&options, key.session().as_str(), &answer)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        TurnWait::NeedsInput => {
+            eprintln!(
+                "sandcat-cli: session {} is waiting for an answer; reply in Sandcat",
+                key.session().as_str()
+            );
+            Ok(ExitCode::from(NEEDS_INPUT))
+        }
+    }
+}
+
+/// What a finished --print wait observed.
+enum TurnWait {
+    Answered(String),
+    NeedsInput,
+}
+
+/// Follows one admitted turn until it settles or the session asks for a
+/// decision this command cannot give. Unbounded on its own; the caller
+/// puts it under PRINT_WAIT_TIMEOUT.
+async fn wait_for_turn(
+    handle: &ServerHandle,
+    key: &SessionKey,
+    observer: &TurnObserver,
+) -> Result<TurnWait, String> {
     let mut updates = handle.subscribe();
     loop {
         let snapshot = updates.borrow_and_update().clone();
         if snapshot
             .permissions
             .iter()
-            .any(|request| request.target.session() == &key)
+            .any(|request| request.target.session() == key)
             || snapshot
                 .forms
                 .iter()
-                .any(|request| request.target.session() == &key)
+                .any(|request| request.target.session() == key)
         {
-            eprintln!(
-                "sandcat-cli: session {} is waiting for an answer; reply in Sandcat",
-                key.session().as_str()
-            );
-            return Ok(ExitCode::from(NEEDS_INPUT));
+            return Ok(TurnWait::NeedsInput);
         }
-        if let Some(active) = snapshot.active.as_ref().filter(|active| active.key == key) {
+        if let Some(active) = snapshot.active.as_ref().filter(|active| active.key == *key) {
             match observer.observe(&active.responses) {
-                TurnState::Done(answer) => {
-                    print_answer(&options, key.session().as_str(), &answer)?;
-                    return Ok(ExitCode::SUCCESS);
-                }
+                TurnState::Done(answer) => return Ok(TurnWait::Answered(answer)),
                 TurnState::Failed(reason) => return Err(reason),
                 TurnState::Waiting => {}
             }
@@ -311,4 +363,31 @@ fn print_answer(options: &Options, session: &str, answer: &str) -> Result<(), St
     written
         .and_then(|()| out.flush())
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::with_deadline;
+
+    #[tokio::test]
+    async fn a_deadline_bounds_a_wait_that_never_finishes() {
+        // Regression (audit #237): the --print wait used to block on the
+        // update channel with no deadline at all.
+        let outcome = with_deadline(
+            Duration::from_millis(5),
+            "timed out".to_owned(),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!(outcome, Err("timed out".to_owned()));
+        let outcome = with_deadline(
+            Duration::from_secs(5),
+            "timed out".to_owned(),
+            std::future::ready(7),
+        )
+        .await;
+        assert_eq!(outcome, Ok(7));
+    }
 }
