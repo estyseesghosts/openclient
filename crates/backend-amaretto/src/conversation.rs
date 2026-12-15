@@ -149,14 +149,28 @@ pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
         let off = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))?;
         let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
         let (oh, om) = off.split_once(':')?;
-        sign * (oh.parse::<i64>().ok()? * 3_600_000 + om.parse::<i64>().ok()? * 60_000)
+        let oh: i64 = oh.parse().ok()?;
+        let om: i64 = om.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign.checked_mul(
+            oh.checked_mul(3_600_000)?
+                .checked_add(om.checked_mul(60_000)?)?,
+        )?
     };
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month: i64 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month {
         return None;
     }
     // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01.
@@ -167,8 +181,13 @@ pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let total = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis
-        - offset_ms;
+    let total = days
+        .checked_mul(86_400_000)?
+        .checked_add(hour.checked_mul(3_600_000)?)?
+        .checked_add(minute.checked_mul(60_000)?)?
+        .checked_add(second.checked_mul(1_000)?)?
+        .checked_add(millis)?
+        .checked_sub(offset_ms)?;
     Some(total as f64)
 }
 
@@ -339,12 +358,18 @@ fn entry(
 }
 
 fn usage(value: &amaretto_proto::events::Usage) -> Usage {
+    // Wire totals are signed; a negative means unknown, never a
+    // negative usage figure. Clamp the same way status_detail
+    // filters its figures.
+    fn tokens(value: i64) -> f64 {
+        u64::try_from(value).unwrap_or(0) as f64
+    }
     Usage {
-        input: value.input_tokens as f64,
-        output: value.output_tokens as f64,
+        input: tokens(value.input_tokens),
+        output: tokens(value.output_tokens),
         reasoning: 0.0,
-        cache_read: value.cache_read_input_tokens as f64,
-        cache_write: value.cache_creation_input_tokens as f64,
+        cache_read: tokens(value.cache_read_input_tokens),
+        cache_write: tokens(value.cache_creation_input_tokens),
     }
 }
 
@@ -1238,6 +1263,7 @@ impl<'a> Projector<'a> {
             }
             amaretto_proto::events::CONFIG_CHANGED => {
                 let Some(payload) = payload_of::<ConfigChangedPayload>(event) else {
+                    self.diagnostic(event, "config-changed", "");
                     return;
                 };
                 // One event can name both a model and an agent
@@ -3341,5 +3367,17 @@ mod tests {
             parse_ts_ms("2026-01-01T01:00:00+01:00")
         );
         assert_eq!(parse_ts_ms("not a timestamp"), None);
+        // Impossible dates and huge offsets are rejected, never
+        // wrapped into garbage or silently rolled over.
+        assert_eq!(parse_ts_ms("2026-02-31T00:00:00Z"), None);
+        assert_eq!(parse_ts_ms("2026-02-29T00:00:00Z"), None);
+        assert_eq!(
+            parse_ts_ms("2024-02-29T00:00:00Z"),
+            parse_ts_ms("2024-02-29T00:00:00.000Z")
+        );
+        assert_eq!(parse_ts_ms("2026-01-01T00:00:00+3000000000000:00"), None);
+        assert_eq!(parse_ts_ms("2026-01-01T00:00:00+24:00"), None);
+        assert_eq!(parse_ts_ms("2026-01-01T00:00:00+01:60"), None);
+        assert_eq!(parse_ts_ms("2026-04-31T00:00:00Z"), None);
     }
 }

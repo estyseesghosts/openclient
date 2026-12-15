@@ -569,10 +569,16 @@ impl Transport {
                             None => break,
                         },
                     };
-                    if amaretto_proto::codec::write_frame(&mut write_half, &envelope)
-                        .await
-                        .is_err()
-                    {
+                    // Race the write against shutdown: a daemon
+                    // that stopped reading would otherwise wedge
+                    // this task in write_all forever, past
+                    // mark_closed, leaking the half-open socket.
+                    let written = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut shutdown_rx) => break,
+                        written = amaretto_proto::codec::write_frame(&mut write_half, &envelope) => written,
+                    };
+                    if written.is_err() {
                         closed.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -739,6 +745,26 @@ impl Transport {
             })?;
             pending.insert(id, tx);
         }
+        // A caller cancelling this future (dropping it while the
+        // writer queue is full) never runs the timeout/send-error
+        // cleanup below, and no reply will ever arrive to remove
+        // the waiter. The guard removes it on drop, including
+        // cancellation of the outer future.
+        struct PendingGuard {
+            pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+            id: u64,
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&self.id);
+                }
+            }
+        }
+        let _guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            id,
+        };
         let envelope = Envelope::request(t, id, sid.map(str::to_owned), body);
         // The budget covers the writer send as well as the wait for
         // the reply: a saturated writer queue is the daemon not
@@ -1329,6 +1355,59 @@ mod tests {
         assert!(
             transport.pending.lock().expect("lock").is_empty(),
             "the waiter is dropped on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_blocked_on_the_writer_drops_its_waiter() {
+        // Same blocked-writer setup as the budget test, but the
+        // caller cancels by dropping the future instead of
+        // letting the budget expire: the pending waiter must
+        // still be removed.
+        let (writer_tx, _writer_rx) = mpsc::channel::<Envelope>(1);
+        writer_tx
+            .try_send(Envelope::request(
+                "daemon.status",
+                999,
+                None,
+                serde_json::json!({}),
+            ))
+            .expect("fill the writer queue");
+        let (notif_tx, _) = broadcast::channel::<RawNotif>(1);
+        let transport = Transport {
+            writer: writer_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
+            notifications: notif_tx,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            closed: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::channel(false).0,
+        };
+        let transport = Arc::new(transport);
+        let spawned = Arc::clone(&transport);
+        let handle = tokio::spawn(async move {
+            spawned
+                .request_with_timeout(
+                    "daemon.status",
+                    None,
+                    serde_json::json!({}),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        // Let the spawned request register its waiter and park
+        // on the full writer queue.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            transport.pending.lock().expect("lock").len(),
+            1,
+            "waiter registered while blocked"
+        );
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            transport.pending.lock().expect("lock").is_empty(),
+            "a cancelled request must not leak its pending waiter"
         );
     }
 

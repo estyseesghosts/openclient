@@ -128,6 +128,7 @@ use crate::transport::StagedRewind;
 /// the timestamp parses and `0.0` when it does not (never a
 /// guessed time).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CheckpointInfo {
     /// Checkpoint id, the handle `rewind_to_checkpoint` accepts.
     pub id: String,
@@ -1024,6 +1025,10 @@ impl AmarettoConnection {
         let reply: SessionListRes = transport
             .request_typed(amaretto_proto::client::SESSION_LIST, None, body)
             .await?;
+        // A reply at the cap may be a truncated window: children
+        // past it are unknown, not stale, so the prune below
+        // must not forget them.
+        let hit_cap = reply.sessions.len() as u64 >= MAX_SUBAGENT_JOBS;
         let mut jobs = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         for meta in reply
@@ -1052,18 +1057,22 @@ impl AmarettoConnection {
         }
         // Children of this parent that stopped appearing are
         // pruned everywhere, so the maps hold only live links.
-        let stale: Vec<String> = self
-            .subagent_parents
-            .lock()
-            .map(|map| {
-                map.iter()
-                    .filter(|(child, owner)| {
-                        owner.as_str() == parent.as_str() && !seen.contains(child)
-                    })
-                    .map(|(child, _)| child.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Skipped when the reply hit the list cap (above).
+        let stale: Vec<String> = if hit_cap {
+            Vec::new()
+        } else {
+            self.subagent_parents
+                .lock()
+                .map(|map| {
+                    map.iter()
+                        .filter(|(child, owner)| {
+                            owner.as_str() == parent.as_str() && !seen.contains(child)
+                        })
+                        .map(|(child, _)| child.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         for child in stale {
             self.forget_subagent(&child);
         }
@@ -1347,6 +1356,17 @@ impl JobBackend for AmarettoConnection {
                     "amaretto returned output for a different job",
                 ));
             }
+            // The slice must start where asked: the requested
+            // cursor, or dropped_before when the ring already
+            // dropped past it. Serving a slice from another
+            // offset as the requested window silently corrupts
+            // the caller's stream.
+            let expected_start = cursor.unwrap_or(0).max(reply.dropped_before);
+            if reply.offset != expected_start {
+                return Err(BackendError::decode(
+                    "amaretto returned job output from a different offset than requested",
+                ));
+            }
             if reply.finished {
                 self.forget_job(shell, &sid);
             }
@@ -1357,8 +1377,11 @@ impl JobBackend for AmarettoConnection {
             // (the job finished, no limit was asked, or fewer
             // bytes came back than the limit), and 0 while the
             // total is still past the page.
-            let reached_end =
-                reply.finished || limit.is_none_or(|limit| (reply.data.len() as u64) < limit);
+            // Compare bytes of the wire window, not the lossily
+            // decoded string length: invalid UTF-8 decodes to
+            // replacement characters of a different byte length.
+            let window_bytes = reply.next_offset.saturating_sub(reply.offset);
+            let reached_end = reply.finished || limit.is_none_or(|limit| window_bytes < limit);
             Ok(ShellOutput {
                 text: reply.data,
                 cursor: reply.next_offset,
@@ -1500,7 +1523,18 @@ impl AmarettoConnection {
         let files_mode = staged.files_mode;
         let force = options_override.is_some_and(|options| options.force);
         if files_mode == RewindFiles::ConversationOnly {
-            let new_sid = self.fork_conversation_only(&sid, staged.fork_seq).await?;
+            let new_sid = match self.fork_conversation_only(&sid, staged.fork_seq).await {
+                Ok(new_sid) => new_sid,
+                Err(error) if error.kind.admission_unknown() => {
+                    // The fork may have happened despite the lost
+                    // ack. Consume the stage so no retry forks a
+                    // second session (rule 6); the caller gets the
+                    // admission-unknown error, not a silent retry.
+                    transport.clear_staged_rewind(&sid);
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             transport.clear_staged_rewind(&sid);
             let new_session = identity::SessionId::try_new(new_sid)
                 .map_err(|_| BackendError::decode("amaretto forked an invalid session id"))?;
@@ -1524,9 +1558,20 @@ impl AmarettoConnection {
                 "the staged rewind has no checkpoint to restore: it was staged conversation-only with none available; commit it conversation-only or restage it",
             ));
         }
-        let outcome = self
-            .rewind_inner(&sid, &staged.checkpoint_id, force)
-            .await?;
+        let outcome = match self.rewind_inner(&sid, &staged.checkpoint_id, force).await {
+            Ok(outcome) => outcome,
+            Err(error) if error.kind.admission_unknown() => {
+                // The daemon may have forked and restored despite
+                // the lost ack. Consume the stage so a retry here
+                // cannot fork a second session (rule 6); the
+                // admission-unknown outcome is reported as-is.
+                // An explicit refusal (conflicts below) keeps the
+                // stage for a force retry instead.
+                transport.clear_staged_rewind(&sid);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if outcome.new_session.is_none() && !outcome.conflicts.is_empty() {
             // Nothing was forked or restored and the stage is
             // kept: the caller can retry this commit with force.

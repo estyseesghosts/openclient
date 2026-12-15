@@ -198,12 +198,17 @@ pub(crate) fn session_record(
     // cumulative cache total Status never claimed. Reasoning has no
     // Status field, so it stays at the contract's empty zero rather
     // than being invented.
+    // Wire totals are signed; negative means unknown. Clamp
+    // the same way status_detail_of filters its figures.
+    fn tokens(value: i64) -> f64 {
+        u64::try_from(value).unwrap_or(0) as f64
+    }
     let tokens = status.map_or_else(Usage::default, |status| Usage {
-        input: status.input_tokens_total as f64,
-        output: status.output_tokens_total as f64,
+        input: tokens(status.input_tokens_total),
+        output: tokens(status.output_tokens_total),
         reasoning: 0.0,
-        cache_read: status.cache.read_tokens_last as f64,
-        cache_write: status.cache.write_tokens_last as f64,
+        cache_read: tokens(status.cache.read_tokens_last),
+        cache_write: tokens(status.cache.write_tokens_last),
     });
     // Pending switches ride the status frame: the recorded
     // target the next user message applies, kept distinct from

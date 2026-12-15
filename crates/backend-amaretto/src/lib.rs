@@ -250,6 +250,39 @@ pub(crate) struct Hello {
     pub(crate) stream: tokio::net::UnixStream,
 }
 
+/// Validates one hello reply frame and returns the daemon
+/// description. Shared by the async and blocking handshakes so
+/// protocol validation cannot drift between the two copies;
+/// only the I/O and timeout mechanics differ.
+#[cfg(unix)]
+fn validate_hello_reply(reply: &amaretto_proto::codec::Envelope) -> Result<String, BackendError> {
+    use amaretto_proto::client::HelloRes;
+    if reply.t != "reply" || reply.id != Some(1) {
+        return Err(incompatible(
+            "amaretto answered hello with an unexpected frame".to_owned(),
+        ));
+    }
+    if reply.body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(incompatible(
+            "amaretto refused the hello handshake".to_owned(),
+        ));
+    }
+    let result = reply
+        .body
+        .get("result")
+        .cloned()
+        .ok_or_else(|| incompatible("amaretto hello reply carried no result".to_owned()))?;
+    let hello: HelloRes = serde_json::from_value(result)
+        .map_err(|error| incompatible(format!("invalid amaretto hello reply: {error}")))?;
+    if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
+        return Err(incompatible(format!(
+            "amaretto protocol {} is not supported",
+            hello.protocol
+        )));
+    }
+    Ok(hello.daemon)
+}
+
 /// Async hello exchange on an already-dialled stream: send the
 /// hello request, read and validate the reply, all without
 /// blocking the calling thread.
@@ -259,7 +292,6 @@ pub(crate) async fn handshake_on_stream(
     socket: &Path,
 ) -> Result<(String, tokio::net::UnixStream), BackendError> {
     use amaretto_proto::client::HelloReq;
-    use amaretto_proto::client::HelloRes;
     use amaretto_proto::codec::Envelope;
 
     let exchange = async {
@@ -281,30 +313,7 @@ pub(crate) async fn handshake_on_stream(
                     "amaretto closed the connection during hello",
                 )
             })?;
-        if reply.t != "reply" || reply.id != Some(1) {
-            return Err(incompatible(
-                "amaretto answered hello with an unexpected frame".to_owned(),
-            ));
-        }
-        if reply.body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-            return Err(incompatible(
-                "amaretto refused the hello handshake".to_owned(),
-            ));
-        }
-        let result = reply
-            .body
-            .get("result")
-            .cloned()
-            .ok_or_else(|| incompatible("amaretto hello reply carried no result".to_owned()))?;
-        let hello: HelloRes = serde_json::from_value(result)
-            .map_err(|error| incompatible(format!("invalid amaretto hello reply: {error}")))?;
-        if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
-            return Err(incompatible(format!(
-                "amaretto protocol {} is not supported",
-                hello.protocol
-            )));
-        }
-        Ok::<String, BackendError>(hello.daemon)
+        validate_hello_reply(&reply)
     };
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
         Ok(result) => result
@@ -345,10 +354,13 @@ pub(crate) async fn handshake_async(
 /// Dials socket, sends the hello request and reads its reply with
 /// blocking std I/O. Only used when no runtime is present to run
 /// the async exchange; async callers must not block on this.
+/// Known exposure: socket timeouts are per-syscall, so a daemon
+/// dripping one byte every few seconds can hold this blocking
+/// handshake past HANDSHAKE_TIMEOUT (the async path bounds the
+/// whole exchange). The reply validation itself is shared.
 #[cfg(unix)]
 fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
     use amaretto_proto::client::HelloReq;
-    use amaretto_proto::client::HelloRes;
     use amaretto_proto::codec::Envelope;
 
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|error| {
@@ -379,37 +391,21 @@ fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
         .ok_or_else(|| {
             HandshakeError::Transport("amaretto closed the connection during hello".to_owned())
         })?;
-    if reply.t != "reply" || reply.id != Some(1) {
-        return Err(HandshakeError::Incompatible(
-            "amaretto answered hello with an unexpected frame".to_owned(),
-        ));
-    }
-    if reply.body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err(HandshakeError::Incompatible(
-            "amaretto refused the hello handshake".to_owned(),
-        ));
-    }
-    let result = reply.body.get("result").cloned().ok_or_else(|| {
-        HandshakeError::Incompatible("amaretto hello reply carried no result".to_owned())
+    // Shared validation (see validate_hello_reply); map its
+    // BackendError back onto the blocking path's error type.
+    let daemon = validate_hello_reply(&reply).map_err(|error| {
+        if error.kind == ErrorKind::Incompatible {
+            HandshakeError::Incompatible(error.message)
+        } else {
+            HandshakeError::Transport(error.message)
+        }
     })?;
-    let hello: HelloRes = serde_json::from_value(result).map_err(|error| {
-        HandshakeError::Incompatible(format!("invalid amaretto hello reply: {error}"))
-    })?;
-    if hello.protocol != amaretto_proto::PROTOCOL_VERSION {
-        return Err(HandshakeError::Incompatible(format!(
-            "amaretto protocol {} is not supported",
-            hello.protocol
-        )));
-    }
     stream
         .set_nonblocking(true)
         .map_err(|error| HandshakeError::Transport(error.to_string()))?;
     let stream = tokio::net::UnixStream::from_std(stream)
         .map_err(|error| HandshakeError::Transport(error.to_string()))?;
-    Ok(Hello {
-        daemon: hello.daemon,
-        stream,
-    })
+    Ok(Hello { daemon, stream })
 }
 
 #[cfg(all(test, unix))]
