@@ -309,13 +309,22 @@ async fn every_harness_keeps_the_same_contract() {
         );
 
         // Codex reports its permission policy through inspection, so
-        // the feature backing that operation is advertised.
+        // the feature backing that operation is advertised there;
+        // harnesses without a policy keep it unsupported.
         let capabilities = first.handle.snapshot().capabilities;
-        assert_ne!(
-            capabilities.state(Feature::PermissionPolicy),
-            Capability::Unsupported,
-            "{kind:?}"
-        );
+        if matches!(kind, Kind::Codex) {
+            assert_ne!(
+                capabilities.state(Feature::PermissionPolicy),
+                Capability::Unsupported,
+                "{kind:?}"
+            );
+        } else {
+            assert_eq!(
+                capabilities.state(Feature::PermissionPolicy),
+                Capability::Unsupported,
+                "{kind:?}"
+            );
+        }
 
         // An unsupported action is refused, never reported as done.
         if capabilities.state(Feature::Shell) == Capability::Unsupported {
