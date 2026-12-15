@@ -1804,6 +1804,14 @@ impl SessionBackend for AmarettoConnection {
 
 impl Connection for AmarettoConnection {
     fn supports(&self, feature: Feature) -> bool {
+        // Commands are advertised only once a session core on this
+        // connection has pushed a list (an empty list counts), because
+        // `commands` has nothing to answer from before that.
+        if feature == Feature::Commands {
+            return self
+                .transport()
+                .is_ok_and(|transport| transport.has_pushed_commands());
+        }
         // Every feature listed here has a tested frame mapping in
         // `operations` (or the modules above it); see
         // docs/backend-amaretto/04-adapter-operations.md. Anything
@@ -1822,7 +1830,6 @@ impl Connection for AmarettoConnection {
                 | Feature::AgentSelection
                 | Feature::ModelSelection
                 | Feature::Mcp
-                | Feature::Commands
                 | Feature::Interactions
                 | Feature::Fork
                 | Feature::Compaction
@@ -3259,5 +3266,27 @@ mod tests {
         };
         assert_eq!(error.kind, ErrorKind::ServerFailure);
         let _ = std::fs::remove_file(&socket);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commands_are_advertised_only_after_a_core_pushes_a_list() {
+        let session = SessionScenario::new(session_meta(SID));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        assert!(
+            !connection.supports(Feature::Commands),
+            "no core has pushed a command list yet"
+        );
+
+        // An attach reply carries the core's command list, so the
+        // first session read is what makes the catalog exist.
+        connection.attach(SID, 0).await.expect("attach");
+        assert!(
+            connection.supports(Feature::Commands),
+            "the attach reply carries the core's command list"
+        );
+        daemon.shutdown().await;
     }
 }
