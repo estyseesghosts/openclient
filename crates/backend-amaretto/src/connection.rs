@@ -238,33 +238,42 @@ impl DeferredAgents {
             })
     }
 
+    // Poison policy: never answer success-shaped data (None,
+    // a dropped insert) from a poisoned lock. These helpers
+    // return no Result, so poison propagates as a panic with
+    // the invariant named.
     fn get(&self, sid: &str) -> Option<String> {
         self.by_session
             .lock()
-            .ok()
-            .and_then(|agents| agents.get(sid).cloned())
+            .expect("deferred-agents lock poisoned")
+            .get(sid)
+            .cloned()
     }
 
     fn insert(&self, sid: &str, agent: &str) {
-        if let Ok(mut agents) = self.by_session.lock() {
-            agents.insert(sid.to_owned(), agent.to_owned());
-        }
+        self.by_session
+            .lock()
+            .expect("deferred-agents lock poisoned")
+            .insert(sid.to_owned(), agent.to_owned());
     }
 
     pub(crate) fn remove(&self, sid: &str) {
-        if let Ok(mut agents) = self.by_session.lock() {
-            agents.remove(sid);
-        }
+        self.by_session
+            .lock()
+            .expect("deferred-agents lock poisoned")
+            .remove(sid);
     }
 
     /// Drops the entry only if it still names `agent`: a newer
     /// choice recorded while a switch was in flight must not be
     /// dropped by the older switch completing behind it.
     fn remove_if_match(&self, sid: &str, agent: &str) {
-        if let Ok(mut agents) = self.by_session.lock() {
-            if agents.get(sid).is_some_and(|current| current == agent) {
-                agents.remove(sid);
-            }
+        let mut agents = self
+            .by_session
+            .lock()
+            .expect("deferred-agents lock poisoned");
+        if agents.get(sid).is_some_and(|current| current == agent) {
+            agents.remove(sid);
         }
     }
 }
@@ -490,14 +499,18 @@ impl AmarettoConnection {
 
     #[cfg(unix)]
     fn pending_hello_arc(&self) -> Option<Arc<PendingHello>> {
-        self.pending_hello.lock().ok().and_then(|slot| slot.clone())
+        self.pending_hello
+            .lock()
+            .expect("pending-hello lock poisoned")
+            .clone()
     }
 
     #[cfg(unix)]
     fn clear_pending_hello(&self) {
-        if let Ok(mut slot) = self.pending_hello.lock() {
-            *slot = None;
-        }
+        *self
+            .pending_hello
+            .lock()
+            .expect("pending-hello lock poisoned") = None;
     }
 
     /// Awaits the outstanding hello, if any, and installs its
@@ -1325,6 +1338,40 @@ async fn upload_attachment(
         .request_typed(BLOB_BEGIN, None, begin_body)
         .await?;
     let upload_id = begin.upload_id;
+    // Cancellation guard: if this future is dropped after
+    // begin (caller cancels mid-upload), the explicit error
+    // paths below never run, so the guard spawns the abort on
+    // drop. Disarmed once an explicit abort has run or the
+    // commit reply has landed.
+    struct UploadAbortGuard {
+        transport: Option<Transport>,
+        upload_id: String,
+    }
+    impl UploadAbortGuard {
+        fn disarm(&mut self) {
+            self.transport = None;
+        }
+    }
+    impl Drop for UploadAbortGuard {
+        fn drop(&mut self) {
+            if let Some(transport) = self.transport.take() {
+                let upload_id = self.upload_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let body = serde_json::to_value(BlobAbortReq { upload_id })
+                            .unwrap_or_else(|_| json!({}));
+                        let _: Result<Value, BackendError> = transport
+                            .request_typed::<Value>(BLOB_ABORT, None, body)
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+    let mut abort_guard = UploadAbortGuard {
+        transport: Some(transport.clone()),
+        upload_id: upload_id.clone(),
+    };
     let abort = |transport: &Transport, upload_id: String| {
         let transport = transport.clone();
         async move {
@@ -1346,6 +1393,7 @@ async fn upload_attachment(
             Ok(body) => body,
             Err(error) => {
                 abort(transport, upload_id.clone()).await;
+                abort_guard.disarm();
                 return Err(BackendError::decode(error.to_string()));
             }
         };
@@ -1353,11 +1401,13 @@ async fn upload_attachment(
             Ok(appended) => appended,
             Err(error) => {
                 abort(transport, upload_id.clone()).await;
+                abort_guard.disarm();
                 return Err(error);
             }
         };
         if appended.received != end as u64 {
             abort(transport, upload_id.clone()).await;
+            abort_guard.disarm();
             return Err(BackendError::decode(format!(
                 "amaretto received {} of {} uploaded bytes",
                 appended.received, end
@@ -1370,7 +1420,8 @@ async fn upload_attachment(
     }) {
         Ok(body) => body,
         Err(error) => {
-            abort(transport, upload_id).await;
+            abort(transport, upload_id.clone()).await;
+            abort_guard.disarm();
             return Err(BackendError::decode(error.to_string()));
         }
     };
@@ -1380,10 +1431,14 @@ async fn upload_attachment(
     {
         Ok(commit) => commit,
         Err(error) => {
-            abort(transport, upload_id).await;
+            abort(transport, upload_id.clone()).await;
+            abort_guard.disarm();
             return Err(error);
         }
     };
+    // The commit reply landed: the upload is no longer ours
+    // to abort, whatever validation of the reply says next.
+    abort_guard.disarm();
     committed_attachment(&commit, &decoded.name, declared_size)
 }
 
@@ -4104,6 +4159,92 @@ mod tests {
             .await
             .expect_err("a held switch lock must time out, not queue forever");
         assert_eq!(error.kind, ErrorKind::Timeout);
+    }
+
+    #[test]
+    #[should_panic(expected = "deferred-agents lock poisoned")]
+    fn a_poisoned_deferred_agents_lock_is_not_answered_as_none() {
+        let agents = Arc::new(DeferredAgents::new());
+        let poisoner = Arc::clone(&agents);
+        let handle = std::thread::spawn(move || {
+            let _held = poisoner.by_session.lock().expect("lock");
+            panic!("poison the deferred-agents lock");
+        });
+        assert!(handle.join().is_err(), "the poisoning thread panics");
+        // Must panic (propagate poison), not return None as if
+        // no deferred agent were recorded.
+        let _ = agents.get(SID);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_an_upload_after_begin_aborts_it() {
+        use amaretto_proto::codec::Envelope;
+        let (client_stream, mut server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let transport = Arc::new(Transport::spawn(client_stream));
+        let (append_seen_tx, append_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let begin = amaretto_proto::codec::read_frame(&mut server_stream)
+                .await
+                .expect("begin read")
+                .expect("begin frame");
+            assert_eq!(begin.t, BLOB_BEGIN);
+            let begin_id = begin.id.expect("begin id");
+            let reply = Envelope::reply_ok(
+                begin_id,
+                serde_json::to_value(BlobBeginRes {
+                    upload_id: "u-cancel".to_owned(),
+                })
+                .expect("begin reply"),
+            );
+            amaretto_proto::codec::write_frame(&mut server_stream, &reply)
+                .await
+                .expect("begin reply write");
+            // Append arrives but is never answered: the client
+            // upload parks here until cancelled.
+            let append = amaretto_proto::codec::read_frame(&mut server_stream)
+                .await
+                .expect("append read")
+                .expect("append frame");
+            assert_eq!(append.t, BLOB_APPEND);
+            let _ = append_seen_tx.send(());
+            let abort = amaretto_proto::codec::read_frame(&mut server_stream)
+                .await
+                .expect("abort read")
+                .expect("abort frame");
+            assert_eq!(abort.t, BLOB_ABORT);
+            let upload_id = abort
+                .body
+                .pointer("/upload_id")
+                .and_then(serde_json::Value::as_str)
+                .expect("abort upload id")
+                .to_owned();
+            let _ = aborted_tx.send(upload_id);
+            if let Some(id) = abort.id {
+                let reply = Envelope::reply_ok(id, serde_json::json!({}));
+                let _ = amaretto_proto::codec::write_frame(&mut server_stream, &reply).await;
+            }
+        });
+        let decoded = DecodedAttachment {
+            bytes: b"hello upload".to_vec(),
+            media_type: "text/plain".to_owned(),
+            name: "note.txt".to_owned(),
+        };
+        let spawned = Arc::clone(&transport);
+        let handle = tokio::spawn(async move { upload_attachment(&spawned, &decoded).await });
+        tokio::time::timeout(Duration::from_secs(5), append_seen_rx)
+            .await
+            .expect("append must arrive within bound")
+            .expect("server task signalled append");
+        handle.abort();
+        let _ = handle.await;
+        let aborted_id = tokio::time::timeout(Duration::from_secs(5), aborted_rx)
+            .await
+            .expect("abort must arrive within bound")
+            .expect("server task signalled abort");
+        assert_eq!(aborted_id, "u-cancel");
+        transport.mark_closed();
+        let _ = server.await;
     }
 
     #[test]

@@ -151,7 +151,7 @@ pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
         let (oh, om) = off.split_once(':')?;
         let oh: i64 = oh.parse().ok()?;
         let om: i64 = om.parse().ok()?;
-        if oh > 23 || om > 59 {
+        if oh < 0 || om < 0 || oh > 23 || om > 59 {
             return None;
         }
         sign.checked_mul(
@@ -3379,5 +3379,10 @@ mod tests {
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+24:00"), None);
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+01:60"), None);
         assert_eq!(parse_ts_ms("2026-04-31T00:00:00Z"), None);
+        // Signed offset components are rejected: the sign is
+        // the prefix, a component's own sign is malformed.
+        assert_eq!(parse_ts_ms("2026-01-01T00:00:00+-01:00"), None);
+        assert_eq!(parse_ts_ms("2026-01-01T00:00:00+-5:00"), None);
+        assert_eq!(parse_ts_ms("2026-01-01T00:00:00+01:-30"), None);
     }
 }

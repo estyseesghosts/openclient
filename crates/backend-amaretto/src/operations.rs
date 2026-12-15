@@ -999,15 +999,21 @@ impl AmarettoConnection {
     /// known-subagent set that id-only job cancels consult, its
     /// cached outcome, and its parent link.
     fn forget_subagent(&self, child: &str) {
-        if let Ok(mut set) = self.subagents.lock() {
-            set.remove(child);
-        }
-        if let Ok(mut map) = self.subagent_outcomes.lock() {
-            map.remove(child);
-        }
-        if let Ok(mut map) = self.subagent_parents.lock() {
-            map.remove(child);
-        }
+        // Poison propagates: silently keeping a forgotten
+        // child (or dropping the forget) is success-shaped
+        // data from a broken lock.
+        self.subagents
+            .lock()
+            .expect("subagents lock poisoned")
+            .remove(child);
+        self.subagent_outcomes
+            .lock()
+            .expect("subagent-outcomes lock poisoned")
+            .remove(child);
+        self.subagent_parents
+            .lock()
+            .expect("subagent-parents lock poisoned")
+            .remove(child);
     }
 
     /// The subagent jobs of one parent session. The daemon's job list

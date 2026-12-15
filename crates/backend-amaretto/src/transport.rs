@@ -551,9 +551,12 @@ impl Transport {
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        if let Ok(mut state) = shared.lock() {
-            state.terminal_error = None;
-        }
+        // Poison propagates: spawning over a poisoned shared
+        // cache would silently keep a stale terminal error.
+        shared
+            .lock()
+            .expect("amaretto shared-state lock poisoned")
+            .terminal_error = None;
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         {
@@ -623,8 +626,10 @@ impl Transport {
                             }
                             if frame.t == "reply" {
                                 if let Some(id) = frame.id {
-                                    let waiter =
-                                        pending.lock().ok().and_then(|mut map| map.remove(&id));
+                                    let waiter = pending
+                                        .lock()
+                                        .expect("amaretto pending lock poisoned")
+                                        .remove(&id);
                                     if let Some(waiter) = waiter {
                                         let _ = waiter.send(decode_reply(&frame.body));
                                     }
@@ -647,11 +652,16 @@ impl Transport {
                         Ok(Err(error)) => break frame_failure(&error),
                     }
                 };
-                if let Ok(mut state) = shared.lock() {
-                    state.terminal_error = Some(terminal.clone());
-                }
+                // Poison propagates: a reader that cannot record
+                // its terminal error or settle its waiters must
+                // not look like it did.
+                shared
+                    .lock()
+                    .expect("amaretto shared-state lock poisoned")
+                    .terminal_error = Some(terminal.clone());
                 closed.store(true, Ordering::SeqCst);
-                if let Ok(mut map) = pending.lock() {
+                {
+                    let mut map = pending.lock().expect("amaretto pending lock poisoned");
                     for (_, waiter) in map.drain() {
                         let _ = waiter.send(Err(terminal.clone()));
                     }
@@ -685,7 +695,8 @@ impl Transport {
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown.send(true);
-        if let Ok(mut pending) = self.pending.lock() {
+        {
+            let mut pending = self.pending.lock().expect("amaretto pending lock poisoned");
             for (_, waiter) in pending.drain() {
                 let _ = waiter.send(Err(local_shutdown_error()));
             }
@@ -1395,14 +1406,20 @@ mod tests {
                 )
                 .await
         });
-        // Let the spawned request register its waiter and park
-        // on the full writer queue.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            transport.pending.lock().expect("lock").len(),
-            1,
-            "waiter registered while blocked"
-        );
+        // Poll (bounded) until the spawned request registers
+        // its waiter and parks on the full writer queue: a
+        // fixed sleep races the spawn under load.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if transport.pending.lock().expect("lock").len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "waiter was never registered within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         handle.abort();
         let _ = handle.await;
         assert!(
