@@ -9,9 +9,12 @@
 - versioned `[u16 BE][JSON]` records with newer-version rejection;
 - server-first, length-prefixed binary keys (`keys.rs`) with collision and
   ordering tests;
-- `schema_metadata`, `server_profiles`, `session_records`,
+- `schema_metadata`, `server_profiles`, `pending_unpair`,
+  `profile_identities`, `credential_journal`, `session_records`,
   `session_by_project`, `message_records`, `message_by_session`,
-  `draft_records`, `view_state` and `preferences` tables, all created at open;
+  `draft_records`, `submission_records`, `view_state`, `preferences`,
+  `plan_records`, `queue_records` and `history_records` tables, all
+  created at open;
 - profiles store the local installation binding and a credential reference,
   never the secret itself;
 - atomic session move that removes the old project index entry and writes the
@@ -56,9 +59,12 @@ Those remain open tasks, not claimed behavior.
   `cache_budget_interval` (default 30 s) even when idle; `0` disables it.
   Eviction removes payloads and their session index entries in one transaction
   and never touches profiles, drafts, view state or session summaries;
-- the command channel is bounded to 64 commands, and pending bytes are bounded
-  by the batch limit; cache offers use `try_send` so a full queue drops cache
-  rather than stalling the UI;
+- the command channel is bounded to 64 commands, and pending bytes are
+  capped at eight times `batch_max_bytes` (the default 1 MiB batch limit
+  gives an 8 MiB pending cap; a zero batch limit falls back to a 1 MiB
+  cap), evicting oldest-arrival records under sustained failure; cache
+  offers use `try_send` so a full queue drops cache rather than stalling
+  the UI;
 - profiles, drafts, view state and preferences are critical writes: pending
   cache is flushed, the critical record commits, and only then does the caller
   receive success;
@@ -89,8 +95,11 @@ the worker on `profiles.redb` before starting the supervisor.
 - One database file per local client profile. Separate from remote OpenCode's own storage; never write directly into OpenCode's database. One app-controlled `StorageWorker` owns opening, migrations, write batching and compaction.
 - Stable versioned byte keys with explicit prefix encoding, endianness and lengths; **server ID must be first in every server-scoped key**. Do not let serialized JSON string representations become unstable primary keys.
 - Tables implemented in `crates/storage-redb/src/store.rs`: `schema_metadata`,
-  `server_profiles`, `session_records`, `session_by_project`, `message_records`,
-  `message_by_session`, `draft_records`, `view_state`, `preferences`. There is no
+  `server_profiles`, `pending_unpair`, `profile_identities`,
+  `credential_journal`, `session_records`, `session_by_project`,
+  `message_records`, `message_by_session`, `draft_records`,
+  `submission_records`, `view_state`, `preferences`, `plan_records`,
+  `queue_records`, `history_records`. There is no
   `project_records` or `cache_index` table; project association lives on the
   session record and byte totals are derived from `message_records`. Adjust
   table names only with documented migrations.
@@ -116,13 +125,13 @@ Use length prefixes or another unambiguous binary encoding; concatenating arbitr
 
 ## Transaction model
 
-redb supports multiple concurrent readers, while write transaction acquisition is exclusive under ordinary single-writer mode. Keep reads short; don't retain table access guards across awaits or long UI work. Execute blocking redb calls inside the dedicated storage worker; it may use `spawn_blocking`, but avoid unbounded blocking tasks.
+redb supports multiple concurrent readers, and this store opens in `ConcurrencyMode::MultiWriter`, so write transactions serialize across processes. Keep reads short; don't retain table access guards across awaits or long UI work. Execute blocking redb calls inside the dedicated storage worker; it may use `spawn_blocking`, but avoid unbounded blocking tasks.
 
 - Define commands `Get`, `ScanPrefix`, `CommitBatch`, `WriteCritical`, `Compact`, `Export`, `ClearCache`, `Migrate`; typed application services should not construct raw database keys at arbitrary call sites.
 - Batches preserve source revision; a late stale snapshot cannot overwrite newer cache revision. Freshness (`confirmed/stale/unknown`, `observed_at`, optional server revision) is data, not inferred from cache presence.
 - For schema migration, take backup first or use atomic transformation pattern with a migration state marker; failure returns to last good schema or read-only export mode. No "delete entire DB" shortcut for recoverable user drafts.
 - Bound cache by **bytes**, not just session counts. Separate summary, parsed-text, raw tool result, decoded media and thumbnail budgets; cache huge results only when explicitly needed, ideally fetch on demand.
-- Do not use redb 5 multi-writer/multi-process feature simply because it exists; a single writer is simpler. Run a second-instance lock behavior test and either forward requests to first instance or open read-only with clear UX; never corrupt the file with competing writers.
+- This store deliberately uses redb 5 multi-writer mode (`ConcurrencyMode::MultiWriter` in `Store::open`): several processes may open the same file, redb serializes their write transactions, and per-opening draft epochs keep revisions distinct. Do not add a writer outside the storage worker task; competing writers inside one process would defeat the single task that owns every redb call.
 
 ## Suggested record-level migration contract
 
