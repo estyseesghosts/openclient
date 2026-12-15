@@ -1122,6 +1122,103 @@ async fn question_form_live_and_text_reply() {
     assert_eq!(body.text.as_deref(), Some("free words"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_form_without_a_cancel_choice_interrupts_the_session() {
+    let prompt = question_prompt();
+    let prompt_for_handler = prompt.clone();
+    let daemon = FakeDaemon::start(move |frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(
+                Vec::new(),
+                Some(prompt_for_handler.clone()),
+                TurnState::AwaitingAnswer,
+                Vec::new(),
+            ),
+        )]),
+        amaretto_proto::client::SESSION_RESPOND => {
+            Step::send(vec![reply(frame, SessionRespondRes { accepted: true })])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let forms = connection.interactions().forms(&key).await.expect("forms");
+    assert_eq!(forms.len(), 1);
+
+    let form_id = FormId::try_new(&prompt.prompt_id).expect("form id");
+    connection
+        .interactions()
+        .cancel_form(&target(&key), &form_id, None)
+        .await
+        .expect("cancel resolves by interrupting, like the real client");
+
+    let received = daemon.received();
+    assert!(
+        received
+            .iter()
+            .any(|frame| frame.t == amaretto_proto::client::SESSION_INTERRUPT),
+        "a cancel with no listed cancel choice interrupts the session"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|frame| frame.t == amaretto_proto::client::SESSION_RESPOND),
+        "no respond frame is sent for a cancel the daemon would refuse"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_form_with_a_cancel_choice_answers_that_choice() {
+    let mut prompt = question_prompt();
+    prompt.choices.push(PromptChoice {
+        id: "cancel".to_owned(),
+        key: "esc".to_owned(),
+        label: "Cancel".to_owned(),
+    });
+    let prompt_for_handler = prompt.clone();
+    let daemon = FakeDaemon::start(move |frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(
+                Vec::new(),
+                Some(prompt_for_handler.clone()),
+                TurnState::AwaitingAnswer,
+                Vec::new(),
+            ),
+        )]),
+        amaretto_proto::client::SESSION_RESPOND => {
+            Step::send(vec![reply(frame, SessionRespondRes { accepted: true })])
+        }
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let _ = connection.interactions().forms(&key).await.expect("forms");
+
+    let form_id = FormId::try_new(&prompt.prompt_id).expect("form id");
+    connection
+        .interactions()
+        .cancel_form(&target(&key), &form_id, None)
+        .await
+        .expect("the offered cancel choice answers the form");
+
+    let received = daemon.received();
+    let respond = received
+        .iter()
+        .find(|frame| frame.t == amaretto_proto::client::SESSION_RESPOND)
+        .expect("respond frame");
+    let body: SessionRespondReq =
+        serde_json::from_value(respond.body.clone()).expect("respond body");
+    assert_eq!(body.choice, "cancel");
+    assert!(
+        !received
+            .iter()
+            .any(|frame| frame.t == amaretto_proto::client::SESSION_INTERRUPT),
+        "no interrupt is needed when the prompt offers cancel"
+    );
+}
+
 fn fake_status(permission_mode: &str) -> amaretto_proto::client::Status {
     amaretto_proto::client::Status {
         provider: "fake".to_owned(),

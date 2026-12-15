@@ -1240,7 +1240,10 @@ impl<'a> Projector<'a> {
                 let Some(payload) = payload_of::<ConfigChangedPayload>(event) else {
                     return;
                 };
-                if payload.model.is_some() {
+                // One event can name both a model and an agent
+                // switch; both rows are emitted, never either/or.
+                let named_model = payload.model.is_some();
+                if named_model {
                     let entry = entry(
                         self.session,
                         format!("config-{}", event.seq),
@@ -1248,10 +1251,15 @@ impl<'a> Projector<'a> {
                         EntryContent::ModelSelected,
                     );
                     self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
-                } else if let Some(agent) = payload.agent {
+                }
+                if let Some(agent) = payload.agent {
                     let entry = entry(
                         self.session,
-                        format!("config-{}", event.seq),
+                        if named_model {
+                            format!("config-{}-agent", event.seq)
+                        } else {
+                            format!("config-{}", event.seq)
+                        },
                         event,
                         EntryContent::AgentSelected {
                             agent,
@@ -1552,7 +1560,11 @@ pub(crate) struct LiveTranslator {
     /// `ToolChildrenReplaced`; nested calls are never addressed as
     /// top-level tool targets.
     script_children: HashMap<(String, String), Vec<ToolCall>>,
-    prompts: HashMap<String, (String, amaretto_proto::client::PromptKind)>,
+    /// Prompt kinds keyed by (session native id, prompt id), like
+    /// `tools`: prompt ids are only unique inside one session, so
+    /// a bare id would let one session's prompt overwrite another's
+    /// and a resolution could emit the wrong replied kind.
+    prompts: HashMap<(String, String), amaretto_proto::client::PromptKind>,
 }
 
 impl LiveTranslator {
@@ -1565,7 +1577,7 @@ impl LiveTranslator {
         kind: amaretto_proto::client::PromptKind,
     ) {
         self.prompts
-            .insert(prompt_id.to_owned(), (sid.to_owned(), kind));
+            .insert((sid.to_owned(), prompt_id.to_owned()), kind);
     }
 
     /// The turn currently running in one session, when a
@@ -1723,9 +1735,27 @@ impl LiveTranslator {
     /// never accumulate for the life of the connection.
     pub(crate) fn take_prompt(
         &mut self,
+        sid: &str,
+        prompt_id: &str,
+    ) -> Option<amaretto_proto::client::PromptKind> {
+        self.prompts.remove(&(sid.to_owned(), prompt_id.to_owned()))
+    }
+
+    /// Takes a prompt by id alone, for a resolution frame that
+    /// named no session. Ids repeat across sessions, so this is
+    /// only the fallback when the frame envelope carried no
+    /// session; the session-named take above is the exact path.
+    pub(crate) fn take_prompt_any(
+        &mut self,
         prompt_id: &str,
     ) -> Option<(String, amaretto_proto::client::PromptKind)> {
-        self.prompts.remove(prompt_id)
+        let key = self
+            .prompts
+            .keys()
+            .find(|(_, id)| id == prompt_id)
+            .cloned()?;
+        let kind = self.prompts.remove(&key)?;
+        Some((key.0, kind))
     }
 
     fn content_update(
@@ -2054,6 +2084,12 @@ impl LiveTranslator {
                         self.pending.push_back(children_event);
                     }
                 }
+                // The turn is over, so its tool locations are dead:
+                // a call that never returned a result would
+                // otherwise accumulate for the connection's life.
+                // Script children above already consumed what they
+                // needed from this map.
+                self.tools.retain(|(owner, _), _| owner != &ended_sid);
                 self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
@@ -2718,19 +2754,60 @@ mod tests {
             "ses_test",
             amaretto_proto::client::PromptKind::Approval,
         );
-        let taken = translator.take_prompt("prompt-1");
-        assert_eq!(
-            taken,
-            Some((
-                "ses_test".to_owned(),
-                amaretto_proto::client::PromptKind::Approval
-            ))
-        );
+        let taken = translator.take_prompt("ses_test", "prompt-1");
+        assert_eq!(taken, Some(amaretto_proto::client::PromptKind::Approval));
         assert!(
-            translator.take_prompt("prompt-1").is_none(),
+            translator.take_prompt("ses_test", "prompt-1").is_none(),
             "resolution must evict"
         );
+    }
+
+    #[test]
+    fn prompt_ids_are_scoped_to_their_session() {
+        use amaretto_proto::client::PromptKind;
+        let mut translator = LiveTranslator::default();
+        translator.note_prompt("prompt-1", "ses_a", PromptKind::Approval);
+        translator.note_prompt("prompt-1", "ses_b", PromptKind::Question);
+        assert_eq!(
+            translator.take_prompt("ses_a", "prompt-1"),
+            Some(PromptKind::Approval),
+            "the same id in another session keeps its own kind"
+        );
+        assert_eq!(
+            translator.take_prompt("ses_b", "prompt-1"),
+            Some(PromptKind::Question)
+        );
+        translator.note_prompt("prompt-2", "ses_a", PromptKind::Question);
+        assert_eq!(
+            translator.take_prompt_any("prompt-2"),
+            Some(("ses_a".to_owned(), PromptKind::Question)),
+            "a session-less resolution still finds its prompt by id"
+        );
         assert!(translator.prompts.is_empty());
+    }
+
+    #[test]
+    fn a_config_change_naming_model_and_agent_emits_both_rows() {
+        let key = session();
+        let changed = event(
+            7,
+            amaretto_proto::events::CONFIG_CHANGED,
+            serde_json::json!({ "model": "p/m", "agent": "builder" }),
+        );
+        let records = decode_events(&key, &[changed]);
+        let contents: Vec<&EntryContent> = records
+            .iter()
+            .filter_map(|record| match &record.record {
+                HistoryRecord::Entry(entry) => Some(&entry.content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(contents.len(), 2, "both changes are rows, not either/or");
+        assert!(matches!(contents[0], EntryContent::ModelSelected));
+        assert!(matches!(
+            contents[1],
+            EntryContent::AgentSelected { agent, .. } if agent == "builder"
+        ));
     }
 
     #[test]
@@ -3024,6 +3101,39 @@ mod tests {
             other => panic!("expected children replacement, got {other:?}"),
         }
         assert!(translator.script_children.is_empty());
+    }
+
+    #[test]
+    fn turn_end_evicts_the_sessions_tool_locations_only() {
+        let key = session();
+        let other = SessionKey::new(
+            identity::ServerId::new(),
+            SessionId::try_new("ses_other").expect("valid session id"),
+        );
+        let ended = |seq| {
+            event(
+                seq,
+                amaretto_proto::events::TURN_ENDED,
+                TurnEndedPayload {
+                    turn_id: "t-1".to_owned(),
+                    reason: "end_turn".to_owned(),
+                    detail: None,
+                    wait: None,
+                },
+            )
+        };
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        translator.translate(&other, &assistant_with_execute());
+        assert_eq!(translator.tools.len(), 2, "both sessions registered a call");
+        translator.translate(&key, &ended(9));
+        assert!(
+            translator
+                .tools
+                .keys()
+                .all(|(owner, _)| owner == "ses_other"),
+            "the ended session's calls are evicted even without a result; the other session is untouched"
+        );
     }
 
     #[test]

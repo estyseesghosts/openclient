@@ -953,7 +953,7 @@ async fn unknown_event_oversized_live_and_error_frame() {
 }
 
 #[tokio::test]
-async fn replay_plus_live_interleaving_then_disconnect_reconnect_from_seq() {
+async fn replay_plus_live_interleaving_then_disconnect_reconnect_replay_window() {
     let session = SessionScenario::new(session_meta("s-1")).event(user_message_event(1, "one"));
     let (daemon, mut client) = daemon_with(session).await;
     let attach = client.attach("s-1", 10).await;
@@ -1020,8 +1020,11 @@ async fn replay_plus_live_interleaving_then_disconnect_reconnect_from_seq() {
         .await;
     let attach: SessionAttachRes =
         serde_json::from_value(reply.body["result"].clone()).expect("attach result");
+    // The daemon ignores a from_seq on attach (it is not in
+    // the typed request): replay is the whole recent window,
+    // so the reconnect replays everything replay_limit admits.
     let seqs: Vec<i64> = attach.events.iter().map(|e| e.seq).collect();
-    assert_eq!(seqs, vec![4]);
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
     assert_eq!(attach.live.blocks.len(), 1);
     assert_eq!(attach.live.blocks[0].text, "while gone");
     daemon.shutdown().await;

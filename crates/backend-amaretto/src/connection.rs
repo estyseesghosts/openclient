@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -128,8 +129,19 @@ use crate::transport::Transport;
 pub(crate) const HISTORY_REPLAY_LIMIT: u64 = 2000;
 /// Default session list page when the caller names no limit.
 const DEFAULT_LIST_LIMIT: u64 = 100;
-/// Hard bound on one list fetch, cursor offset included.
-const MAX_LIST_FETCH: u64 = 10_000;
+/// Hard bound on one list fetch, cursor offset included. The
+/// daemon clamps one `session.list` read to 1,000 rows, so a
+/// larger bound would end the catalog cleanly at 1,000 with
+/// every later session invisible.
+const MAX_LIST_FETCH: u64 = 1_000;
+/// How long a caller waits for the reconnect lock before the
+/// call fails instead of queueing behind a wedged reconnect.
+const RECONNECT_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one re-attached session may take on reconnect.
+/// The transport bounds each request at the same span; naming
+/// it here keeps the reconnect loop's worst case readable:
+/// one parallel round of this length, not one per session.
+const REATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wire types of a chunked blob upload. Same catalogue gap as fork.
 const BLOB_BEGIN: &str = "blob.begin";
@@ -221,6 +233,17 @@ impl DeferredAgents {
     }
 }
 
+/// One compact request awaiting its compaction event: the
+/// session it ran in, the last seq seen when it was sent, and
+/// when it was sent. The event that settles it is the first
+/// compaction event with a seq past `after_seq`.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactRequest {
+    pub(crate) sid: String,
+    after_seq: i64,
+    created_ms: f64,
+}
+
 /// One Amaretto connection. The stream is taken on first use, when a
 /// Tokio runtime exists to spawn the reader and writer tasks.
 pub struct AmarettoConnection {
@@ -228,7 +251,11 @@ pub struct AmarettoConnection {
     epoch: Mutex<ConnectionEpoch>,
     version: Mutex<String>,
     socket: Option<PathBuf>,
-    pub(crate) attached: Mutex<BTreeSet<String>>,
+    /// Shared with the live event source, which prunes a
+    /// session archived or deleted by another client so a later
+    /// reconnect does not re-attach (and fail on) a session the
+    /// daemon will refuse.
+    pub(crate) attached: Arc<Mutex<BTreeSet<String>>>,
     /// Job id to the sessions holding that id, as last listed or
     /// started on this connection. Job ids repeat across
     /// sessions (`p1` everywhere), so the value is a set and a
@@ -246,11 +273,23 @@ pub struct AmarettoConnection {
     /// session id, with the event seq it was read at. A read is reused
     /// only while the child's seq is unchanged.
     pub(crate) subagent_outcomes: Mutex<HashMap<String, (i64, Option<String>)>>,
+    /// The parent each listed child belonged to, so a listing
+    /// that no longer shows the child prunes it from the two
+    /// maps above instead of growing them per child ever seen.
+    pub(crate) subagent_parents: Mutex<HashMap<String, String>>,
     /// Creation-time agent choices deferred to the first user
     /// message, shared with sibling connections from the same
     /// connector so they survive reconnects. See
     /// [`DeferredAgents`] for ownership and the restart boundary.
     pub(crate) deferred_agents: Arc<DeferredAgents>,
+    /// Compact requests this connection sent, keyed by the
+    /// alias id `compact` returned. The daemon names no
+    /// compaction queue and the history entry carries its own
+    /// seq-derived id, so the alias is resolved here against
+    /// the first compaction event past the request point.
+    /// An entry leaves the map when that resolution happens,
+    /// or when a later compact finds it already completed.
+    pub(crate) compact_requests: Mutex<HashMap<String, CompactRequest>>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -365,11 +404,13 @@ impl AmarettoConnection {
             epoch: Mutex::new(epoch),
             version: Mutex::new(version),
             socket,
-            attached: Mutex::new(BTreeSet::new()),
+            attached: Arc::new(Mutex::new(BTreeSet::new())),
             job_sessions: Mutex::new(HashMap::new()),
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
+            subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
+            compact_requests: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -393,11 +434,13 @@ impl AmarettoConnection {
             epoch: Mutex::new(epoch),
             version: Mutex::new(String::new()),
             socket,
-            attached: Mutex::new(BTreeSet::new()),
+            attached: Arc::new(Mutex::new(BTreeSet::new())),
             job_sessions: Mutex::new(HashMap::new()),
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
+            subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
+            compact_requests: Mutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -512,10 +555,12 @@ impl AmarettoConnection {
     /// dropped. A reconnect redials the connector socket, bumps
     /// the connection epoch (invalidating targets captured under
     /// the old generation), inherits the previous cache, and
-    /// re-attaches every session this connection had attached,
-    /// asking the daemon to replay from the last seq seen. A
-    /// session the daemon no longer knows is forgotten locally
-    /// instead of failing the whole reconnect.
+    /// re-attaches every session this connection had attached
+    /// (in parallel, each bounded by REATTACH_TIMEOUT). The
+    /// daemon takes no from-seq on attach, so each replay is
+    /// its recent window. A session the daemon no longer knows,
+    /// or refuses as busy because another client archived it,
+    /// is forgotten locally instead of failing the reconnect.
     pub(crate) async fn live_transport(&self) -> Result<Transport, BackendError> {
         #[cfg(unix)]
         self.resolve_pending_hello().await?;
@@ -524,7 +569,16 @@ impl AmarettoConnection {
                 return Ok(transport);
             }
         }
-        let _guard = self.reconnect_lock.lock().await;
+        // Bounded acquisition: callers must not queue without
+        // limit behind a reconnect wedged on a hung daemon.
+        let _guard = tokio::time::timeout(RECONNECT_LOCK_TIMEOUT, self.reconnect_lock.lock())
+            .await
+            .map_err(|_| {
+                BackendError::new(
+                    ErrorKind::Timeout,
+                    "timed out waiting for the amaretto reconnect lock",
+                )
+            })?;
         if let Ok(transport) = self.transport() {
             if !transport.is_closed() {
                 return Ok(transport);
@@ -580,29 +634,61 @@ impl AmarettoConnection {
                 .lock()
                 .map(|set| set.iter().cloned().collect())
                 .unwrap_or_default();
+            // Re-attach in parallel: serially, each session
+            // could hold the reconnect lock for a full request
+            // timeout, and every caller queues behind all of it.
             let mut refused: Option<BackendError> = None;
+            let mut tasks = tokio::task::JoinSet::new();
             for sid in attached {
-                let body = json!({
-                    "replay_limit": HISTORY_REPLAY_LIMIT,
-                    "from_seq": transport.last_seen_seq(&sid),
-                    "env": {},
-                });
-                match transport
-                    .request_typed::<SessionAttachRes>(
-                        amaretto_proto::client::SESSION_ATTACH,
-                        Some(&sid),
-                        body,
+                let transport = transport.clone();
+                tasks.spawn(async move {
+                    let body = json!({
+                        "replay_limit": HISTORY_REPLAY_LIMIT,
+                        "env": {},
+                    });
+                    let result = match tokio::time::timeout(
+                        REATTACH_TIMEOUT,
+                        transport.request_typed::<SessionAttachRes>(
+                            amaretto_proto::client::SESSION_ATTACH,
+                            Some(&sid),
+                            body,
+                        ),
                     )
                     .await
-                {
-                    Ok(attach) => transport.note_attach(&sid, &attach),
-                    Err(error) if error.kind == ErrorKind::NotFound => {
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(BackendError::new(
+                            ErrorKind::Timeout,
+                            "re-attaching a session timed out",
+                        )),
+                    };
+                    (sid, result)
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok((sid, Ok(attach))) => transport.note_attach(&sid, &attach),
+                    Ok((sid, Err(error)))
+                        if error.kind == ErrorKind::NotFound || error.kind == ErrorKind::Busy =>
+                    {
+                        // Gone, or archived by another client:
+                        // archiving makes attach refuse with
+                        // busy. Forgotten locally either way
+                        // (the session cache is kept); failing
+                        // here would wedge every later call,
+                        // delete included, on this generation.
                         if let Ok(mut set) = self.attached.lock() {
                             set.remove(&sid);
                         }
                     }
-                    Err(error) => {
+                    Ok((_, Err(error))) => {
                         refused.get_or_insert(error);
+                    }
+                    Err(error) => {
+                        refused.get_or_insert(BackendError::new(
+                            ErrorKind::Transport,
+                            format!("a re-attach task failed: {error}"),
+                        ));
                     }
                 }
             }
@@ -753,6 +839,72 @@ impl AmarettoConnection {
                 "the prompt was already answered or is no longer pending",
             ))
         }
+    }
+
+    /// The first compaction event of `sid` past `after_seq`,
+    /// paging history forward from the request point. `None`
+    /// when the log past the point carries no compaction.
+    async fn compaction_event_after(
+        &self,
+        sid: &str,
+        after_seq: i64,
+    ) -> Result<Option<amaretto_proto::events::Event>, BackendError> {
+        let transport = self.live_transport().await?;
+        let mut cursor = Some(after_seq);
+        loop {
+            let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
+                direction: amaretto_proto::client::HistoryDirection::Newer,
+                cursor,
+                limit: 500,
+            })
+            .map_err(|error| BackendError::decode(error.to_string()))?;
+            let reply: amaretto_proto::client::SessionHistoryRes = transport
+                .request_typed(amaretto_proto::client::SESSION_HISTORY, Some(sid), body)
+                .await?;
+            if let Some(event) = reply
+                .events
+                .iter()
+                .find(|event| event.kind == amaretto_proto::events::COMPACTION)
+            {
+                return Ok(Some(event.clone()));
+            }
+            let Some(last) = reply.events.last() else {
+                return Ok(None);
+            };
+            if !reply.has_more {
+                return Ok(None);
+            }
+            if !history_edge_advances(false, cursor, last.seq) {
+                return Err(BackendError::decode(
+                    "amaretto history paging stopped advancing",
+                ));
+            }
+            cursor = Some(last.seq);
+        }
+    }
+
+    /// Drops this session's tracked compact requests whose
+    /// compaction event has landed. Called before a new compact
+    /// so a settled alias never blocks or shadows the next one.
+    async fn prune_completed_compactions(&self, sid: &str) -> Result<(), BackendError> {
+        let tracked: Vec<(String, i64)> = self
+            .compact_requests
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, request)| request.sid == sid)
+                    .map(|(alias, request)| (alias.clone(), request.after_seq))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (alias, after_seq) in tracked {
+            if self.compaction_event_after(sid, after_seq).await?.is_some() {
+                if let Ok(mut map) = self.compact_requests.lock() {
+                    map.remove(&alias);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Sends one typed request to one session and decodes its
@@ -907,6 +1059,13 @@ fn cursor_offset(cursor: Option<&str>) -> Result<u64, BackendError> {
 /// read can return. When the window is full and the page needs more
 /// than it holds, the rows beyond it are unknown: the page must fail
 /// rather than report the catalog as ended.
+/// The fetch size for one list read: cursor offset plus page
+/// limit, never past the window. Saturating, because the offset
+/// arrives parsed from a caller-held cursor string.
+fn list_fetch(offset: u64, limit: u64) -> u64 {
+    offset.saturating_add(limit).min(MAX_LIST_FETCH)
+}
+
 fn list_window_exceeded(total: u64, offset: u64, limit: u64) -> bool {
     total >= MAX_LIST_FETCH && offset.saturating_add(limit) > MAX_LIST_FETCH
 }
@@ -919,6 +1078,23 @@ struct DecodedAttachment {
     media_type: String,
     /// Display name the daemon stores.
     name: String,
+}
+
+/// An upper bound on the size `encoded` decodes to, from its
+/// length and trailing padding alone: every four characters
+/// carry three bytes. `None` when the text carries no base64
+/// alphabet characters at all is left to the decoder to refuse.
+fn decoded_size_upper_bound(encoded: &str) -> Option<u64> {
+    if encoded.is_empty() {
+        return None;
+    }
+    let padding = encoded
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count() as u64;
+    let groups = (encoded.len() as u64).saturating_add(3) / 4;
+    Some(groups.saturating_mul(3).saturating_sub(padding))
 }
 
 /// Decodes one PromptDraft file. Only inline base64 data URIs of an
@@ -953,8 +1129,26 @@ fn decode_attachment(file: &PromptFileAttachment) -> Result<DecodedAttachment, B
             format!("the daemon does not admit {media_type} attachments"),
         ));
     }
+    // Refuse an over-cap attachment from its encoded length
+    // before allocating the decoded vec: base64 expands by
+    // roughly a third, so the encoded length bounds the decoded
+    // size within a couple of bytes of padding.
+    let encoded = data.trim();
+    if let Some(estimate) = decoded_size_upper_bound(encoded) {
+        if estimate > MAX_ATTACHMENT_BYTES {
+            return Err(BackendError {
+                kind: ErrorKind::InvalidRequest,
+                status: None,
+                message: format!(
+                    "the attachment is about {estimate} bytes and the daemon limit is {MAX_ATTACHMENT_BYTES}"
+                ),
+                too_large: true,
+                conflicts: Vec::new(),
+            });
+        }
+    }
     let bytes = base64::prelude::BASE64_STANDARD
-        .decode(data.trim())
+        .decode(encoded)
         .map_err(|_| {
             BackendError::new(
                 ErrorKind::InvalidRequest,
@@ -1122,6 +1316,11 @@ fn queue_counts_moved(
 /// translator for committed events.
 struct LiveEvents {
     server: ServerId,
+    /// The connection's attached set, shared so an archive or
+    /// delete notice from another client prunes the session
+    /// here: a reconnect must not re-attach a session the
+    /// daemon now refuses.
+    attached: Arc<Mutex<BTreeSet<String>>>,
     receiver: broadcast::Receiver<RawNotif>,
     translator: LiveTranslator,
     /// Translator events queued behind the one just returned (a
@@ -1196,7 +1395,17 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<PromptResolvedNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                let known = self.translator.take_prompt(&notif.prompt_id);
+                // Prompt ids repeat across sessions, so the take
+                // is scoped by the envelope session when the
+                // frame named one; the id-only fallback covers a
+                // session-less envelope.
+                let known = match raw.sid.as_deref() {
+                    Some(sid) => self
+                        .translator
+                        .take_prompt(sid, &notif.prompt_id)
+                        .map(|kind| (sid.to_owned(), kind)),
+                    None => self.translator.take_prompt_any(&notif.prompt_id),
+                };
                 let sid_text = raw
                     .sid
                     .clone()
@@ -1308,6 +1517,20 @@ impl LiveEvents {
                 let Ok(session) = SessionId::try_new(&notif.session) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
+                // An archive or delete by another client ends
+                // this connection's attachment: drop it from the
+                // set a reconnect re-attaches. Unarchiving keeps
+                // whatever attachment state already holds.
+                let prune = matches!(
+                    &notif.change,
+                    amaretto_proto::client::SessionChange::Deleted
+                        | amaretto_proto::client::SessionChange::Archived { archived: true }
+                );
+                if prune {
+                    if let Ok(mut set) = self.attached.lock() {
+                        set.remove(notif.session.as_str());
+                    }
+                }
                 plain(match notif.change {
                     amaretto_proto::client::SessionChange::Renamed { title } => {
                         ServerChange::SessionRenamed { session, title }
@@ -1391,6 +1614,17 @@ impl EventSource for LiveEvents {
 /// to its own maximum, so this only shapes the common case.
 const HISTORY_PAGE_LIMIT: u32 = 200;
 
+/// Whether a history page edge moves past the cursor the page
+/// was asked from: upward for a newer read, downward for an
+/// older one. No cursor yet always advances.
+fn history_edge_advances(descending: bool, cursor: Option<i64>, edge: i64) -> bool {
+    match cursor {
+        None => true,
+        Some(from) if descending => edge < from,
+        Some(from) => edge > from,
+    }
+}
+
 /// Parses a history cursor. Amaretto cursors are the seq of a page edge; an
 /// absent or empty cursor starts from the appropriate end of the log.
 fn history_cursor(cursor: Option<&str>) -> Result<Option<i64>, BackendError> {
@@ -1447,6 +1681,7 @@ impl SessionBackend for AmarettoConnection {
             let transport = self.live_transport().await?;
             Ok(Box::new(LiveEvents {
                 server,
+                attached: Arc::clone(&self.attached),
                 receiver: transport.subscribe(),
                 translator: LiveTranslator::default(),
                 pending: std::collections::VecDeque::new(),
@@ -1460,7 +1695,7 @@ impl SessionBackend for AmarettoConnection {
             let transport = self.live_transport().await?;
             let offset = cursor_offset(filter.cursor.as_deref())?;
             let limit = filter.limit.map_or(DEFAULT_LIST_LIMIT, u64::from);
-            let fetch = (offset + limit).min(MAX_LIST_FETCH);
+            let fetch = list_fetch(offset, limit);
             // The harness filter names a parent or asks for the root
             // catalog; it has no separate include-children flag. A
             // parent query is exactly a children query, so it must
@@ -1521,7 +1756,7 @@ impl SessionBackend for AmarettoConnection {
                 record.revert = self.staged_revert(record.id.as_str());
                 self.overlay_deferred_agent(record);
             }
-            let covered = offset + page.len() as u64;
+            let covered = offset.saturating_add(page.len() as u64);
             let next = if total > covered {
                 Some(covered.to_string())
             } else {
@@ -1687,7 +1922,19 @@ impl SessionBackend for AmarettoConnection {
                     _ => None,
                 };
                 match next {
-                    Some(seq) if records.is_empty() => cursor = Some(seq),
+                    Some(seq) if records.is_empty() => {
+                        // A page that folds to no records is skipped
+                        // by continuing from its edge, but only while
+                        // the edge actually moves: a daemon handing
+                        // back the same edge forever would hang this
+                        // read at full request rate.
+                        if !history_edge_advances(descending, cursor, seq) {
+                            return Err(BackendError::decode(
+                                "amaretto history paging stopped advancing",
+                            ));
+                        }
+                        cursor = Some(seq)
+                    }
                     _ => {
                         return Ok(HistoryPage {
                             records,
@@ -1705,6 +1952,37 @@ impl SessionBackend for AmarettoConnection {
             // the log: a message older than it is only reachable by
             // paging the session history, which `history` reads in full.
             let wanted = message.message().as_str();
+            // A compact alias names no history entry: the
+            // compaction entry carries its own seq-derived id.
+            // Resolve the alias to the compaction event past
+            // the request point and drop the tracking entry.
+            let alias_after = self.compact_requests.lock().ok().and_then(|map| {
+                map.get(wanted)
+                    .filter(|request| request.sid == message.session().session().as_str())
+                    .map(|request| request.after_seq)
+            });
+            if let Some(after_seq) = alias_after {
+                let sid = message.session().session().as_str().to_owned();
+                match self.compaction_event_after(&sid, after_seq).await? {
+                    Some(event) => {
+                        if let Ok(mut map) = self.compact_requests.lock() {
+                            map.remove(wanted);
+                        }
+                        let mut records = conversation::decode_events(message.session(), &[event])
+                            .into_iter()
+                            .map(|record| record.record);
+                        return records.next().ok_or_else(|| {
+                            BackendError::decode("the compaction event did not decode")
+                        });
+                    }
+                    None => {
+                        return Err(BackendError::new(
+                            ErrorKind::NotFound,
+                            "the compaction has not completed yet",
+                        ));
+                    }
+                }
+            }
             let is_wanted = |record: &HistoryRecord| match record {
                 HistoryRecord::Entry(entry) => {
                     let by_message = entry
@@ -2177,13 +2455,26 @@ impl InteractionBackend for AmarettoConnection {
                     "this prompt is a permission, not a form",
                 ));
             }
-            self.respond(
-                &sid,
-                &prompt.prompt_id,
-                interactions::CANCELLED_CHOICE,
-                None,
-            )
-            .await
+            // The daemon refuses reserved choice ids from clients
+            // outright, so there is no cancel response to send.
+            // Mirror the real client instead: answer with the
+            // cancel choice the prompt itself offers when it
+            // offers one, and otherwise interrupt the session,
+            // which unwinds the turn the question blocks.
+            match interactions::cancel_choice(&prompt) {
+                Some(choice) => self.respond(&sid, &prompt.prompt_id, &choice, None).await,
+                None => {
+                    let transport = self.live_transport().await?;
+                    let _: Value = transport
+                        .request_typed(
+                            amaretto_proto::client::SESSION_INTERRUPT,
+                            Some(&sid),
+                            json!({}),
+                        )
+                        .await?;
+                    Ok(())
+                }
+            }
         })
     }
 }
@@ -2264,20 +2555,71 @@ impl InboxBackend for AmarettoConnection {
 
     fn pending_compactions<'a>(
         &'a self,
-        _session: &'a SessionKey,
+        session: &'a SessionKey,
     ) -> Pending<'a, Vec<InboxCompaction>> {
-        // Compaction here is a command the core runs, not a queued
-        // inbox item the daemon can list: there is no client frame
-        // that reads a compaction queue. The completion is observed
-        // as the compaction event the command produces, the same
-        // shape Codex reports for its turn-run compaction.
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async move {
+            // Compaction here is a command the core runs, not a
+            // queued inbox item the daemon can list: there is no
+            // client frame that reads a compaction queue. What
+            // this connection sent and has not yet seen land is
+            // reported synthetically, under the alias compact
+            // returned, until the compaction event past the
+            // request point appears in history.
+            let sid = self.own_session(session)?;
+            let tracked: Vec<(String, CompactRequest)> = self
+                .compact_requests
+                .lock()
+                .map(|map| {
+                    map.iter()
+                        .filter(|(_, request)| request.sid == sid)
+                        .map(|(alias, request)| (alias.clone(), request.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut pending = Vec::new();
+            for (alias, request) in tracked {
+                if self
+                    .compaction_event_after(&sid, request.after_seq)
+                    .await?
+                    .is_none()
+                {
+                    let id = identity::MessageId::try_new(alias)
+                        .map_err(|_| BackendError::decode("could not name the compaction"))?;
+                    pending.push(InboxCompaction {
+                        id,
+                        session_id: session.session().clone(),
+                        time: InboxTime {
+                            created: request.created_ms,
+                        },
+                        delivery: Delivery::Queue,
+                    });
+                }
+                // Completed entries stay tracked: message
+                // resolves the alias to that event and drops
+                // the entry, and the next compact prunes any
+                // the live event settled without a read.
+            }
+            Ok(pending)
+        })
     }
 
     fn compact<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, InboxCompaction> {
         Box::pin(async move {
             let sid = self.own_target(target)?;
+            self.prune_completed_compactions(&sid).await?;
             let transport = self.live_transport().await?;
+            // The request point: the first compaction event
+            // past the last seq seen now settles this request.
+            // With nothing seen yet, one attach (replay zero)
+            // seeds the point from the session's last seq.
+            if transport.last_seen_seq(&sid).is_none() {
+                self.attach(&sid, 0).await?;
+            }
+            let after_seq = self
+                .live_transport()
+                .await?
+                .last_seen_seq(&sid)
+                .unwrap_or(0);
             let body = serde_json::to_value(SessionCommandReq {
                 text: "/compact".to_owned(),
                 delivery: None,
@@ -2287,12 +2629,25 @@ impl InboxBackend for AmarettoConnection {
                 .request_with_id(amaretto_proto::client::SESSION_COMMAND, Some(&sid), body)
                 .await?;
             let native = format!("amaretto-compact-{request_id}");
+            let created_ms = now_ms();
+            if let Ok(mut map) = self.compact_requests.lock() {
+                map.insert(
+                    native.clone(),
+                    CompactRequest {
+                        sid: sid.clone(),
+                        after_seq,
+                        created_ms,
+                    },
+                );
+            }
             let id = identity::MessageId::try_new(native)
                 .map_err(|_| BackendError::decode("could not name the compaction"))?;
             Ok(InboxCompaction {
                 id,
                 session_id: target.session().session().clone(),
-                time: InboxTime { created: now_ms() },
+                time: InboxTime {
+                    created: created_ms,
+                },
                 // The command is admitted to the session in order,
                 // not steered into a running turn.
                 delivery: Delivery::Queue,
@@ -2528,6 +2883,7 @@ mod tests {
         let (_sender, receiver) = tokio::sync::broadcast::channel::<RawNotif>(1);
         LiveEvents {
             server: identity::ServerId::new(),
+            attached: Arc::new(Mutex::new(BTreeSet::new())),
             receiver,
             translator: LiveTranslator::default(),
             pending: std::collections::VecDeque::new(),
@@ -3062,6 +3418,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn archive_and_delete_notices_prune_the_attached_set() {
+        let mut events = live_events();
+        let change = |body: serde_json::Value| RawNotif {
+            t: amaretto_proto::client::SESSION_CHANGED.to_owned(),
+            sid: None,
+            body,
+        };
+        {
+            let mut set = events.attached.lock().expect("attached lock");
+            set.insert(SID.to_owned());
+            set.insert("ses_other".to_owned());
+        }
+        events.translate(change(serde_json::json!({
+            "session": SID,
+            "change": {"kind": "archived", "archived": false}
+        })));
+        assert!(
+            events.attached.lock().expect("lock").contains(SID),
+            "an unarchive prunes nothing"
+        );
+        events.translate(change(serde_json::json!({
+            "session": SID,
+            "change": {"kind": "archived", "archived": true}
+        })));
+        let set = events.attached.lock().expect("attached lock");
+        assert!(!set.contains(SID), "an archive by another client prunes");
+        assert!(set.contains("ses_other"), "other sessions are untouched");
+    }
+
     fn block_texts(live: &amaretto_proto::live::LiveState) -> Vec<String> {
         live.blocks.iter().map(|block| block.text.clone()).collect()
     }
@@ -3155,6 +3541,68 @@ mod tests {
         daemon.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_archived_by_another_client_does_not_wedge_reconnect() {
+        let session =
+            SessionScenario::new(session_meta(SID)).event(user_message_event(1, "before drop"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let first = connection_to(&daemon).await;
+        let key = SessionKey::new(first.server, SessionId::try_new(SID).expect("valid sid"));
+        first
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+
+        // The connection drops; another client then archives
+        // the session (nobody is attached any more, so the
+        // daemon accepts), leaving the first connection's
+        // attached set naming a session attach will refuse.
+        daemon.drop_client_connections();
+        let second = connection_to(&daemon).await;
+        let second_key =
+            SessionKey::new(second.server, SessionId::try_new(SID).expect("valid sid"));
+        let second_target = identity::OperationTarget::new(
+            second_key,
+            identity::BindingRevision::new(1),
+            ConnectionEpoch::new(7),
+        );
+        second
+            .update_session(&second_target, None, Some(true))
+            .await
+            .expect("archive by the other client");
+
+        for _ in 0..200 {
+            if first.info().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        let page = first
+            .list_sessions(&SessionFilter::default())
+            .await
+            .expect("reconnect survives a session archived meanwhile");
+        let record = page
+            .sessions
+            .iter()
+            .find(|record| record.id.as_str() == SID)
+            .expect("the archived session stays listable");
+        assert!(record.archived, "the archive is visible in the record");
+
+        // The reconnect bumped the epoch, so the delete target
+        // is prepared against the generation now live.
+        let target = identity::OperationTarget::new(
+            key,
+            identity::BindingRevision::new(1),
+            first.current_epoch().expect("live epoch"),
+        );
+        first
+            .delete_session(&target)
+            .await
+            .expect("delete still works after the archived reconnect");
+        daemon.shutdown().await;
+    }
     async fn connection_to(daemon: &FakeDaemon) -> AmarettoConnection {
         let (daemon_name, stream) = crate::handshake_async(daemon.socket_path())
             .await
@@ -3424,5 +3872,62 @@ mod tests {
             "a catalog shorter than the window never trips it"
         );
         assert!(list_window_exceeded(MAX_LIST_FETCH, u64::MAX, 50));
+    }
+
+    #[test]
+    fn decoded_size_is_bounded_from_the_encoded_length() {
+        assert_eq!(decoded_size_upper_bound(""), None);
+        assert_eq!(decoded_size_upper_bound("AAAA"), Some(3));
+        assert_eq!(decoded_size_upper_bound("AAA="), Some(2));
+        assert_eq!(decoded_size_upper_bound("AA=="), Some(1));
+        // An encoded length past the cap estimates past it:
+        // 32 MiB of decoded bytes needs about 44.7M characters.
+        let over = "A".repeat(45_000_000);
+        assert!(decoded_size_upper_bound(&over).expect("estimate") > MAX_ATTACHMENT_BYTES);
+        let under = "A".repeat(1_000);
+        assert!(decoded_size_upper_bound(&under).expect("estimate") <= MAX_ATTACHMENT_BYTES);
+    }
+
+    #[test]
+    fn history_edges_must_advance_past_their_cursor() {
+        assert!(history_edge_advances(false, None, 5));
+        assert!(history_edge_advances(false, Some(5), 6));
+        assert!(
+            !history_edge_advances(false, Some(5), 5),
+            "a stuck newer edge"
+        );
+        assert!(
+            !history_edge_advances(false, Some(5), 4),
+            "a backwards newer edge"
+        );
+        assert!(history_edge_advances(true, None, 5));
+        assert!(history_edge_advances(true, Some(5), 4));
+        assert!(
+            !history_edge_advances(true, Some(5), 5),
+            "a stuck older edge"
+        );
+        assert!(
+            !history_edge_advances(true, Some(5), 6),
+            "a backwards older edge"
+        );
+    }
+
+    #[test]
+    fn the_list_window_matches_the_daemons_clamp_and_never_overflows() {
+        assert_eq!(
+            MAX_LIST_FETCH, 1_000,
+            "the daemon clamps one list read to 1,000"
+        );
+        assert_eq!(list_fetch(0, 100), 100);
+        assert_eq!(list_fetch(950, 100), MAX_LIST_FETCH);
+        assert_eq!(
+            list_fetch(u64::MAX, 50),
+            MAX_LIST_FETCH,
+            "a cursor at the top of u64 saturates instead of wrapping"
+        );
+        assert!(
+            list_window_exceeded(1_000, 1_000, 1),
+            "a page starting at the clamp is past the window and must fail"
+        );
     }
 }
