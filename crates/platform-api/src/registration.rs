@@ -82,6 +82,22 @@ pub fn state_home() -> Result<PathBuf, RegistrationError> {
     Ok(PathBuf::from(home).join(".local").join("state"))
 }
 
+/// Discovers the first valid registration under `state_home`, released
+/// channel first, then the local development channel.
+///
+/// This is the order profiles discovery uses. A malformed or unsafe record
+/// is reported rather than skipped in favour of the other channel, so a
+/// tampered released record cannot be hidden by a local one.
+pub(crate) fn discover_first_registered(
+    state_home: &Path,
+) -> Result<Option<DiscoveredLocalService>, RegistrationError> {
+    for channel in [ServiceChannel::Default, ServiceChannel::Local] {
+        if let Some(discovered) = ServiceRegistrationFile::new(state_home, channel).discover()? {
+            return Ok(Some(discovered));
+        }
+    }
+    Ok(None)
+}
 /// One candidate registration file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceRegistrationFile {
@@ -928,6 +944,35 @@ mod tests {
             .ends_with(Path::new("opencode").join("service-local.json")));
     }
 
+    #[test]
+    fn discovery_prefers_the_released_channel_over_the_local_one() {
+        let root = super::private_temp_root();
+        write_record(
+            root.path(),
+            ServiceChannel::Local,
+            r#"{"id":"svc_local","url":"http://127.0.0.1:4097","pid":2}"#,
+        );
+        write_record(root.path(), ServiceChannel::Default, VALID);
+
+        let discovered = super::discover_first_registered(root.path())
+            .expect("discovery should succeed")
+            .expect("record should exist");
+
+        assert_eq!(discovered.service().service_id(), Some("svc_1"));
+        assert_eq!(discovered.service().endpoint(), "http://127.0.0.1:4096/");
+    }
+
+    #[test]
+    fn discovery_falls_back_to_the_local_channel() {
+        let root = super::private_temp_root();
+        write_record(root.path(), ServiceChannel::Local, VALID);
+
+        let discovered = super::discover_first_registered(root.path())
+            .expect("discovery should succeed")
+            .expect("record should exist");
+
+        assert_eq!(discovered.service().service_id(), Some("svc_1"));
+    }
     #[test]
     fn a_missing_registration_is_not_an_error() {
         let root = super::private_temp_root();
