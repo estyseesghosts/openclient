@@ -102,7 +102,16 @@ impl ServerEndpoint {
                         .ok_or_else(|| EndpointError::MissingParameter {
                             name: name.to_string(),
                         })?;
+                    if matches!(value, "." | "..") {
+                        return Err(EndpointError::DotSegment {
+                            segment: value.to_string(),
+                        });
+                    }
                     segments.push(value);
+                } else if matches!(segment, "." | "..") {
+                    return Err(EndpointError::DotSegment {
+                        segment: segment.to_string(),
+                    });
                 } else if segment.contains('{') || segment.contains('}') {
                     return Err(EndpointError::UnsupportedPlaceholder {
                         segment: segment.to_string(),
@@ -172,6 +181,14 @@ pub enum EndpointError {
     /// A placeholder was not a whole segment.
     #[error("unsupported path placeholder in segment {segment}")]
     UnsupportedPlaceholder {
+        /// Offending segment.
+        segment: String,
+    },
+    /// A path segment (from a parameter or the template itself) was a
+    /// `.` or `..` dot segment. URL normalization would collapse it and
+    /// retarget the request at a different route.
+    #[error("path segment {segment} must not be a dot segment")]
+    DotSegment {
         /// Offending segment.
         segment: String,
     },
@@ -269,6 +286,30 @@ mod tests {
             ServerEndpoint::parse("ftp://host", TransportSecurity::TlsOnly),
             Err(EndpointError::UnsupportedScheme { .. })
         ));
+    }
+
+    #[test]
+    fn dot_segments_are_rejected_as_path_parameters() {
+        let endpoint = https("https://host");
+
+        for value in [".", ".."] {
+            assert_eq!(
+                endpoint.request_url("/api/session/{sessionID}", &[("sessionID", value)], &[]),
+                Err(EndpointError::DotSegment {
+                    segment: value.to_string()
+                }),
+                "value {value:?} must not collapse the route"
+            );
+        }
+        assert!(matches!(
+            endpoint.request_url("/api/../session", &[], &[]),
+            Err(EndpointError::DotSegment { .. })
+        ));
+        // Ordinary dotted names are not dot segments and still work.
+        let url = endpoint
+            .request_url("/api/session/{sessionID}", &[("sessionID", "a..b")], &[])
+            .expect("dotted name builds");
+        assert_eq!(url.path(), "/api/session/a..b");
     }
 
     #[test]
