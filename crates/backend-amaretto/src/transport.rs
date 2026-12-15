@@ -411,9 +411,30 @@ fn decode_reply(body: &Value) -> Reply {
     Err(daemon_error(code, message))
 }
 
-fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
+/// Locks the pending-waiter map, recovering a poisoned lock
+/// instead of panicking. The map holds only independent
+/// one-shot senders, and holders run no daemon or translation
+/// code under it (insert, remove, drain only; sends never
+/// execute receiver code), so a panic elsewhere cannot leave
+/// a torn entry: at worst an entry is present or absent.
+/// Recovering lets the terminal-error path wake every waiter
+/// rather than stranding them until their budgets expire,
+/// which panicking here would do.
+fn lock_pending(
+    pending: &Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Reply>>> {
+    match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) -> bool {
+    // False when the shared lock is poisoned: the caller (the
+    // reader task) ends the generation with a terminal error
+    // instead of folding into a cache a panic may have torn.
     let Ok(mut state) = shared.lock() else {
-        return;
+        return false;
     };
     match frame.t.as_str() {
         amaretto_proto::client::EVENT => {
@@ -517,6 +538,7 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
         }
         _ => {}
     }
+    true
 }
 
 impl Transport {
@@ -551,12 +573,18 @@ impl Transport {
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        // Poison propagates: spawning over a poisoned shared
-        // cache would silently keep a stale terminal error.
-        shared
-            .lock()
-            .expect("amaretto shared-state lock poisoned")
-            .terminal_error = None;
+        // A poisoned shared lock is recovered, not panicked
+        // on: spawn runs inside the reconnect caller, and a
+        // panic there strands that caller. The cache may hold
+        // a partially folded frame from the panicking holder;
+        // the next attach replaces each session's snapshot
+        // wholesale, and clearing the terminal error keeps a
+        // stale generation-end from being served as this
+        // generation's failure.
+        match shared.lock() {
+            Ok(mut state) => state.terminal_error = None,
+            Err(poisoned) => poisoned.into_inner().terminal_error = None,
+        }
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         {
@@ -626,17 +654,19 @@ impl Transport {
                             }
                             if frame.t == "reply" {
                                 if let Some(id) = frame.id {
-                                    let waiter = pending
-                                        .lock()
-                                        .expect("amaretto pending lock poisoned")
-                                        .remove(&id);
+                                    let waiter = lock_pending(&pending).remove(&id);
                                     if let Some(waiter) = waiter {
                                         let _ = waiter.send(decode_reply(&frame.body));
                                     }
                                 }
                                 continue;
                             }
-                            update_shared(&shared, &frame);
+                            if !update_shared(&shared, &frame) {
+                                break BackendError::new(
+                                    ErrorKind::Transport,
+                                    "amaretto shared-state lock poisoned",
+                                );
+                            }
                             let _ = notif_tx.send(RawNotif {
                                 t: frame.t.clone(),
                                 sid: frame.sid.clone(),
@@ -652,16 +682,21 @@ impl Transport {
                         Ok(Err(error)) => break frame_failure(&error),
                     }
                 };
-                // Poison propagates: a reader that cannot record
-                // its terminal error or settle its waiters must
-                // not look like it did.
-                shared
-                    .lock()
-                    .expect("amaretto shared-state lock poisoned")
-                    .terminal_error = Some(terminal.clone());
+                // Record the terminal error (recovering a
+                // poisoned shared lock: setting one field
+                // cannot tear further), flag closed, and wake
+                // every waiter with it. Panicking here instead
+                // would strand those waiters until their
+                // budgets expired.
+                match shared.lock() {
+                    Ok(mut state) => state.terminal_error = Some(terminal.clone()),
+                    Err(poisoned) => {
+                        poisoned.into_inner().terminal_error = Some(terminal.clone());
+                    }
+                }
                 closed.store(true, Ordering::SeqCst);
                 {
-                    let mut map = pending.lock().expect("amaretto pending lock poisoned");
+                    let mut map = lock_pending(&pending);
                     for (_, waiter) in map.drain() {
                         let _ = waiter.send(Err(terminal.clone()));
                     }
@@ -695,8 +730,12 @@ impl Transport {
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown.send(true);
+        // Recovering a poisoned pending lock (see lock_pending)
+        // wakes waiters here instead of panicking in a caller
+        // that may already be unwinding, and instead of
+        // stranding them until their budgets expire.
         {
-            let mut pending = self.pending.lock().expect("amaretto pending lock poisoned");
+            let mut pending = lock_pending(&self.pending);
             for (_, waiter) in pending.drain() {
                 let _ = waiter.send(Err(local_shutdown_error()));
             }
@@ -751,10 +790,7 @@ impl Transport {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().map_err(|_| {
-                BackendError::new(ErrorKind::Transport, "amaretto transport lock poisoned")
-            })?;
-            pending.insert(id, tx);
+            lock_pending(&self.pending).insert(id, tx);
         }
         // A caller cancelling this future (dropping it while the
         // writer queue is full) never runs the timeout/send-error
@@ -767,9 +803,11 @@ impl Transport {
         }
         impl Drop for PendingGuard {
             fn drop(&mut self) {
-                if let Ok(mut pending) = self.pending.lock() {
-                    pending.remove(&self.id);
-                }
+                // lock_pending recovers poison rather than
+                // panicking: a panic in drop during unwinding
+                // would abort, and the entry is this cancelled
+                // caller's own, so removal is all that matters.
+                lock_pending(&self.pending).remove(&self.id);
             }
         }
         let _guard = PendingGuard {
@@ -783,9 +821,7 @@ impl Transport {
         // either way.
         let send_and_wait = async {
             if self.writer.send(envelope).await.is_err() {
-                if let Ok(mut pending) = self.pending.lock() {
-                    pending.remove(&id);
-                }
+                lock_pending(&self.pending).remove(&id);
                 return Err(BackendError::new(
                     ErrorKind::Transport,
                     "amaretto connection is closed",
@@ -802,9 +838,7 @@ impl Transport {
         match tokio::time::timeout(budget, send_and_wait).await {
             Ok(result) => result,
             Err(_) => {
-                if let Ok(mut pending) = self.pending.lock() {
-                    pending.remove(&id);
-                }
+                lock_pending(&self.pending).remove(&id);
                 Err(BackendError::new(
                     ErrorKind::Timeout,
                     "amaretto did not reply within the request budget",

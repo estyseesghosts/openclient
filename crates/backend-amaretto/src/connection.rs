@@ -746,8 +746,20 @@ impl AmarettoConnection {
                         // (the session cache is kept); failing
                         // here would wedge every later call,
                         // delete included, on this generation.
-                        if let Ok(mut set) = self.attached.lock() {
-                            set.remove(&sid);
+                        // A poisoned attached lock fails this
+                        // reconnect (mark_closed + Err below)
+                        // rather than silently keeping a
+                        // session the daemon refused.
+                        match self.attached.lock() {
+                            Ok(mut set) => {
+                                set.remove(&sid);
+                            }
+                            Err(_) => {
+                                refused.get_or_insert(BackendError::new(
+                                    ErrorKind::Transport,
+                                    "amaretto connection lock poisoned",
+                                ));
+                            }
                         }
                     }
                     Ok((_, Err(error))) => {

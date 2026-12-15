@@ -1067,17 +1067,17 @@ impl AmarettoConnection {
         let stale: Vec<String> = if hit_cap {
             Vec::new()
         } else {
-            self.subagent_parents
-                .lock()
-                .map(|map| {
-                    map.iter()
-                        .filter(|(child, owner)| {
-                            owner.as_str() == parent.as_str() && !seen.contains(child)
-                        })
-                        .map(|(child, _)| child.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+            // Poison is an error, not an empty stale list:
+            // returning Ok(jobs) off a poisoned lock would
+            // present an unpruned job memory as current.
+            let parents = self.subagent_parents.lock().map_err(|_| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+            })?;
+            parents
+                .iter()
+                .filter(|(child, owner)| owner.as_str() == parent.as_str() && !seen.contains(child))
+                .map(|(child, _)| child.clone())
+                .collect()
         };
         for child in stale {
             self.forget_subagent(&child);
