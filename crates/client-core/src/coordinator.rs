@@ -166,6 +166,67 @@ mod tests {
         assert_eq!(finished.disposition, DraftDisposition::Keep);
         assert_eq!(client.drafts().pending_len(), 0);
     }
+
+    #[test]
+    fn shutdown_forgets_ancestry_proofs() {
+        use identity::ConnectionEpoch;
+
+        let server = ServerId::new();
+        let displayed =
+            SessionKey::new(server, SessionId::try_new("ses_shown").expect("session id"));
+        let request = SessionKey::new(server, SessionId::try_new("ses_child").expect("session id"));
+        let mut client = ClientCoordinator::<String>::new();
+        client
+            .verified_ancestry
+            .insert((displayed, request), ConnectionEpoch::new(1));
+        client.shutdown();
+        assert!(
+            client.verified_ancestry.is_empty(),
+            "a proof from the dead connection must not authorize a reused coordinator"
+        );
+    }
+
+    #[test]
+    fn a_stale_ancestry_check_does_not_evict_a_newer_proof() {
+        use identity::ConnectionEpoch;
+
+        use super::AncestryCheck;
+        use runtime::ancestry::AncestryVerdict;
+
+        let server = ServerId::new();
+        let displayed =
+            SessionKey::new(server, SessionId::try_new("ses_shown").expect("session id"));
+        let request = SessionKey::new(server, SessionId::try_new("ses_child").expect("session id"));
+        let key = (displayed.clone(), request.clone());
+        let mut client = ClientCoordinator::<String>::new();
+        client
+            .verified_ancestry
+            .insert(key.clone(), ConnectionEpoch::new(2));
+
+        // An older check (epoch 1) finishing after the newer proof lands.
+        let stale = AncestryCheck {
+            displayed: displayed.clone(),
+            request: request.clone(),
+            epoch: ConnectionEpoch::new(1),
+            verdict: AncestryVerdict::Verified { depth: 0 },
+        };
+        client.record_ancestry(&stale);
+        assert_eq!(
+            client.verified_ancestry.get(&key),
+            Some(&ConnectionEpoch::new(2)),
+            "the stale check must not evict the newer proof"
+        );
+
+        // A check on the proof's own epoch still refutes and evicts it.
+        let current = AncestryCheck {
+            displayed,
+            request,
+            epoch: ConnectionEpoch::new(2),
+            verdict: AncestryVerdict::Unrelated(runtime::ancestry::UnrelatedReason::ReachedRoot),
+        };
+        client.record_ancestry(&current);
+        assert!(!client.verified_ancestry.contains_key(&key));
+    }
 }
 
 /// The shared application engine for one window or headless client.
@@ -297,7 +358,10 @@ impl<D> ClientCoordinator<D> {
         let key = (check.displayed.clone(), check.request.clone());
         if check.verdict.is_owned() && current == Some(check.epoch) {
             self.verified_ancestry.insert(key, check.epoch);
-        } else {
+        } else if self.verified_ancestry.get(&key) == Some(&check.epoch) {
+            // Only the check's own epoch may evict its proof. Two checks
+            // finishing out of order must not let the older one delete a
+            // newer proof recorded in between.
             self.verified_ancestry.remove(&key);
         }
     }
@@ -325,6 +389,11 @@ impl<D> ClientCoordinator<D> {
     /// running session. The owner of the supervisors decides their lifetime.
     pub fn shutdown(&mut self) -> Vec<RetiredPrompt<D>> {
         let outstanding = self.drafts.take_outstanding();
+        // Ancestry state is keyed by connection epoch, which a reused
+        // coordinator can see again on a new supervisor, so a proof (and the
+        // dead handle behind its verifier) must not survive shutdown.
+        self.verifiers.clear();
+        self.verified_ancestry.clear();
         self.servers.clear();
         self.navigation.clear();
         self.drafts.clear();
