@@ -3416,39 +3416,52 @@ mod tests {
                 }
             })
         };
-        let frames: Vec<_> = (1..=4)
-            .map(|n| Envelope::notify("probe", None, serde_json::json!({"n": n})))
-            .collect();
-        enqueue(&writer, frames[0].clone());
+        // Enqueue well past capacity while the writer is blocked.
+        // The old spawn-on-overflow path sent each overflow frame from
+        // its own task, so a later try_send could win a freed slot and
+        // overtake earlier spawned frames; only a queue that fills
+        // past capacity (1024 pending) while blocked exercises that.
+        const TOTAL: usize = 1_200;
+        enqueue(
+            &writer,
+            Envelope::notify("probe", None, serde_json::json!({"n": 0})),
+        );
         started.notified().await;
-        for frame in &frames[1..] {
-            enqueue(&writer, frame.clone());
+        for n in 1..TOTAL {
+            enqueue(
+                &writer,
+                Envelope::notify("probe", None, serde_json::json!({"n": n})),
+            );
         }
         gate.notify_one();
-        for frame in &frames {
+        // Kept frames: the in-flight frame 0 plus the first
+        // WRITER_CAPACITY pending frames; everything past drops.
+        let kept = 1 + WRITER_CAPACITY;
+        let mut received: Vec<u64> = Vec::new();
+        for _ in 0..kept {
             let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), sink_rx.recv())
                 .await
                 .expect("frame delivered")
                 .expect("channel open");
-            assert_eq!(&delivered, frame, "blocked writer must not reorder");
-        }
-        slow.abort();
-        // The queue is bounded: flooding past capacity drops newest.
-        let flooded = ClientWriter::new();
-        for n in 0..(WRITER_CAPACITY + 5) {
-            enqueue(
-                &flooded,
-                Envelope::notify("probe", None, serde_json::json!({"n": n})),
+            received.push(
+                delivered.body["n"]
+                    .as_u64()
+                    .expect("frame carries its sequence"),
             );
         }
-        let mut kept = 0_usize;
-        while tokio::time::timeout(std::time::Duration::from_millis(50), flooded.recv())
-            .await
-            .is_ok()
-        {
-            kept += 1;
-        }
-        assert_eq!(kept, WRITER_CAPACITY, "queue never passes its bound");
+        assert_eq!(received.len(), kept, "kept count past capacity");
+        assert_eq!(
+            received,
+            (0..kept as u64).collect::<Vec<_>>(),
+            "received order is enqueue order of kept frames"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), sink_rx.recv())
+                .await
+                .is_err(),
+            "no frames past the bound are delivered"
+        );
+        slow.abort();
     }
 
     #[test]
