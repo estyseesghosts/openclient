@@ -61,7 +61,7 @@ impl CodexConnection {
     }
 }
 
-fn decision(reply: domain::PermissionReply, ask: &Ask) -> Option<Value> {
+pub(crate) fn decision(reply: domain::PermissionReply, ask: &Ask) -> Option<Value> {
     use domain::PermissionReply as Reply;
     match ask {
         Ask::Approval(request, reject) => {

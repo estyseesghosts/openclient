@@ -28,6 +28,7 @@
 //! [`FakeDaemon::received_frames`].
 
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -150,7 +151,6 @@ use serde_json::Value;
 use tokio::io::split;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -242,9 +242,54 @@ struct Upload {
     received: Vec<u8>,
 }
 
+/// One client's outbound queue. A single writer task drains it
+/// in enqueue order, so backpressure delays frames but can
+/// never reorder them. The queue is bounded: past the bound
+/// the newest frame is dropped rather than letting a client
+/// that stops reading grow daemon memory without limit.
+#[derive(Clone)]
+struct ClientWriter {
+    pending: std::sync::Arc<Mutex<VecDeque<Envelope>>>,
+    available: std::sync::Arc<Notify>,
+}
+
+const WRITER_CAPACITY: usize = 1_024;
+
+impl ClientWriter {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            available: std::sync::Arc::new(Notify::new()),
+        }
+    }
+
+    fn enqueue(&self, frame: Envelope) {
+        {
+            let mut pending = self.pending.lock().expect("writer queue poisoned");
+            if pending.len() >= WRITER_CAPACITY {
+                return;
+            }
+            pending.push_back(frame);
+        }
+        self.available.notify_one();
+    }
+
+    async fn recv(&self) -> Option<Envelope> {
+        loop {
+            {
+                let mut pending = self.pending.lock().expect("writer queue poisoned");
+                if let Some(frame) = pending.pop_front() {
+                    return Some(frame);
+                }
+            }
+            self.available.notified().await;
+        }
+    }
+}
+
 struct ClientReg {
     id: u64,
-    tx: UnboundedSender<Envelope>,
+    tx: ClientWriter,
     attached: BTreeSet<String>,
     close: std::sync::Arc<Notify>,
 }
@@ -802,6 +847,9 @@ fn not_found(id: u64, sid: &str) -> Envelope {
 async fn accept_loop(listener: UnixListener, inner: std::sync::Arc<Inner>) {
     let mut shutdown_rx = inner.shutdown.subscribe();
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => break,
@@ -818,12 +866,10 @@ async fn accept_loop(listener: UnixListener, inner: std::sync::Arc<Inner>) {
 
 async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
     let (mut reader, mut writer) = split(stream);
-    // One ordered queue per client: frames are written by a
-    // single task in enqueue order, so backpressure can never
-    // let a later frame overtake an earlier one.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let tx = ClientWriter::new();
+    let writer_queue = tx.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
+        while let Some(frame) = writer_queue.recv().await {
             if write_frame(&mut writer, &frame).await.is_err() {
                 break;
             }
@@ -942,7 +988,7 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
 async fn dispatch(
     inner: &std::sync::Arc<Inner>,
     client_id: u64,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     frame: Envelope,
 ) -> bool {
     let req_id = frame.id.unwrap_or(0);
@@ -1407,11 +1453,11 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         prompt: None,
         state: SessionState {
             core: state_of_src.core,
-            turn: if state_of_src.turn == TurnState::Running {
-                TurnState::Idle
-            } else {
-                state_of_src.turn
-            },
+            // A fork carries no turn and no prompt, so every
+            // non-idle source state (running, awaiting, waiting)
+            // normalises to idle; awaiting-anything with no prompt
+            // would refuse delete/archive forever.
+            turn: TurnState::Idle,
         },
         status,
         commands,
@@ -1478,7 +1524,7 @@ fn handle_status(inner: &Inner, req_id: u64) -> Envelope {
     )
 }
 
-fn senders_attached(state: &State, sid: &str) -> Vec<UnboundedSender<Envelope>> {
+fn senders_attached(state: &State, sid: &str) -> Vec<ClientWriter> {
     state
         .clients
         .iter()
@@ -1487,14 +1533,12 @@ fn senders_attached(state: &State, sid: &str) -> Vec<UnboundedSender<Envelope>> 
         .collect()
 }
 
-/// Queues one frame for a client's single writer task. The
-/// queue is unbounded so enqueue order is delivery order:
-/// a slow reader delays this client's writer, never reorders.
-fn enqueue(tx: &UnboundedSender<Envelope>, frame: Envelope) {
-    let _ = tx.send(frame);
+/// Queues one frame for a client's single writer task.
+fn enqueue(tx: &ClientWriter, frame: Envelope) {
+    tx.enqueue(frame);
 }
 
-fn broadcast_to(senders: &[UnboundedSender<Envelope>], frame: &Envelope) {
+fn broadcast_to(senders: &[ClientWriter], frame: &Envelope) {
     for tx in senders {
         enqueue(tx, frame.clone());
     }
@@ -1521,7 +1565,7 @@ fn event_notif(sid: &str, event: &Event) -> Envelope {
 async fn handle_session_frame(
     inner: &std::sync::Arc<Inner>,
     client_id: u64,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     frame: &Envelope,
 ) {
@@ -1752,13 +1796,7 @@ fn history_page_bytes(events: &[Event]) -> usize {
 /// Serves one `session.history` page with the daemon's cursor semantics:
 /// `Older` reads below the cursor newest-first, `Newer` above it, and the
 /// page comes back ascending with `has_more` when anything lies beyond it.
-fn handle_history(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_history(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: amaretto_proto::client::SessionHistoryReq = match serde_json::from_value(body.clone())
     {
         Ok(req) => req,
@@ -1821,7 +1859,7 @@ fn handle_history(
 fn handle_attach(
     inner: &Inner,
     client_id: u64,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -1839,19 +1877,21 @@ fn handle_attach(
             enqueue(tx, not_found(req_id, sid));
             return;
         };
-        // Register in the same lock acquisition that builds the
-        // snapshot, so no committed event can fall between them.
-        if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
-            client.attached.insert(sid.to_owned());
-        }
-        let record = &mut state.sessions[index];
-        if record.meta.archived_at.is_some() {
+        if state.sessions[index].meta.archived_at.is_some() {
             enqueue(
                 tx,
                 err_reply(req_id, ErrorCode::Busy, "session is archived"),
             );
             return;
         }
+        // Register in the same lock acquisition that builds the
+        // snapshot (and only after the archived refusal), so no
+        // committed event can fall between them and a refused
+        // attach never stays subscribed.
+        if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
+            client.attached.insert(sid.to_owned());
+        }
+        let record = &mut state.sessions[index];
         let limit = usize::try_from(req.replay_limit.min(2000)).unwrap_or(2000);
         // The real daemon takes no from-seq on attach: replay
         // is the last `replay_limit` events, nothing narrower.
@@ -1909,7 +1949,7 @@ fn handle_attach(
 
 fn handle_input(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     text: String,
@@ -2029,13 +2069,7 @@ fn handle_input(
     }
 }
 
-fn handle_command(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    text: &str,
-) {
+fn handle_command(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text: &str) {
     if !text.starts_with('/') {
         enqueue(
             tx,
@@ -2109,7 +2143,7 @@ fn respond_choice_valid(prompt: &amaretto_proto::client::Prompt, req: &SessionRe
 
 fn handle_respond(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     req: &SessionRespondReq,
@@ -2175,7 +2209,7 @@ fn handle_respond(
     }
 }
 
-fn handle_interrupt(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+fn handle_interrupt(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
     let outcome = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(record) = find_session(&mut state, sid) else {
@@ -2224,7 +2258,7 @@ fn handle_interrupt(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, 
 // a plugin is unmounted, and queue cancel as a no-op for an
 // unknown id.
 
-fn handle_agents_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+fn handle_agents_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2242,13 +2276,7 @@ fn handle_agents_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64
     );
 }
 
-fn handle_agent_set(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    name: &str,
-) {
+fn handle_agent_set(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, name: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2288,13 +2316,7 @@ fn handle_agent_set(
     enqueue(tx, Envelope::reply_ok(req_id, body_value(reply)));
 }
 
-fn handle_model_set(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    model: &str,
-) {
+fn handle_model_set(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, model: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2363,7 +2385,7 @@ fn handle_catalog(inner: &Inner, req_id: u64, frame_type: &str, body: &Value) ->
     Envelope::reply_ok(req_id, result)
 }
 
-fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+fn handle_mcp_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2394,7 +2416,7 @@ fn handle_mcp_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, s
 
 fn handle_goal(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     frame_type: &str,
@@ -2450,7 +2472,7 @@ fn handle_goal(
     enqueue(tx, Envelope::reply_ok(req_id, body_value(snapshot)));
 }
 
-fn handle_queue_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+fn handle_queue_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2478,13 +2500,7 @@ fn handle_queue_list(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64,
     );
 }
 
-fn handle_queue_cancel(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    id: &str,
-) {
+fn handle_queue_cancel(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, id: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2515,7 +2531,7 @@ fn handle_queue_cancel(
 /// nothing and answers `updated: false`.
 fn handle_queue_update(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     id: &str,
@@ -2587,7 +2603,7 @@ fn path_matches(path: &str, query: &str) -> bool {
 
 fn handle_files_search(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     req: &SessionFilesSearchReq,
@@ -2629,7 +2645,7 @@ fn handle_files_search(
     );
 }
 
-fn handle_usage(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+fn handle_usage(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = find_session(&mut state, sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -2654,13 +2670,7 @@ fn busy_reply(id: u64, message: &str) -> Envelope {
     err_reply(id, ErrorCode::Busy, message)
 }
 
-fn handle_diff(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_diff(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionDiffReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -2703,13 +2713,7 @@ fn handle_diff(
     }
 }
 
-fn handle_checkpoints_list(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_checkpoints_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionCheckpointsListReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -2738,7 +2742,7 @@ fn handle_checkpoints_list(
 
 fn handle_checkpoint_rewind(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -2932,13 +2936,7 @@ fn handle_checkpoint_rewind(
     enqueue(tx, Envelope::reply_ok(req_id, body_value(outcome)));
 }
 
-fn handle_jobs_list(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_jobs_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionJobsListReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -2980,13 +2978,7 @@ fn finished_job(job: &mut JobInfo) {
     });
 }
 
-fn handle_jobs_output(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_jobs_output(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionJobsOutputReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3066,7 +3058,7 @@ fn handle_jobs_output(
 
 fn handle_jobs_kill(
     inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
+    tx: &ClientWriter,
     req_id: u64,
     sid: &str,
     body: &Value,
@@ -3128,13 +3120,7 @@ fn handle_jobs_kill(
     }
 }
 
-fn handle_jobs_detach(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_jobs_detach(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionJobsDetachReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3198,13 +3184,7 @@ fn handle_jobs_detach(
     );
 }
 
-fn handle_shell_run(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_shell_run(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionShellRunReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3253,13 +3233,7 @@ fn handle_shell_run(
     );
 }
 
-fn handle_rename(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    body: &Value,
-) {
+fn handle_rename(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
     let req: SessionRenameReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
@@ -3291,13 +3265,7 @@ fn handle_rename(
     );
 }
 
-fn handle_archive(
-    inner: &Inner,
-    tx: &UnboundedSender<Envelope>,
-    req_id: u64,
-    sid: &str,
-    archive: bool,
-) {
+fn handle_archive(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, archive: bool) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     // Like the real daemon, archiving refuses while any client
     // is attached (unarchiving does not: an archived session
@@ -3330,7 +3298,7 @@ fn handle_archive(
     );
 }
 
-fn handle_delete(inner: &Inner, tx: &UnboundedSender<Envelope>, req_id: u64, sid: &str) {
+fn handle_delete(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
         enqueue(tx, not_found(req_id, sid));
@@ -3421,21 +3389,66 @@ mod tests {
     use amaretto_proto::codec::Envelope;
 
     #[tokio::test]
-    async fn enqueue_preserves_order_past_a_full_queue() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    async fn enqueue_preserves_order_across_a_blocked_writer() {
+        use super::ClientWriter;
+        use super::WRITER_CAPACITY;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let writer = ClientWriter::new();
+        let (sink_tx, mut sink_rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let slow = {
+            let writer = writer.clone();
+            let started = started.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                // Pop the first frame, signal, then block: the writer
+                // is genuinely stuck while later frames enqueue.
+                let first = writer.recv().await.expect("first frame");
+                started.notify_one();
+                gate.notified().await;
+                let _ = sink_tx.send(first);
+                while let Some(frame) = writer.recv().await {
+                    if sink_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
         let frames: Vec<_> = (1..=4)
             .map(|n| Envelope::notify("probe", None, serde_json::json!({"n": n})))
             .collect();
-        for frame in &frames {
-            enqueue(&tx, frame.clone());
+        enqueue(&writer, frames[0].clone());
+        started.notified().await;
+        for frame in &frames[1..] {
+            enqueue(&writer, frame.clone());
         }
+        gate.notify_one();
         for frame in &frames {
-            let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), sink_rx.recv())
                 .await
                 .expect("frame delivered")
                 .expect("channel open");
-            assert_eq!(&delivered, frame);
+            assert_eq!(&delivered, frame, "blocked writer must not reorder");
         }
+        slow.abort();
+        // The queue is bounded: flooding past capacity drops newest.
+        let flooded = ClientWriter::new();
+        for n in 0..(WRITER_CAPACITY + 5) {
+            enqueue(
+                &flooded,
+                Envelope::notify("probe", None, serde_json::json!({"n": n})),
+            );
+        }
+        let mut kept = 0_usize;
+        while tokio::time::timeout(std::time::Duration::from_millis(50), flooded.recv())
+            .await
+            .is_ok()
+        {
+            kept += 1;
+        }
+        assert_eq!(kept, WRITER_CAPACITY, "queue never passes its bound");
     }
 
     #[test]
