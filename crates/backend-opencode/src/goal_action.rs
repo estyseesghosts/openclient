@@ -150,8 +150,16 @@ mod tests {
         let paused = goal(GoalStatus::Paused);
         let complete = goal(GoalStatus::Complete);
 
-        assert!(confirms(&NativeGoalAction::Pause, Some(&active), Some(&paused)));
-        assert!(confirms(&NativeGoalAction::Resume, Some(&paused), Some(&active)));
+        assert!(confirms(
+            &NativeGoalAction::Pause,
+            Some(&active),
+            Some(&paused)
+        ));
+        assert!(confirms(
+            &NativeGoalAction::Resume,
+            Some(&paused),
+            Some(&active)
+        ));
         assert!(
             !confirms(&NativeGoalAction::Pause, Some(&paused), Some(&paused)),
             "pausing an already-paused goal is a no-op, not a confirmation"

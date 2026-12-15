@@ -480,9 +480,14 @@ impl EventEnvelope {
             // that session, so a fork made elsewhere, a synthetic
             // message, or a permission-rule change does not sit stale
             // until an unrelated reload.
-            "session.forked" | "session.metadata.updated" | "session.permissions"
-            | "session.synthetic" | "session.skill.activated" | "session.usage.recorded"
-            | "session.instructions.updated" | "session.viewed"
+            "session.forked"
+            | "session.metadata.updated"
+            | "session.permissions"
+            | "session.synthetic"
+            | "session.skill.activated"
+            | "session.usage.recorded"
+            | "session.instructions.updated"
+            | "session.viewed"
             | "session.message.content.updated" => Ok(DecodedEvent::SessionChanged {
                 session_id: self.session_only()?,
                 kind: self.kind.clone(),

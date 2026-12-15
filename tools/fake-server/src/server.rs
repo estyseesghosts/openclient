@@ -3557,10 +3557,9 @@ mod tests {
     #[test]
     fn turn_is_known_from_messages_or_diff_keys_only() {
         let mut config = FakeConfig::default();
-        config.messages.insert(
-            "ses_1".into(),
-            vec![serde_json::json!({"id": "msg_user"})],
-        );
+        config
+            .messages
+            .insert("ses_1".into(), vec![serde_json::json!({"id": "msg_user"})]);
         config.diffs.insert("ses_1:msg_a:msg_b".into(), vec![]);
         assert!(turn_is_known(&config, "ses_1", "msg_user"));
         assert!(turn_is_known(&config, "ses_1", "msg_a"));
@@ -3569,4 +3568,3 @@ mod tests {
         assert!(!turn_is_known(&config, "ses_elsewhere", "msg_user"));
     }
 }
-

@@ -1335,22 +1335,53 @@ async fn fake_goal_transitions_require_the_valid_source_status() {
     let server_id = ServerId::new();
     let epoch = ConnectionEpoch::new(1);
     let client = client_for(&server, server_id, epoch);
-    let key = SessionKey::new(server_id, SessionId::try_new("ses_shared").expect("session id"));
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
     let target = target(server_id, epoch);
 
     // Pause on an already-paused goal is a no-op on the real plugin.
-    client.run_command(&target, "goal", "pause", &[], &[], None).await.expect("pause admitted");
-    let goal = client.get_goal(&key, "/srv/repo").await.expect("goal read").expect("goal present");
+    client
+        .run_command(&target, "goal", "pause", &[], &[], None)
+        .await
+        .expect("pause admitted");
+    let goal = client
+        .get_goal(&key, "/srv/repo")
+        .await
+        .expect("goal read")
+        .expect("goal present");
     assert_eq!(goal.status, protocol_v2::GoalStatus::Paused);
 
-    client.run_command(&target, "goal", "resume", &[], &[], None).await.expect("resume admitted");
-    let goal = client.get_goal(&key, "/srv/repo").await.expect("goal read").expect("goal present");
+    client
+        .run_command(&target, "goal", "resume", &[], &[], None)
+        .await
+        .expect("resume admitted");
+    let goal = client
+        .get_goal(&key, "/srv/repo")
+        .await
+        .expect("goal read")
+        .expect("goal present");
     assert_eq!(goal.status, protocol_v2::GoalStatus::Active);
 
     // Complete the goal out of band; resume must not resurrect it.
-    server.state().lock().await.config.goals.get_mut("ses_shared").expect("goal stored")["status"] = json!("complete");
-    client.run_command(&target, "goal", "resume", &[], &[], None).await.expect("resume admitted");
-    let goal = client.get_goal(&key, "/srv/repo").await.expect("goal read").expect("goal present");
+    server
+        .state()
+        .lock()
+        .await
+        .config
+        .goals
+        .get_mut("ses_shared")
+        .expect("goal stored")["status"] = json!("complete");
+    client
+        .run_command(&target, "goal", "resume", &[], &[], None)
+        .await
+        .expect("resume admitted");
+    let goal = client
+        .get_goal(&key, "/srv/repo")
+        .await
+        .expect("goal read")
+        .expect("goal present");
     assert_eq!(goal.status, protocol_v2::GoalStatus::Complete);
     server.shutdown();
 }
@@ -1358,13 +1389,24 @@ async fn fake_goal_transitions_require_the_valid_source_status() {
 #[tokio::test]
 async fn fake_shell_limit_zero_returns_an_empty_page() {
     let mut settings = config();
-    settings.shell_outputs.insert("sh_zero".into(), "hello".into());
+    settings
+        .shell_outputs
+        .insert("sh_zero".into(), "hello".into());
     let server = FakeServer::start(settings).await.expect("fake server");
     let server_id = ServerId::new();
     let client = client_for(&server, server_id, ConnectionEpoch::new(1));
-    let key = SessionKey::new(server_id, SessionId::try_new("ses_shared").expect("session id"));
-    let page = client.shell_output(&key, None, "sh_zero", Some(0), Some(0)).await.expect("zero limit page");
-    assert!(page.output.is_empty(), "limit=0 returns empty, not one byte");
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let page = client
+        .shell_output(&key, None, "sh_zero", Some(0), Some(0))
+        .await
+        .expect("zero limit page");
+    assert!(
+        page.output.is_empty(),
+        "limit=0 returns empty, not one byte"
+    );
     assert_eq!(page.cursor, 0);
     assert_eq!(page.size, 5);
     server.shutdown();
@@ -1383,7 +1425,10 @@ async fn fake_session_listing_defaults_to_fifty() {
     let server = FakeServer::start(settings).await.expect("fake server");
     let server_id = ServerId::new();
     let client = client_for(&server, server_id, ConnectionEpoch::new(1));
-    let page = client.list_sessions(&SessionQuery::default()).await.expect("session page");
+    let page = client
+        .list_sessions(&SessionQuery::default())
+        .await
+        .expect("session page");
     assert_eq!(page.data.len(), 50, "the real listing default is 50");
     assert!(page.cursor.next.is_some(), "a next page remains");
     server.shutdown();

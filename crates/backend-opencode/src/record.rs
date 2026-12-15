@@ -38,7 +38,11 @@ fn open_recorder(path: &std::path::Path) -> Option<File> {
     // A pre-existing file (an operator-touched empty capture) is
     // checked through the open handle, not a path lookup that a
     // concurrent writer can race, before anything is appended.
-    let file = OpenOptions::new().write(true).append(true).open(path).ok()?;
+    let file = OpenOptions::new()
+        .write(true)
+        .append(true)
+        .open(path)
+        .ok()?;
     if file.metadata().ok()?.len() > 0 {
         return None;
     }
