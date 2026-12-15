@@ -12,11 +12,11 @@
 //! not poison the next explicit retry.
 
 use std::path::Path;
-use std::process::Command;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
+
+use crate::process::run_bounded;
+use crate::process::BoundedOutcome;
 
 use platform_api::LocalRegistrationSource;
 use tokio::sync::watch;
@@ -29,8 +29,25 @@ use profiles::LocalProbe;
 
 /// Default upper bound for `opencode service start`.
 pub const ENSURE_TIMEOUT: Duration = Duration::from_secs(120);
-/// Maximum captured output from the command.
-const CAPTURE_LIMIT: u64 = 64 * 1024;
+
+impl std::fmt::Display for EnsureFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StartFailed { reason } => {
+                write!(formatter, "the service could not start: {reason}")
+            }
+            Self::TimedOut => formatter.write_str("the start command timed out"),
+            Self::InvalidRegistration { reason } => {
+                write!(
+                    formatter,
+                    "the service started but did not verify: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EnsureFailure {}
 
 /// Why the managed operation could not produce a healthy service.
 #[non_exhaustive]
@@ -334,118 +351,33 @@ pub fn run_service_restart(command: &Path, timeout: Duration) -> StartOutcome {
 }
 
 fn run_service_command(command: &Path, arguments: &[&str], timeout: Duration) -> StartOutcome {
-    let mut process = Command::new(command);
-    process
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return StartOutcome::Failed(format!("could not run the command: {}", error.kind()))
+    match run_bounded(command, arguments, timeout) {
+        BoundedOutcome::Completed(completed) => {
+            if completed.success {
+                return StartOutcome::Succeeded;
+            }
+            let detail = completed
+                .stderr
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .or_else(|| {
+                    completed
+                        .stdout
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                })
+                .unwrap_or("the command exited unsuccessfully");
+            StartOutcome::Failed(detail.chars().take(300).collect())
         }
-    };
-    let stdout = child.stdout.take().map(read_bounded);
-    let stderr = child.stderr.take().map(read_bounded);
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = stdout
-                    .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
-                let err = stderr
-                    .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
-                if status.success() {
-                    return StartOutcome::Succeeded;
-                }
-                let detail = err
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .or_else(|| out.lines().map(str::trim).find(|line| !line.is_empty()))
-                    .unwrap_or("the command exited unsuccessfully");
-                return StartOutcome::Failed(detail.chars().take(300).collect());
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_readers_bounded(stdout, stderr);
-                return StartOutcome::TimedOut;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_readers_bounded(stdout, stderr);
-                return StartOutcome::Failed(format!("could not wait: {}", error.kind()));
-            }
+        BoundedOutcome::TimedOut => StartOutcome::TimedOut,
+        BoundedOutcome::SpawnFailed(kind) => {
+            StartOutcome::Failed(format!("could not run the command: {kind}"))
         }
+        BoundedOutcome::WaitFailed(kind) => StartOutcome::Failed(format!("could not wait: {kind}")),
     }
 }
-
-/// How long a killed command's reader threads may linger before their
-/// handles are dropped.
-const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Joins reader threads with a bounded wait after the child was killed.
-/// A grandchild inheriting a pipe keeps its reader blocked past the kill;
-/// waiting without bound would hang the caller, so after the bound the
-/// handle is dropped and the thread is detached to finish on its own.
-fn join_readers_bounded(
-    stdout: Option<std::thread::JoinHandle<String>>,
-    stderr: Option<std::thread::JoinHandle<String>>,
-) {
-    join_bounded(stdout);
-    join_bounded(stderr);
-}
-
-fn join_bounded(handle: Option<std::thread::JoinHandle<String>>) {
-    let Some(handle) = handle else {
-        return;
-    };
-    let deadline = Instant::now() + READER_JOIN_TIMEOUT;
-    while !handle.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Dropping a finished handle discards its result. Dropping a thread
-    // still blocked after the bound (a grandchild holding the pipe)
-    // detaches it here, explicitly, rather than leaking it by an
-    // incidental drop on an early return.
-    drop(handle);
-}
-
-fn read_bounded(stream: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        // Keep draining past the cap. Stopping at the cap would leave the
-        // child blocked on a full pipe while the caller waits for it to exit.
-        let mut bytes = Vec::new();
-        let mut stream = stream;
-        let mut chunk = [0_u8; 8192];
-        loop {
-            match std::io::Read::read(&mut stream, &mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let remaining = CAPTURE_LIMIT.saturating_sub(bytes.len() as u64) as usize;
-                    if remaining > 0 {
-                        let kept = remaining.min(read);
-                        bytes.extend_from_slice(&chunk[..kept]);
-                    }
-                }
-            }
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -949,6 +881,30 @@ mod tests {
             Err(EnsureFailure::StartFailed { reason }) if reason == "leader failed"
         ));
         assert!(!coordinator.is_running().await);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_service_command_with_a_pipe_holding_grandchild_returns() {
+        let directory = tempfile::TempDir::new().expect("temp dir");
+        let script = directory.path().join("opencode");
+        // The parent backgrounds a sleeper inheriting both pipes and
+        // exits 0 at once. The success path must not join the readers
+        // without bound, or the sleeper wedges the attempt forever.
+        std::fs::write(&script, "#!/bin/sh\nsleep 5 &\nexit 0\n").expect("script");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable script");
+
+        let started = std::time::Instant::now();
+        let outcome = run_service_start(&script, Duration::from_secs(10));
+
+        assert_eq!(outcome, StartOutcome::Succeeded);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a grandchild holding a pipe must not hang the success path: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

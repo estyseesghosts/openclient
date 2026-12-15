@@ -1040,7 +1040,6 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 name = "local-service"
 version = "0.2.2"
 dependencies = [
- "identity",
  "platform-api",
  "profiles",
  "storage-redb",
@@ -2209,7 +2208,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
  "url",
 ]
 

@@ -57,10 +57,11 @@ const V243_ADDED_OPERATIONS: &[&str] = &[
 
 /// Routes whose wire contract requires a validated location before a read can
 /// be interpreted. A missing location is an indeterminate decision, not a
-/// refusal of the route.
+/// refusal of the route. Audited against the pin: `project.list`
+/// (optional `archived` only) and `worktree.list` (required `projectID`)
+/// take no location, so they are deliberately absent here.
 const LOCATION_SCOPED_OPERATIONS: &[&str] = &[
     "location.get",
-    "project.list",
     "fs.find",
     "fs.list",
     "fs.read",
@@ -73,7 +74,6 @@ const LOCATION_SCOPED_OPERATIONS: &[&str] = &[
     "form.list",
     "permission.request.list",
     "shell.list",
-    "worktree.list",
     "experimental.usage.limits",
     "experimental.automation.list",
 ];
@@ -376,6 +376,25 @@ mod tests {
             classify_read("model.list", &current, &observation),
             Capability::Indeterminate
         );
+    }
+
+    #[test]
+    fn a_location_less_404_for_project_list_is_route_evidence() {
+        // GET /api/project takes only an optional `archived` flag in the
+        // pin, so a location-less scope is its natural scope. It must
+        // not be discarded as Indeterminate: worktree.list likewise
+        // takes a required projectID, not a location.
+        for operation_id in ["project.list", "worktree.list"] {
+            let (mut current, mut observation) = scope("2.4.3");
+            current.location = None;
+            observation.scope.location = None;
+            observation.failure = Some(failure(404, ApiErrorKind::NotFound, None));
+            assert_eq!(
+                classify_read(operation_id, &current, &observation),
+                Capability::MissingResource,
+                "{operation_id} 404 evidence must classify at a location-less scope"
+            );
+        }
     }
 
     #[test]

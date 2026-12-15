@@ -125,6 +125,41 @@ impl Default for ClientLimits {
     }
 }
 
+/// Rejects zero budgets up front. Every limit is a budget some path
+/// enforces by failing, so a zero fails later and opaquely — every
+/// request times out, every decode reports oversize, every stream
+/// expires at once — with nothing naming the config as the cause.
+fn validate_limits(limits: &ClientLimits) -> Result<(), TransportError> {
+    let invalid = |field: &str| TransportError {
+        kind: ApiErrorKind::InvalidRequest,
+        status: None,
+        wire_tag: Some("InvalidClientLimits".into()),
+        message: format!("client limit {field} must be positive"),
+        retry_after_ms: None,
+    };
+    if limits.connect_timeout.is_zero() {
+        return Err(invalid("connect_timeout"));
+    }
+    if limits.request_timeout.is_zero() {
+        return Err(invalid("request_timeout"));
+    }
+    if limits.max_json_bytes == 0 {
+        return Err(invalid("max_json_bytes"));
+    }
+    if limits.max_error_bytes == 0 {
+        return Err(invalid("max_error_bytes"));
+    }
+    if limits.sse_buffer_bytes == 0 {
+        return Err(invalid("sse_buffer_bytes"));
+    }
+    if limits.sse_event_bytes == 0 {
+        return Err(invalid("sse_event_bytes"));
+    }
+    if limits.stream_idle_timeout.is_zero() {
+        return Err(invalid("stream_idle_timeout"));
+    }
+    Ok(())
+}
 /// Ordering for a session list request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionOrder {
@@ -353,6 +388,7 @@ impl OpenCodeClient {
         credential: Option<Credential>,
         limits: ClientLimits,
     ) -> Result<Self, TransportError> {
+        validate_limits(&limits)?;
         // Android uses rustls without a default provider so the pure-Rust ring
         // backend is selected. Windows uses Schannel and never reaches this.
         // A failed install means another provider won the race; that is only
@@ -1135,6 +1171,18 @@ impl OpenCodeClient {
         idle: f64,
     ) -> Result<(), TransportError> {
         self.ensure_target(target)?;
+        // serde_json serializes non-finite floats as null, which the
+        // pinned schema rejects as a server 400. Fail locally instead,
+        // mirroring the empty-prompt guards in `generate`/`send_prompt`.
+        if !idle.is_finite() {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("NonFiniteIdle".into()),
+                message: "idle must be a finite number".into(),
+                retry_after_ms: None,
+            });
+        }
         let request = self.request(
             "session.view",
             &[("sessionID", target.session().session().as_str())],
@@ -1258,24 +1306,7 @@ impl OpenCodeClient {
                 retry_after_ms: None,
             });
         }
-        let mut body = serde_json::Map::new();
-        body.insert("text".into(), Value::String(draft.text.clone()));
-        if let Some(delivery) = draft.delivery {
-            body.insert("delivery".into(), json!(delivery));
-        }
-        if !draft.files.is_empty() {
-            let files = serde_json::to_value(&draft.files)
-                .map_err(|error| prompt_encoding_error("files", &error))?;
-            body.insert("files".into(), files);
-        }
-        if !draft.agents.is_empty() {
-            let agents = serde_json::to_value(&draft.agents)
-                .map_err(|error| prompt_encoding_error("agents", &error))?;
-            body.insert("agents".into(), agents);
-        }
-        if let Some(resume) = draft.resume {
-            body.insert("resume".into(), Value::Bool(resume));
-        }
+        let body = prompt_body(draft)?;
         let request = self.request(
             "session.prompt",
             &[("sessionID", target.session().session().as_str())],
@@ -1725,7 +1756,19 @@ impl OpenCodeClient {
         let status = response.status();
         if !status.is_success() {
             let retry_after_ms = retry_after_header(response.headers());
-            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
+            // The header phase above was bounded, but this request
+            // carries no reqwest timeout, so an error body that trickles
+            // would hang the subscribe call and stall reconnect forever.
+            // Bound the body read by the same request budget.
+            let bytes = match tokio::time::timeout(
+                self.limits.request_timeout,
+                read_error_body(response, status, self.limits.max_error_bytes),
+            )
+            .await
+            {
+                Ok(bytes) => bytes?,
+                Err(_) => return Err(TransportError::timeout()),
+            };
             return Err(self.response_error(status, &bytes, retry_after_ms));
         }
         let is_event_stream = response
@@ -1837,9 +1880,17 @@ impl OpenCodeClient {
         }
         // Drain at most the configured success budget; a server that sends an
         // endless body to an empty response cannot consume memory without
-        // bound.
-        let _ = read_bounded(response, self.limits.max_json_bytes).await?;
-        Ok(())
+        // bound. An oversize acknowledgement is still a success: the
+        // mutation already took effect on the server, so reporting
+        // ResponseTooLarge would send callers to reconcile or retry
+        // against an admitted change. The connection is simply dropped
+        // instead of reused. Only transport read errors fail the call,
+        // since those leave admission genuinely unknown.
+        match read_bounded(response, self.limits.max_json_bytes).await {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_response_too_large() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn response_error(
@@ -2148,6 +2199,31 @@ fn encode_component(value: &str) -> String {
 /// here would silently change a conversation-only stage into a restore.
 fn revert_stage_body(boundary: &MessageId, restore_files: bool) -> Value {
     json!({"messageID": boundary.as_str(), "files": restore_files})
+}
+
+/// Builds the `session.prompt` body, omitting every unset optional field
+/// rather than emitting it as null: the pinned server rejects explicit
+/// nulls for these keys.
+fn prompt_body(draft: &PromptDraft) -> Result<Value, TransportError> {
+    let mut body = serde_json::Map::new();
+    body.insert("text".into(), Value::String(draft.text.clone()));
+    if let Some(delivery) = draft.delivery {
+        body.insert("delivery".into(), json!(delivery));
+    }
+    if !draft.files.is_empty() {
+        let files = serde_json::to_value(&draft.files)
+            .map_err(|error| prompt_encoding_error("files", &error))?;
+        body.insert("files".into(), files);
+    }
+    if !draft.agents.is_empty() {
+        let agents = serde_json::to_value(&draft.agents)
+            .map_err(|error| prompt_encoding_error("agents", &error))?;
+        body.insert("agents".into(), agents);
+    }
+    if let Some(resume) = draft.resume {
+        body.insert("resume".into(), Value::Bool(resume));
+    }
+    Ok(Value::Object(body))
 }
 
 fn new_session_body(new: &NewSession) -> Value {
@@ -2749,17 +2825,223 @@ mod tests {
 
     #[test]
     fn prompt_draft_serializes_optional_fields_only_when_set() {
+        // Drive the production builder `send_prompt` uses. Building a
+        // json! value in the test body proved nothing about it: always
+        // emitting `resume` (even as null) left the old test green.
         let draft = PromptDraft {
             text: "hello".into(),
             ..PromptDraft::default()
         };
-        let body = json!({ "text": draft.text, "delivery": draft.delivery, "files": draft.files });
-        let encoded = body.to_string();
+        let body = prompt_body(&draft).expect("prompt body");
 
-        assert!(encoded.contains("hello"));
-        assert!(!encoded.contains("resume"));
+        assert_eq!(body, json!({ "text": "hello" }));
+        for absent in ["resume", "delivery", "files", "agents"] {
+            assert!(body.get(absent).is_none(), "{absent} must be omitted");
+        }
+
+        let resumed = PromptDraft {
+            resume: Some(false),
+            ..draft
+        };
+        let body = prompt_body(&resumed).expect("prompt body");
+        assert_eq!(
+            body.get("resume"),
+            Some(&json!(false)),
+            "an explicit false is set and must serialize"
+        );
     }
 
+    #[test]
+    fn zero_client_limits_are_rejected_naming_the_field() {
+        let endpoint = ServerEndpoint::parse(
+            "https://example.test",
+            crate::endpoint::TransportSecurity::TlsOnly,
+        )
+        .expect("endpoint");
+        let zeroed = [
+            (
+                "connect_timeout",
+                ClientLimits {
+                    connect_timeout: Duration::ZERO,
+                    ..ClientLimits::default()
+                },
+            ),
+            (
+                "request_timeout",
+                ClientLimits {
+                    request_timeout: Duration::ZERO,
+                    ..ClientLimits::default()
+                },
+            ),
+            (
+                "max_json_bytes",
+                ClientLimits {
+                    max_json_bytes: 0,
+                    ..ClientLimits::default()
+                },
+            ),
+            (
+                "max_error_bytes",
+                ClientLimits {
+                    max_error_bytes: 0,
+                    ..ClientLimits::default()
+                },
+            ),
+            (
+                "sse_buffer_bytes",
+                ClientLimits {
+                    sse_buffer_bytes: 0,
+                    ..ClientLimits::default()
+                },
+            ),
+            (
+                "sse_event_bytes",
+                ClientLimits {
+                    sse_event_bytes: 0,
+                    ..ClientLimits::default()
+                },
+            ),
+            (
+                "stream_idle_timeout",
+                ClientLimits {
+                    stream_idle_timeout: Duration::ZERO,
+                    ..ClientLimits::default()
+                },
+            ),
+        ];
+        for (field, limits) in zeroed {
+            let error = OpenCodeClient::new(
+                ServerId::new(),
+                ConnectionEpoch::new(1),
+                endpoint.clone(),
+                None,
+                limits,
+            )
+            .expect_err("zero limit must be rejected");
+            assert!(
+                error.message.contains(field),
+                "error must name the offending field {field}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_finite_idle_is_rejected_before_network() {
+        let server = ServerId::new();
+        let client = client(server, ConnectionEpoch::new(1));
+        let target = OperationTarget::new(
+            session(server),
+            BindingRevision::new(1),
+            ConnectionEpoch::new(1),
+        );
+        for idle in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = client
+                .mark_viewed(&target, idle)
+                .await
+                .expect_err("non-finite idle");
+            assert_eq!(error.wire_tag.as_deref(), Some("NonFiniteIdle"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_subscription_error_body_that_trickles_times_out() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                loop {
+                    if socket.write_all(b"1\r\nx\r\n").await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        });
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let limits = ClientLimits {
+            request_timeout: Duration::from_millis(200),
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(
+            ServerId::new(),
+            ConnectionEpoch::INITIAL,
+            endpoint,
+            None,
+            limits,
+        )
+        .expect("client");
+        let result = tokio::time::timeout(Duration::from_secs(5), client.event_stream())
+            .await
+            .expect("subscription must not hang on a trickling error body");
+        let error = match result {
+            Ok(_) => panic!("a trickling 500 was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ApiErrorKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn an_oversize_success_acknowledgement_is_still_success() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("loopback address");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let body = vec![b'x'; 4096];
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+        let server = ServerId::new();
+        let endpoint = ServerEndpoint::parse(
+            &format!("http://{address}"),
+            crate::endpoint::TransportSecurity::AllowPlaintext,
+        )
+        .expect("endpoint");
+        let limits = ClientLimits {
+            max_json_bytes: 1024,
+            ..ClientLimits::default()
+        };
+        let client = OpenCodeClient::new(server, ConnectionEpoch::new(1), endpoint, None, limits)
+            .expect("client");
+        let target = OperationTarget::new(
+            session(server),
+            BindingRevision::new(1),
+            ConnectionEpoch::new(1),
+        );
+
+        client
+            .mark_viewed(&target, 1.0)
+            .await
+            .expect("an oversize ack body is a dropped connection, not a failed mutation");
+    }
     #[test]
     fn new_session_omits_an_absent_model_variant() {
         let new = NewSession {

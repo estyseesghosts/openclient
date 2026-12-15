@@ -19,6 +19,7 @@ pub const PINNED_UPSTREAM_VERSION: &str = "2.4.4";
 pub const PINNED_UPSTREAM_COMMIT: &str = "5b84793faccfc258d866080ae3d9bdc3586c6ae9";
 
 /// One HTTP operation the client is allowed to call.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Operation {
     /// OpenAPI operation ID. This is the stable identifier used by tests.

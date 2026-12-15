@@ -12,19 +12,15 @@
 //! crawls the disk, the registry or shell startup files.
 
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::process::Stdio;
 use std::time::Duration;
-use std::time::Instant;
+
+use crate::process::run_bounded;
+use crate::process::BoundedOutcome;
 
 /// Upper bound for `opencode --version`, matching OpenCode's own Electron app.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum captured bytes from either stream.
-const CAPTURE_LIMIT: u64 = 64 * 1024;
-
 /// The result of looking for and running an installed CLI.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,115 +253,25 @@ fn is_file(path: &Path) -> bool {
 /// Runs one bounded version command.
 #[must_use]
 pub fn run_version(command: &Path, timeout: Duration) -> VersionOutcome {
-    let mut process = Command::new(command);
-    process
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(error) => return VersionOutcome::Failed(safe_io_reason(&error)),
-    };
-    let stdout = child.stdout.take().map(read_bounded_async);
-    let stderr = child.stderr.take().map(read_bounded_async);
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = stdout
-                    .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
-                let err = stderr
-                    .and_then(|handle| handle.join().ok())
-                    .unwrap_or_default();
-                if !status.success() {
-                    let reason = first_line(&err)
-                        .or_else(|| first_line(&out))
-                        .unwrap_or_else(|| format!("exited with {status}"));
-                    return VersionOutcome::Failed(reason);
-                }
-                return match first_line(&out).or_else(|| first_line(&err)) {
-                    Some(version) => VersionOutcome::Ok(version),
-                    None => VersionOutcome::Failed("printed no version".into()),
-                };
+    match run_bounded(command, &["--version"], timeout) {
+        BoundedOutcome::Completed(completed) => {
+            if !completed.success {
+                let reason = first_line(&completed.stderr)
+                    .or_else(|| first_line(&completed.stdout))
+                    .unwrap_or_else(|| format!("exited with {}", completed.status));
+                return VersionOutcome::Failed(reason);
             }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_readers_bounded(stdout, stderr);
-                return VersionOutcome::TimedOut;
+            match first_line(&completed.stdout).or_else(|| first_line(&completed.stderr)) {
+                Some(version) => VersionOutcome::Ok(version),
+                None => VersionOutcome::Failed("printed no version".into()),
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_readers_bounded(stdout, stderr);
-                return VersionOutcome::Failed(safe_io_reason(&error));
-            }
+        }
+        BoundedOutcome::TimedOut => VersionOutcome::TimedOut,
+        BoundedOutcome::SpawnFailed(kind) | BoundedOutcome::WaitFailed(kind) => {
+            VersionOutcome::Failed(format!("could not run the command: {kind}"))
         }
     }
 }
-
-/// How long a killed command's reader threads may linger before their
-/// handles are dropped.
-const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Joins reader threads with a bounded wait after the child was killed.
-/// A grandchild inheriting a pipe keeps its reader blocked past the kill;
-/// waiting without bound would hang the caller, so after the bound the
-/// handle is dropped and the thread is detached to finish on its own.
-fn join_readers_bounded(
-    stdout: Option<std::thread::JoinHandle<String>>,
-    stderr: Option<std::thread::JoinHandle<String>>,
-) {
-    join_bounded(stdout);
-    join_bounded(stderr);
-}
-
-fn join_bounded(handle: Option<std::thread::JoinHandle<String>>) {
-    let Some(handle) = handle else {
-        return;
-    };
-    let deadline = Instant::now() + READER_JOIN_TIMEOUT;
-    while !handle.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Dropping a finished handle discards its result. Dropping a thread
-    // still blocked after the bound (a grandchild holding the pipe)
-    // detaches it here, explicitly, rather than leaking it by an
-    // incidental drop on an early return.
-    drop(handle);
-}
-
-fn read_bounded_async(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        // Keep draining past the cap. Stopping at the cap would leave the
-        // child blocked on a full pipe while the caller waits for it to exit.
-        let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 8192];
-        loop {
-            match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let remaining = CAPTURE_LIMIT.saturating_sub(bytes.len() as u64) as usize;
-                    if remaining > 0 {
-                        let kept = remaining.min(read);
-                        bytes.extend_from_slice(&chunk[..kept]);
-                    }
-                }
-            }
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
-}
-
 fn first_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
@@ -373,16 +279,11 @@ fn first_line(text: &str) -> Option<String> {
         .map(|line| line.chars().take(200).collect())
 }
 
-fn safe_io_reason(error: &std::io::Error) -> String {
-    // Never reproduce a command line or environment; the OS error kind is
-    // enough for the collapsed Details disclosure.
-    format!("could not run the command: {}", error.kind())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::time::Instant;
 
     use super::*;
 
@@ -619,6 +520,28 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "a killed command whose pipes stay open must not hang the caller: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exiting_version_command_with_a_pipe_holding_grandchild_returns_its_version() {
+        let directory = root();
+        let script = directory.path().join("opencode");
+        // The parent prints its version, backgrounds a sleeper that
+        // inherits both pipes, and exits 0. The success path must use
+        // the bounded join and still read the capture already received,
+        // or VERSION_TIMEOUT is decorative in this shape.
+        write_executable(&script, b"#!/bin/sh\nprintf '1.2.3\n'\nsleep 5 &\nexit 0\n");
+
+        let started = Instant::now();
+        let outcome = run_version(&script, Duration::from_secs(10));
+
+        assert_eq!(outcome, VersionOutcome::Ok("1.2.3".into()));
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a grandchild holding a pipe must not hang the success path: {:?}",
             started.elapsed()
         );
     }

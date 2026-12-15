@@ -195,3 +195,20 @@ async fn remote_requests_are_not_handled_here() {
     assert!(matches!(error, LocalAttachError::NotLocal));
     assert_eq!(fixture.runner.starts.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn wrapping_variants_expose_their_causes() {
+    use std::error::Error as _;
+
+    use profiles::ProfileError;
+
+    let profile = LocalAttachError::Profile(ProfileError::NoLocalService);
+    let source = profile.source().expect("profile cause");
+    assert!(source.to_string().contains("no local OpenCode service"));
+
+    let start = LocalAttachError::Start(EnsureFailure::TimedOut);
+    let source = start.source().expect("start cause");
+    assert_eq!(source.to_string(), "the start command timed out");
+
+    assert!(LocalAttachError::NoCli.source().is_none());
+}

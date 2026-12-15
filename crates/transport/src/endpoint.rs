@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 use thiserror::Error;
 use url::Url;
 
@@ -102,6 +100,11 @@ impl ServerEndpoint {
                         .ok_or_else(|| EndpointError::MissingParameter {
                             name: name.to_string(),
                         })?;
+                    if value.is_empty() {
+                        return Err(EndpointError::EmptyParameter {
+                            name: name.to_string(),
+                        });
+                    }
                     if matches!(value, "." | "..") {
                         return Err(EndpointError::DotSegment {
                             segment: value.to_string(),
@@ -184,6 +187,14 @@ pub enum EndpointError {
         /// Offending segment.
         segment: String,
     },
+    /// A path parameter value was empty, which would become an empty
+    /// segment and silently retarget the route at a trailing or doubled
+    /// slash instead of the intended resource.
+    #[error("path parameter {name} must not be empty")]
+    EmptyParameter {
+        /// Placeholder name.
+        name: String,
+    },
     /// A path segment (from a parameter or the template itself) was a
     /// `.` or `..` dot segment. URL normalization would collapse it and
     /// retarget the request at a different route.
@@ -192,21 +203,6 @@ pub enum EndpointError {
         /// Offending segment.
         segment: String,
     },
-}
-
-/// Percent-encodes a path segment for cases where a caller needs a query value
-/// representation; segment encoding itself is delegated to `url`.
-#[must_use]
-pub fn encode_path_segment(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(*byte));
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
 }
 
 #[cfg(test)]
@@ -310,6 +306,19 @@ mod tests {
             .request_url("/api/session/{sessionID}", &[("sessionID", "a..b")], &[])
             .expect("dotted name builds");
         assert_eq!(url.path(), "/api/session/a..b");
+    }
+
+    #[test]
+    fn empty_path_parameters_are_rejected() {
+        let endpoint = https("https://host");
+
+        assert_eq!(
+            endpoint.request_url("/api/session/{sessionID}", &[("sessionID", "")], &[]),
+            Err(EndpointError::EmptyParameter {
+                name: "sessionID".to_string()
+            }),
+            "an empty id must fail locally, not become an empty segment"
+        );
     }
 
     #[test]

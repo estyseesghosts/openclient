@@ -24,6 +24,8 @@
 pub mod cli;
 pub mod ensure;
 
+pub(crate) mod process;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -138,7 +140,15 @@ impl std::fmt::Display for LocalAttachError {
     }
 }
 
-impl std::error::Error for LocalAttachError {}
+impl std::error::Error for LocalAttachError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Start(failure) => Some(failure),
+            Self::Profile(error) => Some(error),
+            Self::Refused(_) | Self::NoCli | Self::NotLocal => None,
+        }
+    }
+}
 
 impl From<ProfileError> for LocalAttachError {
     fn from(error: ProfileError) -> Self {

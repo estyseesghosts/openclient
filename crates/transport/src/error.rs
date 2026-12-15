@@ -6,7 +6,7 @@ use thiserror::Error;
 ///
 /// The error deliberately retains only a bounded, redacted diagnostic message.
 /// Response bodies can contain prompts, file contents or tokens and are never
-/// copied wholesale into an error or log (`PROJECT-RULES.md` 22).
+/// copied wholesale into an error or log (`PROJECT-RULES.md` 10).
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 #[error("{kind:?}: {message}")]
 pub struct TransportError {
@@ -163,6 +163,11 @@ impl TransportError {
     }
 }
 
+/// Longest delay a server-supplied `Retry-After` may request. The header
+/// is untrusted wire data; an absurd far-future date must not produce an
+/// absurd sleep in a caller that honours it.
+const MAX_RETRY_AFTER_MS: u64 = 300_000;
+
 /// Parses a `Retry-After` header value into milliseconds.
 ///
 /// Accepts the delta-seconds form directly and the IMF-fixdate HTTP-date
@@ -173,7 +178,7 @@ impl TransportError {
 pub fn parse_retry_after_ms(value: &str) -> Option<u64> {
     let value = value.trim();
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds.saturating_mul(1000));
+        return Some(seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
     }
     let now_seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -190,6 +195,12 @@ fn parse_retry_after_http_date_ms(value: &str, now_seconds: u64) -> Option<u64> 
     let day: u64 = parts.next()?.parse().ok()?;
     let month = month_number(parts.next()?)?;
     let year: i64 = parts.next()?.parse().ok()?;
+    // An HTTP-date year is four digits. Anything outside that range is
+    // not a date a clock can name, and the day arithmetic below would
+    // overflow on it, so reject it before any multiplication.
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
     let time = parts.next()?;
     if parts.next() != Some("GMT") || parts.next().is_some() {
         return None;
@@ -205,7 +216,8 @@ fn parse_retry_after_http_date_ms(value: &str, now_seconds: u64) -> Option<u64> 
     let target = days
         .checked_mul(86_400)?
         .checked_add((hour * 3600 + minute * 60 + second) as i64)?;
-    Some(target.saturating_sub(now_seconds as i64).max(0) as u64 * 1000)
+    let delay_seconds = target.saturating_sub(now_seconds as i64).max(0) as u64;
+    Some(delay_seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS))
 }
 
 fn month_number(name: &str) -> Option<u64> {
@@ -231,13 +243,27 @@ fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
     if !(1..=12).contains(&month) || day == 0 || day > 31 {
         return None;
     }
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
+    let year = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
+    let era = if year >= 0 {
+        year
+    } else {
+        year.checked_sub(399)?
+    } / 400;
+    let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
     let month_prime = (month + 9) % 12;
     let day_of_year = ((153 * month_prime + 2) / 5 + day - 1) as i64;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
+    let day_of_era = year_of_era
+        .checked_mul(365)?
+        .checked_add(year_of_era / 4)?
+        .checked_sub(year_of_era / 100)?
+        .checked_add(day_of_year)?;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
 }
 
 fn redact_and_bound(message: &str) -> String {
@@ -511,6 +537,22 @@ mod tests {
             parse_retry_after_ms("3"),
         );
         assert_eq!(error.retry_after_ms, Some(3000));
+    }
+
+    #[test]
+    fn an_absurd_retry_after_neither_panics_nor_exceeds_the_cap() {
+        // A 12-digit year from a hostile header overflowed i64 in the
+        // day arithmetic: panic in debug, wrap in release.
+        assert_eq!(
+            parse_retry_after_http_date_ms("Sun, 06 Nov 1000000000000 08:49:37 GMT", 0),
+            None
+        );
+        // A far-future but representable date is capped, not absurd.
+        assert_eq!(
+            parse_retry_after_http_date_ms("Sun, 06 Nov 9999 08:49:37 GMT", 0),
+            Some(MAX_RETRY_AFTER_MS)
+        );
+        assert_eq!(parse_retry_after_ms("9999999999"), Some(MAX_RETRY_AFTER_MS));
     }
 
     #[test]
