@@ -60,7 +60,18 @@ fn desktop_keeps_its_earlier_scope_and_readers_get_their_own() {
     let desktop = DraftScope::new(a.clone(), DraftOrigin::Desktop);
     let terminal = DraftScope::new(a.clone(), DraftOrigin::Reader("margarita".into()));
     assert_eq!(desktop.key(), "ses_a");
-    assert_eq!(terminal.key(), "ses_a@margarita");
+    assert_eq!(terminal.key(), "\u{1f}9:margarita:ses_a");
+    let impostor = DraftScope::new(session(server, "ses_1@margarita"), DraftOrigin::Desktop);
+    let reader = DraftScope::new(
+        session(server, "ses_1"),
+        DraftOrigin::Reader("margarita".into()),
+    );
+    assert_ne!(impostor.key(), reader.key());
+    let split_a = DraftScope::new(session(server, "c"), DraftOrigin::Reader("a:b".into()));
+    let split_b = DraftScope::new(session(server, "b:c"), DraftOrigin::Reader("a".into()));
+    assert_ne!(split_a.key(), split_b.key());
+    assert_eq!(DraftOrigin::reader(""), None);
+    assert_eq!(DraftOrigin::reader("bad\u{7f}"), None);
     // A reused session ID on another server is a different key.
     let elsewhere = DraftScope::new(session(ServerId::new(), "ses_a"), DraftOrigin::Desktop);
     assert_eq!(elsewhere.key(), desktop.key());
@@ -266,6 +277,14 @@ fn only_a_matching_prompt_sent_after_the_record_confirms_it() {
         &a,
         ItemKind::UserText,
         "ship it\n",
+        Some(1_000_000)
+    )]));
+    // A repeated identical prompt from before this send, inside any
+    // plausible clock-skew window, must not settle it.
+    assert!(!shown(vec![row(
+        &a,
+        ItemKind::UserText,
+        "ship it",
         Some(990_000)
     )]));
     // An older identical prompt, an untimed one, the answer, or B's prompt.

@@ -45,7 +45,11 @@ impl ActionCoordinator {
 
     /// Issues one identity.
     pub fn issue(&mut self) -> OperationId {
-        self.issued = self.issued.wrapping_add(1);
+        // Saturating, never wrapping: a wrapped counter would reissue
+        // identities still in flight. Exhaustion is unreachable in
+        // practice (one issue per user action), and stopping at the
+        // ceiling keeps every issued identity distinct until then.
+        self.issued = self.issued.saturating_add(1);
         OperationId::new(self.issued)
     }
 }
@@ -121,8 +125,12 @@ impl<'client, D> PreparedPrompt<'client, D> {
     pub fn dispatch(
         self,
     ) -> impl Future<Output = OperationOutcome<SubmissionOutcome>> + Send + use<D> {
-        self.drafts
-            .begin_submission(self.operation, self.session.clone(), self.draft);
+        // Identities come from this coordinator's own counter, so a
+        // duplicate here would mean the counter itself was reused.
+        let _registered =
+            self.drafts
+                .begin_submission(self.operation, self.session.clone(), self.draft);
+        debug_assert!(_registered.is_some(), "operation identities are unique");
         // Created outside the future so that dropping it unpolled is reported.
         let mut guard = self.drafts.guard(self.operation);
         let Self {
@@ -631,5 +639,17 @@ mod tests {
         let second = actions.issue();
         assert!(second > first, "identities must increase");
         assert_ne!(first, second);
+        // At the ceiling the counter saturates instead of wrapping to
+        // an identity that may still be in flight.
+        let mut actions = ActionCoordinator::new();
+        actions.issued = u64::MAX;
+        assert_eq!(
+            actions.issue(),
+            crate::operation::OperationId::new(u64::MAX)
+        );
+        assert_eq!(
+            actions.issue(),
+            crate::operation::OperationId::new(u64::MAX)
+        );
     }
 }

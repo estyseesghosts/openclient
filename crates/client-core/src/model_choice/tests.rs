@@ -55,6 +55,23 @@ impl Shared {
 }
 
 #[test]
+fn a_pin_at_the_revision_ceiling_refuses_to_wrap() {
+    let stored = serde_json::to_string(&PinRecord {
+        revision: u64::MAX,
+        value: pin("a"),
+    })
+    .expect("stored");
+    assert_eq!(write_pin(Some(&stored), pin("b")), None);
+    assert_eq!(write_pin(Some(&stored), None), None);
+    // Recents at the ceiling saturate instead of wrapping either.
+    let mut recents = RecentModels::default();
+    let server = ServerId::new();
+    recents.remember(server, model("a", None), u64::MAX);
+    recents.remember(server, model("b", None), u64::MAX);
+    assert_eq!(recents.for_server(server).count(), 2);
+}
+
+#[test]
 fn a_stale_copy_cannot_bring_back_a_cleared_pin() {
     let mut store = Shared(None);
     store.pin(pin("a"));

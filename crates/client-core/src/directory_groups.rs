@@ -32,16 +32,41 @@ pub enum DirectoryKey {
 /// One or more projects shown as a single place.
 #[derive(Debug)]
 pub struct DirectoryGroup<'a> {
-    pub key: DirectoryKey,
-    /// Never empty, in the overview's deterministic order.
-    pub projects: Vec<&'a OverviewProject>,
+    key: DirectoryKey,
+    /// Never empty. Private, because the constructor is the only way
+    /// in and it is what keeps the invariant true.
+    projects: Vec<&'a OverviewProject>,
 }
 
 impl<'a> DirectoryGroup<'a> {
+    /// Builds a group, or returns None for an empty member list.
+    #[must_use]
+    pub fn new(key: DirectoryKey, projects: Vec<&'a OverviewProject>) -> Option<Self> {
+        if projects.is_empty() {
+            return None;
+        }
+        Some(Self { key, projects })
+    }
+
+    /// What makes this group distinct.
+    #[must_use]
+    pub const fn key(&self) -> &DirectoryKey {
+        &self.key
+    }
+
+    /// Member projects in the overview's deterministic order.
+    #[must_use]
+    pub fn projects(&self) -> &[&'a OverviewProject] {
+        &self.projects
+    }
+
     /// The member that supplies the group's spelling and locality.
     #[must_use]
     pub fn first(&self) -> &'a OverviewProject {
-        self.projects[0]
+        self.projects
+            .first()
+            .copied()
+            .expect("the constructor rejects empty groups")
     }
 
     /// Most recent activity of any session in the group.
@@ -110,14 +135,14 @@ impl SessionOverview {
                 Some(&index) => groups[index].projects.push(project),
                 None => {
                     seen.insert(key.clone(), groups.len());
-                    groups.push(DirectoryGroup {
-                        key,
-                        projects: vec![project],
-                    });
+                    groups.push(
+                        DirectoryGroup::new(key, vec![project])
+                            .expect("a group starts with one project"),
+                    );
                 }
             }
         }
-        groups.sort_by_cached_key(|group| (Reverse(group.updated_ms()), group.key.clone()));
+        groups.sort_by_cached_key(|group| (Reverse(group.updated_ms()), group.key().clone()));
         groups
     }
 }
@@ -125,6 +150,37 @@ impl SessionOverview {
 #[cfg(test)]
 mod tests {
     use super::comparable;
+
+    #[test]
+    fn an_empty_group_cannot_be_built() {
+        use identity::ProjectId;
+        use identity::ServerId;
+
+        use crate::overview::OverviewFreshness;
+        use crate::overview::ServerLocality;
+
+        assert!(super::DirectoryGroup::new(
+            super::DirectoryKey::Local("/srv/app".into()),
+            Vec::new()
+        )
+        .is_none());
+
+        let project = crate::overview::OverviewProject {
+            server: ServerId::new(),
+            project_id: ProjectId::try_new("prj_app").expect("project id"),
+            location: "/srv/app".into(),
+            sessions: Vec::new(),
+            freshness: OverviewFreshness::Live,
+            locality: ServerLocality::Local,
+        };
+        let group = super::DirectoryGroup::new(
+            super::DirectoryKey::Local("/srv/app".into()),
+            vec![&project],
+        )
+        .expect("one member is a group");
+        assert!(group.first() as *const _ == &project);
+        assert_eq!(group.projects().len(), 1);
+    }
 
     #[test]
     fn windows_spellings_of_one_directory_compare_equal() {

@@ -34,6 +34,20 @@ pub enum DraftOrigin {
     Reader(String),
 }
 
+impl DraftOrigin {
+    /// A named reader. The name must be non-empty and carry no control
+    /// characters, because it is baked into the storage key.
+    #[must_use]
+    pub fn reader(name: impl Into<String>) -> Option<Self> {
+        let name = name.into();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            None
+        } else {
+            Some(Self::Reader(name))
+        }
+    }
+}
+
 /// Where one reader's draft of one session is stored.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DraftScope {
@@ -62,12 +76,18 @@ impl DraftScope {
     }
 
     /// The storage scope within that server.
+    ///
+    /// Desktop keeps the bare session ID earlier releases stored. A reader
+    /// key is length-prefixed behind a unit separator, a character a
+    /// session ID can never carry (IDs reject control characters), so no
+    /// reader key can equal a desktop key or another reader's key even
+    /// when session IDs and reader names both contain '@' or ':'.
     #[must_use]
     pub fn key(&self) -> String {
         let session = self.session.session().as_str();
         match &self.origin {
             DraftOrigin::Desktop => session.to_owned(),
-            DraftOrigin::Reader(name) => format!("{session}@{name}"),
+            DraftOrigin::Reader(name) => format!("\u{1f}{}:{name}:{session}", name.len()),
         }
     }
 
@@ -207,14 +227,15 @@ pub fn editor_result_applies(captured: &ComposerCapture, now: &ComposerCapture) 
 #[cfg(test)]
 mod tests;
 
-/// How far the server clock may trail this one when matching a sent prompt
-/// to the transcript.
-pub const CLOCK_SKEW_MS: i64 = 60_000;
-
 /// Whether a session's loaded transcript shows `submission` as admitted: a
-/// user message in that session with the same text, created no earlier than
-/// the send (less [`CLOCK_SKEW_MS`]). An item without a time never counts,
-/// so an older identical prompt cannot settle a newer one.
+/// user message in that session with the same text, created no earlier
+/// than the send itself. An item without a time never counts. Allowing a
+/// clock-skew grace before the send would be unsafe: a repeated identical
+/// prompt sent moments earlier satisfies text-and-window matching just as
+/// well, and settling on it discards the review copy of a prompt the
+/// server may never have admitted. Matching strictly costs a false
+/// negative when the server clock trails this one, which lands in review
+/// instead of being silently dropped.
 #[must_use]
 pub fn shown_in_transcript(
     session: &SessionKey,
@@ -228,6 +249,6 @@ pub fn shown_in_transcript(
             && item.body.trim() == submission.text.trim()
             && item
                 .created_ms
-                .is_some_and(|created| created >= submission.updated_ms - CLOCK_SKEW_MS)
+                .is_some_and(|created| created >= submission.updated_ms)
     })
 }

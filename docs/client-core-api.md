@@ -12,7 +12,7 @@ renderer applies it to its own widgets.
 | `active_family` | `ActiveFamily` | snapshot sessions + active key | active session and descendants |
 | `action_origin` | `DraftActionOrigin`, `command_draft_disposition` | command outcome, captured session/epoch/edit generation, current state | `DraftDisposition` |
 | `admission` | `AdmissionState<D>`, `PendingSubmission`, `FinishedSubmission`, `draft_disposition`, `plan_draft_transfer` | client action id, session, recoverable draft, submission outcome | matched settlement, draft disposition, transfer plan |
-| `composer_action` | `ComposerAction`, `resolve_composer_action` | session busy + queued action | Send / Queue / Steer |
+| `composer_action` | `ComposerAction`, `resolve`, `resolve_with_inbox`, `resolve_for_capabilities` | active execution + steer override (+ inbox support or capabilities) | Send / Queue / Steer |
 | `diff_review` | `DiffReview`, `DiffTicket`, `DiffRange` | session/range request identity | current ticket or stale completion |
 | `family_cache` | `FamilyCache` | published optional snapshot | cached `ActiveFamily` plus source revision and rebuild count |
 | `navigation` | `NavigationIntent`, `NavigationActionId`, `navigation_eligible` | originating server/route/epoch/action, current window state | navigate or stay |

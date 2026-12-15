@@ -122,8 +122,10 @@ pub fn write_pin(stored: Option<&str>, value: Option<SessionPreference>) -> Opti
     if current.value == value {
         return None;
     }
+    // A stored revision at the ceiling cannot advance; refuse the write
+    // rather than wrapping to a revision every older copy would beat.
     serde_json::to_string(&PinRecord {
-        revision: current.revision + 1,
+        revision: current.revision.checked_add(1)?,
         value,
     })
     .ok()
@@ -154,7 +156,7 @@ impl RecentModels {
             0,
             RecentModel {
                 model,
-                used_at: now.max(newest + 1),
+                used_at: now.max(newest.saturating_add(1)),
             },
         );
         recent.truncate(RECENT_MODEL_LIMIT);

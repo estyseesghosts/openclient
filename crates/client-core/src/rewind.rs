@@ -17,6 +17,9 @@ use crate::DiffTicket;
 /// A user message a session can be rewound to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Boundary {
+    /// Session owning the boundary. A review built for another session
+    /// refuses a list carrying foreign boundaries.
+    pub session: SessionKey,
     /// The user message.
     pub message: MessageId,
     /// What the reader typed.
@@ -55,6 +58,12 @@ impl RewindReview {
     /// session has no user message to rewind to.
     #[must_use]
     pub fn new(session: SessionKey, boundaries: Vec<Boundary>) -> Option<Self> {
+        if boundaries
+            .iter()
+            .any(|boundary| boundary.session != session)
+        {
+            return None;
+        }
         let selected = boundaries.len().checked_sub(1)?;
         Some(Self {
             session,
@@ -161,12 +170,29 @@ mod tests {
 
     fn review() -> RewindReview {
         let session = SessionKey::new(ServerId::new(), SessionId::try_new("ses_1").expect("id"));
+        let owner = session.clone();
         let boundary = |name: &str| Boundary {
+            session: owner.clone(),
             message: MessageId::try_new(name).expect("id"),
             text: name.into(),
             created_ms: 0,
         };
         RewindReview::new(session, vec![boundary("a"), boundary("b")]).expect("boundaries")
+    }
+
+    #[test]
+    fn a_review_refuses_another_sessions_boundaries() {
+        let session = SessionKey::new(ServerId::new(), SessionId::try_new("ses_1").expect("id"));
+        let foreign = Boundary {
+            session: SessionKey::new(session.server(), SessionId::try_new("ses_2").expect("id")),
+            message: MessageId::try_new("a").expect("id"),
+            text: "a".into(),
+            created_ms: 0,
+        };
+        assert!(
+            RewindReview::new(session, vec![foreign]).is_none(),
+            "a stale list from another session must not be browsable here"
+        );
     }
 
     #[test]

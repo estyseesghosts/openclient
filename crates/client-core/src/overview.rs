@@ -29,6 +29,9 @@ pub enum ServerLocality {
     Local,
     /// A manually paired remote service.
     Remote,
+    /// Not classified yet. Rows of an unclassified server match neither
+    /// the local nor the remote filter until the platform says which it is.
+    Unknown,
 }
 
 /// Freshness of one server's cached view.
@@ -365,7 +368,8 @@ impl SessionOverview {
                     .get(&summary.key)
                     .and_then(|resource| {
                         (resource.inbox == runtime::InboxState::Loaded)
-                            .then_some(resource.queued.unwrap_or(snapshot.inbox.len()))
+                            .then_some(resource.queued)
+                            .flatten()
                     })
                     .map_or(QueuedMessages::NotLoaded, QueuedMessages::Loaded),
                 archived: summary.archived,
@@ -979,6 +983,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unclassified_server_is_neither_local_nor_remote() {
+        let server = ServerId::new();
+        let input_snapshot = snapshot(
+            server,
+            vec![session(server, "ses_a", "prj", false)],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        let mut overview = SessionOverview::new();
+        overview.refresh(&[OverviewInput {
+            snapshot: &input_snapshot,
+            locality: ServerLocality::Unknown,
+        }]);
+        let row = overview
+            .sessions()
+            .next()
+            .expect("unclassified rows still show");
+        assert_eq!(row.locality, ServerLocality::Unknown);
+        assert_eq!(overview.filtered(OverviewFilter::Local).count(), 0);
+        assert_eq!(overview.filtered(OverviewFilter::Remote).count(), 0);
+        assert_eq!(overview.filtered(OverviewFilter::All).count(), 1);
+    }
+
+    #[test]
     fn queued_messages_follow_resource_state_not_the_selection() {
         let server = ServerId::new();
         let mut input_snapshot = snapshot(
@@ -1055,6 +1084,35 @@ mod tests {
             overview.session(&a).expect("a").queued,
             super::QueuedMessages::NotLoaded,
             "the active session's empty published slice is not an authoritative read"
+        );
+
+        // A loaded inbox whose resource carries no queued count is still
+        // unknown for that session; the active inbox belongs to ses_a and
+        // must not lend its length to ses_b.
+        {
+            let resources: Vec<runtime::SessionResource> = input_snapshot
+                .resources
+                .iter()
+                .cloned()
+                .map(|mut resource| {
+                    if resource.key == b {
+                        resource.inbox = runtime::InboxState::Loaded;
+                        resource.queued = None;
+                    }
+                    resource
+                })
+                .collect();
+            input_snapshot.resources = resources.into();
+            input_snapshot.resources_revision += 1;
+        }
+        overview.refresh(&[OverviewInput {
+            snapshot: &input_snapshot,
+            locality: ServerLocality::Local,
+        }]);
+        assert_eq!(
+            overview.session(&b).expect("b").queued,
+            super::QueuedMessages::NotLoaded,
+            "Loaded with no queued count must not fall back to the active inbox length"
         );
 
         // An authoritative empty read is different from "never loaded".

@@ -91,6 +91,35 @@ fn bare_mentions_drop_trailing_prose_and_keep_ranges() {
 }
 
 #[test]
+fn a_quote_before_mention_span_includes_the_closing_quote() {
+    let text = "see \"@my file.txt\" now";
+    let mentions = find_file_mentions(text);
+    assert_eq!(mentions.len(), 1);
+    let mention = &mentions[0];
+    assert_eq!(mention.path, "my file.txt");
+    assert_eq!(
+        &text[mention.start..mention.end],
+        mention.text,
+        "the span and the token must be the same slice of the draft"
+    );
+    assert_eq!(mention.text, "\"@my file.txt\"".trim_start_matches('"'));
+}
+
+#[test]
+fn relative_windows_path_with_expanding_lowercase_keeps_the_slice_aligned() {
+    // 'İ' lowercases to two chars (three bytes), so a byte offset measured
+    // in the lowercased spelling must not slice the original path.
+    assert_eq!(
+        relative_server_path(
+            "C:\\work\\\u{130}dizin",
+            "C:\\work\\\u{130}dizin\\src\\a.txt"
+        )
+        .as_deref(),
+        Some("src/a.txt")
+    );
+}
+
+#[test]
 fn quoted_mentions_keep_spaces_punctuation_and_unicode() {
     assert_eq!(paths("See `@src/a,b.ts` now"), ["src/a,b.ts"]);
     assert_eq!(paths("Open \"@docs/a(b).md\""), ["docs/a(b).md"]);
