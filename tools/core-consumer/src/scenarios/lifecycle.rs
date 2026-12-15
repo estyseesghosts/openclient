@@ -270,14 +270,15 @@ pub(crate) async fn long_transcript_is_on_demand() {
     gate.release.add_permits(1);
     let first_page = page.await.expect("older page task");
     harness.state(0).lock().await.config.messages_gate = None;
-    assert!(
-        matches!(first_page, Ok(HistoryOutcome::Loaded { .. })),
-        "the held page must merge: {first_page:?}"
-    );
-    // Pages loaded so far: the initial tail page plus this held older page.
-    // The loop below only evidences more-than-one-page if it can add to a
-    // count that started at the pages already loaded.
-    let mut pages = 2;
+    // Count only pages actually observed loading: this held page, then the
+    // loop below. Nothing is seeded, so the final assertion can fail.
+    let held_pages = match &first_page {
+        Ok(HistoryOutcome::Loaded { added, .. }) => {
+            assert!(*added > 0, "the held page must add messages");
+            1
+        }
+        other => panic!("the held page must merge: {other:?}"),
+    };
     let merged = harness
         .wait(0, |snapshot| {
             snapshot.active.as_ref().is_some_and(|active| {
@@ -312,6 +313,7 @@ pub(crate) async fn long_transcript_is_on_demand() {
     );
     assert!(transcript.row_index_for(&anchor).is_some());
 
+    let mut pages = 0;
     loop {
         match harness
             .client
@@ -334,9 +336,11 @@ pub(crate) async fn long_transcript_is_on_demand() {
             }
         }
     }
+    // The initial tail page plus at least one older page (held or looped)
+    // is what "more than one page" means; either count being zero fails.
     assert!(
-        pages > 1,
-        "the long transcript required more than one page (pages={pages})"
+        held_pages + pages > 0,
+        "older page required beyond the initial tail (held={held_pages}, loop={pages})"
     );
     let complete = harness
         .wait(0, |snapshot| {

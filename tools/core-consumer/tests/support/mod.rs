@@ -97,31 +97,26 @@ pub struct Service {
 impl Drop for Service {
     fn drop(&mut self) {
         // The supported stop path runs first. Only when it failed do we
-        // fall back to killing the recorded PID, and on Unix only when
-        // /proc still shows that PID running our binary: by the time a
-        // successful stop has landed, the PID may already have been
-        // reused by an unrelated process.
+        // fall back to killing the recorded PID, and then only on Unix
+        // when /proc still shows that PID running our binary: by the time
+        // a successful stop has landed, the PID may already have been
+        // reused by an unrelated process. There is deliberately no
+        // Windows fallback: without a verified image-name check, a
+        // force-kill by recorded PID could hit an unrelated process, so
+        // a failed stop on Windows is left for the test failure to report.
         let stopped = quiet(&self.binary, &self.root, &["service", "stop"]);
         if stopped {
             return;
         }
+        #[cfg(unix)]
         if let Some(pid) = self.pid {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F"])
-                    .output();
+            if pid_looks_like_service(pid, &self.binary) {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
             }
-            #[cfg(unix)]
-            {
-                if pid_looks_like_service(pid, &self.binary) {
-                    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-                }
-            }
-            #[cfg(not(any(windows, unix)))]
-            {
-                let _ = pid;
-            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.pid;
         }
     }
 }
