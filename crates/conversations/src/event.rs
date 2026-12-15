@@ -127,6 +127,7 @@ impl ConversationStore {
                                 content_rev: self.revision,
                             });
                             self.rebuild_index();
+                            self.rebuild_part_ordinals(entry.item());
                             true
                         }
                     }
@@ -146,6 +147,7 @@ impl ConversationStore {
                                 content_rev: self.revision,
                             });
                             self.rebuild_index();
+                            self.rebuild_part_ordinals(entry.item());
                             true
                         }
                     }

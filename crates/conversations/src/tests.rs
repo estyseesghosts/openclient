@@ -1149,3 +1149,50 @@ fn part_ordinals_do_not_leak_for_removed_or_replaced_items() {
         "snapshot replacement must drop ordinals of gone items"
     );
 }
+
+#[test]
+fn authoritative_insert_indexes_parts_so_a_delta_extends_the_same_part() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .insert_authoritative(
+            store.snapshot_ticket(),
+            assistant(&s, "msg_1", "answer"),
+            None,
+        )
+        .unwrap();
+    store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+    let EntryContent::Assistant(assistant) =
+        &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant");
+    };
+    assert_eq!(assistant.parts.len(), 1, "delta must extend the indexed part");
+}
+
+#[test]
+fn replaced_and_started_new_entries_index_their_parts() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&event(
+            &s,
+            "replace-new",
+            ConversationChange::EntryReplaced(assistant(&s, "msg_1", "answer")),
+        ))
+        .unwrap();
+    store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&event(
+            &s,
+            "start-new",
+            ConversationChange::EntryStarted(assistant(&s, "msg_1", "answer")),
+        ))
+        .unwrap();
+    store.apply_event(&delta(&s, "evt_delta", 0, " continued")).unwrap();
+    assert_eq!(assistant_text(&store), Some("answer continued"));
+}

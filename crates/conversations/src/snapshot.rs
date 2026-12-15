@@ -290,6 +290,7 @@ impl ConversationStore {
             self.record_moved(&id);
         }
         self.rebuild_index();
+        self.rebuild_part_ordinals(&id);
         Ok(true)
     }
 }
