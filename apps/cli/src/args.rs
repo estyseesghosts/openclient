@@ -145,6 +145,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Opt
     }
     if let Some(model) = options.model.clone() {
         if let (None, Some((provider, model))) = (&options.provider, model.split_once('/')) {
+            // OC-08#10: `/m`, `p/` and `p/m/n` are not provider/model.
+            if provider.is_empty() || model.is_empty() || model.contains('/') {
+                return Err("--model must be provider/model with both parts set".into());
+            }
             options.provider = Some(provider.to_owned());
             options.model = Some(model.to_owned());
         }
@@ -205,6 +209,10 @@ mod tests {
             "--local --remote a hi",
             "--json hi",
             "--model m hi",
+            "--model /m hi",
+            "--model p/ hi",
+            "--model / hi",
+            "--model p/m/n hi",
             "--variant high hi",
             "--cwd --print hi",
             "--nope hi",

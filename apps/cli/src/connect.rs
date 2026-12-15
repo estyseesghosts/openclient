@@ -74,6 +74,28 @@ fn resolve_data_directory(
         .ok_or_else(|| "set SANDCAT_DATA_DIR".to_owned())
 }
 
+/// Reads an env var distinguishing "not set" from "set but not
+/// Unicode" (OC-08#12): the latter is an operator error to report,
+/// never a silent fall-through to some other server or credential.
+fn env_value(name: &str) -> Result<Option<String>, String> {
+    classify_env(name, std::env::var(name))
+}
+
+/// `env_value` for a `std::env::var` result, so the classification is
+/// testable without mutating the process environment.
+fn classify_env(
+    name: &str,
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} is set but is not valid Unicode"))
+        }
+    }
+}
+
 fn from_environment(url: &str, remote: bool) -> Result<Connection, String> {
     let parsed = url::Url::parse(url).map_err(|error| format!("invalid server URL: {error}"))?;
     let loopback = match parsed.host() {
@@ -90,8 +112,7 @@ fn from_environment(url: &str, remote: bool) -> Result<Connection, String> {
     };
     let endpoint =
         profiles::ServerEndpoint::parse(url, security).map_err(|error| error.to_string())?;
-    let credential = std::env::var("SANDCAT_SERVER_PASSWORD")
-        .ok()
+    let credential = env_value("SANDCAT_SERVER_PASSWORD")?
         .filter(|value| !value.is_empty())
         .map(|password| profiles::Credential::Basic {
             username: "opencode".into(),
@@ -121,10 +142,7 @@ fn environment_url_allowed(options: &Options) -> Result<(), String> {
 }
 
 pub(crate) async fn resolve(options: &Options) -> Result<Connection, String> {
-    if let Some(url) = std::env::var("SANDCAT_SERVER_URL")
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(url) = env_value("SANDCAT_SERVER_URL")?.filter(|value| !value.is_empty()) {
         environment_url_allowed(options)?;
         return from_environment(&url, options.remote.is_some());
     }
@@ -253,6 +271,7 @@ const fn permission(start: bool) -> profiles::StartPermission {
 
 #[cfg(test)]
 mod tests {
+    use super::classify_env;
     use super::environment_url_allowed;
     use crate::args::Options;
 
@@ -308,5 +327,27 @@ mod tests {
             Ok(PathBuf::from(r"C:\Users\u\AppData\Local").join("sandcat"))
         );
         assert!(resolve_data_directory(None, None, None).is_err());
+    }
+
+    #[test]
+    fn a_non_unicode_env_value_is_an_error_not_unset() {
+        // Regression (OC-08#12): `.ok()` used to turn a set-but-
+        // non-Unicode SANDCAT_SERVER_URL/PASSWORD into "not set".
+        use std::ffi::OsString;
+
+        assert_eq!(
+            classify_env("X", Ok("v".to_owned())),
+            Ok(Some("v".to_owned()))
+        );
+        assert_eq!(
+            classify_env("X", Err(std::env::VarError::NotPresent)),
+            Ok(None)
+        );
+        let error = classify_env(
+            "SANDCAT_SERVER_URL",
+            Err(std::env::VarError::NotUnicode(OsString::from("x"))),
+        )
+        .expect_err("non-Unicode is an error");
+        assert!(error.contains("SANDCAT_SERVER_URL"), "{error}");
     }
 }

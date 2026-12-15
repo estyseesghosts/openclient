@@ -280,6 +280,9 @@ impl Default for FakeConfig {
     }
 }
 
+/// Maximum user/assistant exchanges `FakeConfig::long` will build.
+pub const MAX_LONG_PAIRS: usize = 100_000;
+
 impl FakeConfig {
     /// Seeds a long deterministic session for viewport and scroll checks.
     ///
@@ -287,6 +290,9 @@ impl FakeConfig {
     /// transcript has twice that many messages.
     #[must_use]
     pub fn long(pairs: usize) -> Self {
+        // Clamp so a hostile or fat-fingered count cannot overflow
+        // `pairs * 2` or demand an unbounded allocation up front.
+        let pairs = pairs.min(MAX_LONG_PAIRS);
         let session = json!({
             "id": "ses_long",
             "projectID": "prj_long",
@@ -771,6 +777,14 @@ pub struct StateData {
     pub background_sessions: Vec<String>,
     /// Whether the last interrupt call found a "running" execution.
     pub running: bool,
+    /// Sessions with a prompt admitted and not yet interrupted.
+    pub running_sessions: Vec<String>,
+    /// Monotonic counter for created session ids, seeded from the
+    /// initial session count so the first created id keeps its
+    /// historical `ses_created_<len+1>` spelling.
+    pub created_counter: usize,
+    /// Monotonic counter for forked session ids, seeded likewise.
+    pub fork_counter: usize,
     /// Whether a prompt was admitted and its response deliberately lost.
     pub dropped_prompt_response: bool,
     /// Whether a named command ran and its response was deliberately lost.
@@ -891,6 +905,7 @@ impl FakeServer {
         let (event_bus, _) = broadcast::channel(256);
         let auth_revoked = config.auth_revoked;
         let usage_limits_null = config.usage_limits_null;
+        let session_seed = config.sessions.len();
         let state = FakeServerState {
             inner: Arc::new(Mutex::new(StateData {
                 config,
@@ -919,6 +934,9 @@ impl FakeServer {
                 background_calls: 0,
                 background_sessions: Vec::new(),
                 running: false,
+                running_sessions: Vec::new(),
+                created_counter: session_seed,
+                fork_counter: session_seed,
                 dropped_prompt_response: false,
                 dropped_command_response: false,
                 auth_revoked,
@@ -955,6 +973,14 @@ impl FakeServer {
 
     /// Stops the server task.
     pub fn shutdown(self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for FakeServer {
+    /// Dropping the handle aborts the task: a detached `JoinHandle`
+    /// would otherwise keep serving until process exit.
+    fn drop(&mut self) {
         self.task.abort();
     }
 }
@@ -1377,7 +1403,6 @@ async fn delete_session(
 #[derive(Deserialize, Default)]
 struct ForkBody {
     #[serde(default)]
-    #[allow(dead_code)]
     before: Option<String>,
 }
 
@@ -1385,7 +1410,7 @@ async fn fork_session(
     State((shared, _)): State<(FakeServerState, SocketAddr)>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
-    Json(_body): Json<ForkBody>,
+    Json(body): Json<ForkBody>,
 ) -> Response {
     let state = shared.lock().await;
     if let Err(response) = authorize(&state, &headers).await {
@@ -1400,8 +1425,28 @@ async fn fork_session(
             &session_id,
         );
     };
+    // The real fork copies the source history up to (not including)
+    // the `before` message; an unknown boundary is a 404, matching
+    // session.fork in the pinned spec.
+    let source_messages = state
+        .config
+        .messages
+        .get(&session_id)
+        .cloned()
+        .unwrap_or_default();
+    let copied = match &body.before {
+        Some(before) => match source_messages
+            .iter()
+            .position(|message| message.get("id").and_then(Value::as_str) == Some(before.as_str()))
+        {
+            Some(at) => source_messages[..at].to_vec(),
+            None => return not_found("MessageNotFoundError", "messageID", before, &session_id),
+        },
+        None => source_messages,
+    };
     let mut fork = source;
-    let id = format!("ses_fork_{}", state.config.sessions.len() + 1);
+    state.fork_counter += 1;
+    let id = format!("ses_fork_{}", state.fork_counter);
     fork["id"] = Value::String(id.clone());
     fork["parentID"] = Value::String(session_id);
     fork["title"] = Value::String(format!(
@@ -1409,6 +1454,7 @@ async fn fork_session(
         fork["title"].as_str().unwrap_or("Session")
     ));
     state.config.sessions.push(fork.clone());
+    state.config.messages.insert(id, copied);
     Json(json!({ "data": fork })).into_response()
 }
 
@@ -1792,6 +1838,9 @@ async fn prompt(
     );
     let _ = state.event_bus.send(frame);
     state.running = true;
+    if !state.running_sessions.contains(&session_id) {
+        state.running_sessions.push(session_id.clone());
+    }
     let gate = state
         .config
         .session_prompt_gates
@@ -1845,8 +1894,20 @@ async fn interrupt(
         );
     }
     state.interrupted_sessions.push(session_id.clone());
-    let interrupted = state.running;
-    state.running = false;
+    // Per-session running state: a session that never prompted is not
+    // interrupted just because another one is running. The bare
+    // `running` bool remains as a legacy preset for tests that set it
+    // directly with no per-session prompt on record.
+    let legacy = state.running_sessions.is_empty() && state.running;
+    let interrupted = legacy || state.running_sessions.contains(&session_id);
+    state
+        .running_sessions
+        .retain(|running| running != &session_id);
+    state.running = if legacy {
+        false
+    } else {
+        !state.running_sessions.is_empty()
+    };
     let gate = state.config.interrupt_gate.clone();
     drop(state);
     if let Some(gate) = gate {
@@ -1866,6 +1927,9 @@ async fn revert_step(
     let mut state = shared.lock().await;
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
+    }
+    if find_session(&state, &session).is_none() {
+        return not_found("SessionNotFoundError", "sessionID", &session, &session);
     }
     state.config.revert_steps.push(step.to_owned());
     match &boundary {
@@ -1929,11 +1993,20 @@ async fn revert_clear(
 async fn run_shell(
     State((shared, _)): State<(FakeServerState, SocketAddr)>,
     headers: HeaderMap,
+    Path(session_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
     let mut state = shared.lock().await;
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
+    }
+    if find_session(&state, &session_id).is_none() {
+        return not_found(
+            "SessionNotFoundError",
+            "sessionID",
+            &session_id,
+            &session_id,
+        );
     }
     let command = body["command"].as_str().unwrap_or_default().to_owned();
     state.config.shell_commands.push(command);
@@ -2574,7 +2647,8 @@ async fn create_session(
         return *response;
     }
     let mut state = delay_and_relock(&shared, state).await;
-    let index = state.config.sessions.len() + 1;
+    state.created_counter += 1;
+    let index = state.created_counter;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
@@ -2963,6 +3037,8 @@ fn apply_diff_context(patch: &str, context: usize) -> String {
         if let Some((old_start, new_start, rest)) = parse_hunk_header(line) {
             // Trailing context of the previous hunk: keep the first `context`.
             pending.truncate(context);
+            old_count += pending.len() as u64;
+            new_count += pending.len() as u64;
             body.append(&mut pending);
             flush(&mut out, &mut header, &mut body, old_count, new_count);
             old_count = 0;
@@ -3009,10 +3085,16 @@ fn apply_diff_context(patch: &str, context: usize) -> String {
             continue;
         }
         // Other lines (for example the no-newline marker) ride along.
+        // The drained context lines count toward both sides; the marker
+        // line itself is neither an old nor a new line.
+        old_count += pending.len() as u64;
+        new_count += pending.len() as u64;
         body.append(&mut pending);
         body.push(line.to_owned());
     }
     pending.truncate(context);
+    old_count += pending.len() as u64;
+    new_count += pending.len() as u64;
     body.extend(pending);
     flush(&mut out, &mut header, &mut body, old_count, new_count);
     let mut result = out.join("\n");
@@ -3105,6 +3187,14 @@ async fn list_inbox(
         return *response;
     }
     let mut state = delay_and_relock(&shared, state).await;
+    if find_session(&state, &session_id).is_none() {
+        return not_found(
+            "SessionNotFoundError",
+            "sessionID",
+            &session_id,
+            &session_id,
+        );
+    }
     state.inbox_reads.push(session_id.clone());
     let items = state
         .config
@@ -3566,5 +3656,164 @@ mod tests {
         assert!(turn_is_known(&config, "ses_1", "msg_b"));
         assert!(!turn_is_known(&config, "ses_1", "msg_other"));
         assert!(!turn_is_known(&config, "ses_elsewhere", "msg_user"));
+    }
+
+    #[test]
+    fn diff_context_counts_every_kept_context_line() {
+        // Regression (OC-08#1): trailing/middle context lines were
+        // appended to the body without incrementing the hunk counts.
+        let patch = "@@ -1,9 +1,9 @@\n lead1\n lead2\n-old\n+new\n mid1\n mid2\n mid3\n-old2\n+new2\n tail1\n tail2\n";
+        assert_eq!(
+            super::apply_diff_context(patch, 1),
+            "@@ -1,6 +1,6 @@\n lead2\n-old\n+new\n mid1\n mid3\n-old2\n+new2\n tail1\n"
+        );
+        assert_eq!(
+            super::apply_diff_context(patch, 0),
+            "@@ -1,2 +1,2 @@\n-old\n+new\n-old2\n+new2\n"
+        );
+        assert_eq!(super::apply_diff_context(patch, 9), patch);
+    }
+
+    fn two_session_config() -> FakeConfig {
+        let mut config = FakeConfig {
+            sessions: vec![
+                serde_json::json!({"id": "ses_a", "title": "A"}),
+                serde_json::json!({"id": "ses_b", "title": "B"}),
+            ],
+            ..FakeConfig::default()
+        };
+        config.messages.insert(
+            "ses_a".to_owned(),
+            vec![
+                serde_json::json!({"id": "m1", "text": "one"}),
+                serde_json::json!({"id": "m2", "text": "two"}),
+                serde_json::json!({"id": "m3", "text": "three"}),
+            ],
+        );
+        config
+    }
+
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body reads");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn fork_copies_history_before_the_boundary() {
+        // Regression (OC-08#8): forked sessions read back empty.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let state = server.state();
+        let response = super::fork_session(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_a".to_owned()),
+            axum::Json(super::ForkBody {
+                before: Some("m3".to_owned()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let _ = body_text(response).await;
+        let locked = state.lock().await;
+        let copied = locked
+            .config
+            .messages
+            .get("ses_fork_3")
+            .expect("fork history copied");
+        let ids: Vec<&str> = copied
+            .iter()
+            .filter_map(|message| message.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(ids, ["m1", "m2"]);
+    }
+
+    #[tokio::test]
+    async fn interrupt_only_reports_the_prompted_session() {
+        // Regression (OC-08#9): one global running flag made any
+        // session's interrupt report success.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let state = server.state();
+        let prompted = super::prompt(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_a".to_owned()),
+            axum::Json(super::PromptBody {
+                text: "hi".to_owned(),
+                delivery: None,
+                files: Vec::new(),
+                agents: Vec::new(),
+                resume: None,
+                id: None,
+            }),
+        )
+        .await;
+        assert_eq!(prompted.status(), axum::http::StatusCode::OK);
+        let _ = body_text(prompted).await;
+        let wrong = super::interrupt(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_b".to_owned()),
+        )
+        .await;
+        assert!(body_text(wrong).await.contains("\"interrupted\":false"));
+        let right = super::interrupt(
+            axum::extract::State((state.clone(), server.address())),
+            axum::http::HeaderMap::new(),
+            axum::extract::Path("ses_a".to_owned()),
+        )
+        .await;
+        assert!(body_text(right).await.contains("\"interrupted\":true"));
+    }
+
+    #[tokio::test]
+    async fn created_ids_stay_monotonic_after_a_delete() {
+        // Regression (OC-08#4): ids derived from the list length were
+        // reused after a session was deleted.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let state = server.state();
+        let create = |title: &'static str| {
+            let state = state.clone();
+            let address = server.address();
+            async move {
+                super::create_session(
+                    axum::extract::State((state, address)),
+                    axum::http::HeaderMap::new(),
+                    axum::Json(serde_json::json!({"title": title})),
+                )
+                .await
+            }
+        };
+        let first = body_text(create("first").await).await;
+        assert!(first.contains("ses_created_3"), "{first}");
+        state.lock().await.config.sessions.retain(|session| {
+            session.get("title").and_then(serde_json::Value::as_str) != Some("first")
+        });
+        let second = body_text(create("second").await).await;
+        assert!(second.contains("ses_created_4"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_server_stops_the_task() {
+        // Regression (OC-08#3): a bare JoinHandle detaches on drop.
+        let server = super::FakeServer::start(two_session_config())
+            .await
+            .expect("fake server starts");
+        let address = server.address();
+        drop(server);
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(address).is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("server still accepts connections after drop");
     }
 }

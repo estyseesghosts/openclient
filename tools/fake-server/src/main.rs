@@ -3,6 +3,21 @@
 use std::env;
 
 use fake_opencode::server::FakeConfig;
+use fake_opencode::server::MAX_LONG_PAIRS;
+
+/// Parses `SANDCAT_FAKE_LONG` (OC-08#13): an unparsable or over-maximum
+/// count is a startup error, never a clamped surprise or an overflow.
+fn parse_long_pairs(value: &str) -> Result<usize, String> {
+    let pairs: usize = value
+        .parse()
+        .map_err(|_| format!("SANDCAT_FAKE_LONG {value:?} is not a count"))?;
+    if pairs > MAX_LONG_PAIRS {
+        return Err(format!(
+            "SANDCAT_FAKE_LONG {pairs} exceeds the maximum of {MAX_LONG_PAIRS}"
+        ));
+    }
+    Ok(pairs.max(1))
+}
 
 #[tokio::main]
 async fn main() {
@@ -20,11 +35,14 @@ async fn main() {
         FakeConfig::acceptance(now)
     } else if env::var_os("SANDCAT_FAKE_EMPTY").is_some() {
         FakeConfig::default()
-    } else if let Some(pairs) = env::var("SANDCAT_FAKE_LONG")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        FakeConfig::long(pairs.max(1))
+    } else if let Ok(value) = env::var("SANDCAT_FAKE_LONG") {
+        match parse_long_pairs(&value) {
+            Ok(pairs) => FakeConfig::long(pairs),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
     } else {
         FakeConfig::demo()
     };
@@ -42,4 +60,21 @@ async fn main() {
         eprintln!("signal handler failed: {error}");
     }
     server.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_long_pairs;
+    use fake_opencode::server::MAX_LONG_PAIRS;
+
+    #[test]
+    fn the_long_count_is_bounded_and_validated() {
+        // Regression (OC-08#13): usize::MAX used to overflow pairs * 2.
+        assert_eq!(parse_long_pairs("3"), Ok(3));
+        assert_eq!(parse_long_pairs("0"), Ok(1));
+        assert!(parse_long_pairs("18446744073709551615").is_err());
+        assert!(parse_long_pairs("100001").is_err());
+        assert_eq!(parse_long_pairs("100000"), Ok(MAX_LONG_PAIRS));
+        assert!(parse_long_pairs("many").is_err());
+    }
 }
