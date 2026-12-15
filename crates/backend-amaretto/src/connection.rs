@@ -288,8 +288,12 @@ pub struct AmarettoConnection {
     /// seq-derived id, so the alias is resolved here against
     /// the first compaction event past the request point.
     /// An entry leaves the map when that resolution happens,
-    /// or when a later compact finds it already completed.
-    pub(crate) compact_requests: Mutex<HashMap<String, CompactRequest>>,
+    /// when a later compact finds it already completed, or when
+    /// the live compaction.failed frame settles it as failed:
+    /// that frame is live-only, so no history event ever lands
+    /// for a failed compaction. Shared with the live event
+    /// source, which is where that frame arrives.
+    pub(crate) compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -410,7 +414,7 @@ impl AmarettoConnection {
             subagent_outcomes: Mutex::new(HashMap::new()),
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
-            compact_requests: Mutex::new(HashMap::new()),
+            compact_requests: Arc::new(Mutex::new(HashMap::new())),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -440,7 +444,7 @@ impl AmarettoConnection {
             subagent_outcomes: Mutex::new(HashMap::new()),
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
-            compact_requests: Mutex::new(HashMap::new()),
+            compact_requests: Arc::new(Mutex::new(HashMap::new())),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -1345,6 +1349,10 @@ struct LiveEvents {
     /// session id. A change here is what tells the runtime its
     /// cached inbox is stale.
     queue_counts: HashMap<String, (u64, u64)>,
+    /// The connection's tracked compact requests, shared so a
+    /// live compaction.failed frame can settle (drop) the entry
+    /// it finished: no committed event ever lands for a failure.
+    compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
 }
 
 impl LiveEvents {
@@ -1352,6 +1360,33 @@ impl LiveEvents {
         let session = SessionId::try_new(sid)
             .map_err(|_| BackendError::decode("amaretto sent an invalid session identifier"))?;
         Ok(SessionKey::new(self.server, session))
+    }
+
+    /// Drops the oldest tracked compact request for this
+    /// session: the live failure settled it, and keeping it
+    /// would report the compaction pending forever (its alias
+    /// resolving NotFound on every read, the map growing, and
+    /// every pending check rescanning history for an event
+    /// that will never land). The failure itself still reaches
+    /// the runtime as the CompactionFailed change this frame
+    /// translated to, so dropping here loses nothing.
+    fn settle_failed_compaction(&self, sid: &str) {
+        if let Ok(mut map) = self.compact_requests.lock() {
+            let oldest = map
+                .iter()
+                .filter(|(_, request)| request.sid == sid)
+                .min_by(|(_, left), (_, right)| {
+                    left.after_seq.cmp(&right.after_seq).then_with(|| {
+                        left.created_ms
+                            .partial_cmp(&right.created_ms)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                })
+                .map(|(alias, _)| alias.clone());
+            if let Some(alias) = oldest {
+                map.remove(&alias);
+            }
+        }
     }
 
     fn translate(&mut self, raw: RawNotif) -> ServerEvent {
@@ -1567,7 +1602,11 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<LiveNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                self.translator.translate_live(&key, notif.live)
+                let event = self.translator.translate_live(&key, notif.live);
+                if matches!(event.change, ServerChange::CompactionFailed { .. }) {
+                    self.settle_failed_compaction(sid);
+                }
+                event
             }
             amaretto_proto::client::STATUS => {
                 let Some(sid) = raw.sid.as_deref() else {
@@ -1708,6 +1747,7 @@ impl SessionBackend for AmarettoConnection {
                 translator: LiveTranslator::default(),
                 pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
+                compact_requests: Arc::clone(&self.compact_requests),
             }) as Box<dyn EventSource>)
         })
     }
@@ -2925,6 +2965,7 @@ mod tests {
             translator: LiveTranslator::default(),
             pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
+            compact_requests: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -3021,6 +3062,46 @@ mod tests {
                 .change,
             ServerChange::Undecodable(amaretto_proto::client::LIVE.to_owned()),
             "a failed compaction frame without a reason must not be read as success"
+        );
+    }
+
+    #[test]
+    fn a_live_compaction_failure_settles_the_tracked_request() {
+        let mut events = live_events();
+        events.compact_requests.lock().expect("lock").insert(
+            "amaretto-compact-7".to_owned(),
+            CompactRequest {
+                sid: SID.to_owned(),
+                after_seq: 3,
+                created_ms: 1.0,
+            },
+        );
+        events.compact_requests.lock().expect("lock").insert(
+            "amaretto-compact-9".to_owned(),
+            CompactRequest {
+                sid: SID.to_owned(),
+                after_seq: 9,
+                created_ms: 2.0,
+            },
+        );
+        let event = events.translate(RawNotif {
+            t: amaretto_proto::client::LIVE.to_owned(),
+            sid: Some(SID.to_owned()),
+            body: serde_json::json!({"live": {"kind": "compaction.failed", "reason": "boom"}}),
+        });
+        assert!(
+            matches!(event.change, ServerChange::CompactionFailed { .. }),
+            "the failure still surfaces as finished-failed: {:?}",
+            event.change
+        );
+        let tracked = events.compact_requests.lock().expect("lock");
+        assert!(
+            !tracked.contains_key("amaretto-compact-7"),
+            "the oldest tracked request for the session settles on its failure"
+        );
+        assert!(
+            tracked.contains_key("amaretto-compact-9"),
+            "a newer request the failure did not finish stays tracked"
         );
     }
 
