@@ -140,12 +140,14 @@ pub fn after_probe(
     state: &LocalState,
     started: bool,
 ) -> AttachStep {
+    // Only an explicit ensure or repair may start a process. A plain
+    // reconnect of a saved local profile attaches to what is running and
+    // refuses when nothing is; starting one would turn every reconnect
+    // into a service start.
     let may_start = permission == StartPermission::Allowed
         && matches!(
             request,
-            AttachRequest::EnsureLocal
-                | AttachRequest::RepairLocal
-                | AttachRequest::ConnectSaved { local: true, .. }
+            AttachRequest::EnsureLocal | AttachRequest::RepairLocal
         );
     match state {
         LocalState::Healthy => AttachStep::AttachLocal,

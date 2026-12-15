@@ -128,6 +128,50 @@ fn ensure_starts_once_and_reports_a_service_that_still_does_not_answer() {
 }
 
 #[test]
+fn plain_reconnect_of_a_saved_local_profile_never_starts_a_service() {
+    // Regression for audit #155. The module contract says only EnsureLocal
+    // and RepairLocal may start a process; ConnectSaved is a reconnect, so
+    // a stopped service is refused rather than started, even with Allowed.
+    let reconnect = AttachRequest::ConnectSaved {
+        server: ServerId::new(),
+        local: true,
+    };
+    assert_eq!(
+        plan_attach(&reconnect, StartPermission::Allowed),
+        AttachStep::ProbeLocal
+    );
+    assert_eq!(
+        after_probe(
+            &reconnect,
+            StartPermission::Allowed,
+            &LocalState::NotRunning,
+            false
+        ),
+        AttachStep::Refuse(AttachRefusal::NotRunningAndStartForbidden)
+    );
+    // A service another frontend is already starting is waited for, not
+    // started by this reconnect either.
+    assert_eq!(
+        after_probe(
+            &reconnect,
+            StartPermission::Allowed,
+            &LocalState::Starting,
+            false
+        ),
+        AttachStep::WaitAndProbe
+    );
+    assert_eq!(
+        after_probe(
+            &reconnect,
+            StartPermission::Allowed,
+            &LocalState::Healthy,
+            false
+        ),
+        AttachStep::AttachLocal
+    );
+}
+
+#[test]
 fn discovery_alone_never_starts_even_when_allowed() {
     for state in every_state() {
         assert!(!starts(&after_probe(
