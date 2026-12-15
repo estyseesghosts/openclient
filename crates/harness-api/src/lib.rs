@@ -25,7 +25,7 @@ pub use conversation::{
     ContentPart, ConversationChange, ConversationEntry, ConversationEvent, ConversationTime,
     DataValue, Diagnostic, DiagnosticTooLarge, EntryContent, FinishReason, ForeignEvent,
     ForeignMessage, ObservedModel, PartTarget, ShellOutput, ShellStatus, TextKind, ToolCall,
-    ToolContent, ToolState, ToolTarget, TurnOutcome, Usage,
+    ToolContent, ToolState, ToolTarget, TurnOutcome, Usage, BACKGROUND_RESULT_DESCRIPTION,
 };
 
 pub use backend::AttachmentKind;

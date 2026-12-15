@@ -540,7 +540,7 @@ fn project_message(
             // identity downstream instead of being recognised by its
             // body shape: presentation shows marked System rows in
             // Compact, like interruption markers.
-            if description.as_deref() == Some("background result") {
+            if description.as_deref() == Some(harness_api::BACKGROUND_RESULT_DESCRIPTION) {
                 row.marker = Some(crate::model::MarkerKind::BackgroundResult);
             }
             items.push(row);
@@ -2142,6 +2142,36 @@ mod tests {
         let mut items = Vec::new();
         project_message(&session, &entry, &mut items);
         items
+    }
+
+    #[test]
+    fn backend_produced_background_result_projects_to_the_typed_marker() {
+        // End to end: the OpenCode adapter stamps the shared
+        // description constant and the projector keys its marker off
+        // that same constant, so producer and projector cannot drift
+        // apart silently. The literal assertion pins the value
+        // itself; rewording the constant must update this test.
+        let raw = serde_json::json!({
+            "type": "user", "id": "msg_1", "time": {"created": 1},
+            "text": "<background-result>agent answer</background-result>"
+        });
+        let session = session();
+        let backend_opencode::HistoryEntry::Entry(entry) =
+            backend_opencode::decode_history_entry(&session, &raw).unwrap()
+        else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, EntryContent::Synthetic { description, .. }
+            if description.as_deref() == Some("background result"))
+        );
+        let mut items = Vec::new();
+        project_message(&session, &entry, &mut items);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].marker,
+            Some(crate::model::MarkerKind::BackgroundResult)
+        );
     }
 
     #[test]

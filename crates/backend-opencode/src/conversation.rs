@@ -615,6 +615,19 @@ fn assistant(
     })
 }
 
+/// Whether user text is a background-result notice: after leading
+/// whitespace it opens with the tag name at a boundary (whitespace,
+/// `>`, `/`, or end of text), so `<background-resultfoo` is prose.
+fn is_background_result_notice(text: &str) -> bool {
+    match text.trim_start().strip_prefix("<background-result") {
+        None => false,
+        Some(rest) => match rest.chars().next() {
+            None => true,
+            Some(char) => char.is_whitespace() || char == '>' || char == '/',
+        },
+    }
+}
+
 /// Decodes an individual raw history row before wire `Unknown` variants lose
 /// their original data. Input order is retained by the caller.
 pub fn decode_history_entry(
@@ -628,11 +641,18 @@ pub fn decode_history_entry(
             // A background-result notice is harness input delivered
             // in a user message, not user prose: mark it synthetic
             // (text verbatim) so renderers can tell it apart from
-            // what the person actually typed.
-            let content = if m.text.trim_start().starts_with("<background-result") {
+            // what the person actually typed. The tag name must end
+            // at a boundary, so lookalike text such as
+            // `<background-resultfoo` stays ordinary user text. A
+            // notice carrying attachments stays User instead:
+            // synthetic entries have nowhere to carry them, and data
+            // wins over styling (this per-row API has no side channel
+            // for a diagnostic, so the preservation is silent here).
+            let notice = is_background_result_notice(&m.text);
+            let content = if notice && m.files.is_empty() {
                 domain::EntryContent::Synthetic {
                     text: m.text,
-                    description: Some("background result".to_owned()),
+                    description: Some(domain::BACKGROUND_RESULT_DESCRIPTION.to_owned()),
                 }
             } else {
                 domain::EntryContent::User {
@@ -1752,6 +1772,27 @@ mod tests {
         };
         assert!(
             matches!(&entry.content, domain::EntryContent::User { text, .. } if text == "hello")
+        );
+
+        // No word boundary after the tag name: lookalike prose.
+        let raw = json!({"type": "user", "id": "msg_1", "time": {"created": 1}, "text": "<background-resultfoo>prose</background-resultfoo>"});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, domain::EntryContent::User { text, .. }
+                if text == "<background-resultfoo>prose</background-resultfoo>")
+        );
+
+        // A notice carrying attachments stays User so the data is
+        // not silently dropped (synthetic entries cannot carry it).
+        let raw = json!({"type": "user", "id": "msg_1", "time": {"created": 1}, "text": text, "files": [{"uri": "file:///x"}]});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        assert!(
+            matches!(&entry.content, domain::EntryContent::User { text: kept, attachments }
+                if kept == text && attachments.len() == 1)
         );
     }
 

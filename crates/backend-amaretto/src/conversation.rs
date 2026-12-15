@@ -1209,7 +1209,9 @@ impl<'a> Projector<'a> {
                             event,
                             EntryContent::Synthetic {
                                 text: payload.text,
-                                description: Some("background result".to_owned()),
+                                description: Some(
+                                    harness_api::BACKGROUND_RESULT_DESCRIPTION.to_owned(),
+                                ),
                             },
                         );
                         self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
@@ -2164,7 +2166,9 @@ impl LiveTranslator {
                             event,
                             EntryContent::Synthetic {
                                 text: payload.text.clone(),
-                                description: Some("background result".to_owned()),
+                                description: Some(
+                                    harness_api::BACKGROUND_RESULT_DESCRIPTION.to_owned(),
+                                ),
                             },
                         );
                         self.entry_update(session, event, entry)

@@ -263,6 +263,15 @@ pub struct CompactionContent {
     pub extra: BTreeMap<String, DataValue>,
 }
 
+/// Description stamped on a synthetic entry carrying a
+/// background-result completion notice (a finished background
+/// agent's answer delivered as harness input, not user prose).
+/// Adapters stamp it when they create such an entry and projection
+/// keys its typed marker off it, so the identity has exactly one
+/// definition; rewording the literal is a deliberate, test-visible
+/// change, never a silent divergence between producer and match.
+pub const BACKGROUND_RESULT_DESCRIPTION: &str = "background result";
+
 /// Semantic entry payload, including non-visible markers and inspectable unknowns.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum EntryContent {

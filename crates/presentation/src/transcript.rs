@@ -1105,7 +1105,7 @@ fn build_rows_from(
                 // finished agent's answer), like an interruption:
                 // visible in Compact too. Every other System marker
                 // stays detailed-only scaffolding.
-                if detailed || item.marker.is_some() {
+                if detailed || item.marker == Some(projection::MarkerKind::BackgroundResult) {
                     markers.push(content_row(item));
                 }
             }
