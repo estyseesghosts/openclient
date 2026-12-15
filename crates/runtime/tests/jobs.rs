@@ -30,6 +30,9 @@ use transport::TransportSecurity;
 
 const PASSWORD: &str = "jobs-password";
 
+#[path = "support/wait.rs"]
+mod wait;
+
 fn key(server: ServerId, id: &str) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(id).expect("session id"))
 }
@@ -125,22 +128,18 @@ async fn wait_for(
     receiver: &mut watch::Receiver<Arc<ServerSnapshot>>,
     predicate: impl Fn(&ServerSnapshot) -> bool,
 ) -> Arc<ServerSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        {
-            let snapshot = receiver.borrow_and_update().clone();
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for a snapshot");
-        match tokio::time::timeout(remaining, receiver.changed()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("supervisor stopped"),
-            Err(_) => panic!("timed out waiting for a snapshot"),
-        }
-    }
+    wait::wait_watch(
+        receiver,
+        Duration::from_secs(10),
+        |value| predicate(value),
+        |snapshot| {
+            format!(
+                "timed out waiting for a snapshot: status={:?} error={:?}",
+                snapshot.status, snapshot.last_error
+            )
+        },
+    )
+    .await
 }
 
 async fn wait_for_stage(
@@ -148,41 +147,25 @@ async fn wait_for_stage(
     stage: &str,
     predicate: impl Fn(&ServerSnapshot) -> bool,
 ) -> Arc<ServerSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        {
-            let snapshot = receiver.borrow_and_update().clone();
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out waiting for {stage}: child_activity={:?} last_error={:?}",
-            receiver
-                .borrow()
-                .child_activity
-                .keys()
-                .map(|k| k.session().as_str().to_owned())
-                .collect::<Vec<_>>(),
-            receiver.borrow().last_error
-        );
-        match tokio::time::timeout(remaining, receiver.changed()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("supervisor stopped at {stage}"),
-            Err(_) => panic!(
+    // The stage diagnostic rides along as the closure, not a third copy
+    // of the wait loop.
+    wait::wait_watch(
+        receiver,
+        Duration::from_secs(10),
+        |value| predicate(value),
+        |snapshot| {
+            format!(
                 "timed out waiting for {stage}: child_activity={:?} last_error={:?}",
-                receiver
-                    .borrow()
+                snapshot
                     .child_activity
                     .keys()
-                    .map(|k| k.session().as_str().to_owned())
+                    .map(|key| key.session().as_str().to_owned())
                     .collect::<Vec<_>>(),
-                receiver.borrow().last_error
-            ),
-        }
-    }
+                snapshot.last_error
+            )
+        },
+    )
+    .await
 }
 
 async fn emit(fake: &FakeServer, id: &str, kind: &str, data: Value) {
@@ -216,22 +199,13 @@ async fn wait_view(
     receiver: &mut watch::Receiver<Arc<SessionViewSnapshot>>,
     predicate: impl Fn(&SessionViewSnapshot) -> bool,
 ) -> Arc<SessionViewSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        {
-            let snapshot = receiver.borrow_and_update().clone();
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for a session view");
-        match tokio::time::timeout(remaining, receiver.changed()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("view closed"),
-            Err(_) => panic!("timed out waiting for a session view"),
-        }
-    }
+    wait::wait_watch(
+        receiver,
+        Duration::from_secs(10),
+        |value| predicate(value),
+        |_| "timed out waiting for a session view".to_owned(),
+    )
+    .await
 }
 
 fn job_ids(state: &JobsState) -> Option<Vec<(String, String)>> {
@@ -264,6 +238,23 @@ async fn ready(handle: &runtime::ServerHandle) {
         snapshot.status == runtime::ConnectionStatus::Ready
     })
     .await;
+}
+
+/// Waits until the fake has received a session-list request beyond
+/// `after`, the observable that a refresh reached the server.
+async fn wait_for_list(fake: &FakeServer, after: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reads = fake.state().lock().await.session_list_reads;
+        if reads > after {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no session-list read arrived after {after}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn job_reads(fake: &FakeServer) -> HashMap<String, usize> {
@@ -404,14 +395,60 @@ async fn a_burst_of_job_events_coalesces_into_one_follow_up_read() {
         assert!(tokio::time::Instant::now() < deadline, "no job read for B");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let mut updates = handle.subscribe();
     for index in 0..20 {
         idle(&fake, &format!("evt_burst_{index}"), "ses_b").await;
     }
-    // Let the actor absorb every event before the first read is released.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Sentinel: the event pump is FIFO, so when A's status lands the
+    // actor has absorbed every burst event queued ahead of it. That is
+    // the observable the old 200 ms sleep hoped for.
+    emit(
+        &fake,
+        "evt_burst_sentinel",
+        "session.status",
+        json!({"sessionID": "ses_a", "status": {"type": "busy"}}),
+    )
+    .await;
+    wait_for(&mut updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == "ses_a"
+                && summary.activity == runtime::SessionActivity::Busy
+        })
+    })
+    .await;
     gate.release.add_permits(8);
     wait_view(&mut view, |snapshot| job_ids(&snapshot.jobs).is_some()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait for the follow-up read itself, then let the actor settle and
+    // answer a second sentinel before counting: a third read could only
+    // be spawned by applying the follow-up, which both waits cover.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reads = job_reads(&fake).await;
+        if reads.get("ses_b").copied() == Some(2) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "follow-up read never arrived: {reads:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait::wait_settled(&handle, Duration::from_secs(10)).await;
+    emit(
+        &fake,
+        "evt_burst_drain",
+        "session.status",
+        json!({"sessionID": "ses_a", "status": {"type": "idle"}}),
+    )
+    .await;
+    wait_for(&mut updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == "ses_a"
+                && summary.activity == runtime::SessionActivity::Idle
+        })
+    })
+    .await;
+    wait::wait_settled(&handle, Duration::from_secs(10)).await;
     assert_eq!(
         job_reads(&fake).await.get("ses_b").copied(),
         Some(2),
@@ -443,9 +480,38 @@ async fn unobserved_sessions_are_not_polled_and_unsupported_is_not_zero_jobs() {
     .await;
     assert_ne!(snapshot.jobs, JobsState::Confirmed(Vec::new()));
 
+    let mut updates = handle.subscribe();
     idle(&fake, "evt_c_idle", "ses_c").await;
     idle(&fake, "evt_b_idle", "ses_b").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Sentinel behind both idles on the FIFO pump: once A answers, the
+    // actor has handled C's idle too, so the absence assert below is
+    // about C never being read, not about work still in flight.
+    emit(
+        &fake,
+        "evt_unobserved_sentinel",
+        "session.status",
+        json!({"sessionID": "ses_a", "status": {"type": "busy"}}),
+    )
+    .await;
+    wait_for(&mut updates, |snapshot| {
+        snapshot.sessions.iter().any(|summary| {
+            summary.key.session().as_str() == "ses_a"
+                && summary.activity == runtime::SessionActivity::Busy
+        })
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reads = job_reads(&fake).await;
+        if reads.get("ses_b").copied().unwrap_or_default() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B's idle never produced its read: {reads:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let reads = job_reads(&fake).await;
     assert_eq!(reads.get("ses_c"), None, "nobody observes C");
     assert!(reads.get("ses_b").copied().unwrap_or_default() >= 2);
@@ -961,12 +1027,11 @@ async fn changing_the_watched_parent_replaces_the_subscription() {
 }
 
 #[test]
-#[ignore = "soak: run explicitly with --ignored; ~50 sequential job cycles"]
-fn soak_fifty_child_jobs_leave_no_subscription_behind() {
+fn ten_child_job_cycles_leave_no_subscription_behind() {
     // Runtime coverage of the full cycle lives in the test above; this
-    // ignored soak repeats it at volume through the same public handle so a
-    // leak shows up as a still-published entry after every job ends. The
-    // body is intentionally the async scenario driven by tokio below.
+    // repeats it ten times through the same public handle so a leak
+    // shows up as a still-published entry after every job ends. Ten
+    // cycles run in the default suite; fifty belong in a scheduled soak.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -981,7 +1046,7 @@ fn soak_fifty_child_jobs_leave_no_subscription_behind() {
         ready(&handle).await;
         let mut updates = handle.subscribe();
         handle.watch_children(b.clone(), true).await.expect("watch");
-        for cycle in 0..50 {
+        for cycle in 0..10 {
             set_jobs(
                 &fake,
                 "ses_b",
@@ -1049,11 +1114,16 @@ async fn children_admitted_from_a_child_listing_survive_a_root_refresh() {
     let mut updates = handle.subscribe();
     wait_for(&mut updates, |snapshot| snapshot.children_of(&b).len() == 2).await;
 
+    let lists_before = fake.state().lock().await.session_list_reads;
     handle
         .send(ServerCommand::Refresh)
         .await
         .expect("refresh requested");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Driven by observables: the fake saw the list request, and the
+    // supervisor settled after applying it. A sleep would pass while
+    // the refresh was still in flight.
+    wait_for_list(&fake, lists_before).await;
+    wait::wait_settled(&handle, Duration::from_secs(10)).await;
     let snapshot = updates.borrow().clone();
     let mut children: Vec<SessionKey> = snapshot
         .children_of(&b)
@@ -1179,11 +1249,16 @@ async fn a_deleted_child_stays_gone_after_a_root_refresh() {
     assert_eq!(outcome, runtime::SessionMutationOutcome::Succeeded);
     wait_for(&mut updates, |snapshot| snapshot.children_of(&b).len() == 1).await;
 
+    let lists_before = fake.state().lock().await.session_list_reads;
     handle
         .send(ServerCommand::Refresh)
         .await
         .expect("refresh requested");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Driven by observables: the fake saw the list request, and the
+    // supervisor settled after applying it. A sleep would pass while
+    // the refresh was still in flight.
+    wait_for_list(&fake, lists_before).await;
+    wait::wait_settled(&handle, Duration::from_secs(10)).await;
     let snapshot = updates.borrow().clone();
     let keys: Vec<SessionKey> = snapshot
         .children_of(&b)

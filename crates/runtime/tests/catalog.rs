@@ -36,6 +36,11 @@ use transport::TransportSecurity;
 
 const PASSWORD: &str = "catalog-password";
 
+#[path = "support/temp_file.rs"]
+mod temp_file;
+#[path = "support/wait.rs"]
+mod wait;
+
 fn key(server: ServerId, id: &str) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(id).expect("session id"))
 }
@@ -131,22 +136,18 @@ async fn wait_for(
     receiver: &mut watch::Receiver<Arc<ServerSnapshot>>,
     predicate: impl Fn(&ServerSnapshot) -> bool,
 ) -> Arc<ServerSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        {
-            let snapshot = receiver.borrow_and_update().clone();
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for a snapshot");
-        match tokio::time::timeout(remaining, receiver.changed()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("supervisor stopped"),
-            Err(_) => panic!("timed out waiting for a snapshot"),
-        }
-    }
+    wait::wait_watch(
+        receiver,
+        Duration::from_secs(10),
+        |value| predicate(value),
+        |snapshot| {
+            format!(
+                "timed out waiting for a snapshot: status={:?} error={:?}",
+                snapshot.status, snapshot.last_error
+            )
+        },
+    )
+    .await
 }
 
 async fn emit(fake: &FakeServer, id: &str, kind: &str, data: Value) {
@@ -242,11 +243,12 @@ async fn a_creation_acknowledged_after_reconnect_does_not_mutate_the_replacement
     })
     .await;
 
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
     let late = created_key(create.await.expect("create task"));
     assert_eq!(late.session().as_str(), "ses_created_2");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     let snapshot = handle.snapshot();
     assert!(
         !snapshot
@@ -269,7 +271,9 @@ async fn a_creation_acknowledged_after_reconnect_does_not_mutate_the_replacement
 /// launch reads the replacement catalog, not the abandoned creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_creation_is_not_persisted_into_the_replacement_catalog() {
-    let path = std::env::temp_dir().join(format!("sandcat-catalog-stale-{}.redb", ServerId::new()));
+    let path = temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-catalog-stale-{}.redb", ServerId::new())),
+    );
     let worker = StorageWorker::spawn(&path, StorageConfig::default()).expect("storage worker");
     let first = FakeServer::start(config_for(
         vec![session("ses_shared", "prj_old", "/srv/old", "old")],
@@ -373,7 +377,6 @@ async fn a_stale_creation_is_not_persisted_into_the_replacement_catalog() {
 
     first.shutdown();
     replacement.shutdown();
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]
@@ -699,8 +702,12 @@ async fn a_move_during_a_list_response_survives_the_older_catalog() {
     // the older one that must not win.
     fake.state().lock().await.config.sessions[0]["projectID"] = json!("prj_moved");
     fake.state().lock().await.config.sessions[0]["location"] = json!({"directory": "/srv/moved"});
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     let snapshot = handle.snapshot();
     let shared = snapshot
         .sessions
@@ -754,8 +761,12 @@ async fn a_delete_during_a_list_response_is_not_resurrected() {
     .await;
     wait_for(&mut updates, |snapshot| snapshot.sessions.is_empty()).await;
     fake.state().lock().await.config.sessions.clear();
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     assert!(
         handle.snapshot().sessions.is_empty(),
         "an earlier list response must not recreate a deleted session"
@@ -806,8 +817,12 @@ async fn an_archive_during_a_list_response_is_not_undone() {
     wait_for(&mut updates, |snapshot| snapshot.sessions[0].archived).await;
 
     // The response was captured before the archive; it still says unarchived.
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     assert!(
         handle.snapshot().sessions[0].archived,
         "an earlier list response must not unarchive a session"
@@ -868,8 +883,12 @@ async fn a_rename_during_a_list_response_keeps_the_new_title() {
     })
     .await;
     fake.state().lock().await.config.sessions[0]["title"] = json!("new title");
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     assert_eq!(handle.snapshot().sessions[0].title, "new title");
 
     handle
@@ -951,8 +970,12 @@ async fn a_repeated_equal_status_still_marks_the_session_fresh() {
     })
     .await;
 
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     let snapshot = handle.snapshot();
     let a = snapshot
         .sessions
@@ -1036,8 +1059,12 @@ async fn an_activity_change_during_a_list_response_wins() {
     })
     .await;
 
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     let snapshot = handle.snapshot();
     let a = snapshot
         .sessions
@@ -1110,8 +1137,12 @@ async fn a_list_response_from_a_replaced_connection_is_discarded() {
     })
     .await;
 
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     let snapshot = handle.snapshot();
     assert_eq!(snapshot.sessions[0].title, "new");
     assert_eq!(snapshot.sessions[0].location, "/srv/new");
@@ -1185,8 +1216,12 @@ async fn a_move_does_not_disturb_a_running_sibling_session() {
     })
     .await;
 
+    let retired_before = handle.request_stats().retired;
     gate.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Nothing inside the supervisor publishes for a correctly discarded
+    // response, so the retirement counter is the observable that the
+    // actor handled the stale completion before these assertions run.
+    wait::wait_retired(&handle, retired_before, Duration::from_secs(10)).await;
     let snapshot = handle.snapshot();
     let a = snapshot
         .sessions

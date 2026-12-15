@@ -747,6 +747,8 @@ pub struct StateData {
     pub interrupted_sessions: Vec<String>,
     /// Single-session reads received, by upstream session ID.
     pub session_reads: Vec<String>,
+    /// Session-list requests received, counted on arrival before any gate.
+    pub session_list_reads: usize,
     /// Compaction requests the server received.
     pub compact_requests: usize,
     /// Transient generation requests the server received.
@@ -907,6 +909,7 @@ impl FakeServer {
                 job_reads: Vec::new(),
                 interrupted_sessions: Vec::new(),
                 session_reads: Vec::new(),
+                session_list_reads: 0,
                 compact_requests: 0,
                 generate_requests: 0,
                 job_cancels: 0,
@@ -1236,7 +1239,8 @@ async fn list_sessions(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    let state = delay_and_relock(&shared, state).await;
+    let mut state = delay_and_relock(&shared, state).await;
+    state.session_list_reads += 1;
     if let Some(fault) = state.config.list_fault.clone() {
         drop(state);
         return fault_response(&fault);

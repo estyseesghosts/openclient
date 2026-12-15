@@ -22,6 +22,8 @@ use runtime::SupervisorConfig;
 
 #[path = "support/minimal.rs"]
 mod minimal;
+#[path = "support/wait.rs"]
+mod wait;
 
 fn config(server: ServerId, connector: Arc<dyn Connector>) -> SupervisorConfig {
     SupervisorConfig {
@@ -42,32 +44,29 @@ fn key(server: ServerId) -> SessionKey {
 
 async fn ready_snapshot(handle: &ServerHandle) -> Arc<ServerSnapshot> {
     let mut updates = handle.subscribe();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let snapshot = updates.borrow_and_update().clone();
-            if snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some() {
-                return snapshot;
-            }
-            updates.changed().await.expect("supervisor stopped");
-        }
-    })
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(10),
+        |snapshot| snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some(),
+        |snapshot| {
+            format!(
+                "no ready snapshot: status={:?} error={:?}",
+                snapshot.status, snapshot.last_error
+            )
+        },
+    )
     .await
-    .expect("ready snapshot")
 }
 
 async fn wait_for_last_error(handle: &ServerHandle) -> Arc<ServerSnapshot> {
     let mut updates = handle.subscribe();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let snapshot = updates.borrow_and_update().clone();
-            if snapshot.last_error.is_some() {
-                return snapshot;
-            }
-            updates.changed().await.expect("supervisor stopped");
-        }
-    })
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(10),
+        |snapshot| snapshot.last_error.is_some(),
+        |_| "no last error arrived".to_owned(),
+    )
     .await
-    .expect("a last error")
 }
 
 #[tokio::test]
@@ -500,6 +499,78 @@ async fn a_conflicting_commit_reports_typed_files_and_force_retry_forks() {
         "the forced retry forks, from the kept stage"
     );
     assert!(forced.conflicts.is_empty());
+
+    handle
+        .send(runtime::ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}
+
+/// With `Feature::Fork` offered, a fork reaches the backend and the
+/// requested boundary is the one recorded.
+#[tokio::test]
+async fn a_fork_with_the_feature_offered_records_the_boundary() {
+    let server = ServerId::new();
+    let forked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handle = runtime::spawn(config(
+        server,
+        Arc::new(Minimal {
+            sent: Sent::default(),
+            policy: harness_api::PromptPolicy::default(),
+            supports_fork: true,
+            forked: Arc::clone(&forked),
+            rewind_model: None,
+            notices: Vec::new(),
+            fork_on_commit: None,
+            rewind_stage_options: Arc::default(),
+            rewind_commit_options: Arc::default(),
+            commit_conflicts: Vec::new(),
+        }),
+    ));
+    let ready = ready_snapshot(&handle).await;
+    let target = ready
+        .active
+        .as_ref()
+        .expect("active session")
+        .target
+        .clone();
+    let boundary = identity::MessageId::try_new("msg_boundary").expect("message id");
+
+    let outcome = handle
+        .fork_session(target.clone(), Some(boundary.clone()))
+        .await
+        .expect("fork");
+    assert_eq!(
+        outcome,
+        runtime::SessionMutationOutcome::Forked {
+            session: SessionKey::new(
+                server,
+                SessionId::try_new("ses_forked").expect("session id")
+            )
+        }
+    );
+    assert_eq!(
+        *forked.lock().expect("forks"),
+        vec![Some(boundary)],
+        "the backend recorded the requested boundary"
+    );
+
+    let outcome = handle
+        .fork_session(target, None)
+        .await
+        .expect("full-history fork");
+    assert!(matches!(
+        outcome,
+        runtime::SessionMutationOutcome::Forked { .. }
+    ));
+    assert_eq!(
+        *forked.lock().expect("forks"),
+        vec![
+            Some(identity::MessageId::try_new("msg_boundary").expect("message id")),
+            None
+        ],
+        "a missing boundary forks the full history"
+    );
 
     handle
         .send(runtime::ServerCommand::Shutdown)

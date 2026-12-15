@@ -33,6 +33,11 @@ use transport::TransportSecurity;
 
 const PASSWORD: &str = "inspection-password";
 
+#[path = "support/temp_file.rs"]
+mod temp_file;
+#[path = "support/wait.rs"]
+mod wait;
+
 fn key(server: ServerId, id: &str) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(id).expect("session id"))
 }
@@ -97,22 +102,10 @@ fn supervisor(server: &FakeServer, id: ServerId, initial: &SessionKey) -> Superv
 }
 
 async fn wait<T: Clone>(receiver: &mut watch::Receiver<T>, predicate: impl Fn(&T) -> bool) -> T {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        {
-            let value = receiver.borrow_and_update().clone();
-            if predicate(&value) {
-                return value;
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting");
-        match tokio::time::timeout(remaining, receiver.changed()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("supervisor stopped"),
-            Err(_) => panic!("timed out waiting"),
-        }
-    }
+    wait::wait_watch(receiver, Duration::from_secs(10), predicate, |_| {
+        "timed out waiting".to_owned()
+    })
+    .await
 }
 
 #[tokio::test]
@@ -191,12 +184,15 @@ async fn an_undisplayed_session_can_be_diffed_inspected_and_exported() {
     assert_eq!(files.len(), 1);
 
     // Export writes B while A stays displayed.
-    let destination =
-        std::env::temp_dir().join(format!("sandcat-inspection-{}.json", std::process::id()));
+    // Keyed by a fresh server identity, never the process id alone: a
+    // leftover from a crashed run with a reused pid must not fail this run.
+    let destination = temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-inspection-{}.json", ServerId::new())),
+    );
     let export = handle
         .export_session(
             b_target,
-            destination.clone(),
+            destination.path().to_path_buf(),
             ExportFormat::CanonicalJson,
             false,
         )
@@ -206,8 +202,7 @@ async fn an_undisplayed_session_can_be_diffed_inspected_and_exported() {
         matches!(export, ExportOutcome::Exported { .. }),
         "{export:?}"
     );
-    let written = std::fs::read_to_string(&destination).expect("export file");
-    let _ = std::fs::remove_file(&destination);
+    let written = std::fs::read_to_string(destination.path()).expect("export file");
     assert!(written.contains("BBBB"), "export must hold B's transcript");
     assert!(
         !written.contains("AAAA"),
@@ -229,8 +224,8 @@ async fn an_undisplayed_session_can_be_diffed_inspected_and_exported() {
         .await
         .expect("inspect");
     assert!(
-        !matches!(&crossed, InspectionOutcome::Content { text, .. } if *text == b_output),
-        "A's target read B's output"
+        matches!(&crossed, InspectionOutcome::Unavailable { reason } if reason.contains("full-content")),
+        "B's row under A's target must be exactly the not-found outcome, got {crossed:?}"
     );
 
     // A target from before a reconnect is refused rather than retargeted.

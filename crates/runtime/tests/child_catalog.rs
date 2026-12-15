@@ -21,6 +21,9 @@ use runtime::ServerSnapshot;
 use runtime::SupervisorConfig;
 use tokio::sync::watch;
 
+#[path = "support/wait.rs"]
+mod wait;
+
 const ROOT: &str = "ses_root";
 const PARENT: &str = "ses_parent";
 const CHILD_ONE: &str = "ses_child_one";
@@ -39,23 +42,20 @@ fn child_meta(id: &str, parent: &str) -> amaretto_proto::client::SessionMeta {
 
 async fn wait_snapshot(
     updates: &mut watch::Receiver<Arc<ServerSnapshot>>,
-    mut ready: impl FnMut(&ServerSnapshot) -> bool,
+    ready: impl Fn(&ServerSnapshot) -> bool,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let snapshot = updates.borrow_and_update().clone();
-        if ready(&snapshot) {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for snapshot: error={:?}",
-            snapshot.last_error,
-        );
-        if updates.changed().await.is_err() {
-            panic!("supervisor stopped");
-        }
-    }
+    wait::wait_watch(
+        updates,
+        Duration::from_secs(15),
+        |value| ready(value),
+        |snapshot| {
+            format!(
+                "timed out waiting for snapshot: error={:?}",
+                snapshot.last_error
+            )
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -101,7 +101,9 @@ async fn a_root_refresh_that_omits_listed_children_keeps_them() {
         .send(ServerCommand::Refresh)
         .await
         .expect("refresh requested");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The refresh must be known settled before absence is asserted; a
+    // fixed sleep passes vacuously while it is still in flight.
+    wait::wait_settled(&handle, Duration::from_secs(15)).await;
 
     let snapshot = updates.borrow().clone();
     let mut children: Vec<SessionKey> = snapshot

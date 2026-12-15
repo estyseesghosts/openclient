@@ -1,7 +1,6 @@
 //! Multi-server registry tests against independent fake servers.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,8 +26,15 @@ use transport::TransportSecurity;
 
 const PASSWORD: &str = "registry-password";
 
-fn temp_database() -> PathBuf {
-    std::env::temp_dir().join(format!("sandcat-registry-{}.redb", ServerId::new()))
+#[path = "support/temp_file.rs"]
+mod temp_file;
+#[path = "support/wait.rs"]
+mod wait;
+
+fn temp_database() -> temp_file::TempFile {
+    temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-registry-{}.redb", ServerId::new())),
+    )
 }
 
 /// Every fake server deliberately exposes the same upstream session id.
@@ -96,23 +102,9 @@ fn config(server: &FakeServer, server_id: ServerId) -> runtime::SupervisorConfig
 
 async fn wait_for(
     updates: &mut broadcast::Receiver<Arc<ServerSnapshot>>,
-    mut predicate: impl FnMut(&ServerSnapshot) -> bool,
+    predicate: impl FnMut(&ServerSnapshot) -> bool,
 ) -> Arc<ServerSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for a snapshot");
-        match tokio::time::timeout(remaining, updates.recv()).await {
-            Ok(Ok(snapshot)) => {
-                if predicate(&snapshot) {
-                    return snapshot;
-                }
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
-            Ok(Err(broadcast::error::RecvError::Closed)) => panic!("registry updates closed"),
-            Err(_) => panic!("timed out waiting for a snapshot"),
-        }
-    }
+    wait::wait_broadcast(updates, Duration::from_secs(10), predicate).await
 }
 
 /// Collects the first Ready snapshot for every requested server in one pass.
@@ -249,7 +241,6 @@ async fn three_servers_stream_independently_with_duplicate_session_ids() {
     first.shutdown();
     second.shutdown();
     third.shutdown();
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -299,7 +290,6 @@ async fn one_server_stopping_leaves_the_others_ready() {
     registry.shutdown().await.expect("shutdown registry");
     first.shutdown();
     second.shutdown();
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -352,7 +342,6 @@ async fn commands_for_an_older_connection_are_refused() {
 
     registry.shutdown().await.expect("shutdown registry");
     fake.shutdown();
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -376,10 +365,21 @@ async fn a_lagged_broadcast_subscriber_recovers_the_latest_snapshot() {
     .await;
 
     // Alternate the visible status far more often than the broadcast buffer
-    // can retain. The receiver lags; it must not be asked to reconstruct the
-    // missing publications.
-    for index in 0..400u32 {
-        let status = if index % 2 == 0 { "busy" } else { "idle" };
+    // can retain, emitting until the receiver's buffer is demonstrably
+    // full. No pacing sleeps: each emit is checked against the observed
+    // buffer length, so scheduling cannot starve the fill.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut index = 0u32;
+    while updates.len() < 256 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the broadcast buffer never filled after {index} emits"
+        );
+        let status = if index.is_multiple_of(2) {
+            "busy"
+        } else {
+            "idle"
+        };
         fake.state()
             .emit(serde_json::json!({
                 "id": format!("evt_lag_{index}"),
@@ -392,25 +392,56 @@ async fn a_lagged_broadcast_subscriber_recovers_the_latest_snapshot() {
             }))
             .await
             .expect("emit status");
-        // Let the forwarder observe each publication; a `watch` channel keeps
-        // only the newest value if producer and consumer race.
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        index += 1;
     }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while updates.len() < 256 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the broadcast buffer never filled"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    // A full buffer has overwritten nothing yet: keep emitting well past
+    // capacity so the unread receiver demonstrably lags, then one final
+    // event (opposite parity to its predecessor, so the watch value
+    // always changes) that the settled check below keys on.
+    for _ in 0..300 {
+        let status = if index.is_multiple_of(2) {
+            "busy"
+        } else {
+            "idle"
+        };
+        fake.state()
+            .emit(serde_json::json!({
+                "id": format!("evt_lag_{index}"),
+                "created": 10.0 + f64::from(index),
+                "type": "session.status",
+                "data": {
+                    "sessionID": "ses_shared",
+                    "status": {"type": status}
+                }
+            }))
+            .await
+            .expect("emit status past capacity");
+        index += 1;
     }
+    let final_busy = index.is_multiple_of(2);
+    fake.state()
+        .emit(serde_json::json!({
+            "id": "evt_lag_final",
+            "created": 10.0 + f64::from(index),
+            "type": "session.status",
+            "data": {
+                "sessionID": "ses_shared",
+                "status": {"type": if final_busy { "busy" } else { "idle" }}
+            }
+        }))
+        .await
+        .expect("emit final status");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let ready = registry.snapshot(id).expect("registered snapshot");
         let settled = ready.sessions.iter().any(|summary| {
             summary.key.session().as_str() == "ses_shared"
-                && summary.activity == runtime::SessionActivity::Idle
+                && summary.activity
+                    == if final_busy {
+                        runtime::SessionActivity::Busy
+                    } else {
+                        runtime::SessionActivity::Idle
+                    }
         });
         if settled {
             assert!(ready.publication_revision > 0);
@@ -422,11 +453,11 @@ async fn a_lagged_broadcast_subscriber_recovers_the_latest_snapshot() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let lagged = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        .await
+        .expect("the lagged delivery must arrive instead of hanging");
     assert!(
-        matches!(
-            updates.recv().await,
-            Err(broadcast::error::RecvError::Lagged(_))
-        ),
+        matches!(lagged, Err(broadcast::error::RecvError::Lagged(_))),
         "the test must actually outrun the broadcast buffer"
     );
     assert_eq!(
@@ -436,7 +467,6 @@ async fn a_lagged_broadcast_subscriber_recovers_the_latest_snapshot() {
 
     registry.shutdown().await.expect("shutdown registry");
     fake.shutdown();
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -483,5 +513,4 @@ async fn shutdown_finishes_while_a_request_is_held_in_flight() {
         .expect("registry shutdown must not wait for replaceable work")
         .expect("shutdown registry");
     fake.shutdown();
-    let _ = std::fs::remove_file(&path);
 }

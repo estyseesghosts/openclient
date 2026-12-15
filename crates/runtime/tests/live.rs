@@ -30,30 +30,29 @@ use tokio::sync::watch;
 
 const PARENT: &str = "ses_live_parent";
 
+#[path = "support/wait.rs"]
+mod wait;
+
 fn key(server: ServerId) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(PARENT).expect("session id"))
 }
 
 async fn wait_snapshot(
     updates: &mut watch::Receiver<Arc<ServerSnapshot>>,
-    mut ready: impl FnMut(&ServerSnapshot) -> bool,
+    ready: impl Fn(&ServerSnapshot) -> bool,
 ) -> Arc<ServerSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let snapshot = updates.borrow_and_update().clone();
-        if ready(&snapshot) {
-            return snapshot;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for snapshot: live={:?} error={:?}",
-            snapshot.live,
-            snapshot.last_error,
-        );
-        if updates.changed().await.is_err() {
-            panic!("supervisor stopped");
-        }
-    }
+    wait::wait_watch(
+        updates,
+        Duration::from_secs(15),
+        |value| ready(value),
+        |snapshot| {
+            format!(
+                "timed out waiting for snapshot: live={:?} error={:?}",
+                snapshot.live, snapshot.last_error
+            )
+        },
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -201,21 +200,13 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
     assert!(items.iter().all(|item| item.body != "Hello"));
 
     // The subscribed session view carries the same live state.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let current = view.borrow_and_update().clone();
-        if current.live.as_ref().is_some_and(|live| ready(live)) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "session view never saw live state: {:?}",
-            current.live
-        );
-        if view.changed().await.is_err() {
-            panic!("session view closed");
-        }
-    }
+    wait::wait_watch(
+        &mut view,
+        Duration::from_secs(15),
+        |current| current.live.as_ref().is_some_and(|live| ready(live)),
+        |current| format!("session view never saw live state: {:?}", current.live),
+    )
+    .await;
 
     // A stream reset discards the blocks but keeps tool tails, task
     // lines and command output; later deltas rebuild the blocks.
@@ -252,19 +243,13 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
     // The turn ending clears the whole live state on both surfaces.
     daemon.broadcast_event(PARENT, &turn_ended_event(90, "t-live", "end_turn"));
     wait_snapshot(&mut updates, |snapshot| snapshot.live.is_none()).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if view.borrow_and_update().live.is_none() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "session view kept live state after turn end"
-        );
-        if view.changed().await.is_err() {
-            panic!("session view closed");
-        }
-    }
+    wait::wait_watch(
+        &mut view,
+        Duration::from_secs(15),
+        |current| current.live.is_none(),
+        |_| "session view kept live state after turn end".to_owned(),
+    )
+    .await;
 
     handle
         .send(ServerCommand::Shutdown)

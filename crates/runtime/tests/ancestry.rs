@@ -32,6 +32,9 @@ use transport::TransportSecurity;
 
 const PASSWORD: &str = "ancestry-password";
 
+#[path = "support/wait.rs"]
+mod wait;
+
 fn key(server: ServerId, id: &str) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(id).expect("session id"))
 }
@@ -105,19 +108,20 @@ fn config(server: &FakeServer, id: ServerId) -> SupervisorConfig {
 async fn ready(fake: &FakeServer, server: ServerId) -> ServerHandle {
     let handle = runtime::spawn(config(fake, server));
     let mut updates = handle.subscribe();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            {
-                let snapshot = updates.borrow_and_update();
-                if snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 2 {
-                    return;
-                }
-            }
-            updates.changed().await.expect("supervisor running");
-        }
-    })
-    .await
-    .expect("supervisor becomes ready");
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(5),
+        |snapshot| snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 2,
+        |snapshot| {
+            format!(
+                "supervisor not ready: status={:?} sessions={} error={:?}",
+                snapshot.status,
+                snapshot.sessions.len(),
+                snapshot.last_error
+            )
+        },
+    )
+    .await;
     handle
 }
 

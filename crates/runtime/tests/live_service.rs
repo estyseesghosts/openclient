@@ -60,11 +60,12 @@ fn enabled() -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live probe: run explicitly with --ignored and SANDCAT_LIVE=1"]
 async fn live_service_round_trip_on_the_free_model() {
-    if !enabled() {
-        eprintln!("SANDCAT_LIVE is not 1; skipping the live probe");
-        return;
-    }
+    assert!(
+        enabled(),
+        "SANDCAT_LIVE=1 is required to run the live probe; refusing to pass without probing"
+    );
 
     let registration: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(service_path()).expect("service.json"))
@@ -192,7 +193,7 @@ async fn live_service_round_trip_on_the_free_model() {
 
     let outcome = handle
         .submit_prompt(
-            opened,
+            opened.clone(),
             PromptDraft {
                 text: "Answer with exactly the word pong and nothing else. Do not use tools."
                     .into(),
@@ -212,7 +213,7 @@ async fn live_service_round_trip_on_the_free_model() {
         let snapshot = handle.snapshot();
         if snapshot.active.as_ref().is_some_and(|active| {
             active.items.iter().any(|item| {
-                item.kind == projection::ItemKind::AssistantText && !item.body.trim().is_empty()
+                item.kind == projection::ItemKind::AssistantText && item.body.trim() == "pong"
             })
         }) {
             answered = true;
@@ -246,17 +247,20 @@ async fn live_service_round_trip_on_the_free_model() {
     }
 
     if let Some(reason) = skipped {
-        eprintln!(
-            "live probe reached the wire and skipped the reply: {reason}. \
-             This service does not route {PROVIDER}/{MODEL}."
-        );
+        client
+            .delete_session(&opened)
+            .await
+            .expect("live probe session cleanup");
         handle
             .send(ServerCommand::Shutdown)
             .await
             .expect("shutdown");
-        return;
+        panic!(
+            "live probe reached the wire but the model did not answer: {reason}. \
+             This service does not route {PROVIDER}/{MODEL}."
+        );
     }
-    assert!(answered, "no assistant text arrived within 180 seconds");
+    assert!(answered, "no exact pong reply arrived within 180 seconds");
 
     let page = client
         .list_messages(&key, &transport::MessageQuery::default())
@@ -267,11 +271,11 @@ async fn live_service_round_trip_on_the_free_model() {
             return false;
         };
         assistant.content.iter().any(|part| match part {
-            protocol_v2::AssistantPart::Text(text) => !text.text.trim().is_empty(),
+            protocol_v2::AssistantPart::Text(text) => text.text.trim() == "pong",
             _ => false,
         })
     });
-    assert!(assistant_text, "reconciled page has no assistant text");
+    assert!(assistant_text, "reconciled page has no exact pong reply");
 
     eprintln!(
         "live round trip ok: {} at {} on {}/{}; {} messages",
@@ -282,6 +286,10 @@ async fn live_service_round_trip_on_the_free_model() {
         page.data.len()
     );
 
+    client
+        .delete_session(&opened)
+        .await
+        .expect("live probe session cleanup");
     handle
         .send(ServerCommand::Shutdown)
         .await

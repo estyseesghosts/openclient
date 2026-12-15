@@ -19,6 +19,11 @@ use transport::TransportSecurity;
 
 const PASSWORD: &str = "runtime-storage-password";
 
+#[path = "support/temp_file.rs"]
+mod temp_file;
+#[path = "support/wait.rs"]
+mod wait;
+
 fn fake_config() -> FakeConfig {
     let session = serde_json::json!({
         "id": "ses_shared",
@@ -65,33 +70,31 @@ async fn wait_for(
     receiver: &mut watch::Receiver<std::sync::Arc<runtime::ServerSnapshot>>,
     predicate: impl Fn(&runtime::ServerSnapshot) -> bool,
 ) -> std::sync::Arc<runtime::ServerSnapshot> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        {
-            let snapshot = receiver.borrow_and_update().clone();
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for snapshot");
-        tokio::time::timeout(remaining, receiver.changed())
-            .await
-            .expect("snapshot change should arrive")
-            .expect("supervisor should stay alive");
-    }
+    wait::wait_watch(
+        receiver,
+        Duration::from_secs(5),
+        |value| predicate(value),
+        |snapshot| {
+            format!(
+                "timed out waiting for snapshot: status={:?} error={:?}",
+                snapshot.status, snapshot.last_error
+            )
+        },
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_supervisor_persists_sessions_and_loaded_messages() {
     let server = FakeServer::start(fake_config()).await.expect("fake server");
-    let path =
-        std::env::temp_dir().join(format!("sandcat-runtime-storage-{}.redb", ServerId::new()));
+    let path = temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-runtime-storage-{}.redb", ServerId::new())),
+    );
     let worker = StorageWorker::spawn(&path, StorageConfig::default()).expect("storage worker");
     let server_id = ServerId::new();
     let session = SessionKey::new(
         server_id,
-        identity::SessionId::try_new("ses_shared").unwrap(),
+        identity::SessionId::try_new("ses_shared").expect("session id"),
     );
     let config = SupervisorConfig {
         server: server_id,
@@ -153,6 +156,4 @@ async fn the_supervisor_persists_sessions_and_loaded_messages() {
         .iter()
         .any(|record| record.message_id == "msg_assistant"));
     assert!(store.cache_bytes().expect("bytes") > 0);
-
-    let _ = std::fs::remove_file(&path);
 }
