@@ -237,7 +237,16 @@ fn mention_at(text: &str, at: usize) -> Option<FileMention> {
                 && inner.trim() == inner
                 && after_quote_ok(&text[close + 1..])
             {
-                return Some(mention_from(inner, at, at + inner.len() + 1));
+                let end = close + quote.len_utf8();
+                let (path, range, range_error) = parse_mention_path(inner);
+                return Some(FileMention {
+                    path,
+                    start: at,
+                    end,
+                    text: text[at..end].to_owned(),
+                    range,
+                    range_error,
+                });
             }
         }
     }
@@ -437,8 +446,19 @@ pub fn relative_server_path(directory: &str, path: &str) -> Option<String> {
     if !full.starts_with(&prefix) {
         return None;
     }
-    // Slice the original spelling, keeping the user's case.
-    Some(path.replace('\\', "/")[prefix.len()..].to_owned())
+    // Slice the original spelling, keeping the user's case. The prefix
+    // length is measured in the comparable spelling, where lowercasing
+    // can change a character's byte length (for example 'İ'), so it is
+    // not a byte offset into the original. Find the char boundary whose
+    // comparable remainder is exactly the comparable relative part.
+    let normalized = path.replace('\\', "/");
+    let relative = &full[prefix.len()..];
+    normalized
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(normalized.len()))
+        .find(|index| comparable(&normalized[*index..], shape) == relative)
+        .map(|index| normalized[index..].to_owned())
 }
 
 /// Resolves a typed reference under one mention dialect.
