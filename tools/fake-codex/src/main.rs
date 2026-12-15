@@ -8,6 +8,8 @@
 //!
 //! `FAKE_CODEX_VERSION`, `FAKE_CODEX_SIGNED_OUT` and
 //! `FAKE_CODEX_CUSTOM_PROVIDER` change the handshake.
+//! `FAKE_CODEX_TURNS_LIST_UNSUPPORTED` makes `thread/turns/list` refuse an
+//! empty thread with `-32601`, the legacy behavior some tests still pin.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -165,7 +167,7 @@ impl Server {
         if words.contains("CRASH") {
             std::process::exit(3);
         } else if words.contains("ASK") {
-            let id = json!(0);
+            let id = json!(self.id("approval"));
             send(
                 json!({ "id": id, "method": "item/commandExecution/requestApproval",
                 "params": { "threadId": thread, "turnId": turn_id, "itemId": "cmd",
@@ -314,8 +316,12 @@ impl Server {
             "thread/read" | "thread/resume" => {
                 json!({ "thread": self.thread(&thread_id).ok_or_else(missing)?.value() })
             }
-            "thread/goal/get" => json!({ "goal": self.goals.get(&thread_id) }),
+            "thread/goal/get" => {
+                self.thread(&thread_id).ok_or_else(missing)?;
+                json!({ "goal": self.goals.get(&thread_id) })
+            }
             "thread/goal/set" | "thread/goal/clear" => {
+                self.thread(&thread_id).ok_or_else(missing)?;
                 if text(&params, "origin") != "user" {
                     return Err(json!({ "code": -32600, "message": "user origin required" }));
                 }
@@ -336,7 +342,10 @@ impl Server {
                             }),
                         );
                     }
-                    let goal = self.goals.get_mut(&thread_id).ok_or_else(missing)?;
+                    let goal = self
+                        .goals
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| json!({ "code": -32600, "message": "goal not found" }))?;
                     if let Some(status) = params.get("status") {
                         goal["status"] = status.clone();
                     }
@@ -361,6 +370,7 @@ impl Server {
                 json!({})
             }
             "thread/delete" => {
+                self.thread(&thread_id).ok_or_else(missing)?;
                 self.threads.retain(|t| t.id != thread_id);
                 json!({})
             }
@@ -370,8 +380,14 @@ impl Server {
                 }
                 let thread = self.thread(&thread_id).ok_or_else(missing)?;
                 if thread.turns.is_empty() {
-                    return Err(json!({ "code": -32601,
-                        "message": "list_turns is not supported yet" }));
+                    // An empty thread is an empty page, not an unsupported
+                    // method. The knob keeps the legacy refusal available
+                    // for tests that pin the backend fallback.
+                    if std::env::var_os("FAKE_CODEX_TURNS_LIST_UNSUPPORTED").is_some() {
+                        return Err(json!({ "code": -32601,
+                            "message": "list_turns is not supported yet" }));
+                    }
+                    return Ok(json!({ "data": [], "nextCursor": null }));
                 }
                 let mut data: Vec<_> = thread
                     .turns
@@ -387,6 +403,9 @@ impl Server {
                 json!({ "data": data, "nextCursor": null })
             }
             "turn/start" => {
+                // run writes its own reply, so an unknown thread must be
+                // refused here; a silent Null would leave the client waiting.
+                self.thread(&thread_id).ok_or_else(missing)?;
                 if self
                     .thread(&thread_id)
                     .and_then(|thread| thread.turns.last())
@@ -443,12 +462,20 @@ impl Server {
                         items: Vec::new(),
                     });
                 let started = json!({ "id": turn, "status": "inProgress" });
+                // A real review runs asynchronously. Answer with the started
+                // turn first, then report its start, and complete it only
+                // after the answer has had time to land. Completing inline
+                // would put turn/completed ahead of the reply on the wire,
+                // and the backend would never mark the review turn active.
+                send(json!({ "id": id, "result":
+                    { "reviewThreadId": thread_id, "turn": started } }));
                 notify(
                     "turn/started",
                     json!({ "threadId": thread_id, "turn": started }),
                 );
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 self.finish(&thread_id, "completed");
-                json!({ "reviewThreadId": thread_id, "turn": started })
+                Value::Null
             }
             "turn/interrupt" => {
                 let target = text(&params, "turnId");
