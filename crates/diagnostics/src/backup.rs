@@ -1,4 +1,4 @@
-//! Secret-free settings export.
+//! Best-effort secret-redacted settings export.
 //!
 //! Credentials live in the OS secure store and are deliberately absent from
 //! redb. This export carries only preferences and server *aliases*: URLs are
@@ -37,8 +37,10 @@ pub struct ServerSummary {
 /// through JSON redaction, so deny-listed keys (a legacy `password`
 /// preference, say) are dropped rather than exported with their values, and
 /// retained keys and values are both redacted as text. A legacy preference
-/// that once held a token therefore cannot leak into the file by name or by
-/// value.
+/// that once held a token is best-effort only: deny-listed names are
+/// dropped and recognized secret shapes are scrubbed, but a shapeless
+/// secret under an innocent name can still pass through (see redact_text
+/// in the redaction module).
 #[must_use]
 pub fn export_settings(
     exported_at_ms: u64,

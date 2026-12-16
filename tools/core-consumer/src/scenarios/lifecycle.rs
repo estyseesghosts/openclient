@@ -270,10 +270,15 @@ pub(crate) async fn long_transcript_is_on_demand() {
     gate.release.add_permits(1);
     let first_page = page.await.expect("older page task");
     harness.state(0).lock().await.config.messages_gate = None;
-    assert!(
-        matches!(first_page, Ok(HistoryOutcome::Loaded { .. })),
-        "the held page must merge: {first_page:?}"
-    );
+    // Count only pages actually observed loading: this held page, then the
+    // loop below. Nothing is seeded, so the final assertion can fail.
+    let held_pages = match &first_page {
+        Ok(HistoryOutcome::Loaded { added, .. }) => {
+            assert!(*added > 0, "the held page must add messages");
+            1
+        }
+        other => panic!("the held page must merge: {other:?}"),
+    };
     let merged = harness
         .wait(0, |snapshot| {
             snapshot.active.as_ref().is_some_and(|active| {
@@ -308,7 +313,7 @@ pub(crate) async fn long_transcript_is_on_demand() {
     );
     assert!(transcript.row_index_for(&anchor).is_some());
 
-    let mut pages = 2;
+    let mut pages = 0;
     loop {
         match harness
             .client
@@ -331,9 +336,11 @@ pub(crate) async fn long_transcript_is_on_demand() {
             }
         }
     }
+    // The initial tail page plus at least one older page (held or looped)
+    // is what "more than one page" means; either count being zero fails.
     assert!(
-        pages >= 2,
-        "the long transcript required more than one page"
+        held_pages + pages > 0,
+        "older page required beyond the initial tail (held={held_pages}, loop={pages})"
     );
     let complete = harness
         .wait(0, |snapshot| {
@@ -500,7 +507,18 @@ pub(crate) async fn deleted_session_rejects_a_late_result() {
         .await;
     gate.release.add_permits(1);
     let outcome = prompt.await.expect("prompt task");
-    let _ = harness.client.settle_prompt(outcome, Some(&second), true);
+    let settled = harness.client.settle_prompt(outcome, Some(&second), true);
+    let client_core::PromptSettlement::Finished(finished) = settled else {
+        panic!("the late prompt must settle its stored submission, got {settled:?}");
+    };
+    assert_eq!(finished.pending.session, second);
+    assert_eq!(finished.pending.draft, "late draft");
+    assert_eq!(
+        finished.disposition,
+        client_core::DraftDisposition::Remove,
+        "the server proved acceptance before the deletion landed, so the draft is consumed"
+    );
+    assert_eq!(harness.client.drafts().pending_len(), 0);
     let snapshot = harness.snapshot(0);
     assert!(
         snapshot

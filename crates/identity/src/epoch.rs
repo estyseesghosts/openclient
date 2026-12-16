@@ -95,9 +95,8 @@ impl BindingRevision {
     pub fn checked_next(self) -> Result<Self, IdentityError> {
         match self.0.checked_add(1) {
             Some(value) => Ok(Self(value)),
-            None => Err(IdentityError::TooLong {
+            None => Err(IdentityError::Overflow {
                 kind: "BindingRevision",
-                max: usize::MAX,
             }),
         }
     }
@@ -197,6 +196,23 @@ mod tests {
 
         assert!(second > first);
         assert_eq!(ConnectionEpoch::new(u64::MAX).checked_next(), None);
+    }
+
+    #[test]
+    fn binding_revision_overflow_is_an_overflow_error() {
+        let error = BindingRevision::new(u64::MAX)
+            .checked_next()
+            .expect_err("final revision must not advance");
+        assert_eq!(
+            error,
+            IdentityError::Overflow {
+                kind: "BindingRevision"
+            }
+        );
+        assert!(
+            error.to_string().contains("overflowed"),
+            "overflow must not be reported as a length error: {error}"
+        );
     }
 
     #[test]

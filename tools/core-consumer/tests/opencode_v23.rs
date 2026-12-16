@@ -12,8 +12,6 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -30,148 +28,21 @@ use runtime::ServerCommand;
 use runtime::SessionMutationOutcome;
 use runtime::SubmissionOutcome;
 use serde_json::json;
-use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
+mod support;
+
+use support::free_port;
+use support::output;
+use support::start_service;
+
 const MOCK_MODEL: &str = "mock-model";
 
 fn binary() -> Option<PathBuf> {
-    let value = std::env::var_os("SANDCAT_OPENCODE_BIN")?;
-    let path = PathBuf::from(value);
-    path.is_file().then_some(path)
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map(|address| address.port())
-        .expect("a free loopback port")
-}
-
-fn command(binary: &Path, root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(binary);
-    command.args(args).current_dir(root);
-    for (key, path) in [
-        ("XDG_CONFIG_HOME", root.join("config")),
-        ("XDG_DATA_HOME", root.join("data")),
-        ("XDG_CACHE_HOME", root.join("cache")),
-        ("XDG_STATE_HOME", root.join("state")),
-    ] {
-        command.env(key, path);
-    }
-    command.env("SANDCAT_DATA_DIR", root.join("sandcat"));
-    command
-}
-
-fn output(binary: &Path, root: &Path, args: &[&str]) -> (bool, String) {
-    // A detached daemon can inherit stdio. Pipes would then stay open after the
-    // launcher exits, so every read goes through a file handle instead.
-    let file = tempfile::NamedTempFile::new_in(root).expect("command output file");
-    let mut command = command(binary, root, args);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file.reopen().expect("stdout file")))
-        .stderr(Stdio::from(file.reopen().expect("stderr file")));
-    let ok = command.status().is_ok_and(|status| status.success());
-    let text = std::fs::read_to_string(file.path()).unwrap_or_default();
-    (ok, text)
-}
-
-/// Runs a command without inspecting its output.
-fn quiet(binary: &Path, root: &Path, args: &[&str]) -> bool {
-    output(binary, root, args).0
-}
-
-/// Stops exactly the disposable service this test started.
-struct Service {
-    binary: PathBuf,
-    root: PathBuf,
-    pid: Option<u32>,
-    url: String,
-    password: String,
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        let _ = quiet(&self.binary, &self.root, &["service", "stop"]);
-        // `service stop` is the supported path. A defensive kill is scoped to
-        // the PID recorded in this test's own isolated status record.
-        if let Some(pid) = self.pid {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F"])
-                    .output();
-            }
-            #[cfg(unix)]
-            {
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-            }
-        }
-    }
-}
-
-fn start_service(binary: &Path, root: &Path, port: u16) -> Service {
-    let (ok, text) = output(binary, root, &["service", "set", "port", &port.to_string()]);
-    assert!(ok, "service set port failed: {text}");
-    let (ok, started) = output(binary, root, &["service", "start"]);
-    assert!(ok, "service start failed: {started}");
-    let started_url = started
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with("http://"))
-        .map(str::to_owned);
-    // The guard exists before any parsing so a malformed status can never leak
-    // a daemon past the panicking test.
-    let mut service = Service {
-        binary: binary.to_owned(),
-        root: root.to_owned(),
-        pid: None,
-        url: started_url.unwrap_or_default(),
-        password: String::new(),
-    };
-    let status_path = root.join("state").join("opencode").join("service.json");
-    let mut status = None;
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(&status_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
-                status = Some(parsed);
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let status = status.unwrap_or_else(|| {
-        panic!(
-            "service status was not written at {}",
-            status_path.display()
-        )
-    });
-    service.url = status["url"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| service.url.clone());
-    service.password = status["password"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_default();
-    service.pid = status["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok());
-    assert!(
-        service.url.contains(&port.to_string()),
-        "unexpected service URL {}",
-        service.url
-    );
-    assert!(
-        !service.password.is_empty(),
-        "service password was not written"
-    );
-    service
+    support::binary_from_env("SANDCAT_OPENCODE_BIN")
 }
 
 /// Minimal OpenAI-compatible server: model list plus one text completion.
@@ -357,7 +228,7 @@ async fn mutating_routes_work_on_a_disposable_v23_server() {
     let (ok, version) = output(&binary, root.path(), &["--version"]);
     assert!(ok, "could not read the OpenCode version: {version}");
     assert!(
-        version.contains("v2.3."),
+        support::version_token_starts_with(&version, "2.3."),
         "this suite requires OpenCode v2.3.x, got {version:?}"
     );
 

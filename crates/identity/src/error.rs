@@ -5,6 +5,7 @@ use thiserror::Error;
 /// Errors are structural only. They never echo a credential or an
 /// authorization header; upstream identifiers are safe to include in
 /// diagnostics.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum IdentityError {
     /// A required identifier component was empty.
@@ -16,6 +17,12 @@ pub enum IdentityError {
     /// An identifier contained a control character, including NUL.
     #[error("{kind} contains a control character")]
     ControlCharacter {
+        /// Human-readable identifier kind.
+        kind: &'static str,
+    },
+    /// A monotonic counter could not advance past its maximum value.
+    #[error("{kind} has overflowed")]
+    Overflow {
         /// Human-readable identifier kind.
         kind: &'static str,
     },

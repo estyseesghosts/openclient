@@ -71,6 +71,15 @@ impl ServerHandle {
         self.snapshot().rewind_model()
     }
 
+    /// Whether the supervisor mailbox is closed (the actor has stopped).
+    ///
+    /// Non-mutating: unlike probing with a real command, this never queues
+    /// work ahead of a pending shutdown.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+
     /// Whether two handles send commands to the same supervisor instance.
     #[must_use]
     pub fn same_supervisor(&self, other: &Self) -> bool {

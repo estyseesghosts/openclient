@@ -88,8 +88,23 @@ pub struct FocusFlow {
 
 impl FocusFlow {
     /// Builds a flow for one scope.
+    ///
+    /// Targets with an empty or whitespace-only key are dropped, and a
+    /// repeated key keeps only its first target, so focus(key) can never
+    /// silently land on an arbitrary duplicate.
     #[must_use]
     pub fn new(scope: FocusScope, targets: Vec<FocusTarget>) -> Self {
+        let mut seen: Vec<String> = Vec::new();
+        let targets: Vec<FocusTarget> = targets
+            .into_iter()
+            .filter(|target| {
+                if target.key.trim().is_empty() || seen.iter().any(|key| key == &target.key) {
+                    return false;
+                }
+                seen.push(target.key.clone());
+                true
+            })
+            .collect();
         let active = if targets.is_empty() { None } else { Some(0) };
         Self {
             scope,
@@ -176,6 +191,9 @@ pub enum Screen {
     Sheet,
 }
 
+/// Maximum entries kept in a NavigationStack, root included.
+const MAX_NAVIGATION_DEPTH: usize = 64;
+
 /// Back-stack that never discards the root screen.
 ///
 /// Desktop uses it for toolbar history and Android for the system back button;
@@ -201,7 +219,17 @@ impl NavigationStack {
     }
 
     /// Pushes a screen.
+    ///
+    /// Pushing the current screen again is a no-op, and the stack is capped
+    /// at MAX_NAVIGATION_DEPTH entries (the root is never dropped): past
+    /// the cap the oldest non-root entry is discarded first.
     pub fn push(&mut self, screen: Screen) {
+        if self.current() == screen {
+            return;
+        }
+        while self.screens.len() >= MAX_NAVIGATION_DEPTH {
+            self.screens.remove(1);
+        }
         self.screens.push(screen);
     }
 
@@ -332,6 +360,50 @@ mod tests {
         assert!(flow.active().is_none());
         assert!(flow.move_next().is_none());
         assert!(flow.move_previous().is_none());
+    }
+
+    #[test]
+    fn duplicate_and_blank_focus_keys_are_dropped() {
+        let flow = FocusFlow::new(
+            FocusScope::Composer,
+            vec![
+                FocusTarget::new("draft", AccessibilityRole::TextInput, "Message"),
+                FocusTarget::new("draft", AccessibilityRole::Button, "Duplicate"),
+                FocusTarget::new("  ", AccessibilityRole::Button, "Blank"),
+                FocusTarget::new("send", AccessibilityRole::Button, "Send"),
+            ],
+        );
+        let keys: Vec<&str> = flow
+            .targets()
+            .iter()
+            .map(|target| target.key.as_str())
+            .collect();
+        assert_eq!(keys, ["draft", "send"]);
+        assert_eq!(flow.targets()[0].label, "Message");
+    }
+
+    #[test]
+    fn navigation_push_dedupes_current_and_caps_depth() {
+        let mut stack = NavigationStack::new();
+        stack.push(Screen::Servers);
+        assert_eq!(
+            stack.screens.len(),
+            1,
+            "pushing the current screen is a no-op"
+        );
+        let cycle = [Screen::Sessions, Screen::Conversation, Screen::Settings];
+        for i in 0..200 {
+            stack.push(cycle[i % cycle.len()]);
+        }
+        assert!(
+            stack.screens.len() <= super::MAX_NAVIGATION_DEPTH,
+            "stack depth is capped"
+        );
+        assert_eq!(
+            stack.screens[0],
+            Screen::Servers,
+            "the root is never dropped"
+        );
     }
 
     #[test]
