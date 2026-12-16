@@ -363,9 +363,18 @@ impl AmarettoConnection {
     /// The staged rewind `session()` and session lists report.
     /// It lives in the shared session cache, so a read after a
     /// reconnect still reports the stage and its mode.
-    pub(crate) fn staged_revert(&self, sid: &str) -> Option<RevertState> {
-        let transport = self.transport().ok()?;
-        transport.staged_rewind(sid).map(|staged| RevertState {
+    pub(crate) fn staged_revert(
+        &self,
+        sid: &str,
+    ) -> Result<Option<RevertState>, BackendError> {
+        // No transport yet means no stage can exist (stages are
+        // recorded through a live transport), so that stays
+        // Ok(None); a poisoned shared lock surfaces as Err.
+        let transport = match self.transport() {
+            Ok(transport) => transport,
+            Err(_) => return Ok(None),
+        };
+        Ok(transport.staged_rewind(sid)?.map(|staged| RevertState {
             message_id: staged.boundary.clone(),
             snapshot: if staged.checkpoint_id.is_empty() {
                 None
@@ -374,7 +383,7 @@ impl AmarettoConnection {
             },
             files: Vec::new(),
             files_mode: staged.files_mode,
-        })
+        }))
     }
 
     async fn fetch_checkpoints(&self, sid: &str) -> Result<Vec<ProtoCheckpointInfo>, BackendError> {
@@ -1094,7 +1103,7 @@ impl AmarettoConnection {
         let transport = self.live_transport().await?;
         let subscribed = self.attached.lock().is_ok_and(|set| set.contains(child));
         if subscribed {
-            if let Some(state) = transport.session_cache(child).and_then(|cache| cache.state) {
+            if let Some(state) = transport.session_cache(child)?.and_then(|cache| cache.state) {
                 if subagent_running(state) {
                     return Ok("running");
                 }
@@ -1104,7 +1113,7 @@ impl AmarettoConnection {
                     .ok()
                     .and_then(|map| map.get(child).cloned());
                 if let (Some(seq), Some((cached_seq, reason))) =
-                    (transport.last_seen_seq(child), cached)
+                    (transport.last_seen_seq(child)?, cached)
                 {
                     if cached_seq == seq {
                         return Ok(subagent_outcome_status(reason.as_deref()));
@@ -1118,7 +1127,7 @@ impl AmarettoConnection {
         }
         let reason = last_turn_reason(&attach.events);
         let seq = transport
-            .last_seen_seq(child)
+            .last_seen_seq(child)?
             .or_else(|| attach.events.iter().map(|event| event.seq).max());
         if let Some(seq) = seq {
             if let Ok(mut map) = self.subagent_outcomes.lock() {

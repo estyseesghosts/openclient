@@ -736,7 +736,11 @@ impl AmarettoConnection {
             }
             while let Some(joined) = tasks.join_next().await {
                 match joined {
-                    Ok((sid, Ok(attach))) => transport.note_attach(&sid, &attach),
+                    Ok((sid, Ok(attach))) => {
+                        if let Err(error) = transport.note_attach(&sid, &attach) {
+                            refused.get_or_insert(error);
+                        }
+                    }
                     Ok((sid, Err(error)))
                         if error.kind == ErrorKind::NotFound || error.kind == ErrorKind::Busy =>
                     {
@@ -841,7 +845,7 @@ impl AmarettoConnection {
         let attach: SessionAttachRes = transport
             .request_typed(amaretto_proto::client::SESSION_ATTACH, Some(sid), body)
             .await?;
-        transport.note_attach(sid, &attach);
+        transport.note_attach(sid, &attach)?;
         // A poisoned attached lock must fail loudly: silently
         // skipping the insert leaves the session unregistered
         // for every later reconnect while looking attached now.
@@ -863,7 +867,7 @@ impl AmarettoConnection {
         sid: &str,
     ) -> Result<Vec<amaretto_proto::client::Prompt>, BackendError> {
         let transport = self.live_transport().await?;
-        if let Some(cache) = transport.session_cache(sid) {
+        if let Some(cache) = transport.session_cache(sid)? {
             if !cache.prompts.is_empty() {
                 return Ok(cache.prompts);
             }
@@ -885,7 +889,7 @@ impl AmarettoConnection {
         prompt_id: &str,
     ) -> Result<Option<amaretto_proto::client::Prompt>, BackendError> {
         let transport = self.live_transport().await?;
-        if let Some(cache) = transport.session_cache(sid) {
+        if let Some(cache) = transport.session_cache(sid)? {
             if let Some(prompt) = cache.prompt_by_id(prompt_id) {
                 return Ok(Some(prompt.clone()));
             }
@@ -1100,7 +1104,7 @@ impl AmarettoConnection {
     /// answer to give.
     async fn session_for_directory(&self, directory: &str) -> Result<String, BackendError> {
         let transport = self.live_transport().await?;
-        if let Some(sid) = transport.session_in_directory(directory) {
+        if let Some(sid) = transport.session_in_directory(directory)? {
             return Ok(sid);
         }
         let body = json_body(&SessionListReq {
@@ -1937,7 +1941,7 @@ impl SessionBackend for AmarettoConnection {
                     // refreshes by attach. A session never attached
                     // or reported on keeps the empty usage rather
                     // than numbers the daemon never sent us.
-                    let cache = transport.session_cache(&meta.id);
+                    let cache = transport.session_cache(&meta.id)?;
                     catalog::session_record(
                         meta,
                         cache.as_ref().and_then(|cache| cache.status.as_ref()),
@@ -1948,7 +1952,7 @@ impl SessionBackend for AmarettoConnection {
                 })
                 .collect::<Result<_, _>>()?;
             for record in &mut page {
-                record.revert = self.staged_revert(record.id.as_str());
+                record.revert = self.staged_revert(record.id.as_str())?;
                 self.overlay_deferred_agent(record);
             }
             let covered = offset.saturating_add(page.len() as u64);
@@ -1974,7 +1978,7 @@ impl SessionBackend for AmarettoConnection {
                         attach.status.as_ref(),
                         Some(attach.state.turn),
                     )?;
-                    record.revert = self.staged_revert(&sid);
+                    record.revert = self.staged_revert(&sid)?;
                     self.overlay_deferred_agent(&mut record);
                     Ok(record)
                 }
@@ -2006,7 +2010,7 @@ impl SessionBackend for AmarettoConnection {
                         return Err(error);
                     };
                     let mut record = catalog::session_record(meta, None, None)?;
-                    record.revert = self.staged_revert(&sid);
+                    record.revert = self.staged_revert(&sid)?;
                     self.overlay_deferred_agent(&mut record);
                     Ok(record)
                 }
@@ -2334,7 +2338,7 @@ impl SessionBackend for AmarettoConnection {
             let sid = self.own_session(session)?;
             let transport = self.live_transport().await?;
             let known = transport
-                .session_cache(&sid)
+                .session_cache(&sid)?
                 .and_then(|cache| cache.state.map(|state| state.turn));
             let was_running = match known {
                 Some(turn) => turn != TurnState::Idle,
@@ -2472,7 +2476,7 @@ impl CatalogBackend for AmarettoConnection {
             // recently, whatever directory was asked about.
             let sid = self.session_for_directory(directory).await?;
             let transport = self.live_transport().await?;
-            match transport.commands_for_session(&sid) {
+            match transport.commands_for_session(&sid)? {
                 Some(commands) => Ok(commands.iter().map(catalog::command_info).collect()),
                 None => Err(BackendError::unsupported(
                     "command catalogs until the daemon pushes commands",
@@ -2849,7 +2853,7 @@ impl InboxBackend for AmarettoConnection {
             let after_seq = self
                 .live_transport()
                 .await?
-                .last_seen_seq(&sid)
+                .last_seen_seq(&sid)?
                 .unwrap_or(0);
             let body = serde_json::to_value(SessionCommandReq {
                 text: "/compact".to_owned(),
@@ -2902,7 +2906,7 @@ impl InspectionBackend for AmarettoConnection {
             // one attach returns the last reported status, the same
             // snapshot `pending_prompt` reads.
             let transport = self.live_transport().await?;
-            let cached = transport.session_cache(&sid).and_then(|cache| cache.status);
+            let cached = transport.session_cache(&sid)?.and_then(|cache| cache.status);
             let status = match cached {
                 Some(status) => Some(status),
                 None => self.attach(&sid, 0).await?.status,
@@ -3765,7 +3769,7 @@ mod tests {
             let cached = connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID)
+                .session_cache(SID).expect("shared lock")
                 .map(|cache| cache.live);
             if cached.as_ref().map(block_texts) == Some(vec!["partial".to_owned()]) {
                 folded = true;
@@ -3778,7 +3782,7 @@ mod tests {
             connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID)
+                .session_cache(SID).expect("shared lock")
                 .expect("cache")
                 .live,
             daemon.live_state(SID).expect("daemon live"),
@@ -3801,7 +3805,7 @@ mod tests {
         let cached = connection
             .transport()
             .expect("transport")
-            .session_cache(SID)
+            .session_cache(SID).expect("shared lock")
             .expect("cache after reconnect")
             .live;
         let snapshot = daemon.live_state(SID).expect("daemon live");
@@ -4066,7 +4070,7 @@ mod tests {
             let evicted = connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID)
+                .session_cache(SID).expect("shared lock")
                 .is_some_and(|cache| cache.prompts_evicted);
             if evicted {
                 break;
