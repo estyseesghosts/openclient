@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::incoming::Incoming;
 use crate::items;
+use crate::replies::decision;
 use crate::rpc::Handler;
 use crate::state::Shared;
 use crate::wire::Turn;
@@ -144,13 +145,131 @@ fn recorded_traces_stream_to_their_history() {
         let mut live = Vec::new();
         let mut stored = Vec::new();
         let mut answers = String::new();
+        // The decision the recorded client actually sent, per request id,
+        // so replies::decision is checked against the trace itself.
+        // (Answering end-to-end needs a live Rpc; decision() is the pure
+        // mapping replies sends through it.)
+        let mut client_decisions: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for raw in trace.lines() {
+            let raw: Value = serde_json::from_str(raw).unwrap();
+            if raw["from"] == "client" {
+                if let Some(word) = raw["message"]["result"]["decision"].as_str() {
+                    client_decisions.insert(raw["message"]["id"].to_string(), word.to_owned());
+                }
+            }
+        }
         for line in trace.lines() {
             let line: Value = serde_json::from_str(line).unwrap();
             let message = &line["message"];
             let Some(method) = message["method"].as_str() else {
                 continue;
             };
-            if line["from"] != "server" || message.get("id").is_some() {
+            if line["from"] != "server" {
+                continue;
+            }
+            if message.get("id").is_some() {
+                // A server request: hold it open as the live path does,
+                // and check the decisions it was narrowed to.
+                if message["method"].as_str() == Some("item/commandExecution/requestApproval") {
+                    let held = incoming.request(
+                        message["id"].clone(),
+                        "item/commandExecution/requestApproval",
+                        message["params"].clone(),
+                    );
+                    assert!(held.is_none(), "{name}: approval must be held open");
+                    let inner = shared.lock();
+                    assert_eq!(inner.requests.len(), 1, "{name}");
+                    let open = inner.requests.values().next().expect("open request");
+                    let crate::state::Ask::Approval(request, reject) = &open.ask else {
+                        panic!("{name}: expected an approval ask");
+                    };
+                    assert_eq!(
+                        *reject, "cancel",
+                        "{name}: cancel is the only reject offered"
+                    );
+                    assert!(
+                        !request
+                            .decisions
+                            .contains(&harness_api::PermissionReply::Always),
+                        "{name}: acceptForSession was not offered as Always"
+                    );
+                    assert!(
+                        request
+                            .decisions
+                            .contains(&harness_api::PermissionReply::Once),
+                        "{name}"
+                    );
+                    let offered: Vec<&str> = message["params"]["availableDecisions"]
+                        .as_array()
+                        .expect("availableDecisions")
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    assert!(offered.contains(&"accept"), "{name}: {offered:?}");
+                    assert!(!offered.contains(&"acceptForSession"), "{name}");
+                    let recorded = client_decisions
+                        .get(&message["id"].to_string())
+                        .expect("recorded client decision");
+                    // The recorded client sent "decline" although Codex offered
+                    // only "cancel" as a string decision; the adapter must
+                    // never send an unoffered word, so Reject maps to cancel.
+                    assert!(!offered.contains(&"decline"), "{name}");
+                    assert_eq!(recorded, "decline", "{name}: recorded mock reply");
+                    assert_eq!(
+                        decision(harness_api::PermissionReply::Reject, &open.ask),
+                        Some(json!({"decision": "cancel"})),
+                        "{name}: reject maps to the offered reject word"
+                    );
+                    assert_eq!(
+                        decision(harness_api::PermissionReply::Once, &open.ask),
+                        Some(json!({"decision": "accept"})),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        decision(harness_api::PermissionReply::Always, &open.ask),
+                        None,
+                        "{name}: acceptForSession never offered"
+                    );
+                    drop(inner);
+                } else if message["method"].as_str() == Some("item/fileChange/requestApproval") {
+                    let held = incoming.request(
+                        message["id"].clone(),
+                        "item/fileChange/requestApproval",
+                        message["params"].clone(),
+                    );
+                    assert!(held.is_none(), "{name}: approval must be held open");
+                    let inner = shared.lock();
+                    let open = inner.requests.values().next().expect("open request");
+                    let crate::state::Ask::Approval(request, reject) = &open.ask else {
+                        panic!("{name}: expected an approval ask");
+                    };
+                    // No availableDecisions in the trace: the default decline applies.
+                    assert_eq!(*reject, "decline", "{name}");
+                    assert!(
+                        request
+                            .decisions
+                            .contains(&harness_api::PermissionReply::Always),
+                        "{name}"
+                    );
+                    assert!(
+                        message["params"].get("availableDecisions").is_none(),
+                        "{name}"
+                    );
+                    let recorded = client_decisions
+                        .get(&message["id"].to_string())
+                        .expect("recorded client decision");
+                    assert_eq!(
+                        decision(harness_api::PermissionReply::Reject, &open.ask),
+                        Some(json!({"decision": recorded})),
+                        "{name}: default reject maps to recorded word"
+                    );
+                    assert_eq!(
+                        decision(harness_api::PermissionReply::Always, &open.ask),
+                        Some(json!({"decision": "acceptForSession"})),
+                        "{name}"
+                    );
+                }
                 continue;
             }
             let params = message["params"].clone();
@@ -197,8 +316,10 @@ fn recorded_traces_stream_to_their_history() {
             "{:?}",
             stored.iter().map(|e| &e.content).collect::<Vec<_>>()
         );
-        let quoted = format!("{answers:?}");
-        assert!(text.contains(quoted.trim_matches('"')), "{name}: {quoted}");
+        if !answers.is_empty() {
+            let quoted = format!("{answers:?}");
+            assert!(text.contains(quoted.trim_matches('"')), "{name}: {quoted}");
+        }
     }
 }
 

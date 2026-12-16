@@ -171,7 +171,9 @@ fn tool_update(
 
 pub(crate) fn usage(counts: TokenCounts) -> Usage {
     // Codex counts cached input inside input, and reasoning inside output.
-    let cached = counts.cached_input_tokens + counts.cache_write_input_tokens;
+    let cached = counts
+        .cached_input_tokens
+        .saturating_add(counts.cache_write_input_tokens);
     Usage {
         input: counts.input_tokens.saturating_sub(cached) as f64,
         output: counts
@@ -551,7 +553,8 @@ impl Shared {
             return;
         }
         if inner.unknown_methods.len() < 32 && inner.unknown_methods.insert(method.to_owned()) {
-            inner.emit(change(ServerChange::Unknown(String::new())));
+            let bounded: String = method.chars().take(64).collect();
+            inner.emit(change(ServerChange::Unknown(bounded)));
         }
     }
 
@@ -820,5 +823,25 @@ impl Handler for Incoming {
             .lock()
             .close(BackendError::new(ErrorKind::Transport, reason));
         self.0.turns.send_modify(|count| *count += 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usage;
+    use crate::wire::TokenCounts;
+
+    #[test]
+    fn usage_saturates_on_untrusted_counts() {
+        let counts = TokenCounts {
+            input_tokens: 10,
+            cached_input_tokens: u64::MAX,
+            cache_write_input_tokens: u64::MAX,
+            output_tokens: 5,
+            reasoning_output_tokens: 2,
+        };
+        let usage = usage(counts);
+        assert_eq!(usage.input, 0.0);
+        assert_eq!(usage.output, 3.0);
     }
 }

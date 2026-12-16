@@ -14,8 +14,4 @@ pub enum FakeError {
     /// The socket path has no parent directory to create.
     #[error("fake amaretto socket path has no parent directory: {0}")]
     NoParent(std::path::PathBuf),
-    /// A typed frame body could not be serialised. Internal to the
-    /// fake; the proto bodies are plain data, so this means a bug.
-    #[error("could not serialise frame body: {0}")]
-    Serialise(#[from] serde_json::Error),
 }

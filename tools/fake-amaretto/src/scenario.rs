@@ -545,7 +545,7 @@ pub fn event<T: serde::Serialize>(seq: i64, kind: &str, payload: T) -> Event {
         ts: deterministic_ts(seq),
         kind: kind.to_owned(),
         payload: serde_json::to_value(payload)
-            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
+            .expect("scripted payloads are plain data and must serialise"),
     }
 }
 

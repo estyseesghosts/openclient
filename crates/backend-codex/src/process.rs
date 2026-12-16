@@ -31,6 +31,7 @@ use crate::VERIFIED_VERSIONS;
 /// How to start the Codex the person chose. Sandcat never searches for or
 /// downloads one while connecting.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CodexSettings {
     /// The executable, as an explicit path.
     pub executable: PathBuf,

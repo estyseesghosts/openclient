@@ -61,7 +61,7 @@ impl CodexConnection {
     }
 }
 
-fn decision(reply: domain::PermissionReply, ask: &Ask) -> Option<Value> {
+pub(crate) fn decision(reply: domain::PermissionReply, ask: &Ask) -> Option<Value> {
     use domain::PermissionReply as Reply;
     match ask {
         Ask::Approval(request, reject) => {
@@ -205,5 +205,62 @@ impl domain::InteractionBackend for CodexConnection {
             })
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decision;
+    use crate::state::Ask;
+    use harness_api::PermissionReply;
+    use harness_api::PermissionRequest;
+    use identity::PermissionId;
+    use identity::SessionId;
+    use serde_json::json;
+
+    fn approval(decisions: Vec<PermissionReply>, reject: &'static str) -> Ask {
+        let request = PermissionRequest {
+            id: PermissionId::try_new("codex-1-1").expect("permission id"),
+            session_id: SessionId::try_new("thread").expect("session id"),
+            action: "shell".to_owned(),
+            resources: Vec::new(),
+            save: Vec::new(),
+            message: None,
+            decisions,
+            remember_scope: Some(harness_api::PermissionScope::Session),
+        };
+        Ask::Approval(request, reject)
+    }
+
+    #[test]
+    fn decisions_map_to_the_words_codex_offered() {
+        let ask = approval(
+            vec![
+                PermissionReply::Once,
+                PermissionReply::Always,
+                PermissionReply::Reject,
+            ],
+            "cancel",
+        );
+        assert_eq!(
+            decision(PermissionReply::Once, &ask),
+            Some(json!({"decision": "accept"}))
+        );
+        assert_eq!(
+            decision(PermissionReply::Always, &ask),
+            Some(json!({"decision": "acceptForSession"}))
+        );
+        assert_eq!(
+            decision(PermissionReply::Reject, &ask),
+            Some(json!({"decision": "cancel"}))
+        );
+    }
+
+    #[test]
+    fn a_decision_codex_did_not_offer_is_never_sent() {
+        let ask = approval(vec![PermissionReply::Reject], "decline");
+        assert_eq!(decision(PermissionReply::Always, &ask), None);
+        assert_eq!(decision(PermissionReply::Once, &ask), None);
+        assert_eq!(decision(PermissionReply::ApproveAuto, &ask), None);
     }
 }

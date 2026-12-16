@@ -7,6 +7,7 @@
 
 /// One Codex release Sandcat has tested against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct VersionProfile {
     /// The release the initialize handshake must report exactly.
     pub version: &'static str,
