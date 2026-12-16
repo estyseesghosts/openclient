@@ -54,12 +54,15 @@ struct Server {
     threads: Vec<Thread>,
     goals: HashMap<String, Value>,
     next: u32,
-    /// The server request awaiting an answer: its id, thread and purpose.
-    waiting: Option<(Value, String, &'static str)>,
-    /// Thread whose review turn has been started and replied to but not yet
-    /// completed. Completion is deferred to a later loop turn so a message
-    /// queued on stdin (an interrupt, say) is handled first.
-    pending_review: Option<String>,
+    /// Server requests awaiting answers, by id: each entry keeps its
+    /// own thread and purpose, so a second approval or tool request
+    /// never overwrites the first (OC-08#5).
+    waiting: Vec<(Value, String, &'static str)>,
+    /// Threads whose review turns have been started and replied to but
+    /// not yet completed, in start order. Completion is deferred to a
+    /// later loop turn so a message queued on stdin (an interrupt, say)
+    /// is handled first.
+    pending_review: Vec<String>,
 }
 
 fn send(message: Value) {
@@ -134,9 +137,7 @@ impl Server {
     }
 
     fn finish(&mut self, thread: &str, status: &'static str) {
-        if self.pending_review.as_deref() == Some(thread) {
-            self.pending_review.take();
-        }
+        self.pending_review.retain(|pending| pending != thread);
         let Some(turn) = self.thread(thread).and_then(|t| t.turns.last_mut()) else {
             return;
         };
@@ -155,15 +156,15 @@ impl Server {
     /// Completes a deferred review turn, unless a later message (an
     /// interrupt) already finished it.
     fn complete_pending_review(&mut self) {
-        let Some(thread_id) = self.pending_review.take() else {
-            return;
-        };
-        let active = self
-            .thread(&thread_id)
-            .and_then(|thread| thread.turns.last())
-            .is_some_and(|turn| turn.status == "inProgress");
-        if active {
-            self.finish(&thread_id, "completed");
+        let pending = std::mem::take(&mut self.pending_review);
+        for thread_id in pending {
+            let active = self
+                .thread(&thread_id)
+                .and_then(|thread| thread.turns.last())
+                .is_some_and(|turn| turn.status == "inProgress");
+            if active {
+                self.finish(&thread_id, "completed");
+            }
         }
     }
 
@@ -198,7 +199,7 @@ impl Server {
                     "command": "rm -r build", "startedAtMs": 0,
                     "availableDecisions": ["accept", "cancel"] } }),
             );
-            self.waiting = Some((id, thread.to_owned(), "approval"));
+            self.waiting.push((id, thread.to_owned(), "approval"));
         } else if words.contains("ACCOUNT") {
             notify("account/updated", json!({ "authMode": "apikey" }));
             self.finish(thread, "completed");
@@ -206,7 +207,7 @@ impl Server {
             let id = json!("strange-1");
             send(json!({ "id": id, "method": "item/tool/call",
                 "params": { "threadId": thread } }));
-            self.waiting = Some((id, thread.to_owned(), "strange"));
+            self.waiting.push((id, thread.to_owned(), "strange"));
         } else if !words.contains("SLOW") {
             if words.contains("PLAN") {
                 notify(
@@ -226,13 +227,14 @@ impl Server {
     }
 
     fn answered(&mut self, id: &Value, message: &Value) {
-        let Some((expected, thread, purpose)) = self.waiting.take() else {
+        let Some(position) = self
+            .waiting
+            .iter()
+            .position(|(expected, _, _)| expected == id)
+        else {
             return;
         };
-        if &expected != id {
-            self.waiting = Some((expected, thread, purpose));
-            return;
-        }
+        let (_, thread, purpose) = self.waiting.remove(position);
         if std::env::var_os("FAKE_CODEX_DROP_AFTER_REPLY").is_some() {
             notify(
                 "serverRequest/resolved",
@@ -397,16 +399,9 @@ impl Server {
                 self.thread(&thread_id).ok_or_else(missing)?;
                 self.threads.retain(|t| t.id != thread_id);
                 self.goals.remove(&thread_id);
-                if self
-                    .waiting
-                    .as_ref()
-                    .is_some_and(|(_, waiting_thread, _)| waiting_thread == &thread_id)
-                {
-                    self.waiting.take();
-                }
-                if self.pending_review.as_deref() == Some(thread_id.as_str()) {
-                    self.pending_review.take();
-                }
+                self.waiting
+                    .retain(|(_, waiting_thread, _)| waiting_thread != &thread_id);
+                self.pending_review.retain(|pending| pending != &thread_id);
                 json!({})
             }
             "thread/turns/list" => {
@@ -513,7 +508,9 @@ impl Server {
                     "turn/started",
                     json!({ "threadId": thread_id, "turn": started }),
                 );
-                self.pending_review = Some(thread_id.clone());
+                if !self.pending_review.contains(&thread_id) {
+                    self.pending_review.push(thread_id.clone());
+                }
                 Value::Null
             }
             "turn/interrupt" => {
@@ -584,7 +581,7 @@ fn main() {
         }
     });
     loop {
-        let bytes = if server.pending_review.is_some() {
+        let bytes = if !server.pending_review.is_empty() {
             match receiver.recv_timeout(Duration::from_millis(50)) {
                 Ok(bytes) => bytes,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -664,13 +661,13 @@ mod tests {
                 &json!(2),
             )
             .expect("goal set");
-        server.waiting = Some((json!(9), thread.clone(), "approval"));
+        server.waiting = vec![(json!(9), thread.clone(), "approval")];
         server
             .handle("thread/delete", json!({ "threadId": thread }), &json!(3))
             .expect("delete");
         assert!(server.goals.is_empty());
-        assert!(server.waiting.is_none());
-        assert!(server.pending_review.is_none());
+        assert!(server.waiting.is_empty());
+        assert!(server.pending_review.is_empty());
     }
 
     #[test]
@@ -694,7 +691,7 @@ mod tests {
         );
         let error = refused.expect_err("bad target is refused");
         assert_eq!(error["code"], -32602, "{error}");
-        assert!(server.pending_review.is_none());
+        assert!(server.pending_review.is_empty());
 
         // Valid review: replied by handle itself, completion deferred.
         let reply = server
@@ -705,7 +702,8 @@ mod tests {
             )
             .expect("review starts");
         assert!(reply.is_null());
-        assert_eq!(server.pending_review.as_deref(), Some(thread.as_str()));
+        assert_eq!(server.pending_review.len(), 1);
+        assert_eq!(server.pending_review[0], thread);
         let turn_id = server.threads[0]
             .turns
             .last()
@@ -725,6 +723,57 @@ mod tests {
             server.threads[0].turns.last().expect("turn").status,
             "interrupted"
         );
-        assert!(server.pending_review.is_none());
+        assert!(server.pending_review.is_empty());
+    }
+
+    #[test]
+    fn a_second_pending_request_never_overwrites_the_first() {
+        // Regression (OC-08#5): two approvals in flight at once; the
+        // first must still be answerable after the second arrived.
+        let mut server = Server::default();
+        let first_thread = started_thread(&mut server);
+        let second_thread = started_thread(&mut server);
+        for thread in [&first_thread, &second_thread] {
+            server.run(
+                thread,
+                &json!({ "input": [{ "text": "ASK please" }], "requestId": 1 }),
+            );
+        }
+        assert_eq!(server.waiting.len(), 2);
+        let first_id = server.waiting[0].0.clone();
+        server.answered(
+            &first_id,
+            &json!({ "id": first_id, "result": { "decision": "accept" } }),
+        );
+        assert_eq!(server.waiting.len(), 1);
+        assert_eq!(server.waiting[0].1, second_thread);
+    }
+
+    #[test]
+    fn deferred_reviews_all_complete_not_just_the_latest() {
+        // Regression (OC-08#5): an overwritten review stayed inProgress.
+        let mut server = Server::default();
+        let first = started_thread(&mut server);
+        let second = started_thread(&mut server);
+        for (thread, id) in [(&first, 1), (&second, 2)] {
+            server
+                .handle(
+                    "review/start",
+                    json!({ "threadId": thread, "delivery": "inline", "target": { "type": "uncommittedChanges" } }),
+                    &json!(id),
+                )
+                .expect("review starts");
+        }
+        assert_eq!(server.pending_review.len(), 2);
+        server.complete_pending_review();
+        assert!(server.pending_review.is_empty());
+        for thread in server.threads.iter() {
+            assert_eq!(
+                thread.turns.last().expect("review turn").status,
+                "completed",
+                "{}",
+                thread.id
+            );
+        }
     }
 }

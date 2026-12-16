@@ -41,6 +41,10 @@ enum InventoryError {
     InvalidPathItem { path: String },
     #[error("spec declares webhooks, which this inventory does not cover; update openapi-inventory before relying on the operation count")]
     UnsupportedWebhooks,
+    #[error(
+        "path {path} is a $ref with no inline operations, which this inventory does not resolve"
+    )]
+    UnsupportedPathRef { path: String },
 }
 
 struct Cli {
@@ -114,6 +118,15 @@ fn collect_operations(
         let Some(methods) = methods.as_object() else {
             return Err(InventoryError::InvalidPathItem { path: path.clone() });
         };
+        // OC-08#15: a lone-$ref path item resolves to operations we
+        // never counted; refuse loudly like the webhooks case.
+        if methods.contains_key("$ref")
+            && !methods
+                .keys()
+                .any(|key| !NON_OPERATION_KEYS.contains(&key.as_str()))
+        {
+            return Err(InventoryError::UnsupportedPathRef { path: path.clone() });
+        }
         for (method, operation) in methods {
             if NON_OPERATION_KEYS.contains(&method.as_str()) {
                 continue;
@@ -204,7 +217,7 @@ fn run() -> Result<(), InventoryError> {
     );
 
     if check {
-        let existing = fs::read_to_string(&inventory_path).unwrap_or_default();
+        let existing = read_existing_inventory(&inventory_path)?.unwrap_or_default();
         if normalize(&existing) != normalize(&rendered) {
             return Err(InventoryError::Stale);
         }
@@ -227,18 +240,27 @@ fn run() -> Result<(), InventoryError> {
     Ok(())
 }
 
+/// Reads the existing inventory for `--check` (OC-08#14): a missing
+/// file means stale, but any other io failure is reported as itself
+/// instead of masquerading as staleness.
+fn read_existing_inventory(path: &Path) -> Result<Option<String>, InventoryError> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(InventoryError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
 fn normalize(value: &str) -> String {
     value.replace("\r\n", "\n").trim().to_string()
 }
 
-#[allow(dead_code)]
-fn assert_path_is_absolute(path: &Path) {
-    assert!(path.is_absolute(), "fixture path must be absolute");
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{assert_no_webhooks, collect_operations, parse_args};
+    use super::{assert_no_webhooks, collect_operations, parse_args, read_existing_inventory};
 
     fn paths(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().expect("paths object").clone()
@@ -371,5 +393,45 @@ mod tests {
             .expect("fixture and check parse");
         assert_eq!(cli.fixture_name, "openapi-v2.3.0.json");
         assert!(cli.check);
+    }
+
+    #[test]
+    fn a_ref_only_path_item_fails_loudly() {
+        let result = collect_operations(&paths(serde_json::json!({
+            "/thing": { "$ref": "#/components/pathItems/Thing" }
+        })));
+        assert!(
+            matches!(
+                result,
+                Err(super::InventoryError::UnsupportedPathRef { .. })
+            ),
+            "a $ref-only path item must not undercount: {result:?}"
+        );
+        let operations = collect_operations(&paths(serde_json::json!({
+            "/thing": {
+                "$ref": "#/components/pathItems/Thing",
+                "get": { "operationId": "thing.get" }
+            }
+        })))
+        .expect("inline operations collect");
+        assert_eq!(operations.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_inventory_is_stale_but_an_unreadable_one_is_io() {
+        let directory =
+            std::env::temp_dir().join(format!("openapi-inventory-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("test directory");
+        let missing = directory.join("absent.json");
+        assert_eq!(
+            read_existing_inventory(&missing).expect("missing reads as none"),
+            None
+        );
+        let error = read_existing_inventory(&directory).expect_err("a directory is an io error");
+        assert!(
+            matches!(error, super::InventoryError::Io { .. }),
+            "{error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

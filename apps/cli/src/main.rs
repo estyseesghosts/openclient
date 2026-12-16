@@ -1,7 +1,7 @@
 //! Command-line client over the shared Sandcat core.
 //!
-//! It never starts or stops the OpenCode service, and leaving early leaves the
-//! session running on the server.
+//! It never stops the OpenCode service, and starts one only under
+//! `--start-server`. Leaving early leaves the session running on the server.
 
 mod args;
 mod connect;
@@ -145,9 +145,22 @@ fn continue_directory(options: &Options, remote: bool) -> Result<String, String>
     directory(options, false)
 }
 
+/// Whether every catalog named by an explicit choice has arrived.
+fn catalogs_ready(
+    model_named: bool,
+    agent_named: bool,
+    models_present: bool,
+    agents_present: bool,
+) -> bool {
+    (!model_named || models_present) && (!agent_named || agents_present)
+}
+
 fn absolute_on_server(path: &str) -> Result<String, String> {
-    let absolute =
-        path.starts_with('/') || path.starts_with("\\\\") || path.as_bytes().get(1) == Some(&b':');
+    // A drive form needs a separator after the colon: `C:work` is
+    // drive-relative, not absolute (OC-08#11).
+    let bytes = path.as_bytes();
+    let drive_absolute = bytes.get(1) == Some(&b':') && matches!(bytes.get(2), Some(b'\\' | b'/'));
+    let absolute = path.starts_with('/') || path.starts_with("\\\\") || drive_absolute;
     absolute
         .then(|| path.to_owned())
         .ok_or_else(|| "--cwd must be absolute on a remote server".to_owned())
@@ -176,8 +189,18 @@ async fn run(options: Options) -> Result<ExitCode, String> {
         agent: options.agent.clone(),
     };
     if explicit != SessionPreference::default() {
+        // Wait only for the catalogs actually named (OC-08#2): a
+        // model-only request must not burn the full timeout on a
+        // server that has no agents, and vice versa.
+        let model_named = explicit.model.is_some();
+        let agent_named = explicit.agent.is_some();
         wait(&handle, Duration::from_secs(30), |snapshot| {
-            !snapshot.models.is_empty() && !snapshot.agents.is_empty()
+            catalogs_ready(
+                model_named,
+                agent_named,
+                !snapshot.models.is_empty(),
+                !snapshot.agents.is_empty(),
+            )
         })
         .await?;
         let snapshot = handle.snapshot();
@@ -345,8 +368,16 @@ async fn wait_for_turn(
     observer: &TurnObserver,
 ) -> Result<TurnWait, String> {
     let mut updates = handle.subscribe();
+    let mut seen_in_catalog = false;
     loop {
         let snapshot = updates.borrow_and_update().clone();
+        let in_catalog = snapshot.sessions.iter().any(|session| session.key == *key);
+        seen_in_catalog |= in_catalog;
+        // OC-08#6: a closed session or a terminal connection state
+        // fails promptly instead of burning the whole print timeout.
+        if let Some(reason) = turn_terminal_reason(snapshot.status, seen_in_catalog, in_catalog) {
+            return Err(reason.to_owned());
+        }
         if snapshot
             .permissions
             .iter()
@@ -372,6 +403,29 @@ async fn wait_for_turn(
     }
 }
 
+/// Terminal snapshot states for a watched turn: the supervisor stopped,
+/// the credential or contract was rejected, or a session that was in
+/// the catalog on a live connection has disappeared from it.
+fn turn_terminal_reason(
+    status: ConnectionStatus,
+    seen_in_catalog: bool,
+    in_catalog: bool,
+) -> Option<&'static str> {
+    match status {
+        ConnectionStatus::Stopped => Some("the connection supervisor stopped"),
+        ConnectionStatus::Unauthorized => {
+            Some("the server rejected the credential while waiting for the answer")
+        }
+        ConnectionStatus::Incompatible => {
+            Some("the server no longer speaks the pinned contract while waiting for the answer")
+        }
+        ConnectionStatus::Ready if seen_in_catalog && !in_catalog => {
+            Some("the session closed while waiting for the answer")
+        }
+        ConnectionStatus::Connecting | ConnectionStatus::Ready | ConnectionStatus::Offline => None,
+    }
+}
+
 /// The answer goes to stdout byte for byte, so it can be piped.
 fn print_answer(options: &Options, session: &str, answer: &str) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
@@ -390,11 +444,14 @@ fn print_answer(options: &Options, session: &str, answer: &str) -> Result<(), St
 mod tests {
     use std::time::Duration;
 
+    use super::catalogs_ready;
     use super::continue_directory;
     use super::directory;
     use super::redacted;
+    use super::turn_terminal_reason;
     use super::with_deadline;
     use crate::args::Options;
+    use runtime::ConnectionStatus;
 
     #[tokio::test]
     async fn a_deadline_bounds_a_wait_that_never_finishes() {
@@ -461,6 +518,64 @@ mod tests {
             directory(&absolute, true).expect("absolute --cwd"),
             "/srv/work"
         );
+    }
+
+    #[test]
+    fn catalog_wait_only_requires_the_named_catalogs() {
+        // Regression (OC-08#2): a model-only request must not wait
+        // for agents, nor an agent-only request for models.
+        assert!(catalogs_ready(true, false, true, false));
+        assert!(catalogs_ready(false, true, false, true));
+        assert!(catalogs_ready(true, true, true, true));
+        assert!(!catalogs_ready(true, false, false, true));
+        assert!(!catalogs_ready(false, true, true, false));
+        assert!(!catalogs_ready(true, true, true, false));
+    }
+
+    #[test]
+    fn a_closed_session_or_dead_connection_ends_the_turn_wait() {
+        // Regression (OC-08#6): these used to wait out the 30 minutes.
+        assert!(turn_terminal_reason(ConnectionStatus::Stopped, false, false).is_some());
+        assert!(turn_terminal_reason(ConnectionStatus::Unauthorized, true, true).is_some());
+        assert!(turn_terminal_reason(ConnectionStatus::Incompatible, true, true).is_some());
+        assert!(turn_terminal_reason(ConnectionStatus::Ready, true, false).is_some());
+        // Not yet catalogued, merely busy, or reconnecting: keep waiting.
+        assert_eq!(
+            turn_terminal_reason(ConnectionStatus::Ready, false, false),
+            None
+        );
+        assert_eq!(
+            turn_terminal_reason(ConnectionStatus::Ready, true, true),
+            None
+        );
+        assert_eq!(
+            turn_terminal_reason(ConnectionStatus::Offline, true, false),
+            None
+        );
+        assert_eq!(
+            turn_terminal_reason(ConnectionStatus::Connecting, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_drive_relative_cwd_is_not_absolute_on_a_remote_server() {
+        // Regression (OC-08#11): `C:work` is relative to that drive.
+        let drive_relative = Options {
+            cwd: Some("C:work".to_owned()),
+            ..Options::default()
+        };
+        assert!(continue_directory(&drive_relative, true).is_err());
+        for absolute in [r"C:\work", "C:/work", "/srv/work", r"\\host\share"] {
+            let options = Options {
+                cwd: Some(absolute.to_owned()),
+                ..Options::default()
+            };
+            assert_eq!(
+                continue_directory(&options, true).expect("absolute --cwd"),
+                absolute
+            );
+        }
     }
 
     #[test]

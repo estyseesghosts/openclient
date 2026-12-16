@@ -156,28 +156,38 @@ pub(super) fn measure_burst(iterations: Iterations) -> Stats {
         (fake, handle, updates)
     });
 
-    let mut emitted = 0_usize;
+    let mut iteration = 0_usize;
     let mut previous_revision = updates.borrow().transcript_revision;
     let stats = crate::measure("supervisor_sse_burst_100", iterations, || {
         executor.block_on(async {
+            // OC-08#16: a fresh assistant message per iteration keeps
+            // every sample a fixed 100-delta burst onto a fresh body,
+            // instead of growing the same body without bound.
+            iteration += 1;
+            let message_id = format!("msg_assistant_{iteration}");
+            // A distinct delta body per iteration: the wait below can
+            // then only match this iteration's message, never a prior
+            // iteration's identical 100-x body (OC-08#16 review).
+            let delta = format!("{iteration:04}");
+            let mut emitted = 0_usize;
             for _ in 0..100 {
                 emitted += 1;
                 fake.state()
                     .emit(json!({
-                        "id": format!("evt_{emitted}"),
+                        "id": format!("evt_{iteration}_{emitted}"),
                         "created": 3.0,
                         "type": "session.text.delta",
                         "data": {
                             "sessionID": "ses_bench",
-                            "assistantMessageID": "msg_assistant",
+                            "assistantMessageID": message_id,
                             "ordinal": 0,
-                            "delta": "x"
+                            "delta": delta
                         }
                     }))
                     .await
                     .expect("emit benchmark delta");
             }
-            let expected = format!("answer{}", "x".repeat(emitted));
+            let expected = delta.repeat(emitted);
             let snapshot = wait_for(&mut updates, |snapshot| {
                 snapshot
                     .active
