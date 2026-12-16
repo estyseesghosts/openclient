@@ -411,9 +411,35 @@ fn decode_reply(body: &Value) -> Reply {
     Err(daemon_error(code, message))
 }
 
-fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
+fn pending_poison() -> BackendError {
+    BackendError::new(ErrorKind::Transport, "amaretto transport lock poisoned")
+}
+
+fn shared_poison() -> BackendError {
+    BackendError::new(
+        ErrorKind::Transport,
+        "amaretto shared-state lock poisoned",
+    )
+}
+
+/// Locks the pending-waiter map. Poison is an error, never
+/// recovered by reaching inside the mutex: the waiter whose
+/// lock this is fails with that error, and the generation is
+/// closed so every other waiter wakes through the shutdown
+/// watch in request_with_timeout rather than through the
+/// (untouchable) map.
+fn lock_pending(
+    pending: &Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+) -> Result<std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Reply>>>, BackendError> {
+    pending.lock().map_err(|_| pending_poison())
+}
+
+fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) -> bool {
+    // False when the shared lock is poisoned: the caller (the
+    // reader task) ends the generation with a terminal error
+    // instead of folding into a cache a panic may have torn.
     let Ok(mut state) = shared.lock() else {
-        return;
+        return false;
     };
     match frame.t.as_str() {
         amaretto_proto::client::EVENT => {
@@ -517,6 +543,7 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) {
         }
         _ => {}
     }
+    true
 }
 
 impl Transport {
@@ -551,9 +578,19 @@ impl Transport {
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        if let Ok(mut state) = shared.lock() {
-            state.terminal_error = None;
-        }
+        // A poisoned shared lock is never reached inside and
+        // never panicked on (spawn runs inside the reconnect
+        // caller): this generation is born closed below, so
+        // its first request fails with the poison error and
+        // the reconnect surfaces it instead of handing out a
+        // transport over a torn cache.
+        let shared_poisoned = match shared.lock() {
+            Ok(mut state) => {
+                state.terminal_error = None;
+                false
+            }
+            Err(_) => true,
+        };
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         {
@@ -569,10 +606,16 @@ impl Transport {
                             None => break,
                         },
                     };
-                    if amaretto_proto::codec::write_frame(&mut write_half, &envelope)
-                        .await
-                        .is_err()
-                    {
+                    // Race the write against shutdown: a daemon
+                    // that stopped reading would otherwise wedge
+                    // this task in write_all forever, past
+                    // mark_closed, leaking the half-open socket.
+                    let written = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut shutdown_rx) => break,
+                        written = amaretto_proto::codec::write_frame(&mut write_half, &envelope) => written,
+                    };
+                    if written.is_err() {
                         closed.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -585,6 +628,7 @@ impl Transport {
             let closed = Arc::clone(&closed);
             let notif_tx = notif_tx.clone();
             let mut shutdown_rx = shutdown_tx.subscribe();
+            let shutdown_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let mut read_half = read_half;
                 let terminal: BackendError = loop {
@@ -617,15 +661,22 @@ impl Transport {
                             }
                             if frame.t == "reply" {
                                 if let Some(id) = frame.id {
-                                    let waiter =
-                                        pending.lock().ok().and_then(|mut map| map.remove(&id));
+                                    let waiter = match lock_pending(&pending) {
+                                        Ok(mut map) => map.remove(&id),
+                                        Err(error) => break error,
+                                    };
                                     if let Some(waiter) = waiter {
                                         let _ = waiter.send(decode_reply(&frame.body));
                                     }
                                 }
                                 continue;
                             }
-                            update_shared(&shared, &frame);
+                            if !update_shared(&shared, &frame) {
+                                break BackendError::new(
+                                    ErrorKind::Transport,
+                                    "amaretto shared-state lock poisoned",
+                                );
+                            }
                             let _ = notif_tx.send(RawNotif {
                                 t: frame.t.clone(),
                                 sid: frame.sid.clone(),
@@ -641,18 +692,32 @@ impl Transport {
                         Ok(Err(error)) => break frame_failure(&error),
                     }
                 };
+                // Record the terminal error when the shared
+                // lock allows it; on poison the record is
+                // skipped (never reach inside) and
+                // terminal_error() surfaces the poison error
+                // itself. Closed is flagged before waking
+                // anyone, and waiters are woken by draining
+                // the pending map or, if that lock is poisoned
+                // too, by the shutdown watch their request
+                // future also selects on.
                 if let Ok(mut state) = shared.lock() {
                     state.terminal_error = Some(terminal.clone());
                 }
                 closed.store(true, Ordering::SeqCst);
-                if let Ok(mut map) = pending.lock() {
-                    for (_, waiter) in map.drain() {
-                        let _ = waiter.send(Err(terminal.clone()));
+                match lock_pending(&pending) {
+                    Ok(mut map) => {
+                        for (_, waiter) in map.drain() {
+                            let _ = waiter.send(Err(terminal.clone()));
+                        }
+                    }
+                    Err(_) => {
+                        let _ = shutdown_tx.send(true);
                     }
                 }
             });
         }
-        Self {
+        let generation = Self {
             writer: writer_tx,
             pending,
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
@@ -660,7 +725,11 @@ impl Transport {
             shared,
             closed,
             shutdown: shutdown_tx,
+        };
+        if shared_poisoned {
+            generation.mark_closed();
         }
+        generation
     }
 
     /// Whether the reader task has seen the connection end.
@@ -679,7 +748,12 @@ impl Transport {
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown.send(true);
-        if let Ok(mut pending) = self.pending.lock() {
+        // Waiters wake here by drain when the pending lock
+        // allows it, and otherwise through the shutdown
+        // watch sent above, which their request future also
+        // selects on. A poisoned map is never reached inside
+        // and never panicked on.
+        if let Ok(mut pending) = lock_pending(&self.pending) {
             for (_, waiter) in pending.drain() {
                 let _ = waiter.send(Err(local_shutdown_error()));
             }
@@ -688,10 +762,12 @@ impl Transport {
 
     /// Why the reader stopped, when it stopped on a bad frame or EOF.
     pub(crate) fn terminal_error(&self) -> Option<BackendError> {
-        self.shared
-            .lock()
-            .ok()
-            .and_then(|state| state.terminal_error.clone())
+        // A poisoned shared lock surfaces as the poison error
+        // itself, never as a healthy-looking None.
+        match self.shared.lock() {
+            Ok(state) => state.terminal_error.clone(),
+            Err(_) => Some(shared_poison()),
+        }
     }
 
     /// Subscribes to future notification frames.
@@ -733,12 +809,42 @@ impl Transport {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().map_err(|_| {
-                BackendError::new(ErrorKind::Transport, "amaretto transport lock poisoned")
-            })?;
-            pending.insert(id, tx);
+        match lock_pending(&self.pending) {
+            Ok(mut pending) => {
+                pending.insert(id, tx);
+            }
+            Err(error) => {
+                self.mark_closed();
+                return Err(error);
+            }
         }
+        // A caller cancelling this future (dropping it while the
+        // writer queue is full) never runs the timeout/send-error
+        // cleanup below, and no reply will ever arrive to remove
+        // the waiter. The guard removes it on drop, including
+        // cancellation of the outer future.
+        struct PendingGuard {
+            pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+            id: u64,
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                // Never panic in drop (it may run during
+                // unwinding, where a panic aborts) and never
+                // reach inside a poisoned map: if the lock is
+                // poisoned the entry stays, unreachable, in a
+                // generation that is being closed anyway; the
+                // waiter this guard belonged to is the dropping
+                // caller itself, so nobody is stranded by it.
+                if let Ok(mut pending) = lock_pending(&self.pending) {
+                    pending.remove(&self.id);
+                }
+            }
+        }
+        let _guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            id,
+        };
         let envelope = Envelope::request(t, id, sid.map(str::to_owned), body);
         // The budget covers the writer send as well as the wait for
         // the reply: a saturated writer queue is the daemon not
@@ -746,27 +852,43 @@ impl Transport {
         // either way.
         let send_and_wait = async {
             if self.writer.send(envelope).await.is_err() {
-                if let Ok(mut pending) = self.pending.lock() {
+                if let Ok(mut pending) = lock_pending(&self.pending) {
                     pending.remove(&id);
+                } else {
+                    self.mark_closed();
                 }
                 return Err(BackendError::new(
                     ErrorKind::Transport,
                     "amaretto connection is closed",
                 ));
             }
-            match rx.await {
-                Ok(reply) => reply.map(|value| (id, value)),
-                Err(_) => Err(BackendError::new(
-                    ErrorKind::Transport,
-                    "amaretto connection is closed",
-                )),
+            // Also wake on the shutdown watch: when the
+            // pending map cannot be drained (its lock is
+            // poisoned), this select is how waiters still get
+            // their terminal error instead of waiting out
+            // their budget.
+            let mut shutdown_rx = self.shutdown.subscribe();
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    Err(local_shutdown_error())
+                }
+                reply = rx => match reply {
+                    Ok(reply) => reply.map(|value| (id, value)),
+                    Err(_) => Err(BackendError::new(
+                        ErrorKind::Transport,
+                        "amaretto connection is closed",
+                    )),
+                },
             }
         };
         match tokio::time::timeout(budget, send_and_wait).await {
             Ok(result) => result,
             Err(_) => {
-                if let Ok(mut pending) = self.pending.lock() {
+                if let Ok(mut pending) = lock_pending(&self.pending) {
                     pending.remove(&id);
+                } else {
+                    self.mark_closed();
                 }
                 Err(BackendError::new(
                     ErrorKind::Timeout,
@@ -792,9 +914,17 @@ impl Transport {
     }
 
     /// Records an attach snapshot as the cache for its session.
-    pub(crate) fn note_attach(&self, sid: &str, attach: &SessionAttachRes) {
-        let Ok(mut state) = self.shared.lock() else {
-            return;
+    pub(crate) fn note_attach(
+        &self,
+        sid: &str,
+        attach: &SessionAttachRes,
+    ) -> Result<(), BackendError> {
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.mark_closed();
+                return Err(shared_poison());
+            }
         };
         let cache = state.cache_for(sid);
         cache.meta = Some(attach.session.clone());
@@ -816,43 +946,72 @@ impl Transport {
         cache.state = Some(attach.state);
         cache.status = attach.status.clone();
         cache.commands = Some(attach.commands.clone());
+        Ok(())
     }
 
     /// The cached snapshot for one session, when any frame named it.
-    pub(crate) fn session_cache(&self, sid: &str) -> Option<SessionCache> {
-        let state = self.shared.lock().ok()?;
-        state.sessions.get(sid).cloned()
+    pub(crate) fn session_cache(
+        &self,
+        sid: &str,
+    ) -> Result<Option<SessionCache>, BackendError> {
+        let state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.mark_closed();
+                return Err(shared_poison());
+            }
+        };
+        Ok(state.sessions.get(sid).cloned())
     }
 
     /// Records the staged rewind of one session in the shared
     /// cache, which a reconnect generation inherits.
-    pub(crate) fn set_staged_rewind(&self, sid: &str, staged: StagedRewind) {
-        if let Ok(mut state) = self.shared.lock() {
-            state.cache_for(sid).staged_rewind = Some(staged);
-        }
+    pub(crate) fn set_staged_rewind(
+        &self,
+        sid: &str,
+        staged: StagedRewind,
+    ) -> Result<(), BackendError> {
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.mark_closed();
+                return Err(shared_poison());
+            }
+        };
+        state.cache_for(sid).staged_rewind = Some(staged);
+        Ok(())
     }
 
     /// The staged rewind of one session, when one is staged.
-    pub(crate) fn staged_rewind(&self, sid: &str) -> Option<StagedRewind> {
-        let state = self.shared.lock().ok()?;
-        state
-            .sessions
-            .get(sid)
-            .and_then(|cache| cache.staged_rewind.clone())
+    pub(crate) fn staged_rewind(
+        &self,
+        sid: &str,
+    ) -> Result<Option<StagedRewind>, BackendError> {
+        Ok(self
+            .session_cache(sid)?
+            .and_then(|cache| cache.staged_rewind))
     }
 
     /// Drops the staged rewind of one session, when one is staged.
-    pub(crate) fn clear_staged_rewind(&self, sid: &str) {
-        if let Ok(mut state) = self.shared.lock() {
-            if let Some(cache) = state.sessions.get_mut(sid) {
-                cache.staged_rewind = None;
+    pub(crate) fn clear_staged_rewind(&self, sid: &str) -> Result<(), BackendError> {
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.mark_closed();
+                return Err(shared_poison());
             }
+        };
+        if let Some(cache) = state.sessions.get_mut(sid) {
+            cache.staged_rewind = None;
         }
+        Ok(())
     }
 
     /// Highest committed seq seen for one session, when any frame named it.
-    pub(crate) fn last_seen_seq(&self, sid: &str) -> Option<i64> {
-        self.session_cache(sid).and_then(|cache| cache.last_seq)
+    pub(crate) fn last_seen_seq(&self, sid: &str) -> Result<Option<i64>, BackendError> {
+        Ok(self
+            .session_cache(sid)?
+            .and_then(|cache| cache.last_seq))
     }
 
     /// The first-seen cached session whose metadata names
@@ -861,9 +1020,18 @@ impl Transport {
     /// bridge through a session in that directory because the
     /// daemon answers those frames per session, never per
     /// directory.
-    pub(crate) fn session_in_directory(&self, directory: &str) -> Option<String> {
-        let state = self.shared.lock().ok()?;
-        state
+    pub(crate) fn session_in_directory(
+        &self,
+        directory: &str,
+    ) -> Result<Option<String>, BackendError> {
+        let state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.mark_closed();
+                return Err(shared_poison());
+            }
+        };
+        Ok(state
             .order
             .iter()
             .find(|sid| {
@@ -873,19 +1041,20 @@ impl Transport {
                     .and_then(|cache| cache.meta.as_ref())
                     .is_some_and(|meta| meta.cwd == directory)
             })
-            .cloned()
+            .cloned())
     }
 
     /// The command list pushed for one session, when a frame
     /// carried one for it. Directory-keyed reads bridge through
     /// a session in the directory, so they must not fall back to
     /// whichever session pushed last.
-    pub(crate) fn commands_for_session(&self, sid: &str) -> Option<Vec<CommandInfo>> {
-        let state = self.shared.lock().ok()?;
-        state
-            .sessions
-            .get(sid)
-            .and_then(|cache| cache.commands.clone())
+    pub(crate) fn commands_for_session(
+        &self,
+        sid: &str,
+    ) -> Result<Option<Vec<CommandInfo>>, BackendError> {
+        Ok(self
+            .session_cache(sid)?
+            .and_then(|cache| cache.commands))
     }
 }
 
@@ -1154,7 +1323,7 @@ mod tests {
             lagged.is_err(),
             "no frame from the shut-down generation reaches old subscribers: {lagged:?}"
         );
-        let cache = transport.session_cache("s-1");
+        let cache = transport.session_cache("s-1").expect("shared lock");
         assert!(
             cache.is_none(),
             "the orphaned reader must not fold late frames into shared state: {cache:?}"
@@ -1329,6 +1498,65 @@ mod tests {
         assert!(
             transport.pending.lock().expect("lock").is_empty(),
             "the waiter is dropped on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_blocked_on_the_writer_drops_its_waiter() {
+        // Same blocked-writer setup as the budget test, but the
+        // caller cancels by dropping the future instead of
+        // letting the budget expire: the pending waiter must
+        // still be removed.
+        let (writer_tx, _writer_rx) = mpsc::channel::<Envelope>(1);
+        writer_tx
+            .try_send(Envelope::request(
+                "daemon.status",
+                999,
+                None,
+                serde_json::json!({}),
+            ))
+            .expect("fill the writer queue");
+        let (notif_tx, _) = broadcast::channel::<RawNotif>(1);
+        let transport = Transport {
+            writer: writer_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
+            notifications: notif_tx,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            closed: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::channel(false).0,
+        };
+        let transport = Arc::new(transport);
+        let spawned = Arc::clone(&transport);
+        let handle = tokio::spawn(async move {
+            spawned
+                .request_with_timeout(
+                    "daemon.status",
+                    None,
+                    serde_json::json!({}),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        // Poll (bounded) until the spawned request registers
+        // its waiter and parks on the full writer queue: a
+        // fixed sleep races the spawn under load.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if transport.pending.lock().expect("lock").len() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "waiter was never registered within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            transport.pending.lock().expect("lock").is_empty(),
+            "a cancelled request must not leak its pending waiter"
         );
     }
 

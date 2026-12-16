@@ -141,11 +141,20 @@ const RECONNECT_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// call fails instead of queueing behind a switch whose round
 /// trip is bounded by the transport timeout anyway.
 const SWITCH_LOCK_TIMEOUT: Duration = RECONNECT_LOCK_TIMEOUT;
+/// How many sessions one reconnect re-attaches at once. Kept
+/// well under the writer queue depth (64) so re-attach sends
+/// never sit queued past their budget.
+const REATTACH_CONCURRENCY: usize = 8;
 /// How long one re-attached session may take on reconnect.
 /// The transport bounds each request at the same span; naming
 /// it here keeps the reconnect loop's worst case readable:
 /// one parallel round of this length, not one per session.
 const REATTACH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on pages one history/compaction/message read will
+/// fetch. The edge-advance guards stop a stuck daemon; this
+/// stops an inventive one fabricating ever-advancing seqs
+/// with has_more set from paging the client forever.
+const MAX_HISTORY_PAGES: usize = 10_000;
 
 /// Wire types of a chunked blob upload. Same catalogue gap as fork.
 const BLOB_BEGIN: &str = "blob.begin";
@@ -229,33 +238,42 @@ impl DeferredAgents {
             })
     }
 
+    // Poison policy: never answer success-shaped data (None,
+    // a dropped insert) from a poisoned lock. These helpers
+    // return no Result, so poison propagates as a panic with
+    // the invariant named.
     fn get(&self, sid: &str) -> Option<String> {
         self.by_session
             .lock()
-            .ok()
-            .and_then(|agents| agents.get(sid).cloned())
+            .expect("deferred-agents lock poisoned")
+            .get(sid)
+            .cloned()
     }
 
     fn insert(&self, sid: &str, agent: &str) {
-        if let Ok(mut agents) = self.by_session.lock() {
-            agents.insert(sid.to_owned(), agent.to_owned());
-        }
+        self.by_session
+            .lock()
+            .expect("deferred-agents lock poisoned")
+            .insert(sid.to_owned(), agent.to_owned());
     }
 
     pub(crate) fn remove(&self, sid: &str) {
-        if let Ok(mut agents) = self.by_session.lock() {
-            agents.remove(sid);
-        }
+        self.by_session
+            .lock()
+            .expect("deferred-agents lock poisoned")
+            .remove(sid);
     }
 
     /// Drops the entry only if it still names `agent`: a newer
     /// choice recorded while a switch was in flight must not be
     /// dropped by the older switch completing behind it.
     fn remove_if_match(&self, sid: &str, agent: &str) {
-        if let Ok(mut agents) = self.by_session.lock() {
-            if agents.get(sid).is_some_and(|current| current == agent) {
-                agents.remove(sid);
-            }
+        let mut agents = self
+            .by_session
+            .lock()
+            .expect("deferred-agents lock poisoned");
+        if agents.get(sid).is_some_and(|current| current == agent) {
+            agents.remove(sid);
         }
     }
 }
@@ -481,14 +499,18 @@ impl AmarettoConnection {
 
     #[cfg(unix)]
     fn pending_hello_arc(&self) -> Option<Arc<PendingHello>> {
-        self.pending_hello.lock().ok().and_then(|slot| slot.clone())
+        self.pending_hello
+            .lock()
+            .expect("pending-hello lock poisoned")
+            .clone()
     }
 
     #[cfg(unix)]
     fn clear_pending_hello(&self) {
-        if let Ok(mut slot) = self.pending_hello.lock() {
-            *slot = None;
-        }
+        *self
+            .pending_hello
+            .lock()
+            .expect("pending-hello lock poisoned") = None;
     }
 
     /// Awaits the outstanding hello, if any, and installs its
@@ -660,19 +682,35 @@ impl AmarettoConnection {
                 })?;
                 *slot = Some(transport.clone());
             }
+            // A poisoned attached lock must fail this reconnect,
+            // not hand out a healthy transport that re-attached
+            // nothing.
             let attached: Vec<String> = self
                 .attached
                 .lock()
                 .map(|set| set.iter().cloned().collect())
-                .unwrap_or_default();
-            // Re-attach in parallel: serially, each session
-            // could hold the reconnect lock for a full request
-            // timeout, and every caller queues behind all of it.
+                .map_err(|_| {
+                    BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+                })?;
+            // Re-attach in bounded parallel: serially, each
+            // session could hold the reconnect lock for a full
+            // request timeout, and every caller queues behind
+            // all of it. Unbounded, past roughly the writer
+            // queue depth (64) the re-attach sends sit in the
+            // writer queue inside the 30s budget, time out, and
+            // wedge every later reconnect into the same wall.
+            // Eight in flight keeps the queue draining.
+            let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(REATTACH_CONCURRENCY));
             let mut refused: Option<BackendError> = None;
             let mut tasks = tokio::task::JoinSet::new();
             for sid in attached {
                 let transport = transport.clone();
+                let permits = std::sync::Arc::clone(&permits);
                 tasks.spawn(async move {
+                    let _permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("re-attach semaphore is never closed while held");
                     let body = json!({
                         "replay_limit": HISTORY_REPLAY_LIMIT,
                         "env": {},
@@ -698,7 +736,11 @@ impl AmarettoConnection {
             }
             while let Some(joined) = tasks.join_next().await {
                 match joined {
-                    Ok((sid, Ok(attach))) => transport.note_attach(&sid, &attach),
+                    Ok((sid, Ok(attach))) => {
+                        if let Err(error) = transport.note_attach(&sid, &attach) {
+                            refused.get_or_insert(error);
+                        }
+                    }
                     Ok((sid, Err(error)))
                         if error.kind == ErrorKind::NotFound || error.kind == ErrorKind::Busy =>
                     {
@@ -708,8 +750,20 @@ impl AmarettoConnection {
                         // (the session cache is kept); failing
                         // here would wedge every later call,
                         // delete included, on this generation.
-                        if let Ok(mut set) = self.attached.lock() {
-                            set.remove(&sid);
+                        // A poisoned attached lock fails this
+                        // reconnect (mark_closed + Err below)
+                        // rather than silently keeping a
+                        // session the daemon refused.
+                        match self.attached.lock() {
+                            Ok(mut set) => {
+                                set.remove(&sid);
+                            }
+                            Err(_) => {
+                                refused.get_or_insert(BackendError::new(
+                                    ErrorKind::Transport,
+                                    "amaretto connection lock poisoned",
+                                ));
+                            }
                         }
                     }
                     Ok((_, Err(error))) => {
@@ -791,10 +845,16 @@ impl AmarettoConnection {
         let attach: SessionAttachRes = transport
             .request_typed(amaretto_proto::client::SESSION_ATTACH, Some(sid), body)
             .await?;
-        transport.note_attach(sid, &attach);
-        if let Ok(mut set) = self.attached.lock() {
-            set.insert(sid.to_owned());
-        }
+        transport.note_attach(sid, &attach)?;
+        // A poisoned attached lock must fail loudly: silently
+        // skipping the insert leaves the session unregistered
+        // for every later reconnect while looking attached now.
+        self.attached
+            .lock()
+            .map_err(|_| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+            })?
+            .insert(sid.to_owned());
         Ok(attach)
     }
 
@@ -807,7 +867,7 @@ impl AmarettoConnection {
         sid: &str,
     ) -> Result<Vec<amaretto_proto::client::Prompt>, BackendError> {
         let transport = self.live_transport().await?;
-        if let Some(cache) = transport.session_cache(sid) {
+        if let Some(cache) = transport.session_cache(sid)? {
             if !cache.prompts.is_empty() {
                 return Ok(cache.prompts);
             }
@@ -815,26 +875,26 @@ impl AmarettoConnection {
         Ok(self.attach(sid, 0).await?.prompt.into_iter().collect())
     }
 
-    /// The pending prompt with `prompt_id` of one session. A cache
-    /// that knows other prompts and has never dropped one is
-    /// authoritative: the named prompt is no longer pending, and no
-    /// attach is spent re-reading the session. Once the cap has
-    /// dropped a prompt, a missing id may still be open on the
-    /// daemon, so the lookup asks the daemon instead of answering
-    /// `None`.
+    /// The pending prompt with `prompt_id` of one session. A
+    /// cache hit answers directly. On a miss the lookup always
+    /// asks the daemon by attach: an attach carries a single
+    /// prompt and resets the eviction flag, so a non-empty,
+    /// non-evicted cache never proves the named prompt is gone
+    /// (it may predate every live frame on this connection and
+    /// not be the one attach carried). Answering `None` from
+    /// the cache alone surfaced as a false "no longer pending".
     async fn pending_prompt_for(
         &self,
         sid: &str,
         prompt_id: &str,
     ) -> Result<Option<amaretto_proto::client::Prompt>, BackendError> {
         let transport = self.live_transport().await?;
-        if let Some(cache) = transport.session_cache(sid) {
+        if let Some(cache) = transport.session_cache(sid)? {
             if let Some(prompt) = cache.prompt_by_id(prompt_id) {
                 return Ok(Some(prompt.clone()));
             }
-            if !cache.prompts.is_empty() && !cache.prompts_evicted {
-                return Ok(None);
-            }
+            // On a miss, fall through to attach below: see the
+            // doc comment on why the cache alone proves nothing.
         }
         Ok(self
             .attach(sid, 0)
@@ -882,7 +942,14 @@ impl AmarettoConnection {
     ) -> Result<Option<amaretto_proto::events::Event>, BackendError> {
         let transport = self.live_transport().await?;
         let mut cursor = Some(after_seq);
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > MAX_HISTORY_PAGES {
+                return Err(BackendError::decode(
+                    "amaretto history paging exceeded the page bound",
+                ));
+            }
             let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
                 direction: amaretto_proto::client::HistoryDirection::Newer,
                 cursor,
@@ -1037,7 +1104,7 @@ impl AmarettoConnection {
     /// answer to give.
     async fn session_for_directory(&self, directory: &str) -> Result<String, BackendError> {
         let transport = self.live_transport().await?;
-        if let Some(sid) = transport.session_in_directory(directory) {
+        if let Some(sid) = transport.session_in_directory(directory)? {
             return Ok(sid);
         }
         let body = json_body(&SessionListReq {
@@ -1239,11 +1306,6 @@ fn decode_attachment(file: &PromptFileAttachment) -> Result<DecodedAttachment, B
 struct UploadedAttachment {
     /// Wire attachment for session.input / session.steer.
     wire: ProtoAttachment,
-    /// Image dimensions, when the commit reported them. Mapped
-    /// from the commit for completeness; the harness prompt echo
-    /// carries names only, so nothing downstream reads this yet.
-    #[allow(dead_code)]
-    image: Option<amaretto_proto::core::ImageInfo>,
 }
 
 /// Maps one blob.commit result to the wire attachment, checking
@@ -1252,7 +1314,6 @@ fn committed_attachment(
     commit: &BlobCommitRes,
     name: &str,
     declared_size: u64,
-    image: Option<amaretto_proto::core::ImageInfo>,
 ) -> Result<UploadedAttachment, BackendError> {
     if commit.handle.is_empty() || commit.media_type.is_empty() {
         return Err(BackendError::decode(
@@ -1271,7 +1332,6 @@ fn committed_attachment(
             media_type: commit.media_type.clone(),
             name: name.to_owned(),
         },
-        image,
     })
 }
 
@@ -1294,6 +1354,40 @@ async fn upload_attachment(
         .request_typed(BLOB_BEGIN, None, begin_body)
         .await?;
     let upload_id = begin.upload_id;
+    // Cancellation guard: if this future is dropped after
+    // begin (caller cancels mid-upload), the explicit error
+    // paths below never run, so the guard spawns the abort on
+    // drop. Disarmed once an explicit abort has run or the
+    // commit reply has landed.
+    struct UploadAbortGuard {
+        transport: Option<Transport>,
+        upload_id: String,
+    }
+    impl UploadAbortGuard {
+        fn disarm(&mut self) {
+            self.transport = None;
+        }
+    }
+    impl Drop for UploadAbortGuard {
+        fn drop(&mut self) {
+            if let Some(transport) = self.transport.take() {
+                let upload_id = self.upload_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let body = serde_json::to_value(BlobAbortReq { upload_id })
+                            .unwrap_or_else(|_| json!({}));
+                        let _: Result<Value, BackendError> = transport
+                            .request_typed::<Value>(BLOB_ABORT, None, body)
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+    let mut abort_guard = UploadAbortGuard {
+        transport: Some(transport.clone()),
+        upload_id: upload_id.clone(),
+    };
     let abort = |transport: &Transport, upload_id: String| {
         let transport = transport.clone();
         async move {
@@ -1307,21 +1401,29 @@ async fn upload_attachment(
     let mut offset = 0usize;
     while offset < decoded.bytes.len() {
         let end = (offset + UPLOAD_CHUNK_BYTES).min(decoded.bytes.len());
-        let body = serde_json::to_value(BlobAppendReq {
+        let body = match serde_json::to_value(BlobAppendReq {
             upload_id: upload_id.clone(),
             offset: offset as u64,
             data: base64::prelude::BASE64_STANDARD.encode(&decoded.bytes[offset..end]),
-        })
-        .map_err(|error| BackendError::decode(error.to_string()))?;
+        }) {
+            Ok(body) => body,
+            Err(error) => {
+                abort(transport, upload_id.clone()).await;
+                abort_guard.disarm();
+                return Err(BackendError::decode(error.to_string()));
+            }
+        };
         let appended: BlobAppendRes = match transport.request_typed(BLOB_APPEND, None, body).await {
             Ok(appended) => appended,
             Err(error) => {
                 abort(transport, upload_id.clone()).await;
+                abort_guard.disarm();
                 return Err(error);
             }
         };
         if appended.received != end as u64 {
             abort(transport, upload_id.clone()).await;
+            abort_guard.disarm();
             return Err(BackendError::decode(format!(
                 "amaretto received {} of {} uploaded bytes",
                 appended.received, end
@@ -1329,21 +1431,31 @@ async fn upload_attachment(
         }
         offset = end;
     }
-    let commit_body = serde_json::to_value(BlobCommitReq {
+    let commit_body = match serde_json::to_value(BlobCommitReq {
         upload_id: upload_id.clone(),
-    })
-    .map_err(|error| BackendError::decode(error.to_string()))?;
+    }) {
+        Ok(body) => body,
+        Err(error) => {
+            abort(transport, upload_id.clone()).await;
+            abort_guard.disarm();
+            return Err(BackendError::decode(error.to_string()));
+        }
+    };
     let commit: BlobCommitRes = match transport
         .request_typed(BLOB_COMMIT, None, commit_body)
         .await
     {
         Ok(commit) => commit,
         Err(error) => {
-            abort(transport, upload_id).await;
+            abort(transport, upload_id.clone()).await;
+            abort_guard.disarm();
             return Err(error);
         }
     };
-    committed_attachment(&commit, &decoded.name, declared_size, commit.image)
+    // The commit reply landed: the upload is no longer ours
+    // to abort, whatever validation of the reply says next.
+    abort_guard.disarm();
+    committed_attachment(&commit, &decoded.name, declared_size)
 }
 
 /// Records one session's queue counts and reports whether they moved
@@ -1753,11 +1865,15 @@ impl SessionBackend for AmarettoConnection {
                     "amaretto connection is closed",
                 ))
             } else {
+                // A poisoned version lock is a failure, never a
+                // success-shaped empty version.
                 let version = self
                     .version
                     .lock()
                     .map(|version| version.clone())
-                    .unwrap_or_default();
+                    .map_err(|_| {
+                        BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+                    })?;
                 Ok(BackendInfo { version })
             }
         })
@@ -1825,7 +1941,7 @@ impl SessionBackend for AmarettoConnection {
                     // refreshes by attach. A session never attached
                     // or reported on keeps the empty usage rather
                     // than numbers the daemon never sent us.
-                    let cache = transport.session_cache(&meta.id);
+                    let cache = transport.session_cache(&meta.id)?;
                     catalog::session_record(
                         meta,
                         cache.as_ref().and_then(|cache| cache.status.as_ref()),
@@ -1836,7 +1952,7 @@ impl SessionBackend for AmarettoConnection {
                 })
                 .collect::<Result<_, _>>()?;
             for record in &mut page {
-                record.revert = self.staged_revert(record.id.as_str());
+                record.revert = self.staged_revert(record.id.as_str())?;
                 self.overlay_deferred_agent(record);
             }
             let covered = offset.saturating_add(page.len() as u64);
@@ -1862,7 +1978,7 @@ impl SessionBackend for AmarettoConnection {
                         attach.status.as_ref(),
                         Some(attach.state.turn),
                     )?;
-                    record.revert = self.staged_revert(&sid);
+                    record.revert = self.staged_revert(&sid)?;
                     self.overlay_deferred_agent(&mut record);
                     Ok(record)
                 }
@@ -1894,7 +2010,7 @@ impl SessionBackend for AmarettoConnection {
                         return Err(error);
                     };
                     let mut record = catalog::session_record(meta, None, None)?;
-                    record.revert = self.staged_revert(&sid);
+                    record.revert = self.staged_revert(&sid)?;
                     self.overlay_deferred_agent(&mut record);
                     Ok(record)
                 }
@@ -1973,7 +2089,14 @@ impl SessionBackend for AmarettoConnection {
                 self.attach(&sid, 0).await?;
             }
             let transport = self.live_transport().await?;
+            let mut pages = 0usize;
             loop {
+                pages += 1;
+                if pages > MAX_HISTORY_PAGES {
+                    return Err(BackendError::decode(
+                        "amaretto history paging exceeded the page bound",
+                    ));
+                }
                 let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
                     direction: if descending {
                         amaretto_proto::client::HistoryDirection::Older
@@ -2090,7 +2213,14 @@ impl SessionBackend for AmarettoConnection {
             // zero-record fold it skips itself.
             let mut seen_cursors: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
+            let mut pages = 0usize;
             loop {
+                pages += 1;
+                if pages > MAX_HISTORY_PAGES {
+                    return Err(BackendError::decode(
+                        "amaretto message paging exceeded the page bound",
+                    ));
+                }
                 let page = self.history(message.session(), &query).await?;
                 if let Some(record) = page.records.into_iter().find(|record| is_wanted(record)) {
                     return Ok(record);
@@ -2208,7 +2338,7 @@ impl SessionBackend for AmarettoConnection {
             let sid = self.own_session(session)?;
             let transport = self.live_transport().await?;
             let known = transport
-                .session_cache(&sid)
+                .session_cache(&sid)?
                 .and_then(|cache| cache.state.map(|state| state.turn));
             let was_running = match known {
                 Some(turn) => turn != TurnState::Idle,
@@ -2346,7 +2476,7 @@ impl CatalogBackend for AmarettoConnection {
             // recently, whatever directory was asked about.
             let sid = self.session_for_directory(directory).await?;
             let transport = self.live_transport().await?;
-            match transport.commands_for_session(&sid) {
+            match transport.commands_for_session(&sid)? {
                 Some(commands) => Ok(commands.iter().map(catalog::command_info).collect()),
                 None => Err(BackendError::unsupported(
                     "command catalogs until the daemon pushes commands",
@@ -2714,15 +2844,16 @@ impl InboxBackend for AmarettoConnection {
             let transport = self.live_transport().await?;
             // The request point: the first compaction event
             // past the last seq seen now settles this request.
-            // With nothing seen yet, one attach (replay zero)
-            // seeds the point from the session's last seq.
-            if transport.last_seen_seq(&sid).is_none() {
-                self.attach(&sid, 0).await?;
-            }
+            // Always attach (replay zero) first: a cached seq
+            // can be stale (a compaction that landed after it
+            // but before /compact must not settle this request),
+            // while attach seeds the point from the daemon's
+            // current last seq.
+            self.attach(&sid, 0).await?;
             let after_seq = self
                 .live_transport()
                 .await?
-                .last_seen_seq(&sid)
+                .last_seen_seq(&sid)?
                 .unwrap_or(0);
             let body = serde_json::to_value(SessionCommandReq {
                 text: "/compact".to_owned(),
@@ -2775,7 +2906,7 @@ impl InspectionBackend for AmarettoConnection {
             // one attach returns the last reported status, the same
             // snapshot `pending_prompt` reads.
             let transport = self.live_transport().await?;
-            let cached = transport.session_cache(&sid).and_then(|cache| cache.status);
+            let cached = transport.session_cache(&sid)?.and_then(|cache| cache.status);
             let status = match cached {
                 Some(status) => Some(status),
                 None => self.attach(&sid, 0).await?.status,
@@ -3638,7 +3769,7 @@ mod tests {
             let cached = connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID)
+                .session_cache(SID).expect("shared lock")
                 .map(|cache| cache.live);
             if cached.as_ref().map(block_texts) == Some(vec!["partial".to_owned()]) {
                 folded = true;
@@ -3651,7 +3782,7 @@ mod tests {
             connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID)
+                .session_cache(SID).expect("shared lock")
                 .expect("cache")
                 .live,
             daemon.live_state(SID).expect("daemon live"),
@@ -3674,7 +3805,7 @@ mod tests {
         let cached = connection
             .transport()
             .expect("transport")
-            .session_cache(SID)
+            .session_cache(SID).expect("shared lock")
             .expect("cache after reconnect")
             .live;
         let snapshot = daemon.live_state(SID).expect("daemon live");
@@ -3939,7 +4070,7 @@ mod tests {
             let evicted = connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID)
+                .session_cache(SID).expect("shared lock")
                 .is_some_and(|cache| cache.prompts_evicted);
             if evicted {
                 break;
@@ -4044,6 +4175,92 @@ mod tests {
             .await
             .expect_err("a held switch lock must time out, not queue forever");
         assert_eq!(error.kind, ErrorKind::Timeout);
+    }
+
+    #[test]
+    #[should_panic(expected = "deferred-agents lock poisoned")]
+    fn a_poisoned_deferred_agents_lock_is_not_answered_as_none() {
+        let agents = Arc::new(DeferredAgents::new());
+        let poisoner = Arc::clone(&agents);
+        let handle = std::thread::spawn(move || {
+            let _held = poisoner.by_session.lock().expect("lock");
+            panic!("poison the deferred-agents lock");
+        });
+        assert!(handle.join().is_err(), "the poisoning thread panics");
+        // Must panic (propagate poison), not return None as if
+        // no deferred agent were recorded.
+        let _ = agents.get(SID);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_an_upload_after_begin_aborts_it() {
+        use amaretto_proto::codec::Envelope;
+        let (client_stream, mut server_stream) = tokio::net::UnixStream::pair().expect("pair");
+        let transport = Arc::new(Transport::spawn(client_stream));
+        let (append_seen_tx, append_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let begin = amaretto_proto::codec::read_frame(&mut server_stream)
+                .await
+                .expect("begin read")
+                .expect("begin frame");
+            assert_eq!(begin.t, BLOB_BEGIN);
+            let begin_id = begin.id.expect("begin id");
+            let reply = Envelope::reply_ok(
+                begin_id,
+                serde_json::to_value(BlobBeginRes {
+                    upload_id: "u-cancel".to_owned(),
+                })
+                .expect("begin reply"),
+            );
+            amaretto_proto::codec::write_frame(&mut server_stream, &reply)
+                .await
+                .expect("begin reply write");
+            // Append arrives but is never answered: the client
+            // upload parks here until cancelled.
+            let append = amaretto_proto::codec::read_frame(&mut server_stream)
+                .await
+                .expect("append read")
+                .expect("append frame");
+            assert_eq!(append.t, BLOB_APPEND);
+            let _ = append_seen_tx.send(());
+            let abort = amaretto_proto::codec::read_frame(&mut server_stream)
+                .await
+                .expect("abort read")
+                .expect("abort frame");
+            assert_eq!(abort.t, BLOB_ABORT);
+            let upload_id = abort
+                .body
+                .pointer("/upload_id")
+                .and_then(serde_json::Value::as_str)
+                .expect("abort upload id")
+                .to_owned();
+            let _ = aborted_tx.send(upload_id);
+            if let Some(id) = abort.id {
+                let reply = Envelope::reply_ok(id, serde_json::json!({}));
+                let _ = amaretto_proto::codec::write_frame(&mut server_stream, &reply).await;
+            }
+        });
+        let decoded = DecodedAttachment {
+            bytes: b"hello upload".to_vec(),
+            media_type: "text/plain".to_owned(),
+            name: "note.txt".to_owned(),
+        };
+        let spawned = Arc::clone(&transport);
+        let handle = tokio::spawn(async move { upload_attachment(&spawned, &decoded).await });
+        tokio::time::timeout(Duration::from_secs(5), append_seen_rx)
+            .await
+            .expect("append must arrive within bound")
+            .expect("server task signalled append");
+        handle.abort();
+        let _ = handle.await;
+        let aborted_id = tokio::time::timeout(Duration::from_secs(5), aborted_rx)
+            .await
+            .expect("abort must arrive within bound")
+            .expect("server task signalled abort");
+        assert_eq!(aborted_id, "u-cancel");
+        transport.mark_closed();
+        let _ = server.await;
     }
 
     #[test]
