@@ -52,6 +52,7 @@ use harness_api::CompactionStatus;
 use harness_api::ContentError;
 use harness_api::ContentPart;
 use harness_api::ContentUpdate;
+use harness_api::ContentUpdateError;
 use harness_api::ConversationChange;
 use harness_api::ConversationEntry;
 use harness_api::ConversationEvent;
@@ -79,6 +80,45 @@ use harness_api::Usage;
 use identity::SessionId;
 use identity::SessionKey;
 use serde_json::Value;
+
+/// Builds a ServerEvent through its validating constructor; a
+/// session mismatch (an adapter bug, never trusted wire data alone)
+/// degrades to the bare change with no content, so the supervisor
+/// re-reads instead of applying mismatched content.
+fn checked_server_event(
+    created: Option<f64>,
+    change: harness_api::ServerChange,
+    content: Option<harness_api::ContentUpdate>,
+) -> harness_api::ServerEvent {
+    match harness_api::ServerEvent::new(created, change.clone(), content) {
+        Ok(event) => event,
+        Err(_) => harness_api::ServerEvent::new(created, change, None)
+            .expect("a content-less event cannot mismatch"),
+    }
+}
+
+/// Builds a ContentUpdate through its validating constructor; a
+/// session mismatch degrades the event to a translation error, which
+/// the supervisor answers with a history re-read (OC-13#13).
+fn checked_content_update(
+    session: identity::SessionId,
+    message: identity::MessageId,
+    streamed: bool,
+    event: Result<Option<harness_api::ConversationEvent>, harness_api::ContentUpdateError>,
+) -> harness_api::ContentUpdate {
+    match harness_api::ContentUpdate::new(session.clone(), message.clone(), streamed, event) {
+        Ok(update) => update,
+        Err(_) => harness_api::ContentUpdate::new(
+            session,
+            message,
+            streamed,
+            Err(harness_api::ContentUpdateError::new(
+                "translated content belonged to another session",
+            )),
+        )
+        .expect("an error event cannot mismatch"),
+    }
+}
 
 /// One projected record plus the seq of the event that produced it.
 /// Paging keys on the seq because most events produce zero or one
@@ -549,16 +589,16 @@ fn script_overflow_event(
     message: &MessageId,
     synthetic: &str,
 ) -> ServerEvent {
-    ServerEvent {
+    checked_server_event(
         created,
-        change: ServerChange::Other,
-        content: Some(LiveTranslator::content_update(
+        ServerChange::Other,
+        Some(LiveTranslator::content_update(
             session,
             event,
             message.clone(),
             ConversationChange::Diagnostic(diagnostic("script-children-overflow", synthetic)),
         )),
-    }
+    )
 }
 
 /// The running child a script-call-started event opens: the same
@@ -1642,11 +1682,7 @@ impl LiveTranslator {
     pub(crate) fn translate_live(&self, session: &SessionKey, frame: LiveFrame) -> ServerEvent {
         let sid = session.session().clone();
         let turn = self.current_turn(session.session().as_str());
-        let plain = |change: ServerChange| ServerEvent {
-            created: None,
-            change,
-            content: None,
-        };
+        let plain = |change: ServerChange| checked_server_event(None, change, None);
         match frame {
             LiveFrame::Activity { text } => plain(ServerChange::LiveActivity {
                 session: sid,
@@ -1718,11 +1754,7 @@ impl LiveTranslator {
     /// client), and view kinds this build does not interpret (kept as
     /// Other with the server's kind string).
     pub(crate) fn translate_view(&self, session: &SessionKey, view: ViewFrame) -> ServerEvent {
-        let plain = |change: ServerChange| ServerEvent {
-            created: None,
-            change,
-            content: None,
-        };
+        let plain = |change: ServerChange| checked_server_event(None, change, None);
         let turn = self.current_turn(session.session().as_str());
         if let Some(change) = self.turn_diff(session, &view.kind, &view.body) {
             return plain(change);
@@ -1794,18 +1826,13 @@ impl LiveTranslator {
             identity::MessageId::try_new("event").expect("fallback id is valid")
         });
         let outcome = NativeEventId::try_new(session.clone(), format!("event-{}", event.seq))
-            .map_err(|error| error.to_string())
+            .map_err(|error| ContentUpdateError::new(error.to_string()))
             .and_then(|native| {
                 ConversationEvent::new(Some(native), change)
                     .map(Some)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| ContentUpdateError::new(error.to_string()))
             });
-        ContentUpdate {
-            session: session.session().clone(),
-            message,
-            streamed: false,
-            event: outcome,
-        }
+        checked_content_update(session.session().clone(), message, false, outcome)
     }
 
     fn entry_update(
@@ -1874,11 +1901,7 @@ impl LiveTranslator {
     pub(crate) fn translate(&mut self, session: &SessionKey, event: &Event) -> ServerEvent {
         let created = parse_ts_ms(&event.ts);
         let sid: SessionId = session.session().clone();
-        let plain = |change: ServerChange| ServerEvent {
-            created,
-            change,
-            content: None,
-        };
+        let plain = |change: ServerChange| checked_server_event(created, change, None);
         match event.kind.as_str() {
             amaretto_proto::events::USER_MESSAGE
             | amaretto_proto::events::NOTICE
@@ -1896,11 +1919,11 @@ impl LiveTranslator {
                     Some(DecodedRecord {
                         record: HistoryRecord::Entry(entry),
                         ..
-                    }) => ServerEvent {
+                    }) => checked_server_event(
                         created,
-                        change: ServerChange::Other,
-                        content: Some(self.entry_update(session, event, *entry)),
-                    },
+                        ServerChange::Other,
+                        Some(self.entry_update(session, event, *entry)),
+                    ),
                     _ => plain(ServerChange::Other),
                 }
             }
@@ -1911,11 +1934,7 @@ impl LiveTranslator {
                 let entry = assistant_entry(session, event, &payload);
                 self.register_assistant(session, &entry);
                 let update = self.entry_update(session, event, entry);
-                ServerEvent {
-                    created,
-                    change: ServerChange::Other,
-                    content: Some(update),
-                }
+                checked_server_event(created, ServerChange::Other, Some(update))
             }
             amaretto_proto::events::TOOL_STARTED => {
                 let Some(payload) = payload_of::<ToolStartedPayload>(event) else {
@@ -1923,20 +1942,22 @@ impl LiveTranslator {
                 };
                 let loc_key = (sid.as_str().to_owned(), payload.tool_call_id.clone());
                 let Some(loc) = self.tools.get(&loc_key).cloned() else {
-                    return ServerEvent {
+                    return checked_server_event(
                         created,
-                        change: ServerChange::Other,
-                        content: Some(ContentUpdate {
-                            session: sid,
-                            message: identity::MessageId::try_new(format!("event-{}", event.seq))
+                        ServerChange::Other,
+                        Some(checked_content_update(
+                            sid,
+                            identity::MessageId::try_new(format!("event-{}", event.seq))
                                 .unwrap_or_else(|_| {
                                     identity::MessageId::try_new("event")
                                         .expect("fallback id is valid")
                                 }),
-                            streamed: false,
-                            event: Err("tool-started without assistant context".to_owned()),
-                        }),
-                    };
+                            false,
+                            Err(ContentUpdateError::new(
+                                "tool-started without assistant context",
+                            )),
+                        )),
+                    );
                 };
                 let change = Self::tool_target(&loc, &payload.tool_call_id).map(|target| {
                     ConversationChange::ToolCalled {
@@ -1946,10 +1967,10 @@ impl LiveTranslator {
                     }
                 });
                 let message = loc.message.clone();
-                ServerEvent {
+                checked_server_event(
                     created,
-                    change: ServerChange::Other,
-                    content: Some(Self::content_update(
+                    ServerChange::Other,
+                    Some(Self::content_update(
                         session,
                         event,
                         message,
@@ -1958,7 +1979,7 @@ impl LiveTranslator {
                             &payload.tool_call_id,
                         ))),
                     )),
-                }
+                )
             }
             amaretto_proto::events::TOOL_RESULT => {
                 let Some(payload) = payload_of::<ToolResultPayload>(event) else {
@@ -1995,16 +2016,16 @@ impl LiveTranslator {
                     self.script_children.get(&key).map_or(&[], Vec::as_slice);
                 let primary = match Self::children_change(&parent, &payload.parent_call_id, current)
                 {
-                    Ok(change) => ServerEvent {
+                    Ok(change) => checked_server_event(
                         created,
-                        change: ServerChange::Other,
-                        content: Some(Self::content_update(
+                        ServerChange::Other,
+                        Some(Self::content_update(
                             session,
                             event,
                             message.clone(),
                             change,
                         )),
-                    },
+                    ),
                     Err(_) => plain(ServerChange::Other),
                 };
                 if dropped {
@@ -2038,18 +2059,17 @@ impl LiveTranslator {
                     let applied = settle_script_child(children, &synthetic, &payload);
                     let primary =
                         match Self::children_change(&parent, &payload.parent_call_id, children) {
-                            Ok(change) => ServerEvent {
+                            Ok(change) => checked_server_event(
                                 created,
-                                change: self
-                                    .turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
+                                self.turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
                                     .unwrap_or(ServerChange::ToolFinished { session: sid }),
-                                content: Some(Self::content_update(
+                                Some(Self::content_update(
                                     session,
                                     event,
                                     message.clone(),
                                     change,
                                 )),
-                            },
+                            ),
                             Err(_) => plain(ServerChange::Other),
                         };
                     (primary, !applied)
@@ -2137,11 +2157,11 @@ impl LiveTranslator {
                     EntryContent::Idle { outcome, error },
                 );
                 let update = self.entry_update(session, event, entry);
-                ServerEvent {
+                checked_server_event(
                     created,
-                    change: ServerChange::SessionIdle { session: sid },
-                    content: Some(update),
-                }
+                    ServerChange::SessionIdle { session: sid },
+                    Some(update),
+                )
             }
             amaretto_proto::events::COMPACTION => {
                 let mut projector = Projector {
@@ -2157,11 +2177,11 @@ impl LiveTranslator {
                     Some(DecodedRecord {
                         record: HistoryRecord::Entry(entry),
                         ..
-                    }) => ServerEvent {
+                    }) => checked_server_event(
                         created,
-                        change: ServerChange::CompactionEnded { session: sid },
-                        content: Some(self.entry_update(session, event, *entry)),
-                    },
+                        ServerChange::CompactionEnded { session: sid },
+                        Some(self.entry_update(session, event, *entry)),
+                    ),
                     _ => plain(ServerChange::Other),
                 }
             }
@@ -2235,16 +2255,16 @@ impl LiveTranslator {
                         );
                         self.entry_update(session, event, entry)
                     });
-                    ServerEvent {
+                    checked_server_event(
                         created,
-                        change: ServerChange::TurnNote {
+                        ServerChange::TurnNote {
                             session: sid,
                             source: payload.source,
                             reference: payload.reference,
                             text: payload.text,
                         },
                         content,
-                    }
+                    )
                 }
                 None => plain(ServerChange::Undecodable(event.kind.clone())),
             },
@@ -2332,16 +2352,16 @@ impl LiveTranslator {
             return None;
         }
         let change = Self::children_change(parent, parent_call_id, &children).ok()?;
-        Some(ServerEvent {
+        Some(checked_server_event(
             created,
-            change: ServerChange::Other,
-            content: Some(Self::content_update(
+            ServerChange::Other,
+            Some(Self::content_update(
                 session,
                 event,
                 parent.message.clone(),
                 change,
             )),
-        })
+        ))
     }
 
     fn tool_result(
@@ -2354,19 +2374,20 @@ impl LiveTranslator {
         let sid = session.session().clone();
         let tool_key = (sid.as_str().to_owned(), payload.tool_call_id.clone());
         let Some(loc) = self.tools.get(&tool_key).cloned() else {
-            return ServerEvent {
+            return checked_server_event(
                 created,
-                change: ServerChange::Other,
-                content: Some(ContentUpdate {
-                    session: sid,
-                    message: identity::MessageId::try_new(format!("event-{}", event.seq))
-                        .unwrap_or_else(|_| {
-                            identity::MessageId::try_new("event").expect("fallback id is valid")
-                        }),
-                    streamed: false,
-                    event: Err("tool-result without assistant context".to_owned()),
-                }),
-            };
+                ServerChange::Other,
+                Some(checked_content_update(
+                    sid,
+                    identity::MessageId::try_new(format!("event-{}", event.seq)).unwrap_or_else(
+                        |_| identity::MessageId::try_new("event").expect("fallback id is valid"),
+                    ),
+                    false,
+                    Err(ContentUpdateError::new(
+                        "tool-result without assistant context",
+                    )),
+                )),
+            );
         };
         // A result settles the call: drop its location so a
         // duplicate or late result cannot settle it twice and the
@@ -2419,18 +2440,13 @@ impl LiveTranslator {
             }
         });
         let host_event = match change {
-            Ok(change) => ServerEvent {
+            Ok(change) => checked_server_event(
                 created,
-                change: self
-                    .turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
+                self.turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
                     .unwrap_or(ServerChange::ToolFinished { session: sid }),
-                content: Some(Self::content_update(session, event, message, change)),
-            },
-            Err(_) => ServerEvent {
-                created,
-                change: ServerChange::Other,
-                content: None,
-            },
+                Some(Self::content_update(session, event, message, change)),
+            ),
+            Err(_) => checked_server_event(created, ServerChange::Other, None),
         };
         match children_event {
             Some(children_event) => {
@@ -2899,7 +2915,9 @@ mod tests {
         match diff_event.content {
             Some(update) => assert_eq!(
                 update.event,
-                Err("tool-result without assistant context".to_owned()),
+                Err(ContentUpdateError::new(
+                    "tool-result without assistant context"
+                )),
                 "the no-context error drives a history re-read"
             ),
             None => panic!("late duplicate must surface the no-context error"),

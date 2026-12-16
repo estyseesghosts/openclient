@@ -94,7 +94,15 @@ pub struct PairOutcome {
     pub updated_existing: bool,
 }
 
-/// Why pairing did not complete. Nothing was stored in any case.
+/// Why pairing did not complete.
+///
+/// Failures before the profile commit store nothing. After the
+/// commit, displaced-secret deletion, credential settling and
+/// selection are best-effort (their journals finish the work on the
+/// next recovery), so the only post-commit error is a successor
+/// check finding the profile was changed by someone else: then the
+/// stored profile is not the one this call committed, and retrying
+/// pairing re-reads it (OC-13#4).
 #[derive(Debug, Error)]
 pub enum PairError {
     /// The link could not be parsed.
@@ -217,14 +225,18 @@ pub async fn pair(
             .compare_and_put_profile(server, &snapshot, &profile)
             .map_err(ProfileError::from)
     })?;
-    crate::delete_displaced_secret(secrets, server, previous.as_ref(), &profile)?;
-    crate::registry::settle_credentials_locked(store, secrets)?;
+    // Post-commit cleanup is best-effort: the profile is stored and
+    // verified, and the credential journal settles on the next
+    // recovery. Reporting failure here would claim nothing was
+    // stored when it was (OC-13#4).
+    let _ = crate::delete_displaced_secret(secrets, server, previous.as_ref(), &profile);
+    let _ = crate::registry::settle_credentials_locked(store, secrets);
     drop(lock);
     let committed = store.profile_snapshot(server).map_err(ProfileError::from)?;
     if !crate::is_committed_successor(&snapshot, &committed, &profile) {
         return Err(ProfileError::from(storage_redb::StorageError::ProfileChanged).into());
     }
-    crate::select_server(store, server)?;
+    let _ = crate::select_server(store, server);
     Ok(PairOutcome {
         resolved: ResolvedServer::new(
             server,

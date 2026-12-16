@@ -976,6 +976,12 @@ impl domain::JobBackend for OpenCodeConnection {
     fn cancel<'a>(&'a self, job: &'a str) -> Pending<'a, ()> {
         unit(Box::pin(self.client.cancel_job(job)))
     }
+    // OpenCode job ids are server-generated and globally unique, so
+    // the qualified cancel delegates explicitly (OC-13#1) instead of
+    // relying on a permissive trait default.
+    fn cancel_at<'a>(&'a self, _target: &'a OperationTarget, job: &'a str) -> Pending<'a, ()> {
+        self.cancel(job)
+    }
     fn background_tools<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
         unit(Box::pin(self.client.background_tools(target)))
     }

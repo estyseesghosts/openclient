@@ -67,5 +67,9 @@ pub use unsupported::open_external_url;
 pub use unsupported::UnverifiedSecretStore;
 #[cfg(not(any(windows, target_os = "linux")))]
 pub use unsupported::UnverifiedSecretStore as PlatformSecretStore;
-#[cfg(not(windows))]
+// OC-13#16: the unverified-stub status is exported only where no
+// real store exists (matching the PlatformSecretStore alias gates),
+// so Linux diagnostics never report a working SecretServiceStore as
+// the unverified stub.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub use unsupported::PLATFORM_STATUS;

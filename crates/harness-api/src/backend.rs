@@ -115,7 +115,26 @@ impl ErrorKind {
     }
 }
 
-/// A failed request. Adapters redact and bound `message` before building one.
+/// Maximum bytes retained for a BackendError message.
+pub const MAX_BACKEND_ERROR_MESSAGE_BYTES: usize = 4096;
+/// Maximum conflict paths retained on a rewind-conflict error.
+pub const MAX_BACKEND_ERROR_CONFLICTS: usize = 128;
+
+/// Truncates diagnostic text to limit bytes at a character boundary.
+fn bound_text(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\u{2026}", &text[..end])
+}
+
+/// A failed request. The constructors bound the message (and, for
+/// rewind conflicts, the retained path list); the public fields stay
+/// readable for the many callers and match arms written against them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendError {
     /// Semantic failure class.
@@ -154,7 +173,7 @@ impl BackendError {
         Self {
             kind,
             status: None,
-            message: message.into(),
+            message: bound_text(&message.into(), MAX_BACKEND_ERROR_MESSAGE_BYTES),
             too_large: false,
             conflicts: Vec::new(),
         }
@@ -173,19 +192,36 @@ impl BackendError {
     /// rewind with force (`RewindOptions::force`) to override.
     #[must_use]
     pub fn rewind_conflict(files: Vec<String>) -> Self {
-        // The typed conflicts payload is exact, so a force retry
-        // can act on the real paths. Only the human-readable
-        // message truncates each name, marked with an ellipsis.
-        let display: Vec<String> = files.iter().map(|file| display_name(file)).collect();
-        Self {
-            kind: ErrorKind::Conflict,
-            status: None,
-            message: format!(
+        // Both payloads are bounded (OC-13#7): the retained paths
+        // cap at MAX_BACKEND_ERROR_CONFLICTS and the joined message
+        // caps as a whole, with the total noted when truncated.
+        let total = files.len();
+        let mut retained = files;
+        retained.truncate(MAX_BACKEND_ERROR_CONFLICTS);
+        let display: Vec<String> = retained.iter().map(|file| display_name(file)).collect();
+        // Bound the joined message as a whole, not only each name:
+        // thousands of short paths would otherwise mint a multi-MB
+        // error that is then cloned through every propagation hop.
+        let mut message = bound_text(
+            &format!(
                 "rewind conflicts with changed files: {}",
                 display.join(", ")
             ),
+            MAX_BACKEND_ERROR_MESSAGE_BYTES,
+        );
+        if total > retained.len() {
+            message.push_str(&format!(
+                " (\u{2026}and {} more, {} total)",
+                total - retained.len(),
+                total
+            ));
+        }
+        Self {
+            kind: ErrorKind::Conflict,
+            status: None,
+            message,
             too_large: false,
-            conflicts: files,
+            conflicts: retained,
         }
     }
 
@@ -206,6 +242,10 @@ impl std::fmt::Display for BackendError {
 }
 
 impl std::error::Error for BackendError {}
+
+/// The one absent-capability sentinel the default sub-backend getters
+/// return, so coherence checks can recognize it by identity.
+static UNSUPPORTED_BACKEND: Unsupported = Unsupported;
 
 /// What a connected server reports about itself.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -635,13 +675,15 @@ pub trait JobBackend: Send + Sync {
     ///
     /// Job ids alone are a bare-string convention and repeat across
     /// sessions on some harnesses, so a caller that captured a
-    /// session passes its target alongside the id. The default
-    /// delegates to the bare-id cancel for harnesses whose job ids
-    /// are globally unique; harnesses whose ids repeat override this
-    /// and address the job in the target session, refusing a
-    /// qualified id that names a different session.
-    fn cancel_at<'a>(&'a self, _target: &'a OperationTarget, job: &'a str) -> Pending<'a, ()> {
-        self.cancel(job)
+    /// session passes its target alongside the id. The default fails
+    /// closed with unsupported rather than delegating to the bare-id
+    /// cancel: an adapter whose ids repeat across sessions must
+    /// override this and address the job in the target session,
+    /// refusing a qualified id that names a different session. Only
+    /// an adapter whose job ids are proven globally unique may
+    /// override this by delegating to the bare-id cancel.
+    fn cancel_at<'a>(&'a self, _target: &'a OperationTarget, _job: &'a str) -> Pending<'a, ()> {
+        unsupported("cancelling jobs")
     }
     /// Moves the session's running tools to the background.
     fn background_tools<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
@@ -1122,38 +1164,113 @@ impl PromptPolicy {
 }
 
 /// One connection: sessions plus whichever capabilities the adapter has.
+///
+/// Publication contract (OC-13#8): supports is the publication half
+/// and the sub-backend getters are the implementation half. The one
+/// hard rule is one-directional: a feature must never be reported
+/// supported while the sub-backend that backs it still returns the
+/// unsupported sentinel, because its calls can then only fail. The
+/// reverse is not incoherence: a present sub-backend object (often
+/// the connection itself) implements each method individually and
+/// may still report unsupported per method, and some features are
+/// version-gated at runtime. supports_coherence_violations checks
+/// exactly the hard rule and nothing else, so it is truthful for
+/// real adapters; adapters run it in their contract tests.
+///
+/// Precedence for the rewind/goal models: the rewind_model and
+/// goal_model accessors win over the matching PromptPolicy fields.
+/// The defaults derive the accessors from the policy, so an adapter
+/// should override one source or the other, not both divergently.
 pub trait Connection: SessionBackend {
     /// Whether the adapter offers a feature at all. Nothing is assumed.
     fn supports(&self, _feature: Feature) -> bool {
         false
     }
+    /// Features reported supported whose backing sub-backend getter
+    /// still returns the unsupported sentinel: every call into them
+    /// can only fail, so the publication is certainly wrong. The
+    /// reverse (a present sub-backend behind an unsupported feature)
+    /// is not listed: presence says nothing about individual
+    /// methods, and features may be gated per version. Features with
+    /// no single sub-backend (side questions ride the session
+    /// backend) are not listed.
+    fn supports_coherence_violations(&self) -> Vec<Feature> {
+        use std::ptr::eq as ptr_eq;
+        let management = !ptr_eq(self.management(), &UNSUPPORTED_BACKEND);
+        let catalogs = !ptr_eq(self.catalogs(), &UNSUPPORTED_BACKEND);
+        let interactions = !ptr_eq(self.interactions(), &UNSUPPORTED_BACKEND);
+        let inbox = !ptr_eq(self.inbox(), &UNSUPPORTED_BACKEND);
+        let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
+        let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
+        let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
+        let backed: [(Feature, bool); 21] = [
+            (Feature::SessionEditing, management),
+            (Feature::Fork, management),
+            (Feature::ModelSelection, management),
+            (Feature::AgentSelection, management),
+            (Feature::ReadReceipts, management),
+            (Feature::HistoryRevert, management),
+            (Feature::NativeReview, management),
+            (Feature::Models, catalogs),
+            (Feature::Agents, catalogs),
+            (Feature::Mcp, catalogs),
+            (Feature::Interactions, interactions),
+            (Feature::LocationForms, interactions),
+            (Feature::LocationFormEvents, interactions),
+            (Feature::Inbox, inbox),
+            (Feature::Compaction, inbox),
+            (Feature::Jobs, jobs),
+            (Feature::BackgroundTools, jobs),
+            (Feature::Shell, jobs),
+            (Feature::Rewind, rewind),
+            (Feature::Diff, inspection),
+            (Feature::FileSearch, inspection),
+        ];
+        let mut violations: Vec<Feature> = backed
+            .into_iter()
+            .filter(|(feature, present)| self.supports(*feature) && !*present)
+            .map(|(feature, _)| feature)
+            .collect();
+        // Goals, UsageLimits and PermissionPolicy are inspection
+        // backed too; the same one-directional rule applies.
+        for feature in [
+            Feature::UsageLimits,
+            Feature::Goals,
+            Feature::PermissionPolicy,
+        ] {
+            if self.supports(feature) && !inspection {
+                violations.push(feature);
+            }
+        }
+        violations
+    }
     /// Session management.
     fn management(&self) -> &dyn ManagementBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// Location catalogs.
     fn catalogs(&self) -> &dyn CatalogBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// Permissions and forms.
     fn interactions(&self) -> &dyn InteractionBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// The server input queue.
     fn inbox(&self) -> &dyn InboxBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// Shells and jobs.
     fn jobs(&self) -> &dyn JobBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// Rewinds.
     fn rewind(&self) -> &dyn RewindBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// Workspace inspection.
     fn inspection(&self) -> &dyn InspectionBackend {
-        &Unsupported
+        &UNSUPPORTED_BACKEND
     }
     /// Whether a steer should also move running tools to the background, as
     /// OpenCode's clients do. No other harness inherits this.
@@ -1370,7 +1487,9 @@ mod tests {
     }
 
     #[test]
-    fn cancel_at_carries_the_owning_target_to_the_adapter() {
+    fn cancel_at_fails_closed_by_default() {
+        // Regression for OC-13#1: the default must not delegate to the
+        // bare-id cancel, whose id may repeat in another session.
         let fake = JobFake {
             cancelled: std::sync::Mutex::new(Vec::new()),
         };
@@ -1379,8 +1498,276 @@ mod tests {
             identity::BindingRevision::new(1),
             identity::ConnectionEpoch::new(1),
         );
-        poll_ready(fake.cancel_at(&target, "job-1")).expect("cancel delegates by default");
-        assert_eq!(fake.cancelled.lock().expect("lock").as_slice(), ["job-1"]);
+        let error = poll_ready(fake.cancel_at(&target, "job-1"))
+            .expect_err("default cancel_at must fail closed");
+        assert_eq!(error.kind, ErrorKind::Incompatible);
+        assert!(fake.cancelled.lock().expect("lock").is_empty());
+        // An adapter with globally unique ids opts in explicitly.
+        struct UniqueFake;
+        impl JobBackend for UniqueFake {
+            fn cancel_at<'a>(
+                &'a self,
+                _target: &'a OperationTarget,
+                job: &'a str,
+            ) -> Pending<'a, ()> {
+                Box::pin(async move {
+                    assert_eq!(job, "job-1");
+                    Ok(())
+                })
+            }
+        }
+        poll_ready(UniqueFake.cancel_at(&target, "job-1")).expect("explicit override works");
+    }
+
+    #[test]
+    fn error_constructors_bound_message_and_conflicts() {
+        // Regression for OC-13#7.
+        let error = BackendError::new(ErrorKind::ServerFailure, "x".repeat(100_000));
+        assert!(error.message.len() <= super::MAX_BACKEND_ERROR_MESSAGE_BYTES + 3);
+        let files: Vec<String> = (0..10_000).map(|index| format!("file-{index}")).collect();
+        let error = BackendError::rewind_conflict(files);
+        assert_eq!(error.conflicts.len(), super::MAX_BACKEND_ERROR_CONFLICTS);
+        assert!(error.message.len() < 8192);
+        assert!(error.message.contains("10000 total"));
+    }
+
+    struct EmptyEvents;
+    impl super::EventSource for EmptyEvents {
+        fn next(&mut self) -> super::NextEvent<'_> {
+            Box::pin(async move { None })
+        }
+    }
+
+    /// A connection that publishes Jobs but leaves jobs() at the
+    /// unsupported sentinel: the incoherence OC-13#8 describes.
+    struct IncoherentConnection {
+        jobs: JobFake,
+    }
+    impl super::SessionBackend for IncoherentConnection {
+        fn info(&self) -> Pending<'_, super::BackendInfo> {
+            super::unsupported("info")
+        }
+        fn events(&self) -> Pending<'_, Box<dyn super::EventSource>> {
+            Box::pin(async move { Ok(Box::new(EmptyEvents) as Box<dyn super::EventSource>) })
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            _filter: &'a super::SessionFilter,
+        ) -> Pending<'a, super::SessionPage> {
+            super::unsupported("list")
+        }
+        fn session<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, super::SessionRecord> {
+            super::unsupported("session")
+        }
+        fn create_session<'a>(
+            &'a self,
+            _new: &'a super::NewSession,
+        ) -> Pending<'a, super::SessionRecord> {
+            super::unsupported("create")
+        }
+        fn history<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _query: &'a super::HistoryQuery,
+        ) -> Pending<'a, super::HistoryPage> {
+            super::unsupported("history")
+        }
+        fn message<'a>(
+            &'a self,
+            _message: &'a super::MessageKey,
+        ) -> Pending<'a, super::HistoryRecord> {
+            super::unsupported("message")
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            _target: &'a OperationTarget,
+            _draft: &'a super::PromptDraft,
+        ) -> Pending<'a, super::InboxUser> {
+            super::unsupported("prompt")
+        }
+        fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+            super::unsupported("interrupt")
+        }
+    }
+    impl super::Connection for IncoherentConnection {
+        fn supports(&self, feature: Feature) -> bool {
+            matches!(
+                feature,
+                Feature::Jobs | Feature::BackgroundTools | Feature::Shell
+            )
+        }
+        fn jobs(&self) -> &dyn JobBackend {
+            &self.jobs
+        }
+    }
+
+    #[test]
+    fn supports_publication_must_agree_with_sub_backends() {
+        use super::Connection as _;
+        // Regression for OC-13#8: supports(Jobs) with the sentinel
+        // jobs() is a violation; backing jobs() coherently clears it.
+        let incoherent = IncoherentConnection {
+            jobs: JobFake {
+                cancelled: std::sync::Mutex::new(Vec::new()),
+            },
+        };
+        // jobs() here returns the fake, so Jobs is coherent; Shell is
+        // not reported, matching the fake backend present. The
+        // sentinel case is the bare default connection:
+        struct BareConnection(IncoherentConnection);
+        impl super::SessionBackend for BareConnection {
+            fn info(&self) -> Pending<'_, super::BackendInfo> {
+                self.0.info()
+            }
+            fn events(&self) -> Pending<'_, Box<dyn super::EventSource>> {
+                self.0.events()
+            }
+            fn list_sessions<'a>(
+                &'a self,
+                filter: &'a super::SessionFilter,
+            ) -> Pending<'a, super::SessionPage> {
+                self.0.list_sessions(filter)
+            }
+            fn session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, super::SessionRecord> {
+                self.0.session(session)
+            }
+            fn create_session<'a>(
+                &'a self,
+                new: &'a super::NewSession,
+            ) -> Pending<'a, super::SessionRecord> {
+                self.0.create_session(new)
+            }
+            fn history<'a>(
+                &'a self,
+                session: &'a SessionKey,
+                query: &'a super::HistoryQuery,
+            ) -> Pending<'a, super::HistoryPage> {
+                self.0.history(session, query)
+            }
+            fn message<'a>(
+                &'a self,
+                message: &'a super::MessageKey,
+            ) -> Pending<'a, super::HistoryRecord> {
+                self.0.message(message)
+            }
+            fn send_prompt<'a>(
+                &'a self,
+                target: &'a OperationTarget,
+                draft: &'a super::PromptDraft,
+            ) -> Pending<'a, super::InboxUser> {
+                self.0.send_prompt(target, draft)
+            }
+            fn interrupt<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, bool> {
+                self.0.interrupt(session)
+            }
+        }
+        impl super::Connection for BareConnection {
+            fn supports(&self, feature: Feature) -> bool {
+                matches!(
+                    feature,
+                    Feature::Jobs | Feature::BackgroundTools | Feature::Shell
+                )
+            }
+            // jobs() deliberately left at the sentinel default.
+        }
+        let bare = BareConnection(IncoherentConnection {
+            jobs: JobFake {
+                cancelled: std::sync::Mutex::new(Vec::new()),
+            },
+        });
+        assert_eq!(
+            bare.supports_coherence_violations(),
+            vec![Feature::Jobs, Feature::BackgroundTools, Feature::Shell],
+            "publishing Jobs over the sentinel must be flagged"
+        );
+        assert!(
+            incoherent.supports_coherence_violations().is_empty(),
+            "backing Jobs with a real sub-backend is coherent: {:?}",
+            incoherent.supports_coherence_violations()
+        );
+        // Real adapters return themselves from every getter while
+        // supports() publishes a subset (OpenCode: inspection is
+        // present but UsageLimits/PermissionPolicy are not; Codex:
+        // Goals tracks the live version). The reverse direction is
+        // not a violation, so both patterns must pass clean.
+        struct FakeInspection;
+        impl InspectionBackend for FakeInspection {}
+        struct SubsetConnection {
+            inspection: FakeInspection,
+            goals_by_version: bool,
+        }
+        impl super::SessionBackend for SubsetConnection {
+            fn info(&self) -> Pending<'_, super::BackendInfo> {
+                super::unsupported("info")
+            }
+            fn events(&self) -> Pending<'_, Box<dyn super::EventSource>> {
+                Box::pin(async move { Ok(Box::new(EmptyEvents) as Box<dyn super::EventSource>) })
+            }
+            fn list_sessions<'a>(
+                &'a self,
+                _filter: &'a super::SessionFilter,
+            ) -> Pending<'a, super::SessionPage> {
+                super::unsupported("list")
+            }
+            fn session<'a>(
+                &'a self,
+                _session: &'a SessionKey,
+            ) -> Pending<'a, super::SessionRecord> {
+                super::unsupported("session")
+            }
+            fn create_session<'a>(
+                &'a self,
+                _new: &'a super::NewSession,
+            ) -> Pending<'a, super::SessionRecord> {
+                super::unsupported("create")
+            }
+            fn history<'a>(
+                &'a self,
+                _session: &'a SessionKey,
+                _query: &'a super::HistoryQuery,
+            ) -> Pending<'a, super::HistoryPage> {
+                super::unsupported("history")
+            }
+            fn message<'a>(
+                &'a self,
+                _message: &'a super::MessageKey,
+            ) -> Pending<'a, super::HistoryRecord> {
+                super::unsupported("message")
+            }
+            fn send_prompt<'a>(
+                &'a self,
+                _target: &'a OperationTarget,
+                _draft: &'a super::PromptDraft,
+            ) -> Pending<'a, super::InboxUser> {
+                super::unsupported("prompt")
+            }
+            fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+                super::unsupported("interrupt")
+            }
+        }
+        impl super::Connection for SubsetConnection {
+            fn supports(&self, feature: Feature) -> bool {
+                match feature {
+                    Feature::Diff => true,
+                    Feature::Goals => self.goals_by_version,
+                    _ => false,
+                }
+            }
+            fn inspection(&self) -> &dyn InspectionBackend {
+                &self.inspection
+            }
+        }
+        for goals_by_version in [true, false] {
+            let subset = SubsetConnection {
+                inspection: FakeInspection,
+                goals_by_version,
+            };
+            assert!(
+                subset.supports_coherence_violations().is_empty(),
+                "present inspection behind unsupported UsageLimits/PermissionPolicy, and version-gated Goals, are coherent: {:?}",
+                subset.supports_coherence_violations()
+            );
+        }
     }
 
     #[test]

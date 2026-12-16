@@ -23,7 +23,12 @@ pub const PLATFORM_STATUS: &str =
 /// `open()` always fails. The [`SecretStore`] implementation is present so the
 /// type can still be named by shared application code, but no instance can be
 /// constructed through the public API.
-pub struct UnverifiedSecretStore;
+pub struct UnverifiedSecretStore {
+    // OC-13#16: a private field makes the type non-constructible
+    // outside this crate, so the documented "no instance can be
+    // constructed through the public API" is true, not just intended.
+    _sealed: (),
+}
 
 impl UnverifiedSecretStore {
     /// Refuses to open because this platform has no tested adapter.
@@ -97,7 +102,7 @@ mod tests {
 
     #[test]
     fn the_store_never_accepts_or_returns_a_secret() {
-        let store = UnverifiedSecretStore;
+        let store = UnverifiedSecretStore { _sealed: () };
         let reference = SecretRef::for_server(identity::ServerId::new(), CredentialSlot::AuthToken);
         assert!(store
             .put(&reference, &SecretString::new("must-not-persist"))

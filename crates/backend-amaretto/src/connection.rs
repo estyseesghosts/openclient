@@ -124,6 +124,22 @@ use crate::interactions;
 use crate::transport::RawNotif;
 use crate::transport::Transport;
 
+/// Builds a ServerEvent through its validating constructor; a
+/// session mismatch (an adapter bug, never trusted wire data alone)
+/// degrades to the bare change with no content, so the supervisor
+/// re-reads instead of applying mismatched content.
+fn checked_server_event(
+    created: Option<f64>,
+    change: harness_api::ServerChange,
+    content: Option<harness_api::ContentUpdate>,
+) -> harness_api::ServerEvent {
+    match harness_api::ServerEvent::new(created, change.clone(), content) {
+        Ok(event) => event,
+        Err(_) => harness_api::ServerEvent::new(created, change, None)
+            .expect("a content-less event cannot mismatch"),
+    }
+}
+
 /// How many events one history read asks the daemon to replay. The
 /// daemon caps attach replays at this same bound (2000).
 pub(crate) const HISTORY_REPLAY_LIMIT: u64 = 2000;
@@ -1529,11 +1545,7 @@ impl LiveEvents {
     }
 
     fn translate(&mut self, raw: RawNotif) -> ServerEvent {
-        let plain = |change: ServerChange| ServerEvent {
-            created: None,
-            change,
-            content: None,
-        };
+        let plain = |change: ServerChange| checked_server_event(None, change, None);
         match raw.t.as_str() {
             amaretto_proto::client::EVENT => {
                 let Some(sid) = raw.sid.as_deref() else {

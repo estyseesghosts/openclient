@@ -4,7 +4,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
-use std::sync::PoisonError;
 
 use tempfile::TempDir;
 
@@ -24,7 +23,9 @@ use crate::secret::SecretString;
 static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
 
 fn exclusive_scripts() -> MutexGuard<'static, ()> {
-    SCRIPT_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    SCRIPT_LOCK
+        .lock()
+        .expect("script lock poisoned by an earlier test")
 }
 
 /// Writes an executable script standing in for `secret-tool`.

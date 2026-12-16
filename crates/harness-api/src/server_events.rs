@@ -52,7 +52,69 @@ pub enum ExecutionPhase {
     Interrupted,
 }
 
+/// Why translating content failed. An error means the owner must
+/// re-read history; provenance stays in the type instead of a bare
+/// string (OC-13#13).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContentUpdateError {
+    message: String,
+}
+
+impl ContentUpdateError {
+    /// Builds a translation failure from its diagnostic text.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+    /// The diagnostic text.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for ContentUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ContentUpdateError {}
+impl From<String> for ContentUpdateError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+impl From<&str> for ContentUpdateError {
+    fn from(message: &str) -> Self {
+        Self::new(message)
+    }
+}
+
+/// Why a ContentUpdate or ServerEvent is inconsistent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventMismatch {
+    /// The translated change or event change belongs to another session.
+    ChangeSession,
+}
+
+impl std::fmt::Display for EventMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChangeSession => f.write_str("content change belongs to another session"),
+        }
+    }
+}
+impl std::error::Error for EventMismatch {}
+
 /// Transcript content carried by an event.
+///
+/// Fields are public because adapters and tests across the workspace
+/// construct and read these values directly; the session invariant
+/// is owned by [`ContentUpdate::new`], which every adapter producer
+/// now uses, and re-checked by [`ContentUpdate::validate`] at the
+/// supervisor boundary. Literal construction must call `validate`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContentUpdate {
     /// Owning session.
@@ -63,7 +125,41 @@ pub struct ContentUpdate {
     pub streamed: bool,
     /// The translated change. An error means the owner must re-read history;
     /// it is reported only for a session the client knows.
-    pub event: Result<Option<ConversationEvent>, String>,
+    pub event: Result<Option<ConversationEvent>, ContentUpdateError>,
+}
+
+impl ContentUpdate {
+    /// Builds an update, rejecting a translated change that belongs
+    /// to another session (OC-13#13). The message id is the upstream
+    /// native id and carries no session, so the session field is
+    /// checked against the translated change when there is one.
+    pub fn new(
+        session: SessionId,
+        message: MessageId,
+        streamed: bool,
+        event: Result<Option<ConversationEvent>, ContentUpdateError>,
+    ) -> Result<Self, EventMismatch> {
+        let update = Self {
+            session,
+            message,
+            streamed,
+            event,
+        };
+        update.validate()?;
+        Ok(update)
+    }
+
+    /// Re-checks a literal-built update for session agreement.
+    pub fn validate(&self) -> Result<(), EventMismatch> {
+        if let Ok(Some(event)) = &self.event {
+            if let Some(key) = event.change().session() {
+                if key.session() != &self.session {
+                    return Err(EventMismatch::ChangeSession);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How serious a server notice is, as the server reports it.
@@ -519,7 +615,29 @@ pub enum ServerChange {
     Other,
 }
 
+impl ServerChange {
+    /// The session this change names, when it names one.
+    #[must_use]
+    pub fn session(&self) -> Option<&SessionId> {
+        match self {
+            Self::PermissionAsked(request) => Some(&request.session_id),
+            Self::PermissionReplied { session, .. }
+            | Self::FormReplied { session, .. }
+            | Self::FormCancelled { session, .. }
+            | Self::InboxEnqueued { session, .. } => Some(session),
+            Self::FormCreated(form) => Some(&form.session_id),
+            _ => None,
+        }
+    }
+}
+
 /// One live event.
+///
+/// Fields are public on the same terms as [`ContentUpdate`]: the
+/// change/content session agreement is owned by
+/// [`ServerEvent::new`], used by every adapter producer, and
+/// re-checked by [`ServerEvent::validate`] when the supervisor
+/// ingests the event. Literal construction must call `validate`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerEvent {
     /// Server timestamp in milliseconds, when provided.
@@ -531,6 +649,35 @@ pub struct ServerEvent {
 }
 
 impl ServerEvent {
+    /// Builds an event, rejecting content that disagrees with the
+    /// change about which session it belongs to (OC-13#13).
+    pub fn new(
+        created: Option<f64>,
+        change: ServerChange,
+        content: Option<ContentUpdate>,
+    ) -> Result<Self, EventMismatch> {
+        let event = Self {
+            created,
+            change,
+            content,
+        };
+        event.validate()?;
+        Ok(event)
+    }
+
+    /// Re-checks a literal-built event for session agreement.
+    pub fn validate(&self) -> Result<(), EventMismatch> {
+        if let Some(content) = &self.content {
+            content.validate()?;
+            if let Some(session) = self.change.session() {
+                if session != &content.session {
+                    return Err(EventMismatch::ChangeSession);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The session whose canonical messages may have changed without this
     /// event carrying them.
     #[must_use]
@@ -580,4 +727,69 @@ pub struct PlanStep {
     pub text: String,
     /// Where it stands.
     pub status: PlanStepStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::*;
+
+    fn key(session: &str) -> SessionKey {
+        SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new(session).expect("session id"),
+        )
+    }
+
+    #[test]
+    fn constructors_reject_session_disagreement() {
+        // Regression for OC-13#13.
+        let first = key("ses_one");
+        let second = key("ses_two");
+        let message = MessageId::try_new("msg").expect("message");
+        // A translated change for ses_two inside a ses_one update.
+        let foreign = crate::conversation::ConversationEvent::new(
+            None,
+            crate::conversation::ConversationChange::TurnStarted(
+                crate::identity::TurnId::try_new(second.clone(), "turn").expect("turn"),
+            ),
+        )
+        .expect("event");
+        let wrong = ContentUpdate::new(
+            first.session().clone(),
+            message.clone(),
+            false,
+            Ok(Some(foreign)),
+        );
+        assert_eq!(wrong, Err(EventMismatch::ChangeSession));
+        let content = ContentUpdate::new(first.session().clone(), message, false, Ok(None))
+            .expect("agreeing update");
+        let event = ServerEvent::new(
+            None,
+            ServerChange::InboxEnqueued {
+                session: second.session().clone(),
+            },
+            Some(content),
+        );
+        assert_eq!(event, Err(EventMismatch::ChangeSession));
+        let agreeing = ServerEvent::new(
+            None,
+            ServerChange::InboxEnqueued {
+                session: first.session().clone(),
+            },
+            Some(
+                ContentUpdate::new(
+                    first.session().clone(),
+                    MessageId::try_new("msg").expect("message"),
+                    false,
+                    Ok(None),
+                )
+                .expect("agreeing update"),
+            ),
+        );
+        assert!(agreeing.is_ok());
+    }
 }

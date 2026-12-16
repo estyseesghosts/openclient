@@ -42,6 +42,9 @@ pub enum AmarettoProfileError {
     /// A variable would put a secret in the profile database.
     #[error("{0} looks like a secret; set it in Amaretto or your environment instead")]
     SecretVariable(String),
+    /// Environment variables were supplied for an attach-only profile.
+    #[error("Amaretto profiles attach to the running daemon and store no environment; set variables in Amaretto or your environment instead")]
+    EnvironmentUnused,
 }
 
 /// What a person supplies to add Amaretto.
@@ -77,6 +80,12 @@ fn validate(request: &AmarettoRequest) -> Result<AmarettoLaunchRecord, AmarettoP
         if crate::is_secret_variable_name(name) {
             return Err(AmarettoProfileError::SecretVariable(name.clone()));
         }
+    }
+    // OC-13#9: the launch record has no environment field, so
+    // accepting variables here would drop them silently. Refuse
+    // instead; secret-looking names above still get their own error.
+    if !request.environment.is_empty() {
+        return Err(AmarettoProfileError::EnvironmentUnused);
     }
     Ok(AmarettoLaunchRecord {
         socket: text(&request.socket)?,
@@ -212,6 +221,23 @@ mod tests {
     }
 
     #[test]
+    fn environment_is_refused_instead_of_silently_dropped() {
+        // Regression for OC-13#9.
+        let directory = tempfile::tempdir().unwrap();
+        let mut request = AmarettoRequest {
+            alias: None,
+            socket: directory.path().join("amaretto.sock"),
+            working_directory: directory.path().to_path_buf(),
+            environment: BTreeMap::new(),
+        };
+        request.environment.insert("EDITOR".into(), "vi".into());
+        assert!(matches!(
+            validate(&request),
+            Err(AmarettoProfileError::EnvironmentUnused)
+        ));
+    }
+
+    #[test]
     fn widened_secret_names_are_refused() {
         // Audit #177 applies to Amaretto profiles too; they share the
         // same persisted-environment shape as Codex profiles.
@@ -231,7 +257,12 @@ mod tests {
         ));
         request.environment.clear();
         request.environment.insert("AUTHOR_NAME".into(), "x".into());
-        assert!(validate(&request).is_ok());
+        // Not a secret, so it passes the name checks and reaches the
+        // OC-13#9 refusal: attach-only profiles store no environment.
+        assert!(matches!(
+            validate(&request),
+            Err(AmarettoProfileError::EnvironmentUnused)
+        ));
     }
 
     #[test]

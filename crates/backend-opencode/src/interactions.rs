@@ -7,36 +7,40 @@ use serde_json::Value;
 /// Translates a permission request. OpenCode accepts all three replies.
 #[must_use]
 pub fn permission_request(value: &wire::PermissionRequest) -> domain::PermissionRequest {
-    domain::PermissionRequest {
-        id: value.id.clone(),
-        session_id: value.session_id.clone(),
-        action: value.action.clone(),
-        resources: value.resources.clone(),
-        save: value.save.clone(),
-        message: value.message.clone(),
-        // OpenCode persists a rule for an always reply only when the
-        // request save list scopes something; with an empty list always
-        // would behave as a one-time allow, so it is not offered and no
-        // persistent scope is promised.
-        decisions: if value.save.is_empty() {
+    // OpenCode persists a rule for an always reply only when the
+    // request save list scopes something; with an empty list always
+    // would behave as a one-time allow, so it is not offered and no
+    // persistent scope is promised. OpenCode always persists a rule
+    // (the wire save scopes) when the list is non-empty.
+    let (decisions, remember_scope) = if value.save.is_empty() {
+        (
             vec![
                 domain::PermissionReply::Once,
                 domain::PermissionReply::Reject,
-            ]
-        } else {
+            ],
+            None,
+        )
+    } else {
+        (
             vec![
                 domain::PermissionReply::Once,
                 domain::PermissionReply::Always,
                 domain::PermissionReply::Reject,
-            ]
-        },
-        remember_scope: if value.save.is_empty() {
-            None
-        } else {
-            // OpenCode always persists a rule (the wire save scopes).
-            Some(domain::PermissionScope::Persistent)
-        },
-    }
+            ],
+            Some(domain::PermissionScope::Persistent),
+        )
+    };
+    domain::PermissionRequest::new(
+        value.id.clone(),
+        value.session_id.clone(),
+        value.action.clone(),
+        value.resources.clone(),
+        value.save.clone(),
+        value.message.clone(),
+        decisions,
+        remember_scope,
+    )
+    .expect("decisions constructed above satisfy the request invariant")
 }
 
 /// The wire form of a permission reply. Plan approvals have no

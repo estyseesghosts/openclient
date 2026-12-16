@@ -69,15 +69,21 @@ impl ServiceChannel {
 /// OpenCode follows the XDG state convention on every platform:
 /// `$XDG_STATE_HOME/opencode`, or `~/.local/state/opencode`.
 pub fn state_home() -> Result<PathBuf, RegistrationError> {
+    // OC-13#5: relative XDG_STATE_HOME or HOME values are invalid
+    // (the XDG convention says to ignore them) and must never anchor
+    // discovery under the process working directory, which is where
+    // an untrusted checkout sits when a CLI runs inside it.
     if let Some(directory) = env::var_os("XDG_STATE_HOME") {
-        if !directory.is_empty() {
-            return Ok(PathBuf::from(directory));
+        let path = PathBuf::from(directory);
+        if path.is_absolute() {
+            return Ok(path);
         }
     }
     #[cfg(windows)]
     let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
     #[cfg(not(windows))]
     let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
+    let home = home.filter(|value| PathBuf::from(value).is_absolute());
     let home = home.ok_or(RegistrationError::StateDirectoryUnavailable)?;
     Ok(PathBuf::from(home).join(".local").join("state"))
 }
@@ -257,6 +263,19 @@ impl ServiceRegistrationFile {
         ServiceRegistration::parse(&text).map(Some)
     }
 
+    /// Reads and validates a record together with the verified service
+    /// it backs (OC-13#2). This is the only public way to obtain a
+    /// VerifiedLocalService: provenance is carried by the type, so no
+    /// downstream crate can fabricate one from a string literal.
+    pub fn read_verified(
+        &self,
+    ) -> Result<Option<(ServiceRegistration, VerifiedLocalService)>, RegistrationError> {
+        Ok(self.read()?.map(|registration| {
+            let verified = registration.verified(self.source());
+            (registration, verified)
+        }))
+    }
+
     /// Reads and validates a record that can back a local trust binding.
     ///
     /// An absent `id` is valid: OpenCode declares the registration identifier
@@ -287,10 +306,13 @@ pub struct ServiceRegistration {
 impl ServiceRegistration {
     /// Parses and validates a registration file's contents.
     ///
-    /// Unknown fields are ignored so a newer OpenCode build can add
-    /// informational fields without breaking this client. Every field this
-    /// client acts on is validated.
-    pub fn parse(text: &str) -> Result<Self, RegistrationError> {
+    /// Crate-private (OC-13#2): downstream callers go through
+    /// ServiceRegistrationFile::read / read_verified, which prove the
+    /// record came from a validated file. Unknown fields are ignored
+    /// so a newer OpenCode build can add informational fields without
+    /// breaking this client. Every field this client acts on is
+    /// validated.
+    pub(crate) fn parse(text: &str) -> Result<Self, RegistrationError> {
         let wire: RegistrationWire =
             serde_json::from_str(text).map_err(|source| RegistrationError::Malformed { source })?;
 
@@ -359,7 +381,7 @@ impl ServiceRegistration {
     /// The source is supplied by the caller that validated the path; the
     /// process `id`, PID, endpoint and version are observations only.
     #[must_use]
-    pub fn verified(&self, source: LocalRegistrationSource) -> VerifiedLocalService {
+    pub(crate) fn verified(&self, source: LocalRegistrationSource) -> VerifiedLocalService {
         VerifiedLocalService::from_verified_record(
             source,
             self.id().map(str::to_owned),
@@ -1291,6 +1313,52 @@ mod tests {
             }
             other => panic!("expected InsecureAcl, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn relative_state_home_values_are_ignored() {
+        // Regression for OC-13#5: relative XDG_STATE_HOME / HOME values
+        // must never anchor discovery under the working directory,
+        // the XDG convention says to ignore them outright.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["XDG_STATE_HOME", "HOME", "USERPROFILE"]
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+        let restore = |saved: &Vec<(&str, Option<std::ffi::OsString>)>| {
+            for (name, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+        // Relative XDG with an absolute HOME falls back to HOME.
+        std::env::set_var("XDG_STATE_HOME", "relative/state");
+        std::env::set_var("HOME", "/home/tester");
+        std::env::set_var("USERPROFILE", "/home/tester");
+        assert_eq!(
+            super::state_home().expect("absolute home fallback"),
+            std::path::PathBuf::from("/home/tester")
+                .join(".local")
+                .join("state")
+        );
+        // Relative everywhere has no usable state home at all.
+        std::env::set_var("HOME", "relative/home");
+        std::env::set_var("USERPROFILE", "relative/home");
+        assert!(matches!(
+            super::state_home(),
+            Err(RegistrationError::StateDirectoryUnavailable)
+        ));
+        // An absolute XDG_STATE_HOME still wins, as before.
+        std::env::set_var("XDG_STATE_HOME", "/var/state");
+        assert_eq!(
+            super::state_home().expect("absolute xdg"),
+            std::path::PathBuf::from("/var/state")
+        );
+        restore(&saved);
     }
 
     #[cfg(windows)]

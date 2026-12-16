@@ -21,10 +21,44 @@ pub enum DataValue {
     Boolean(bool),
     Signed(i64),
     Unsigned(u64),
+    /// A finite JSON number. Non-finite values cannot round-trip
+    /// through JSON (they serialize as null), so serialization
+    /// rejects them instead of silently corrupting the value;
+    /// adapters must only build this from finite numbers.
+    #[serde(
+        serialize_with = "serialize_finite_float",
+        deserialize_with = "deserialize_finite_float"
+    )]
     Float(f64),
     Text(String),
     Sequence(Vec<Self>),
     Object(BTreeMap<String, Self>),
+}
+
+fn serialize_finite_float<S: serde::Serializer>(
+    value: &f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if value.is_finite() {
+        serializer.serialize_f64(*value)
+    } else {
+        Err(serde::ser::Error::custom(
+            "non-finite floats are not valid DataValue::Float",
+        ))
+    }
+}
+
+fn deserialize_finite_float<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f64, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "non-finite floats are not valid DataValue::Float",
+        ))
+    }
 }
 
 /// A bounded diagnostic excerpt, not a transcript message.
@@ -446,10 +480,58 @@ pub struct ToolTarget {
     native: String,
 }
 
+/// Failure to construct a [`ToolTarget`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToolTargetError {
+    /// The message belongs to another session than the item.
+    ForeignMessage,
+    /// The native tool id is empty, overlong, or control-bearing.
+    InvalidNative(identity::IdentityError),
+}
+
+impl std::fmt::Display for ToolTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ForeignMessage => f.write_str("tool target message belongs to another session"),
+            Self::InvalidNative(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ToolTargetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidNative(error) => Some(error),
+            Self::ForeignMessage => None,
+        }
+    }
+}
+
 impl ToolTarget {
-    pub fn new(item: ItemId, message: MessageId, native: String) -> Result<Self, ForeignMessage> {
+    /// Validates the session match and the native tool id (non-empty,
+    /// at most 512 bytes, no control characters), the same rules the
+    /// other native ids enforce (OC-13#11).
+    pub fn new(item: ItemId, message: MessageId, native: String) -> Result<Self, ToolTargetError> {
         if message.session() != item.session() {
-            return Err(ForeignMessage);
+            return Err(ToolTargetError::ForeignMessage);
+        }
+        if native.is_empty() {
+            return Err(ToolTargetError::InvalidNative(
+                identity::IdentityError::Empty { kind: "tool" },
+            ));
+        }
+        if native.len() > 512 {
+            return Err(ToolTargetError::InvalidNative(
+                identity::IdentityError::TooLong {
+                    kind: "tool",
+                    max: 512,
+                },
+            ));
+        }
+        if native.chars().any(char::is_control) {
+            return Err(ToolTargetError::InvalidNative(
+                identity::IdentityError::ControlCharacter { kind: "tool" },
+            ));
         }
         Ok(Self {
             item,
@@ -577,7 +659,7 @@ impl ConversationChange {
         }
     }
 
-    fn session(&self) -> Option<&SessionKey> {
+    pub(crate) fn session(&self) -> Option<&SessionKey> {
         match self {
             Self::TurnStarted(id) => Some(id.session()),
             Self::EntryStarted(entry) | Self::EntryReplaced(entry) => Some(entry.item().session()),
@@ -803,6 +885,38 @@ mod tests {
             .collect();
         assert_eq!(ids, ["first", "second"]);
         assert_eq!(decoded.children[1].children[0].id, "grandchild");
+    }
+
+    #[test]
+    fn non_finite_float_is_rejected_on_serialize() {
+        // Regression for OC-13#10: NaN must not silently become Null.
+        assert!(serde_json::to_string(&DataValue::Float(f64::NAN)).is_err());
+        assert!(serde_json::to_string(&DataValue::Float(f64::INFINITY)).is_err());
+        assert!(serde_json::to_string(&DataValue::Float(1.25))
+            .expect("finite")
+            .contains("1.25"));
+    }
+
+    #[test]
+    fn tool_target_rejects_invalid_native_ids() {
+        // Regression for OC-13#11.
+        let key = session();
+        let message = MessageId::try_new(key.clone(), "msg").expect("message");
+        let item = ItemId::from_message(&message);
+        for native in ["", "bad\tid", "x\nbad"] {
+            assert!(
+                ToolTarget::new(item.clone(), message.clone(), native.to_owned()).is_err(),
+                "{native:?}"
+            );
+        }
+        assert!(ToolTarget::new(item.clone(), message.clone(), "x".repeat(513)).is_err());
+        assert!(ToolTarget::new(item, message, "call-1".to_owned()).is_ok());
+        let wire = serde_json::json!({
+            "item": ItemId::try_new(key.clone(), None, "item").expect("item"),
+            "message": MessageId::try_new(key, "msg").expect("message"),
+            "native": ""
+        });
+        assert!(serde_json::from_value::<ToolTarget>(wire).is_err());
     }
 
     #[test]

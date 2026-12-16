@@ -682,6 +682,65 @@ fn migrated_profile_is_rebuilt_under_the_given_state_root() {
 }
 
 #[test]
+fn a_relative_stored_source_path_is_not_a_trust_anchor() {
+    // Regression for OC-13#5: a relative stored registration path
+    // would resolve under the process working directory.
+    let relative =
+        storage_redb::LocalSourceRecord::new("default", "checkout/opencode/service.json");
+    assert!(profiles::source_from_record(&relative).is_none());
+    let empty = storage_redb::LocalSourceRecord::new("default", "");
+    assert!(profiles::source_from_record(&empty).is_none());
+    let absolute = storage_redb::LocalSourceRecord::new(
+        "default",
+        "/home/tester/.local/state/opencode/service.json",
+    );
+    let source = profiles::source_from_record(&absolute).expect("absolute path converts");
+    assert_eq!(
+        source.path(),
+        Path::new("/home/tester/.local/state/opencode/service.json")
+    );
+}
+
+#[test]
+fn repair_refuses_a_manual_remote_profile() {
+    // Regression for OC-13#6: repair must not retarget a manual
+    // remote profile at the discovered loopback daemon.
+    let fixture = Fixture::new();
+    fixture.write_record(FIRST);
+    let server = ensure_local_server_id(&fixture.store).expect("server id should be created");
+    fixture
+        .store
+        .put_profile(
+            server,
+            &ServerProfile {
+                codex: None,
+                amaretto: None,
+                harness: storage_redb::HarnessKind::OpenCode,
+                alias: Some("Manual".into()),
+                endpoint: "https://example.test:8443".into(),
+                local: false,
+                local_installation: None,
+                local_source: None,
+                auth_ref: None,
+                allow_plaintext: false,
+                paired_at_ms: 7,
+            },
+        )
+        .expect("manual profile should be written");
+
+    let error = profiles::repair_local(&fixture.store, &fixture.secrets, server)
+        .expect_err("a manual remote profile needs an explicit migration, not repair");
+    assert!(matches!(error, ProfileError::NotBound { .. }));
+    let stored = fixture
+        .store
+        .profile(server)
+        .expect("read profile")
+        .expect("profile still present");
+    assert!(!stored.local);
+    assert_eq!(stored.endpoint, "https://example.test:8443");
+}
+
+#[test]
 fn repair_rebinds_a_missing_credential_under_the_same_server_id() {
     let fixture = Fixture::new();
     fixture.write_record(FIRST);

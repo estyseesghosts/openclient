@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_api::BackendError;
-use harness_api::ContentUpdate;
+use harness_api::ContentUpdateError;
 use harness_api::ConversationChange;
 use harness_api::ConversationEvent;
 use harness_api::DataValue;
@@ -45,6 +45,45 @@ use crate::wire::TokenCounts;
 use crate::wire::Turn;
 use crate::wire::TurnStatus;
 use crate::NEEDS_EXTERNAL_SETUP;
+
+/// Builds a ServerEvent through its validating constructor; a
+/// session mismatch (an adapter bug, never trusted wire data alone)
+/// degrades to the bare change with no content, so the supervisor
+/// re-reads instead of applying mismatched content.
+fn checked_server_event(
+    created: Option<f64>,
+    change: harness_api::ServerChange,
+    content: Option<harness_api::ContentUpdate>,
+) -> harness_api::ServerEvent {
+    match harness_api::ServerEvent::new(created, change.clone(), content) {
+        Ok(event) => event,
+        Err(_) => harness_api::ServerEvent::new(created, change, None)
+            .expect("a content-less event cannot mismatch"),
+    }
+}
+
+/// Builds a ContentUpdate through its validating constructor; a
+/// session mismatch degrades the event to a translation error, which
+/// the supervisor answers with a history re-read (OC-13#13).
+fn checked_content_update(
+    session: identity::SessionId,
+    message: identity::MessageId,
+    streamed: bool,
+    event: Result<Option<harness_api::ConversationEvent>, harness_api::ContentUpdateError>,
+) -> harness_api::ContentUpdate {
+    match harness_api::ContentUpdate::new(session.clone(), message.clone(), streamed, event) {
+        Ok(update) => update,
+        Err(_) => harness_api::ContentUpdate::new(
+            session,
+            message,
+            streamed,
+            Err(harness_api::ContentUpdateError::new(
+                "translated content belonged to another session",
+            )),
+        )
+        .expect("an error event cannot mismatch"),
+    }
+}
 
 /// Notifications that change nothing Sandcat shows.
 const IGNORED: [&str; 9] = [
@@ -93,11 +132,7 @@ fn plan(session: SessionId, params: &Value) -> Option<ServerChange> {
 }
 
 fn change(change: ServerChange) -> ServerEvent {
-    ServerEvent {
-        created: None,
-        change,
-        content: None,
-    }
+    checked_server_event(None, change, None)
 }
 
 /// A transcript change for one item.
@@ -108,18 +143,18 @@ fn content(
     update: ConversationChange,
 ) -> Option<ServerEvent> {
     let message = identity::MessageId::try_new(place.message.native()).ok()?;
-    Some(ServerEvent {
-        created: None,
-        change: ServerChange::Other,
-        content: Some(ContentUpdate {
-            session: key.session().clone(),
+    Some(checked_server_event(
+        None,
+        ServerChange::Other,
+        Some(checked_content_update(
+            key.session().clone(),
             message,
             streamed,
-            event: ConversationEvent::new(None, update)
+            ConversationEvent::new(None, update)
                 .map(Some)
-                .map_err(|error| error.to_string()),
-        }),
-    })
+                .map_err(|error| ContentUpdateError::new(error.to_string())),
+        )),
+    ))
 }
 
 fn entry_update(
@@ -569,21 +604,22 @@ impl Shared {
         let id = inner.next_request_id(self.epoch);
         let reason = string(params, "reason").map(str::to_owned);
         let permission = |action: &str, resources: Vec<String>| {
-            Some(PermissionRequest {
-                id: PermissionId::try_new(&id).ok()?,
-                session_id: session.clone(),
-                action: action.to_owned(),
-                save: resources.clone(),
+            PermissionRequest::new(
+                PermissionId::try_new(&id).ok()?,
+                session.clone(),
+                action.to_owned(),
+                resources.clone(),
                 resources,
-                message: reason.clone(),
-                decisions: vec![
+                reason.clone(),
+                vec![
                     PermissionReply::Once,
                     PermissionReply::Always,
                     PermissionReply::Reject,
                 ],
                 // Codex `acceptForSession` remembers for the session.
-                remember_scope: Some(harness_api::PermissionScope::Session),
-            })
+                Some(harness_api::PermissionScope::Session),
+            )
+            .ok()
         };
         let ask = match method {
             "item/commandExecution/requestApproval" => {

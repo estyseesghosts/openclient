@@ -99,8 +99,8 @@ pub async fn probe(
     timeout: Duration,
 ) -> LocalProbe {
     let file = ServiceRegistrationFile::from_source(source);
-    let registration = match file.read() {
-        Ok(Some(registration)) => registration,
+    let (registration, service) = match file.read_verified() {
+        Ok(Some(pair)) => pair,
         Ok(None) => return LocalProbe::NoRegistration,
         Err(error) => {
             return LocalProbe::UnsafeRegistration {
@@ -160,7 +160,6 @@ pub async fn probe(
                     reported_pid: info.pid,
                 };
             }
-            let service = registration.verified(source.clone());
             LocalProbe::Healthy {
                 service,
                 version: info.version,
