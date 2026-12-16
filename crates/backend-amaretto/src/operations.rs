@@ -1518,7 +1518,7 @@ impl AmarettoConnection {
     ) -> Result<Option<identity::SessionId>, BackendError> {
         let sid = self.own_target(target)?;
         let transport = self.live_transport().await?;
-        let staged = transport.staged_rewind(&sid).ok_or_else(|| {
+        let staged = transport.staged_rewind(&sid)?.ok_or_else(|| {
             BackendError::new(ErrorKind::Conflict, "no staged rewind for this session")
         })?;
         // The files mode is chosen at stage time, when the reader
@@ -1707,8 +1707,8 @@ impl RewindBackend for AmarettoConnection {
         Box::pin(async move {
             let sid = self.own_target(target)?;
             let transport = self.live_transport().await?;
-            if transport.staged_rewind(&sid).is_some() {
-                transport.clear_staged_rewind(&sid);
+            if transport.staged_rewind(&sid)?.is_some() {
+                transport.clear_staged_rewind(&sid)?;
                 Ok(())
             } else {
                 Err(BackendError::new(
