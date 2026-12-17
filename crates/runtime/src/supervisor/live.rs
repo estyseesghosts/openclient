@@ -1,19 +1,25 @@
 //! Ephemeral live state per session: the fold of harness-neutral live
 //! and command-output events since the last stream start.
 //!
-//! Only live events feed this store; committed transcript content never
-//! does, and nothing here is persisted. A turn ending (the session going
-//! idle or reaching a terminal execution) forgets the session whole, and
-//! a new connection generation clears every entry, so a replaced stream
-//! cannot leave its blocks on screen. Folding rules mirror the daemon
-//! live-state fold (stream start/reset discard blocks, block and
-//! tool-tail counts and task lines are capped oldest-first, older
-//! turns never leak into a newer one).
+//! Only live events add content here; committed transcript content only
+//! retires what it supersedes (a committed assistant message clears its
+//! streamed blocks and activity line, a settled tool drops its output
+//! tail), and nothing here is persisted. A turn ending (the session
+//! going idle or reaching a terminal execution) forgets the session
+//! whole, and a new connection generation clears every entry, so a
+//! replaced stream cannot leave its blocks on screen. Folding rules
+//! mirror the daemon live-state fold (stream start/reset discard blocks,
+//! block and tool-tail counts and task lines are capped oldest-first,
+//! older turns never leak into a newer one).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use harness_api::ContentPart;
+use harness_api::ConversationChange;
+use harness_api::EntryContent;
 use harness_api::ServerChange;
+use harness_api::ToolState;
 use identity::SessionKey;
 
 use crate::snapshot::CommandOutputView;
@@ -100,6 +106,87 @@ impl LiveStates {
         fold(state, change, turn);
         self.store(session, retained);
         true
+    }
+
+    /// Retires live state superseded by a committed conversation change,
+    /// mirroring the daemon's own fold (`amaretto` `proto::live::on_event`):
+    /// a committed assistant message replaces the streamed blocks and
+    /// activity line it just committed, and a settled tool drops its output
+    /// tail. Without this, reasoning and shell tails linger in the live
+    /// region until the turn ends. Returns whether anything was retired.
+    pub(super) fn retire_committed(
+        &mut self,
+        session: &SessionKey,
+        change: &ConversationChange,
+    ) -> bool {
+        match change {
+            ConversationChange::EntryStarted(entry)
+            | ConversationChange::EntryReplaced(entry) => {
+                let EntryContent::Assistant(assistant) = &entry.content else {
+                    return false;
+                };
+                let settled: Vec<&str> = assistant
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Tool(tool)
+                            if matches!(
+                                &tool.state,
+                                ToolState::Completed { .. } | ToolState::Error { .. }
+                            ) =>
+                        {
+                            Some(tool.id.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.update_state(session, |state| {
+                    let had_blocks = !state.blocks.is_empty();
+                    state.blocks.clear();
+                    let had_activity = state.activity.take().is_some();
+                    let before = state.tool_tails.len();
+                    state
+                        .tool_tails
+                        .retain(|tail| !settled.contains(&tail.tool_call_id.as_str()));
+                    had_blocks || had_activity || state.tool_tails.len() != before
+                })
+            }
+            ConversationChange::ToolSucceeded { target, .. }
+            | ConversationChange::ToolFailed { target, .. } => {
+                self.update_state(session, |state| {
+                    let before = state.tool_tails.len();
+                    state
+                        .tool_tails
+                        .retain(|tail| tail.tool_call_id != target.native());
+                    state.tool_tails.len() != before
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Runs `update` over the session's retained live state and reports
+    /// whether it changed anything. A session with no live state is left
+    /// untouched (no empty entry is manufactured), and a retained state
+    /// still shared with a published snapshot is copied on write.
+    fn update_state(
+        &mut self,
+        session: &SessionKey,
+        update: impl FnOnce(&mut LiveState) -> bool,
+    ) -> bool {
+        if self.get(session).is_none() {
+            return false;
+        }
+        let mut retained = self.take_arc(session, None);
+        let state = if Arc::strong_count(&retained) == 1 {
+            Arc::get_mut(&mut retained)
+                .expect("strong count 1 and no Weak<LiveState> is ever created")
+        } else {
+            Arc::make_mut(&mut retained)
+        };
+        let changed = update(state);
+        self.store(session.clone(), retained);
+        changed
     }
 
     /// Takes the session entry out for mutation, starting fresh when the
@@ -548,5 +635,122 @@ mod tests {
                 session: SessionId::try_new("ses_live").expect("session id"),
             },
         ));
+    }
+
+    fn live_activity(text: Option<&str>) -> ServerChange {
+        ServerChange::LiveActivity {
+            session: SessionId::try_new("ses_live").expect("session id"),
+            turn: Some("t-1".to_owned()),
+            text: text.map(ToOwned::to_owned),
+        }
+    }
+
+    fn live_tool_output(tool_call_id: &str, data: &str) -> ServerChange {
+        ServerChange::LiveToolOutput {
+            session: SessionId::try_new("ses_live").expect("session id"),
+            turn: Some("t-1".to_owned()),
+            tool_call_id: tool_call_id.to_owned(),
+            delta: data.to_owned(),
+        }
+    }
+
+    fn assistant_entry(parts: Vec<ContentPart>) -> harness_api::ConversationEntry {
+        let item = harness_api::ItemId::try_new(key(), None, "assistant").expect("item id");
+        let content = EntryContent::Assistant(Box::new(harness_api::AssistantContent {
+            agent: None,
+            model: None,
+            parts,
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        }));
+        harness_api::ConversationEntry::new(
+            item,
+            None,
+            harness_api::ConversationTime::default(),
+            content,
+        )
+        .expect("assistant entry")
+    }
+
+    fn tool_target(native: &str) -> harness_api::ToolTarget {
+        let session = key();
+        let item =
+            harness_api::ItemId::try_new(session.clone(), None, "tool-item").expect("item id");
+        let message = harness_api::MessageId::try_new(session, "message").expect("message id");
+        harness_api::ToolTarget::new(item, message, native.to_owned()).expect("tool target")
+    }
+
+    #[test]
+    fn a_committed_assistant_message_retires_streamed_blocks_and_activity() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &text_delta(0, "thinking out loud"));
+        states.apply(session.clone(), &live_activity(Some("working")));
+        let change = ConversationChange::EntryStarted(assistant_entry(Vec::new()));
+        assert!(states.retire_committed(&session, &change));
+        let state = states.get(&session).expect("live state");
+        assert!(state.blocks.is_empty(), "committed text replaces the stream");
+        assert_eq!(state.activity, None, "the activity line ends with the commit");
+    }
+
+    #[test]
+    fn a_settled_tool_part_retires_its_live_tail() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &live_tool_output("toolu_1", "half the output"));
+        let tool = harness_api::ToolCall {
+            id: "toolu_1".to_owned(),
+            name: "shell".to_owned(),
+            executed: true,
+            state: ToolState::Completed {
+                input: harness_api::DataValue::Null,
+                content: Vec::new(),
+                metadata: harness_api::DataValue::Null,
+            },
+            time: harness_api::ConversationTime::default(),
+            children: Vec::new(),
+        };
+        let change =
+            ConversationChange::EntryStarted(assistant_entry(vec![ContentPart::Tool(Box::new(
+                tool,
+            ))]));
+        assert!(states.retire_committed(&session, &change));
+        assert!(states
+            .get(&session)
+            .expect("live state")
+            .tool_tails
+            .is_empty());
+    }
+
+    #[test]
+    fn a_tool_success_retires_only_that_tools_tail() {
+        let mut states = LiveStates::default();
+        let session = key();
+        states.apply(session.clone(), &live_tool_output("toolu_1", "first"));
+        states.apply(session.clone(), &live_tool_output("toolu_2", "second"));
+        let change = ConversationChange::ToolSucceeded {
+            target: tool_target("toolu_1"),
+            content: Vec::new(),
+            executed: true,
+        };
+        assert!(states.retire_committed(&session, &change));
+        let tails = &states.get(&session).expect("live state").tool_tails;
+        assert_eq!(tails.len(), 1);
+        assert_eq!(tails[0].tool_call_id, "toolu_2");
+    }
+
+    #[test]
+    fn retiring_without_live_state_creates_no_entry() {
+        let mut states = LiveStates::default();
+        let change = ConversationChange::ToolSucceeded {
+            target: tool_target("toolu_1"),
+            content: Vec::new(),
+            executed: true,
+        };
+        assert!(!states.retire_committed(&key(), &change));
+        assert!(states.get(&key()).is_none());
     }
 }

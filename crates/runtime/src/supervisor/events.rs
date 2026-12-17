@@ -709,6 +709,10 @@ impl Actor {
         };
         match applied {
             Ok(conversations::EventOutcome::Changed { .. }) => {
+                // A committed entry supersedes its live counterpart: the
+                // live region must not keep stale reasoning or a finished
+                // tool's tail until the turn ends.
+                self.live.retire_committed(&key, translated.change());
                 if self.requests.history_tails.contains_key(&key)
                     || self.requests.history_older.contains_key(&key)
                 {
