@@ -12,5 +12,5 @@ The monorepo bundle and backup ref remain the recovery source. History filtering
 was not used because `git-filter-repo` was unavailable and public history needs
 a separate content review.
 
-The workspace version is set to `0.2.2` at the user's request. No public
+The workspace version is set to `0.2.3` at the user's request. No public
 publication or tag is implied by this local version change.

@@ -24,5 +24,5 @@ re-hashed as part of extraction. Resolve this discrepancy by verifying the
 upstream snapshots and reviewing the fixture provenance; do not simply update
 expected hashes to silence the failing integrity tests.
 
-The workspace version is `0.2.2` for this local split, at the user's request.
+The workspace version is `0.2.3` for this local split, at the user's request.
 This version change does not alter any protocol or dependency pin.
