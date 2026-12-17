@@ -120,8 +120,7 @@ impl LiveStates {
         change: &ConversationChange,
     ) -> bool {
         match change {
-            ConversationChange::EntryStarted(entry)
-            | ConversationChange::EntryReplaced(entry) => {
+            ConversationChange::EntryStarted(entry) | ConversationChange::EntryReplaced(entry) => {
                 let EntryContent::Assistant(assistant) = &entry.content else {
                     return false;
                 };
@@ -692,15 +691,24 @@ mod tests {
         let change = ConversationChange::EntryStarted(assistant_entry(Vec::new()));
         assert!(states.retire_committed(&session, &change));
         let state = states.get(&session).expect("live state");
-        assert!(state.blocks.is_empty(), "committed text replaces the stream");
-        assert_eq!(state.activity, None, "the activity line ends with the commit");
+        assert!(
+            state.blocks.is_empty(),
+            "committed text replaces the stream"
+        );
+        assert_eq!(
+            state.activity, None,
+            "the activity line ends with the commit"
+        );
     }
 
     #[test]
     fn a_settled_tool_part_retires_its_live_tail() {
         let mut states = LiveStates::default();
         let session = key();
-        states.apply(session.clone(), &live_tool_output("toolu_1", "half the output"));
+        states.apply(
+            session.clone(),
+            &live_tool_output("toolu_1", "half the output"),
+        );
         let tool = harness_api::ToolCall {
             id: "toolu_1".to_owned(),
             name: "shell".to_owned(),
@@ -713,10 +721,9 @@ mod tests {
             time: harness_api::ConversationTime::default(),
             children: Vec::new(),
         };
-        let change =
-            ConversationChange::EntryStarted(assistant_entry(vec![ContentPart::Tool(Box::new(
-                tool,
-            ))]));
+        let change = ConversationChange::EntryStarted(assistant_entry(vec![ContentPart::Tool(
+            Box::new(tool),
+        )]));
         assert!(states.retire_committed(&session, &change));
         assert!(states
             .get(&session)

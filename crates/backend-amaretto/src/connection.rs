@@ -2918,7 +2918,9 @@ impl InspectionBackend for AmarettoConnection {
             // one attach returns the last reported status, the same
             // snapshot `pending_prompt` reads.
             let transport = self.live_transport().await?;
-            let cached = transport.session_cache(&sid)?.and_then(|cache| cache.status);
+            let cached = transport
+                .session_cache(&sid)?
+                .and_then(|cache| cache.status);
             let status = match cached {
                 Some(status) => Some(status),
                 None => self.attach(&sid, 0).await?.status,
@@ -3781,7 +3783,8 @@ mod tests {
             let cached = connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID).expect("shared lock")
+                .session_cache(SID)
+                .expect("shared lock")
                 .map(|cache| cache.live);
             if cached.as_ref().map(block_texts) == Some(vec!["partial".to_owned()]) {
                 folded = true;
@@ -3794,7 +3797,8 @@ mod tests {
             connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID).expect("shared lock")
+                .session_cache(SID)
+                .expect("shared lock")
                 .expect("cache")
                 .live,
             daemon.live_state(SID).expect("daemon live"),
@@ -3817,7 +3821,8 @@ mod tests {
         let cached = connection
             .transport()
             .expect("transport")
-            .session_cache(SID).expect("shared lock")
+            .session_cache(SID)
+            .expect("shared lock")
             .expect("cache after reconnect")
             .live;
         let snapshot = daemon.live_state(SID).expect("daemon live");
@@ -4082,7 +4087,8 @@ mod tests {
             let evicted = connection
                 .transport()
                 .expect("transport")
-                .session_cache(SID).expect("shared lock")
+                .session_cache(SID)
+                .expect("shared lock")
                 .is_some_and(|cache| cache.prompts_evicted);
             if evicted {
                 break;

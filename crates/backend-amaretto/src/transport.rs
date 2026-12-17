@@ -416,10 +416,7 @@ fn pending_poison() -> BackendError {
 }
 
 fn shared_poison() -> BackendError {
-    BackendError::new(
-        ErrorKind::Transport,
-        "amaretto shared-state lock poisoned",
-    )
+    BackendError::new(ErrorKind::Transport, "amaretto shared-state lock poisoned")
 }
 
 /// Locks the pending-waiter map. Poison is an error, never
@@ -950,10 +947,7 @@ impl Transport {
     }
 
     /// The cached snapshot for one session, when any frame named it.
-    pub(crate) fn session_cache(
-        &self,
-        sid: &str,
-    ) -> Result<Option<SessionCache>, BackendError> {
+    pub(crate) fn session_cache(&self, sid: &str) -> Result<Option<SessionCache>, BackendError> {
         let state = match self.shared.lock() {
             Ok(state) => state,
             Err(_) => {
@@ -983,10 +977,7 @@ impl Transport {
     }
 
     /// The staged rewind of one session, when one is staged.
-    pub(crate) fn staged_rewind(
-        &self,
-        sid: &str,
-    ) -> Result<Option<StagedRewind>, BackendError> {
+    pub(crate) fn staged_rewind(&self, sid: &str) -> Result<Option<StagedRewind>, BackendError> {
         Ok(self
             .session_cache(sid)?
             .and_then(|cache| cache.staged_rewind))
@@ -1009,9 +1000,7 @@ impl Transport {
 
     /// Highest committed seq seen for one session, when any frame named it.
     pub(crate) fn last_seen_seq(&self, sid: &str) -> Result<Option<i64>, BackendError> {
-        Ok(self
-            .session_cache(sid)?
-            .and_then(|cache| cache.last_seq))
+        Ok(self.session_cache(sid)?.and_then(|cache| cache.last_seq))
     }
 
     /// The first-seen cached session whose metadata names
@@ -1052,9 +1041,7 @@ impl Transport {
         &self,
         sid: &str,
     ) -> Result<Option<Vec<CommandInfo>>, BackendError> {
-        Ok(self
-            .session_cache(sid)?
-            .and_then(|cache| cache.commands))
+        Ok(self.session_cache(sid)?.and_then(|cache| cache.commands))
     }
 }
 
