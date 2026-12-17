@@ -363,10 +363,7 @@ impl AmarettoConnection {
     /// The staged rewind `session()` and session lists report.
     /// It lives in the shared session cache, so a read after a
     /// reconnect still reports the stage and its mode.
-    pub(crate) fn staged_revert(
-        &self,
-        sid: &str,
-    ) -> Result<Option<RevertState>, BackendError> {
+    pub(crate) fn staged_revert(&self, sid: &str) -> Result<Option<RevertState>, BackendError> {
         // No transport yet means no stage can exist (stages are
         // recorded through a live transport), so that stays
         // Ok(None); a poisoned shared lock surfaces as Err.
@@ -550,7 +547,7 @@ impl AmarettoConnection {
                 // failed attach must not leave a stage a retry
                 // could commit into a second fork. (A direct
                 // rewind has no stage; clearing is a no-op.)
-                transport.clear_staged_rewind(sid);
+                let _ = transport.clear_staged_rewind(sid);
                 if let Ok(mut set) = self.attached.lock() {
                     set.remove(sid);
                     set.insert(new_sid.clone());
@@ -887,7 +884,7 @@ impl ManagementBackend for AmarettoConnection {
                 });
             }
             if let Ok(transport) = self.transport() {
-                transport.clear_staged_rewind(&sid);
+                let _ = transport.clear_staged_rewind(&sid);
             }
             self.deferred_agents.remove(&sid);
             self.forget_subagent(&sid);
@@ -1103,7 +1100,10 @@ impl AmarettoConnection {
         let transport = self.live_transport().await?;
         let subscribed = self.attached.lock().is_ok_and(|set| set.contains(child));
         if subscribed {
-            if let Some(state) = transport.session_cache(child)?.and_then(|cache| cache.state) {
+            if let Some(state) = transport
+                .session_cache(child)?
+                .and_then(|cache| cache.state)
+            {
                 if subagent_running(state) {
                     return Ok("running");
                 }
@@ -1499,7 +1499,7 @@ impl AmarettoConnection {
                 fork_seq,
                 files_mode: options.files,
             },
-        );
+        )?;
         Ok(RevertState {
             message_id: boundary.clone(),
             snapshot,
@@ -1545,12 +1545,12 @@ impl AmarettoConnection {
                     // ack. Consume the stage so no retry forks a
                     // second session (rule 6); the caller gets the
                     // admission-unknown error, not a silent retry.
-                    transport.clear_staged_rewind(&sid);
+                    let _ = transport.clear_staged_rewind(&sid);
                     return Err(error);
                 }
                 Err(error) => return Err(error),
             };
-            transport.clear_staged_rewind(&sid);
+            let _ = transport.clear_staged_rewind(&sid);
             let new_session = identity::SessionId::try_new(new_sid)
                 .map_err(|_| BackendError::decode("amaretto forked an invalid session id"))?;
             return Ok(Some(new_session));
@@ -1582,7 +1582,7 @@ impl AmarettoConnection {
                 // admission-unknown outcome is reported as-is.
                 // An explicit refusal (conflicts below) keeps the
                 // stage for a force retry instead.
-                transport.clear_staged_rewind(&sid);
+                let _ = transport.clear_staged_rewind(&sid);
                 return Err(error);
             }
             Err(error) => return Err(error),
@@ -1606,7 +1606,7 @@ impl AmarettoConnection {
                 // error names the forked session and carries the
                 // conflicting paths typed.
                 let forked = forked_record.id.as_str().to_owned();
-                transport.clear_staged_rewind(&sid);
+                let _ = transport.clear_staged_rewind(&sid);
                 let mut error = BackendError::rewind_conflict(outcome.conflicts.clone());
                 // Keep the fork id, but do not unbound the message:
                 // rewind_conflict already truncated each display name
@@ -1617,7 +1617,7 @@ impl AmarettoConnection {
                 return Err(error);
             }
         }
-        transport.clear_staged_rewind(&sid);
+        let _ = transport.clear_staged_rewind(&sid);
         Ok(outcome.new_session.map(|record| record.id))
     }
 
@@ -1646,7 +1646,7 @@ impl AmarettoConnection {
         // The fork exists now, so the stage is spent: consume it
         // before attaching the fork. Keeping it across a failed
         // attach would invite a retry that forks a second session.
-        transport.clear_staged_rewind(sid);
+        let _ = transport.clear_staged_rewind(sid);
         if let Ok(mut set) = self.attached.lock() {
             set.remove(sid);
             set.insert(new_sid.clone());
