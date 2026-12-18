@@ -291,7 +291,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
             }
             children.push(domain::ToolCall {
                 delegate: None,
-                input_target: Default::default(),
+                input_target: domain::ToolInputTarget::from_state(&state),
                 title: None,
                 summary: None,
                 kind: tool_kind(tool_name),
@@ -419,7 +419,7 @@ fn tool(
     Ok((
         domain::ToolCall {
             delegate,
-            input_target: Default::default(),
+            input_target: domain::ToolInputTarget::from_state(&state),
             title: None,
             summary: None,
             kind: tool_kind(&value.name),
