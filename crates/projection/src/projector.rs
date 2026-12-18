@@ -624,6 +624,8 @@ fn project_message(
         }
         EntryContent::Assistant(assistant) => project_assistant(session, entry, assistant, items),
         EntryContent::System { text, .. } => {
+            // Level and marker are typed on the entry; the row body is the
+            // display text alone, so the projection stays unchanged.
             items.push(plain_item(
                 TranscriptItemId::entry(item, message, "system"),
                 entry,
@@ -2373,7 +2375,8 @@ mod tests {
         assert_eq!(plain_synthetic[0].marker, None);
         let system_entry = project_entry(EntryContent::System {
             text: "notice".to_owned(),
-            description: Some("background result".to_owned()),
+            level: None,
+            marker: None,
         });
         assert_eq!(system_entry[0].marker, None);
     }

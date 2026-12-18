@@ -573,9 +573,12 @@ pub fn decode_history_entry(
         wire::Message::System(m) => (
             m.id,
             m.time,
+            // The wire description is free text with no typed meaning here,
+            // so it is dropped rather than guessed into a level or marker.
             domain::EntryContent::System {
                 text: m.text,
-                description: m.description,
+                level: None,
+                marker: None,
             },
         ),
         wire::Message::Skill(m) => (

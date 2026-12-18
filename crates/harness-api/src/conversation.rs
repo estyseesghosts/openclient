@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::identity::ItemId;
 use crate::identity::MessageId;
 use crate::identity::NativeEventId;
+use crate::server_events::NoticeSeverity;
 use crate::session_values::FileDiff;
 
 /// A neutral tree for opaque provider data, such as tool input or attachments.
@@ -412,6 +413,17 @@ impl BackgroundOutcome {
     }
 }
 
+/// A harness-defined marker on a system entry. Renderers branch on this, never
+/// on the display text.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SystemMarker {
+    Undo,
+    Redo,
+    Rewind,
+    PlanProposed,
+    CoreExited,
+}
+
 /// Semantic entry payload, including non-visible markers and inspectable unknowns.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum EntryContent {
@@ -428,8 +440,12 @@ pub enum EntryContent {
         background: Option<BackgroundResult>,
     },
     System {
+        /// Display text only. Meaning lives in `level` and `marker`.
         text: String,
-        description: Option<String>,
+        /// Severity the harness assigned, when it sent one.
+        level: Option<NoticeSeverity>,
+        /// The harness marker this notice stands for, when it names one.
+        marker: Option<SystemMarker>,
     },
     Skill {
         id: String,

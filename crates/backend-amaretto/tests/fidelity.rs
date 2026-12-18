@@ -832,20 +832,25 @@ async fn checkpoint_family_projects_to_history_entries() {
         .history(&parent, &HistoryQuery::default())
         .await
         .expect("history");
-    let systems: Vec<String> = page
+    let markers: Vec<harness_api::SystemMarker> = page
         .records
         .iter()
         .filter_map(|record| match record {
             harness_api::HistoryRecord::Entry(entry) => match &entry.content {
-                harness_api::EntryContent::System { description, .. } => description.clone(),
+                harness_api::EntryContent::System { marker, .. } => *marker,
                 _ => None,
             },
             harness_api::HistoryRecord::Diagnostic(_) => None,
         })
         .collect();
     assert_eq!(
-        systems,
-        ["undo", "rewind", "plan-proposed", "sys.core-exited"]
+        markers,
+        [
+            harness_api::SystemMarker::Undo,
+            harness_api::SystemMarker::Rewind,
+            harness_api::SystemMarker::PlanProposed,
+            harness_api::SystemMarker::CoreExited,
+        ]
     );
     daemon.shutdown().await;
 }

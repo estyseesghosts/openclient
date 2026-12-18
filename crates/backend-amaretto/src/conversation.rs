@@ -66,11 +66,13 @@ use harness_api::ItemId;
 use harness_api::McpStatus;
 use harness_api::MessageId;
 use harness_api::NativeEventId;
+use harness_api::NoticeSeverity;
 use harness_api::ObservedModel;
 use harness_api::PartTarget;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionStatus;
+use harness_api::SystemMarker;
 use harness_api::TextKind;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
@@ -1416,7 +1418,12 @@ impl<'a> Projector<'a> {
                     event,
                     EntryContent::System {
                         text: payload.text,
-                        description: Some(payload.level.as_str().to_owned()),
+                        level: Some(match payload.level {
+                            amaretto_proto::events::NoticeLevel::Info => NoticeSeverity::Info,
+                            amaretto_proto::events::NoticeLevel::Warn => NoticeSeverity::Warning,
+                            amaretto_proto::events::NoticeLevel::Error => NoticeSeverity::Error,
+                        }),
+                        marker: None,
                     },
                 );
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
@@ -1547,7 +1554,12 @@ impl<'a> Projector<'a> {
                     event,
                     EntryContent::System {
                         text,
-                        description: Some(if payload.redo { "redo" } else { "undo" }.to_owned()),
+                        level: None,
+                        marker: Some(if payload.redo {
+                            SystemMarker::Redo
+                        } else {
+                            SystemMarker::Undo
+                        }),
                     },
                 );
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
@@ -1570,7 +1582,8 @@ impl<'a> Projector<'a> {
                     event,
                     EntryContent::System {
                         text,
-                        description: Some("rewind".to_owned()),
+                        level: None,
+                        marker: Some(SystemMarker::Rewind),
                     },
                 );
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
@@ -1586,7 +1599,8 @@ impl<'a> Projector<'a> {
                     event,
                     EntryContent::System {
                         text: payload.text,
-                        description: Some("plan-proposed".to_owned()),
+                        level: None,
+                        marker: Some(SystemMarker::PlanProposed),
                     },
                 );
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
@@ -1607,7 +1621,8 @@ impl<'a> Projector<'a> {
                     event,
                     EntryContent::System {
                         text,
-                        description: Some("sys.core-exited".to_owned()),
+                        level: None,
+                        marker: Some(SystemMarker::CoreExited),
                     },
                 );
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));

@@ -164,7 +164,7 @@ impl ContentUpdate {
 }
 
 /// How serious a server notice is, as the server reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[non_exhaustive]
 pub enum NoticeSeverity {
     /// Informational; never presented as a failure.

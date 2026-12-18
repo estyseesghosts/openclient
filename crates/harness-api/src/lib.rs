@@ -35,8 +35,8 @@ pub use conversation::{
     CompactionStatus, ContentError, ContentPart, ConversationChange, ConversationEntry,
     ConversationEvent, ConversationTime, DataValue, Diagnostic, DiagnosticTooLarge, EntryContent,
     FinishReason, ForeignEvent, ForeignMessage, ObservedModel, PartTarget, ShellOutput,
-    ShellStatus, TextKind, ToolCall, ToolContent, ToolKind, ToolOutput, ToolState, ToolTarget,
-    ToolTargetError, TurnOutcome, Usage, BACKGROUND_RESULT_DESCRIPTION,
+    ShellStatus, SystemMarker, TextKind, ToolCall, ToolContent, ToolKind, ToolOutput, ToolState,
+    ToolTarget, ToolTargetError, TurnOutcome, Usage, BACKGROUND_RESULT_DESCRIPTION,
 };
 
 pub use backend::AttachmentKind;
