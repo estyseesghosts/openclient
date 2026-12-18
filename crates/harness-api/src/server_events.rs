@@ -779,8 +779,8 @@ mod tests {
         // A translated change for ses_two inside a ses_one update.
         let foreign = crate::conversation::ConversationEvent::new(
             None,
-            crate::conversation::ConversationChange::TurnStarted(
-                crate::identity::TurnId::try_new(second.clone(), "turn").expect("turn"),
+            crate::conversation::ConversationChange::EntryRemoved(
+                crate::identity::ItemId::try_new(second.clone(), None, "item").expect("item"),
             ),
         )
         .expect("event");

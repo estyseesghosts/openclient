@@ -11,7 +11,6 @@ use serde::Serialize;
 use crate::identity::ItemId;
 use crate::identity::MessageId;
 use crate::identity::NativeEventId;
-use crate::identity::TurnId;
 use crate::session_values::FileDiff;
 
 /// A neutral tree for opaque provider data, such as tool input or attachments.
@@ -677,7 +676,6 @@ impl<'de> Deserialize<'de> for ToolTarget {
 /// Typed changes are reconciled by a store; final text replaces accumulated text.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ConversationChange {
-    TurnStarted(TurnId),
     EntryStarted(ConversationEntry),
     EntryReplaced(ConversationEntry),
     EntryRemoved(ItemId),
@@ -780,7 +778,6 @@ impl ConversationChange {
 
     pub(crate) fn session(&self) -> Option<&SessionKey> {
         match self {
-            Self::TurnStarted(id) => Some(id.session()),
             Self::EntryStarted(entry) | Self::EntryReplaced(entry) => Some(entry.item().session()),
             Self::EntryRemoved(id) => Some(id.session()),
             Self::TextStarted { target, .. }

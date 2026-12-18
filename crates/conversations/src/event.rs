@@ -120,10 +120,6 @@ impl ConversationStore {
             self.ensure_session(id.session())?;
         }
         let id = match event.change() {
-            ConversationChange::TurnStarted(id) => {
-                self.ensure_session(id.session())?;
-                return Ok(EventOutcome::Ignored(IgnoreReason::NotTranscriptContent));
-            }
             ConversationChange::Diagnostic(diagnostic) => {
                 self.record_diagnostics([diagnostic.clone()]);
                 return Ok(EventOutcome::Ignored(IgnoreReason::Unknown));
@@ -350,7 +346,7 @@ impl ConversationStore {
                             true
                         }
                     }
-                    ConversationChange::TurnStarted(_) | ConversationChange::Diagnostic(_) => {
+                    ConversationChange::Diagnostic(_) => {
                         unreachable!("non-content events returned above")
                     }
                 })
