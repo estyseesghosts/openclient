@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use harness_api::ContentPart;
+use harness_api::ContentUpdate;
 use harness_api::ConversationChange;
 use harness_api::EntryContent;
 use harness_api::ServerChange;
@@ -50,15 +51,39 @@ const MAX_COMMAND_OUTPUT_BODY_BYTES: usize = 256 * 1024;
 const MAX_COMMAND_OUTPUT_TITLE_BYTES: usize = 4 * 1024;
 /// Maximum retained text bytes across one command-output metadata.
 const MAX_COMMAND_OUTPUT_META_BYTES: usize = 4 * 1024;
+/// Sessions held behind a deferred transcript change at once. The least
+/// recently held one is released by dropping its live state, never published.
+const MAX_HELD_SESSIONS: usize = 16;
+/// Deferred transcript updates kept per held session for replay.
+const MAX_DEFERRED_UPDATES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct LiveStates {
     /// Least recently updated first.
     entries: VecDeque<(SessionKey, Arc<LiveState>)>,
+    /// Sessions whose transcript change is deferred, least recently held
+    /// first. Their live state keeps folding in arrival order but is withheld
+    /// from every snapshot until the transcript catches up, so a live region
+    /// never shows ahead of an earlier transcript change.
+    held: VecDeque<(SessionKey, Held)>,
+}
+
+/// The transcript state a held session is waiting on.
+#[derive(Default)]
+pub(super) struct Held {
+    /// Updates to replay in arrival order once the catalog names the session.
+    pub(super) deferred: Vec<ContentUpdate>,
+    /// An update was dropped, so only a history read can restore the transcript.
+    lost: bool,
 }
 
 impl LiveStates {
+    /// The session's live state for publication. Withheld while its transcript
+    /// change is deferred.
     pub(super) fn get(&self, session: &SessionKey) -> Option<Arc<LiveState>> {
+        if self.is_held(session) {
+            return None;
+        }
         self.entries
             .iter()
             .find(|(key, _)| key == session)
@@ -71,6 +96,60 @@ impl LiveStates {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.held.clear();
+    }
+
+    pub(super) fn is_held(&self, session: &SessionKey) -> bool {
+        self.held.iter().any(|(key, _)| key == session)
+    }
+
+    /// Whether a dropped update leaves the session waiting for a history read.
+    pub(super) fn is_lost(&self, session: &SessionKey) -> bool {
+        self.held
+            .iter()
+            .any(|(key, held)| key == session && held.lost)
+    }
+
+    /// Holds `session` behind a deferred transcript change. `update` is the
+    /// change to replay on the next catalog landing; `None` means it was
+    /// dropped (no resident view), so only a history read releases the hold.
+    pub(super) fn hold(&mut self, session: &SessionKey, update: Option<ContentUpdate>) {
+        let index = match self.held.iter().position(|(key, _)| key == session) {
+            Some(index) => index,
+            None => {
+                if self.held.len() >= MAX_HELD_SESSIONS {
+                    if let Some((evicted, _)) = self.held.pop_front() {
+                        tracing::warn!(
+                            "evicting a held session over the cap; its live state is dropped"
+                        );
+                        self.forget(&evicted);
+                    }
+                }
+                self.held.push_back((session.clone(), Held::default()));
+                self.held.len() - 1
+            }
+        };
+        let held = &mut self.held[index].1;
+        match update {
+            Some(update) if !held.lost && held.deferred.len() < MAX_DEFERRED_UPDATES => {
+                held.deferred.push(update);
+            }
+            _ => {
+                held.lost = true;
+                held.deferred.clear();
+            }
+        }
+    }
+
+    /// Releases `session` and returns what it was waiting on. Its live state is
+    /// published again from the next snapshot.
+    pub(super) fn take_held(&mut self, session: &SessionKey) -> Option<Held> {
+        let index = self.held.iter().position(|(key, _)| key == session)?;
+        self.held.remove(index).map(|(_, held)| held)
+    }
+
+    pub(super) fn held_keys(&self) -> Vec<SessionKey> {
+        self.held.iter().map(|(key, _)| key.clone()).collect()
     }
 
     /// Folds one server change into its session state. Returns whether the
@@ -767,5 +846,23 @@ mod tests {
         };
         assert!(!states.retire_committed(&key(), &change));
         assert!(states.get(&key()).is_none());
+    }
+
+    #[test]
+    fn the_least_recently_held_session_is_evicted_over_the_cap() {
+        let mut states = LiveStates::default();
+        let first = key();
+        states.apply(first.clone(), &live_activity(Some("working")));
+        states.hold(&first, None);
+        for index in 0..super::MAX_HELD_SESSIONS {
+            let session =
+                identity::SessionId::try_new(format!("ses_held_{index}")).expect("session id");
+            states.hold(&SessionKey::new(first.server(), session), None);
+        }
+        assert!(!states.is_held(&first), "the oldest hold is evicted");
+        assert!(
+            states.entries.iter().all(|(key, _)| key != &first),
+            "eviction drops the evicted session's live state"
+        );
     }
 }

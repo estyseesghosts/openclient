@@ -63,6 +63,17 @@ impl MessagePageRead {
     }
 }
 
+#[cfg(test)]
+impl MessagePageRead {
+    /// A page with no rows and no further cursor.
+    pub(super) fn empty() -> Self {
+        Self {
+            history: harness_api::DecodedHistory::default(),
+            next: None,
+        }
+    }
+}
+
 async fn list_message_page_bounded(
     client: Arc<dyn Connection>,
     session: SessionKey,
@@ -532,6 +543,10 @@ impl Actor {
                             self.ledger.mark_materialized(&session);
                             if !self.requests.history_dirty.contains(&session) {
                                 self.ledger.clear_dirty(&session);
+                                // This read covers every deferred transcript change
+                                // for the session, so its live state may publish.
+                                // A read that a newer event dirtied releases later.
+                                self.live.take_held(&session);
                             }
                             self.persist_messages_for(&session);
                         }

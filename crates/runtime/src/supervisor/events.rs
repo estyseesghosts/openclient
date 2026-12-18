@@ -239,6 +239,13 @@ impl Actor {
             return;
         }
 
+        // Transcript first: this event's live change folds after its own
+        // transcript change, and a live publish may only show the live state
+        // once the transcript has caught up (or the session is held).
+        if let Some(content) = &event.content {
+            self.apply_content_update(content);
+        }
+
         // Job lifecycle: a finished step or tool, or idle, can end a job; a
         // tool call can start one the server lists a moment later.
         match &event.change {
@@ -676,9 +683,6 @@ impl Actor {
             let key = SessionKey::new(self.config.server, session_id.clone());
             self.reconcile_history_hint(key);
         }
-        if let Some(content) = &event.content {
-            self.apply_content_update(content);
-        }
     }
 
     fn reconcile_history_hint(&mut self, key: SessionKey) {
@@ -714,12 +718,42 @@ impl Actor {
         self.publish();
     }
 
+    /// Resumes held sessions once a catalog refresh has landed.
+    ///
+    /// Deferred updates replay in arrival order for each session the catalog
+    /// now names. A replay that reaches a resident view releases the hold
+    /// (its live state publishes again); one that finds no view holds the
+    /// session until a history read. A session that lost an update waits
+    /// for that read, which is requested here when a view exists.
+    pub(super) fn resume_held_transcripts(&mut self) {
+        for key in self.live.held_keys() {
+            if !self.sessions.all.iter().any(|summary| summary.key == key) {
+                continue;
+            }
+            if self.live.is_lost(&key) {
+                self.reconcile_session(key, ReconcileScope::Transcript);
+                continue;
+            }
+            let Some(held) = self.live.take_held(&key) else {
+                continue;
+            };
+            for update in &held.deferred {
+                self.apply_content_update(update);
+            }
+        }
+    }
+
     /// Reduces a transcript event into its owning resident view.
     fn apply_content_update(&mut self, content: &ContentUpdate) {
         let key = SessionKey::new(self.config.server, content.session.clone());
         if !self.sessions.all.iter().any(|summary| summary.key == key) {
             // Coalesce unknown-owner events into the catalog read already in
             // progress; do not manufacture a session or retain arbitrary IDs.
+            // The change is kept for replay when the catalog names the session,
+            // and its live state is held until then.
+            if !matches!(content.event, Ok(None)) {
+                self.live.hold(&key, Some(content.clone()));
+            }
             if !self.sessions.refresh_pending {
                 self.refresh_sessions();
             }
@@ -731,6 +765,7 @@ impl Actor {
             Err(error) => {
                 self.connection.last_error =
                     Some(format!("conversation translation failed: {error}"));
+                self.live.hold(&key, None);
                 self.request_history_tail(key);
                 return;
             }
@@ -740,6 +775,7 @@ impl Actor {
             .view_for_mut(&key)
             .map(|view| view.store.apply_event(translated));
         let Some(applied) = applied else {
+            self.live.hold(&key, None);
             self.ledger.mark_dirty(&key);
             self.publish();
             return;
@@ -772,6 +808,7 @@ impl Actor {
             }
             Ok(conversations::EventOutcome::Ignored(_)) => {}
             Err(error) => {
+                self.live.hold(&key, None);
                 if self.requests.history_tails.contains_key(&key)
                     || self.requests.history_older.contains_key(&key)
                 {
@@ -828,7 +865,10 @@ mod tests {
     use harness_api::BackendError;
     use harness_api::Connection;
     use harness_api::Connector;
+    use harness_api::ContentUpdate;
     use harness_api::ExecutionPhase;
+    use harness_api::ServerChange;
+    use harness_api::ServerEvent;
     use harness_api::SessionRecord;
     use harness_api::Usage;
     use identity::ConnectionEpoch;
@@ -971,6 +1011,252 @@ mod tests {
             .iter()
             .find(|summary| &summary.key == key)
             .expect("test session")
+    }
+
+    /// A tool-output transcript change for `session` whose tool row is not
+    /// in any loaded view, so the change is deferred to a history reload.
+    fn deferred_tool_output(key: &SessionKey, session: &SessionId) -> ServerEvent {
+        use harness_api::ConversationChange;
+        use harness_api::ConversationEvent;
+        use harness_api::ItemId;
+        use harness_api::MessageId;
+        use harness_api::ToolTarget;
+
+        let message = MessageId::try_new(key.clone(), "msg_1").expect("message id");
+        let item = ItemId::try_new(key.clone(), None, "item_1").expect("item id");
+        let target = ToolTarget::new(item, message.clone(), "call_1".into()).expect("target");
+        let change = ConversationChange::ToolOutputDelta {
+            target,
+            delta: "out".into(),
+        };
+        let translated = ConversationEvent::new(None, change).expect("conversation event");
+        let content = ContentUpdate::new(
+            session.clone(),
+            identity::MessageId::try_new("msg_1").expect("message id"),
+            false,
+            Ok(Some(translated)),
+        )
+        .expect("content update");
+        ServerEvent::new(
+            None,
+            ServerChange::LiveToolOutput {
+                session: session.clone(),
+                turn: Some("t-1".into()),
+                tool_call_id: "call_1".into(),
+                delta: "out".into(),
+            },
+            Some(content),
+        )
+        .expect("server event")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_live_publish_never_shows_before_an_earlier_deferred_transcript_change() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.sessions.active_key = Some(key.clone());
+        let published_rx = actor.publication.updates.subscribe();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+
+        // The output's transcript change is deferred (no resident view), so
+        // the activity that follows it must not be published ahead of it.
+        actor
+            .apply_server_event(deferred_tool_output(&key, &session), &mut inputs)
+            .await;
+        let activity = ServerEvent::new(
+            None,
+            ServerChange::LiveActivity {
+                session: session.clone(),
+                turn: Some("t-1".into()),
+                text: Some("running".into()),
+            },
+            None,
+        )
+        .expect("activity event");
+        actor.apply_server_event(activity, &mut inputs).await;
+
+        let published = published_rx.borrow().clone();
+        assert!(
+            published.live.is_none(),
+            "live state for a session with a deferred transcript change must not publish: {:?}",
+            published.live
+        );
+    }
+
+    fn tool_target_for(key: &SessionKey) -> harness_api::ToolTarget {
+        let item = harness_api::ItemId::try_new(key.clone(), None, "item_1").expect("item id");
+        let message = harness_api::MessageId::try_new(key.clone(), "msg_1").expect("message id");
+        harness_api::ToolTarget::new(item, message, "call_1".into()).expect("target")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_session_replays_its_tool_output_when_the_refresh_lands() {
+        use harness_api::ConversationChange;
+        use harness_api::ConversationEvent;
+        use harness_api::ServerChange;
+
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.sessions.active_key = Some(key.clone());
+        actor.sessions.all.clear();
+        actor.sessions.refresh_pending = true;
+        let published = actor.publication.updates.subscribe();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+
+        // The catalog does not name the session yet, so the output is deferred.
+        let output = deferred_tool_output(&key, &session);
+        actor.apply_server_event(output, &mut inputs).await;
+        let activity = ServerEvent::new(
+            None,
+            ServerChange::LiveActivity {
+                session: session.clone(),
+                turn: Some("t-1".into()),
+                text: Some("running".into()),
+            },
+            None,
+        )
+        .expect("activity event");
+        actor.apply_server_event(activity, &mut inputs).await;
+        assert!(
+            published.borrow().live.is_none(),
+            "a held session's live state is withheld"
+        );
+
+        // The refresh lands with the session named and a resident view. The
+        // view already has the tool row the deferred output belongs to.
+        let binding = actor.binding_for(&key);
+        let epoch = actor.connection.epoch;
+        actor.conversation.acquire(key.clone(), epoch, binding);
+        let started = ConversationEvent::new(
+            None,
+            ConversationChange::ToolInputStarted {
+                target: tool_target_for(&key),
+                name: "bash".into(),
+                kind: harness_api::ToolKind::Shell,
+            },
+        )
+        .expect("started event");
+        let seed = ConversationEvent::new(
+            None,
+            ConversationChange::ToolCalled {
+                target: tool_target_for(&key),
+                input: harness_api::DataValue::Text("args".into()),
+                executed: true,
+            },
+        )
+        .expect("seed event");
+        let view = actor.conversation.view_for_mut(&key).expect("view");
+        view.store.apply_event(&started).expect("tool row");
+        view.store.apply_event(&seed).expect("running tool");
+
+        let listing = super::super::SessionListing {
+            sessions: vec![busy_summary(key.server(), session.clone(), 200)],
+            complete: true,
+        };
+        let started_generation = actor.sessions.generation;
+        actor
+            .complete_sessions(super::super::Completion::Sessions {
+                epoch,
+                started_generation,
+                result: Ok(listing),
+            })
+            .await;
+
+        let view = actor.conversation.view_for(&key).expect("view");
+        let item = harness_api::ItemId::try_new(key.clone(), None, "item_1").expect("item id");
+        let entry = view.store.message(&item).expect("tool entry");
+        let harness_api::EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("assistant entry");
+        };
+        let output = assistant.parts.iter().find_map(|part| match part {
+            harness_api::ContentPart::Tool(tool) => match &tool.state {
+                harness_api::ToolState::Running { output, .. } => {
+                    output.as_ref().map(|output| output.text.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(
+            output.as_deref(),
+            Some("out"),
+            "the deferred tool output replays into the view on the refresh"
+        );
+        assert!(
+            !actor.live.is_held(&key),
+            "the replayed transcript change releases the hold"
+        );
+        assert!(
+            published.borrow().live.is_some(),
+            "the refresh publishes the released live state"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_session_without_a_view_publishes_once_a_history_read_lands() {
+        use crate::supervisor::history::MessagePageRead;
+
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.sessions.active_key = Some(key.clone());
+        let published = actor.publication.updates.subscribe();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+
+        // No resident view: the output is dropped and only a history read for
+        // the session restores the transcript.
+        let output = deferred_tool_output(&key, &session);
+        actor.apply_server_event(output, &mut inputs).await;
+        let activity = ServerEvent::new(
+            None,
+            harness_api::ServerChange::LiveActivity {
+                session: session.clone(),
+                turn: Some("t-1".into()),
+                text: Some("running".into()),
+            },
+            None,
+        )
+        .expect("activity event");
+        actor.apply_server_event(activity, &mut inputs).await;
+        assert!(actor.live.is_lost(&key));
+        assert!(
+            published.borrow().live.is_none(),
+            "a session awaiting its history read publishes no live state"
+        );
+
+        // The view is acquired and its history tail lands with nothing newer
+        // dirtied, so the merge covers the session and releases the hold.
+        let binding = actor.binding_for(&key);
+        let epoch = actor.connection.epoch;
+        let generation = actor
+            .conversation
+            .acquire(key.clone(), epoch, binding)
+            .generation;
+        let id = actor.next_request();
+        actor.requests.history_tails.insert(key.clone(), id);
+        let ticket = actor
+            .conversation
+            .view_for(&key)
+            .expect("view")
+            .store
+            .snapshot_ticket();
+        actor.complete_history(
+            id,
+            super::super::Completion::HistoryTail {
+                epoch,
+                binding,
+                session: key.clone(),
+                generation,
+                ticket,
+                result: Ok(MessagePageRead::empty()),
+            },
+            &mut inputs,
+        );
+        assert!(
+            !actor.live.is_held(&key),
+            "the history merge releases the hold"
+        );
+        actor.publish();
+        assert!(
+            published.borrow().live.is_some(),
+            "the history merge publishes the released live state"
+        );
     }
 
     #[test]

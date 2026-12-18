@@ -704,6 +704,7 @@ impl Actor {
                         self.ledger
                             .retain(self.sessions.all.iter().map(|summary| summary.key.clone()));
                         self.persist_sessions().await;
+                        self.resume_held_transcripts();
                         if let Some(active) = &self.sessions.active_key {
                             if let Some(location) = self
                                 .sessions
