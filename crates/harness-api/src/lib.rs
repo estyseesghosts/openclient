@@ -110,6 +110,7 @@ pub use server_events::ContentUpdateError;
 pub use server_events::EventMismatch;
 pub use server_events::ExecutionPhase;
 pub use server_events::NoticeSeverity;
+pub use server_events::PartDelivery;
 pub use server_events::PlanStep;
 pub use server_events::PlanStepStatus;
 pub use server_events::ServerChange;

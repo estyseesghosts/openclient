@@ -129,6 +129,15 @@ pub struct ContentUpdate {
     pub event: Result<Option<ConversationEvent>, ContentUpdateError>,
 }
 
+/// How a [`ContentUpdate`] was delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartDelivery {
+    /// A streamed fragment, which changes no usage figure.
+    Streamed,
+    /// A complete part, not a streamed fragment.
+    Complete,
+}
+
 impl ContentUpdate {
     /// Builds an update, rejecting a translated change that belongs
     /// to another session (OC-13#13). The message id is the upstream
@@ -142,13 +151,13 @@ impl ContentUpdate {
     pub fn new(
         session: SessionId,
         message: MessageId,
-        streamed: bool,
+        delivery: PartDelivery,
         event: Result<Option<ConversationEvent>, ContentUpdateError>,
     ) -> Result<Self, EventMismatch> {
         let update = Self {
             session,
             message,
-            streamed,
+            streamed: delivery == PartDelivery::Streamed,
             event,
         };
         update.validate()?;
@@ -818,12 +827,17 @@ mod tests {
         let wrong = ContentUpdate::new(
             first.session().clone(),
             message.clone(),
-            false,
+            PartDelivery::Complete,
             Ok(Some(foreign)),
         );
         assert_eq!(wrong, Err(EventMismatch::ChangeSession));
-        let content = ContentUpdate::new(first.session().clone(), message, false, Ok(None))
-            .expect("agreeing update");
+        let content = ContentUpdate::new(
+            first.session().clone(),
+            message,
+            PartDelivery::Complete,
+            Ok(None),
+        )
+        .expect("agreeing update");
         let event = ServerEvent::new(
             None,
             ServerChange::InboxEnqueued {
@@ -841,7 +855,7 @@ mod tests {
                 ContentUpdate::new(
                     first.session().clone(),
                     MessageId::try_new("msg").expect("message"),
-                    false,
+                    PartDelivery::Complete,
                     Ok(None),
                 )
                 .expect("agreeing update"),

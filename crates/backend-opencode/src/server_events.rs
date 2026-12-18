@@ -44,12 +44,17 @@ fn checked_content_update(
     streamed: bool,
     event: Result<Option<harness_api::ConversationEvent>, harness_api::ContentUpdateError>,
 ) -> harness_api::ContentUpdate {
-    match harness_api::ContentUpdate::new(session.clone(), message.clone(), streamed, event) {
+    let delivery = if streamed {
+        harness_api::PartDelivery::Streamed
+    } else {
+        harness_api::PartDelivery::Complete
+    };
+    match harness_api::ContentUpdate::new(session.clone(), message.clone(), delivery, event) {
         Ok(update) => update,
         Err(_) => harness_api::ContentUpdate::new(
             session,
             message,
-            streamed,
+            delivery,
             Err(harness_api::ContentUpdateError::new(
                 "translated content belonged to another session",
             )),

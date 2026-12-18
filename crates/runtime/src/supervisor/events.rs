@@ -1041,7 +1041,7 @@ mod tests {
         let content = ContentUpdate::new(
             session.clone(),
             identity::MessageId::try_new("msg_1").expect("message id"),
-            false,
+            harness_api::PartDelivery::Complete,
             Ok(Some(translated)),
         )
         .expect("content update");
