@@ -82,9 +82,9 @@ row 11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c4/group message
   created=None duration=None exit=None end=None
   diff=None
   inspect=None
-  child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c4"), name: "grep", kind: Search, label: "Search x", status: Running, body: "{\"pattern\":\"x\"}", diff: None, has_full_content: true, truncated: false }
+  child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c4"), name: "grep", kind: Search, label: "Search x", status: Running, body: "", diff: None, has_full_content: false, truncated: false }
     inspect=Some("{\"pattern\":\"x\"}")
-  child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c5"), name: "write", kind: Write, label: "Edit", status: Running, body: "{\"filePath\":", diff: None, has_full_content: false, truncated: false }
+  child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c5"), name: "write", kind: Write, label: "Edit", status: Running, body: "", diff: None, has_full_content: false, truncated: false }
     inspect=Some("{\"filePath\":")
   child ToolChild { id: TranscriptItemId("11111111-1111-4111-8111-111111111111:ses_parity:msg_09/tool/c6"), name: "task", kind: Delegate, label: "Delegate child", status: Completed, body: "child result", diff: None, has_full_content: true, truncated: false }
     inspect=Some("child result")

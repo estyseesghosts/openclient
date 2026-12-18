@@ -9,6 +9,7 @@ use harness_api::DataValue;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
 use harness_api::ToolKind;
+use harness_api::ToolOutput;
 use harness_api::ToolState;
 
 use crate::ItemStatus;
@@ -347,35 +348,34 @@ pub fn label(tool: &ToolCall, path: Option<&str>, diff: Option<&DiffPreview>) ->
     clip(&text, SUBJECT_CHARS).0
 }
 
+/// The body a tool's typed output contributes: the bounded text so far, and
+/// whether any of it was cut, either here or by the store.
+fn output_body(output: Option<&ToolOutput>) -> (String, bool) {
+    let Some(output) = output else {
+        return (String::new(), false);
+    };
+    let (body, clipped) = clip(&output.text, BODY_CHARS);
+    (body, clipped || output.truncated)
+}
+
 fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
     match &tool.state {
-        ToolState::Streaming { input } => {
-            let (body, truncated) = clip(input, BODY_CHARS);
+        // Streamed arguments are raw input, which a running row never shows
+        // as its body; the body waits for typed output.
+        ToolState::Streaming { .. } => (ItemStatus::Running, String::new(), false, false),
+        ToolState::Running { output, .. } => {
+            let (body, truncated) = output_body(output.as_ref());
             (ItemStatus::Running, body, false, truncated)
         }
-        ToolState::Running {
-            input, metadata, ..
+        ToolState::Completed {
+            content, output, ..
         } => {
-            if let Some(status) =
-                object_string(metadata, "output").or_else(|| object_string(metadata, "progress"))
-            {
-                let (body, truncated) = clip(status, BODY_CHARS);
-                let output_truncated = matches!(
-                    metadata,
-                    DataValue::Object(fields)
-                        if fields.get("outputTruncated") == Some(&DataValue::Boolean(true))
-                );
-                return (
-                    ItemStatus::Running,
-                    body,
-                    false,
-                    truncated || output_truncated,
-                );
+            // The terminal result is canonical; streamed output only stands in
+            // for it when the settle carried no content.
+            if content.is_empty() {
+                let (body, truncated) = output_body(output.as_ref());
+                return (ItemStatus::Completed, body, true, truncated);
             }
-            let (body, truncated) = crate::preview::data_preview(input, BODY_CHARS);
-            (ItemStatus::Running, body, true, truncated)
-        }
-        ToolState::Completed { content, .. } => {
             let mut preview = crate::preview::BoundedPreview::new(BODY_CHARS);
             for part in content {
                 append_content_bounded(&mut preview, part);
@@ -383,15 +383,26 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
             let (body, truncated) = preview.finish();
             (ItemStatus::Completed, body, true, truncated)
         }
-        ToolState::Error { error, content, .. } => {
+        ToolState::Error {
+            error,
+            content,
+            output,
+            ..
+        } => {
             let mut preview = crate::preview::BoundedPreview::new(BODY_CHARS);
             preview.push_str(&error.message);
             preview.push_char('\n');
             for part in content {
                 append_content_bounded(&mut preview, part);
             }
+            if content.is_empty() {
+                if let Some(output) = output {
+                    preview.push_str(&output.text);
+                }
+            }
             let (body, truncated) = preview.finish();
-            (ItemStatus::Failed, body, true, truncated)
+            let stored = output.as_ref().is_some_and(|output| output.truncated);
+            (ItemStatus::Failed, body, true, truncated || stored)
         }
         ToolState::Unknown(_) => (ItemStatus::None, String::new(), false, false),
     }

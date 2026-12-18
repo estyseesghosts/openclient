@@ -1732,17 +1732,18 @@ mod tests {
             .expect("tool input delta");
         let changes = projection.refresh(&store);
 
-        assert_eq!(projection.recomputed_last(), 1);
-        assert_eq!(changes.updated.len(), 1);
+        // Streamed arguments are raw input: a running row shows no body from
+        // them, so the growth changes nothing visible and cannot grow the row.
+        assert!(changes.updated.is_empty());
         let item = projection
             .items()
             .iter()
             .find(|item| item.kind == ItemKind::ToolGroup)
             .expect("tool item");
         let child = &item.children[0];
-        assert!(child.truncated);
+        assert!(!child.truncated);
         assert!(!child.has_full_content);
-        assert_eq!(child.body.chars().count(), 2_400);
+        assert!(child.body.is_empty());
     }
 
     fn message_time() -> MessageTime {
