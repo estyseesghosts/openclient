@@ -832,7 +832,8 @@ fn script_result_metadata(payload: &ScriptCallResultPayload) -> Vec<(&str, DataV
 fn amaretto_background(payload: &TurnNotePayload) -> harness_api::BackgroundResult {
     let outcome = match payload.outcome.as_deref() {
         Some("end_turn") => harness_api::BackgroundOutcome::Succeeded,
-        Some("error") => harness_api::BackgroundOutcome::Failed,
+        // A child out of budget or stuck did not finish its task.
+        Some("error" | "budget" | "stuck") => harness_api::BackgroundOutcome::Failed,
         Some("interrupted") => harness_api::BackgroundOutcome::Cancelled,
         Some("waiting") => harness_api::BackgroundOutcome::Running,
         Some(other) => harness_api::BackgroundOutcome::unknown("outcome", other),
@@ -5130,8 +5131,10 @@ mod background_result_tests {
             harness_api::BackgroundOutcome::Cancelled
         );
         assert_eq!(outcome("waiting"), harness_api::BackgroundOutcome::Running);
+        assert_eq!(outcome("budget"), harness_api::BackgroundOutcome::Failed);
+        assert_eq!(outcome("stuck"), harness_api::BackgroundOutcome::Failed);
         assert!(matches!(
-            outcome("budget"),
+            outcome("forked"),
             harness_api::BackgroundOutcome::Unknown(Some(_))
         ));
         assert!(matches!(
