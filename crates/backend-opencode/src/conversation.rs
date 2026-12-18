@@ -802,11 +802,17 @@ pub(crate) struct ToolTracking {
     names_order: std::collections::VecDeque<ToolNameKey>,
     diagnostics: HashSet<DiagnosticKey>,
     diagnostics_order: std::collections::VecDeque<DiagnosticKey>,
+    /// The output text each target has been sent so far, so a cumulative
+    /// progress snapshot can be sent as its new suffix only.
+    outputs: HashMap<ToolNameKey, String>,
+    outputs_order: std::collections::VecDeque<ToolNameKey>,
 }
 
 impl ToolTracking {
     fn sweep_session(&mut self, session: &str) {
         self.names.retain(|key, _| key.0 != session);
+        self.outputs.retain(|key, _| key.0 != session);
+        self.outputs_order.retain(|key| key.0 != session);
         self.names_order.retain(|key| key.0 != session);
         self.diagnostics.retain(|(key, _, _)| key.0 != session);
         self.diagnostics_order
@@ -856,7 +862,22 @@ impl ToolTracking {
         true
     }
 
+    /// Records the output text sent for a target, FIFO-capped like the names.
+    fn record_output(&mut self, key: ToolNameKey, text: String) {
+        if self.outputs.insert(key.clone(), text).is_none() {
+            self.outputs_order.push_back(key);
+            while self.outputs.len() > TOOL_TRACKING_CAP {
+                let Some(oldest) = self.outputs_order.pop_front() else {
+                    break;
+                };
+                self.outputs.remove(&oldest);
+            }
+        }
+    }
+
     fn evict_target(&mut self, key: &ToolNameKey) {
+        self.outputs.remove(key);
+        self.outputs_order.retain(|queued| queued != key);
         self.names.remove(key);
         self.names_order.retain(|queued| queued != key);
         self.diagnostics.retain(|(seen, _, _)| seen != key);
@@ -928,6 +949,41 @@ fn children_changes(
             .map(domain::ConversationChange::Diagnostic),
     );
     Ok(changes)
+}
+
+/// The typed-output change a metadata snapshot adds. Opencode reports a
+/// tool's output so far in `metadata.output`, so the adapter sends only the
+/// suffix this target has not received yet, as a `ToolOutputDelta`. A
+/// snapshot that does not extend what was already sent cannot be an append;
+/// it reports a bounded diagnostic instead.
+fn output_change(
+    server: ServerId,
+    session: &SessionId,
+    message: &identity::MessageId,
+    tool: &ToolCallId,
+    metadata: &Value,
+    tracking: &mut ToolTracking,
+) -> Result<Option<domain::ConversationChange>, TranslationError> {
+    let Some(text) = metadata.get("output").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let key = tool_name_key(session, message, tool);
+    let sent = tracking.outputs.get(&key).map_or("", String::as_str);
+    if text == sent {
+        return Ok(None);
+    }
+    if let Some(suffix) = text.strip_prefix(sent) {
+        let delta = suffix.to_owned();
+        tracking.record_output(key, text.to_owned());
+        return Ok(Some(domain::ConversationChange::ToolOutputDelta {
+            target: tool_target(server, session, message, tool)?,
+            delta,
+        }));
+    }
+    let detail = diagnostic("tool-output", metadata);
+    let fresh =
+        tracking.record_diagnostic((key, detail.kind().to_owned(), detail.excerpt().to_owned()));
+    Ok(fresh.then_some(domain::ConversationChange::Diagnostic(detail)))
 }
 
 /// Translate transcript events. Other known event families yield no
@@ -1116,6 +1172,16 @@ pub(crate) fn translate_decoded_event(
                 known.as_deref(),
                 tracking,
             )?;
+            if let Some(change) = output_change(
+                server,
+                session_id,
+                message_id,
+                tool_call_id,
+                metadata,
+                tracking,
+            )? {
+                extras.push(change);
+            }
             (
                 session_id,
                 domain::ConversationChange::ToolProgress {
@@ -1164,6 +1230,16 @@ pub(crate) fn translate_decoded_event(
                         changes: crate::session_values::tool_changes(metadata),
                     },
                 );
+                if let Some(change) = output_change(
+                    server,
+                    session_id,
+                    message_id,
+                    tool_call_id,
+                    metadata,
+                    tracking,
+                )? {
+                    extras.insert(1, change);
+                }
             }
             tracking.evict_target(&key);
             (
@@ -1211,6 +1287,16 @@ pub(crate) fn translate_decoded_event(
                         changes: crate::session_values::tool_changes(metadata),
                     },
                 );
+                if let Some(change) = output_change(
+                    server,
+                    session_id,
+                    message_id,
+                    tool_call_id,
+                    metadata,
+                    tracking,
+                )? {
+                    extras.insert(1, change);
+                }
             }
             tracking.evict_target(&key);
             (
@@ -1257,9 +1343,13 @@ pub(crate) fn translate_decoded_event(
     // is still running (the store keeps running metadata across the
     // settle), so progress companions precede the settle and the
     // remaining companions (derived children) follow it.
-    let (progress, companions): (Vec<_>, Vec<_>) = extras
-        .into_iter()
-        .partition(|extra| matches!(extra, domain::ConversationChange::ToolProgress { .. }));
+    let (progress, companions): (Vec<_>, Vec<_>) = extras.into_iter().partition(|extra| {
+        matches!(
+            extra,
+            domain::ConversationChange::ToolProgress { .. }
+                | domain::ConversationChange::ToolOutputDelta { .. }
+        )
+    });
     let mut events = Vec::with_capacity(progress.len() + companions.len() + 1);
     for extra in progress {
         events.push(domain::ConversationEvent::new(None, extra).map_err(identity_error)?);
@@ -1904,6 +1994,88 @@ mod tests {
 mod audit_regressions {
     use super::*;
     use serde_json::json;
+
+    fn output_deltas(events: &[domain::ConversationEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event.change() {
+                domain::ConversationChange::ToolOutputDelta { delta, .. } => Some(delta.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn progress_output_is_sent_as_the_new_suffix_of_typed_output() {
+        // The bash-run-finish replay shape: a started call, its cumulative
+        // progress output, then a success that carries no metadata.
+        let server = ServerId::new();
+        let mut tracking = ToolTracking::default();
+        let mut translate = |id: &str, kind: &str, data: Value| {
+            let envelope: protocol_v2::EventEnvelope =
+                serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
+            let decoded = envelope.decode().unwrap();
+            translate_decoded_event(server, &envelope, &decoded, &mut tracking).unwrap()
+        };
+        translate(
+            "evt_bash_1",
+            "session.tool.input.started",
+            json!({"sessionID": "ses_replay", "assistantMessageID": "msg_asst_bash", "id": "call_bash_1", "name": "bash"}),
+        );
+        let first = translate(
+            "evt_bash_5",
+            "session.tool.progress",
+            json!({"sessionID": "ses_replay", "assistantMessageID": "msg_asst_bash", "id": "call_bash_1",
+                   "metadata": {"output": "running 3 tests\ntest parser ... ok\n"}}),
+        );
+        assert_eq!(
+            output_deltas(&first),
+            vec!["running 3 tests\ntest parser ... ok\n".to_owned()]
+        );
+
+        let grown = translate(
+            "evt_bash_5b",
+            "session.tool.progress",
+            json!({"sessionID": "ses_replay", "assistantMessageID": "msg_asst_bash", "id": "call_bash_1",
+                   "metadata": {"output": "running 3 tests\ntest parser ... ok\ntest lexer ... ok\n"}}),
+        );
+        assert_eq!(
+            output_deltas(&grown),
+            vec!["test lexer ... ok\n".to_owned()]
+        );
+
+        let repeated = translate(
+            "evt_bash_5c",
+            "session.tool.progress",
+            json!({"sessionID": "ses_replay", "assistantMessageID": "msg_asst_bash", "id": "call_bash_1",
+                   "metadata": {"output": "running 3 tests\ntest parser ... ok\ntest lexer ... ok\n"}}),
+        );
+        assert!(output_deltas(&repeated).is_empty());
+
+        let rewritten = translate(
+            "evt_bash_5d",
+            "session.tool.progress",
+            json!({"sessionID": "ses_replay", "assistantMessageID": "msg_asst_bash", "id": "call_bash_1",
+                   "metadata": {"output": "a different snapshot"}}),
+        );
+        assert!(output_deltas(&rewritten).is_empty());
+        assert!(rewritten.iter().any(|event| matches!(
+            event.change(),
+            domain::ConversationChange::Diagnostic(detail) if detail.kind() == "tool-output"
+        )));
+
+        let settle = translate(
+            "evt_bash_6",
+            "session.tool.success",
+            json!({"sessionID": "ses_replay", "assistantMessageID": "msg_asst_bash", "id": "call_bash_1",
+                   "content": [{"type": "text", "text": "test result: ok. 3 passed; 0 failed"}], "executed": true}),
+        );
+        assert!(output_deltas(&settle).is_empty());
+        assert!(matches!(
+            settle.last().map(|event| event.change()),
+            Some(domain::ConversationChange::ToolSucceeded { .. })
+        ));
+    }
 
     #[test]
     fn non_execute_settle_metadata_rides_progress_before_the_settle() {
