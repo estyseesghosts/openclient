@@ -610,11 +610,22 @@ fn assistant_entry(
 
 fn tool_input_of(tool: &ToolCall) -> DataValue {
     match &tool.state {
-        ToolState::Streaming { input } => DataValue::Text(input.clone()),
+        ToolState::Streaming { input } => streamed_input(input),
         ToolState::Running { input, .. }
         | ToolState::Completed { input, .. }
         | ToolState::Error { input, .. } => input.clone(),
         ToolState::Unknown(_) => DataValue::Null,
+    }
+}
+
+/// The input a streamed call carries once it settles. The raw argument text
+/// is JSON; keeping it as text leaves the call without its named fields (the
+/// delegate's `description`, for one), so an object parses into typed input.
+/// Text that is not a JSON object stays text.
+fn streamed_input(raw: &str) -> DataValue {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value @ Value::Object(_)) => canonical_input(&value),
+        _ => DataValue::Text(raw.to_owned()),
     }
 }
 
@@ -5600,5 +5611,43 @@ mod background_result_tests {
         assert_eq!(result.agent, "error-handler");
         assert_eq!(result.outcome, harness_api::BackgroundOutcome::Succeeded);
         assert_eq!(result.session.as_deref(), Some("s"));
+    }
+}
+
+#[cfg(test)]
+mod streamed_input_tests {
+    use super::*;
+
+    #[test]
+    fn a_streamed_delegate_call_settles_with_its_named_input() {
+        let raw = r#"{"description":"Audit the scout crate","subagent_type":"explore"}"#;
+        let mut tool = ToolCall {
+            delegate: None,
+            title: None,
+            summary: None,
+            kind: ToolKind::Delegate,
+            id: "c1".to_owned(),
+            name: "agent".to_owned(),
+            executed: false,
+            state: ToolState::Streaming {
+                input: raw.to_owned(),
+            },
+            time: ConversationTime::default(),
+            children: Vec::new(),
+            changes: Vec::new(),
+        };
+        settle_tool(&mut tool, false, "done", DataValue::Null);
+        let DataValue::Object(fields) = tool_input_of(&tool) else {
+            panic!("a settled JSON argument must be an object input")
+        };
+        assert_eq!(
+            fields.get("description"),
+            Some(&DataValue::Text("Audit the scout crate".to_owned()))
+        );
+        assert_eq!(
+            streamed_input("not json"),
+            DataValue::Text("not json".to_owned()),
+            "text that is not an object stays text"
+        );
     }
 }
