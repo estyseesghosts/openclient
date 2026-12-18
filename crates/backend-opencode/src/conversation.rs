@@ -455,6 +455,7 @@ fn assistant(
         wire::FinishReason::Other => domain::FinishReason::Other,
     });
     Ok(domain::AssistantContent {
+        part_ids: Vec::new(),
         agent: value.agent,
         model: value.model.map(|model| domain::ObservedModel {
             provider: model.provider_id,

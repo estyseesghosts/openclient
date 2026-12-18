@@ -545,6 +545,7 @@ mod tests {
             Some(message),
             ConversationTime::default(),
             EntryContent::Assistant(Box::new(AssistantContent {
+                part_ids: Vec::new(),
                 agent: None,
                 model: None,
                 parts: vec![ContentPart::Tool(Box::new(host))],

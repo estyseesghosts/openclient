@@ -175,6 +175,7 @@ fn tool(
 
 fn assistant(parts: Vec<ContentPart>, finish: Option<FinishReason>) -> EntryContent {
     EntryContent::Assistant(Box::new(AssistantContent {
+        part_ids: Vec::new(),
         agent: None,
         model: None,
         parts,

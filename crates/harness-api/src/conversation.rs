@@ -345,6 +345,13 @@ pub struct AssistantContent {
     pub agent: Option<String>,
     pub model: Option<ObservedModel>,
     pub parts: Vec<ContentPart>,
+    /// Backend-minted identity of each entry in `parts`, in the same order.
+    /// Empty when the backend cannot supply identities (old data, or a backend
+    /// that never streamed these parts); the store then derives one from the
+    /// per-kind position. When non-empty, its length equals `parts.len()`,
+    /// which deserialization enforces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_ids: Vec<PartId>,
     pub finish: Option<FinishReason>,
     pub raw_finish: Option<String>,
     pub error: Option<ContentError>,
@@ -534,6 +541,13 @@ impl<'de> Deserialize<'de> for ConversationEntry {
             content: EntryContent,
         }
         let fields = Fields::deserialize(deserializer)?;
+        if let EntryContent::Assistant(content) = &fields.content {
+            if !content.part_ids.is_empty() && content.part_ids.len() != content.parts.len() {
+                return Err(serde::de::Error::custom(
+                    "assistant part ids must be empty or match the parts one to one",
+                ));
+            }
+        }
         Self::new(fields.item, fields.message, fields.time, fields.content)
             .map_err(serde::de::Error::custom)
     }
@@ -956,6 +970,7 @@ mod tests {
         let item = ItemId::try_new(first.clone(), None, "native").unwrap();
         let message = MessageId::try_new(first, "message").unwrap();
         let content = EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: Vec::new(),
             agent: None,
             model: None,
             parts: vec![
@@ -1150,5 +1165,62 @@ mod tests {
         let mut without_part = encoded;
         without_part.as_object_mut().expect("object").remove("part");
         assert!(serde_json::from_value::<PartTarget>(without_part).is_err());
+    }
+
+    fn assistant_entry(part_ids: Vec<PartId>) -> ConversationEntry {
+        let shared = session();
+        let item = ItemId::try_new(shared.clone(), None, "msg_1").expect("valid item");
+        let message = MessageId::try_new(shared, "msg_1").expect("valid message");
+        let content = AssistantContent {
+            agent: None,
+            model: None,
+            parts: vec![
+                ContentPart::Text("a".to_owned()),
+                ContentPart::Text("b".to_owned()),
+            ],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+            part_ids,
+        };
+        ConversationEntry::new(
+            item,
+            Some(message),
+            ConversationTime::default(),
+            EntryContent::Assistant(Box::new(content)),
+        )
+        .expect("same session")
+    }
+
+    #[test]
+    fn committed_part_ids_round_trip_and_old_data_loads_without_them() {
+        let ids = vec![
+            PartId::try_new("msg_1/text/0").expect("valid part id"),
+            PartId::try_new("msg_1/text/1").expect("valid part id"),
+        ];
+        let entry = assistant_entry(ids);
+        let value = serde_json::to_value(&entry).expect("serializes");
+        let decoded: ConversationEntry = serde_json::from_value(value.clone()).expect("decodes");
+        assert_eq!(decoded, entry);
+
+        let without = assistant_entry(Vec::new());
+        let mut old = serde_json::to_value(&without).expect("serializes");
+        assert!(
+            old["content"]["Assistant"].get("part_ids").is_none(),
+            "an empty list is not written, so old readers see the same shape"
+        );
+        old["content"]["Assistant"]["part_ids"] = serde_json::json!(["msg_1/text/0"]);
+        assert!(serde_json::from_value::<ConversationEntry>(old.clone()).is_err());
+        old["content"]["Assistant"]
+            .as_object_mut()
+            .expect("object")
+            .remove("part_ids");
+        let loaded: ConversationEntry = serde_json::from_value(old).expect("old data loads");
+        assert!(matches!(
+            loaded.content,
+            EntryContent::Assistant(content) if content.part_ids.is_empty()
+        ));
     }
 }

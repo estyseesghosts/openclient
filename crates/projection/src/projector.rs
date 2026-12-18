@@ -2073,6 +2073,7 @@ mod tests {
             Some(message),
             ConversationTime::default(),
             EntryContent::Assistant(Box::new(AssistantContent {
+                part_ids: Vec::new(),
                 agent: None,
                 model: None,
                 parts: vec![ContentPart::Tool(Box::new(tool))],
@@ -3017,6 +3018,7 @@ mod tests {
                 &session,
                 id,
                 EntryContent::Assistant(Box::new(harness_api::AssistantContent {
+                    part_ids: Vec::new(),
                     agent: None,
                     model: None,
                     parts: vec![mcp_tool(harness_api::ToolKind::Other, "github.issue")],

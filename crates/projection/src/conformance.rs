@@ -110,6 +110,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
     };
     let assistant = |parts| {
         EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: Vec::new(),
             agent: Some("build".into()),
             model: model(),
             parts,

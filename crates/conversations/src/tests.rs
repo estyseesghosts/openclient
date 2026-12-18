@@ -42,6 +42,7 @@ fn assistant(session: &SessionKey, id: &str, text: &str) -> ConversationEntry {
         session,
         id,
         EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: Vec::new(),
             agent: None,
             model: None,
             parts: vec![ContentPart::Text(text.into())],
@@ -1262,6 +1263,7 @@ fn failed_gap_delta_rolls_back_pads_on_a_preexisting_entry() {
         &s,
         "msg_1",
         EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: Vec::new(),
             agent: None,
             model: None,
             parts,

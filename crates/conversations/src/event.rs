@@ -450,6 +450,7 @@ impl ConversationStore {
             return Ok(());
         }
         let content = EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: Vec::new(),
             agent: None,
             model: None,
             parts: Vec::new(),

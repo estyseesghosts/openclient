@@ -570,6 +570,7 @@ fn assistant_entry(
         native,
         event,
         EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: Vec::new(),
             agent: None,
             model: Some(ObservedModel {
                 provider: payload.provider.clone(),

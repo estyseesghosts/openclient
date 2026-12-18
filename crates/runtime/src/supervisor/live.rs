@@ -656,6 +656,7 @@ mod tests {
     fn assistant_entry(parts: Vec<ContentPart>) -> harness_api::ConversationEntry {
         let item = harness_api::ItemId::try_new(key(), None, "assistant").expect("item id");
         let content = EntryContent::Assistant(Box::new(harness_api::AssistantContent {
+            part_ids: Vec::new(),
             agent: None,
             model: None,
             parts,
