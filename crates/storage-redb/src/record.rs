@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::StorageError;
 
 /// Current schema version written to `schema_metadata`.
-pub const SCHEMA_VERSION: u64 = 3;
+pub(crate) const SCHEMA_VERSION: u64 = 3;
 
 /// Persistent namespace and revision for a server, including after unpair.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,7 +43,7 @@ pub struct ProfileSnapshot {
 /// the discriminator. Schema version 3 adds the unpair journal and profile generations.
 /// Version 4 adds [`ServerProfile::amaretto`]; versions 1 to 3 decode with it
 /// absent, and version 4 requires the harness discriminator like version 3.
-pub const PROFILE_VERSION: u16 = 4;
+pub(crate) const PROFILE_VERSION: u16 = 4;
 
 /// Durable profile-removal intent. Secrets remain in the platform store.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -73,28 +73,28 @@ pub struct PendingUnpair {
     pub phase: UnpairPhase,
 }
 /// Supported version of the session record.
-pub const SESSION_VERSION: u16 = 1;
+pub(crate) const SESSION_VERSION: u16 = 1;
 /// Supported version of the message record.
-pub const MESSAGE_VERSION: u16 = 1;
+pub(crate) const MESSAGE_VERSION: u16 = 1;
 /// Supported version of the draft record.
 ///
 /// Version 2 adds the write revision, attachment descriptors, agent mentions
 /// and the removal marker. Version 1 records decode with revision 0, so any
 /// revision this build issues supersedes them.
-pub const DRAFT_VERSION: u16 = 2;
+pub(crate) const DRAFT_VERSION: u16 = 2;
 /// Supported version of the submitted-prompt record.
-pub const SUBMISSION_VERSION: u16 = 1;
+pub(crate) const SUBMISSION_VERSION: u16 = 1;
 /// Supported version of the view-state record.
-pub const VIEW_STATE_VERSION: u16 = 1;
+pub(crate) const VIEW_STATE_VERSION: u16 = 1;
 /// Supported version of the preference record.
-pub const PREFERENCE_VERSION: u16 = 1;
+pub(crate) const PREFERENCE_VERSION: u16 = 1;
 
 /// Supported version of the prompt history record.
-pub const HISTORY_VERSION: u16 = 1;
+pub(crate) const HISTORY_VERSION: u16 = 1;
 /// Supported version of the plan record.
-pub const PLAN_VERSION: u16 = 1;
+pub(crate) const PLAN_VERSION: u16 = 1;
 /// Queue record schema.
-pub const QUEUE_VERSION: u16 = 1;
+pub(crate) const QUEUE_VERSION: u16 = 1;
 
 /// One session's plan document. Its meaning belongs to the client core.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

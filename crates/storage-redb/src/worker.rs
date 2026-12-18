@@ -138,6 +138,10 @@ impl std::fmt::Debug for StorageHandle {
 
 impl StorageHandle {
     /// Queues a session cache record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if a key component is invalid, and [`StorageError::Worker`] if the worker has stopped before it replied.
     pub async fn cache_session(
         &self,
         server: ServerId,
@@ -164,6 +168,10 @@ impl StorageHandle {
     /// Queues a message cache record without waiting for a queue slot.
     ///
     /// A full queue drops the cache write rather than delaying a streaming UI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if an identifier is invalid or the record belongs to another session, [`StorageError::QueueFull`] if the queue has no free slot, and [`StorageError::QueueClosed`] if the worker has stopped.
     pub fn try_cache_message(
         &self,
         server: ServerId,
@@ -190,6 +198,10 @@ impl StorageHandle {
     }
 
     /// Writes a profile and waits for its commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::put_profile`].
     pub async fn write_profile(
         &self,
         server: ServerId,
@@ -216,6 +228,10 @@ impl StorageHandle {
     /// Writes a draft and waits for its commit.
     ///
     /// [`CachePut::Stale`] means a newer revision is already stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::put_draft`].
     pub async fn write_draft(
         &self,
         server: ServerId,
@@ -235,6 +251,10 @@ impl StorageHandle {
     ///
     /// Reads go through the worker because redb refuses a second database
     /// handle over the same file in one process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::draft`].
     pub async fn read_draft(
         &self,
         server: ServerId,
@@ -249,6 +269,10 @@ impl StorageHandle {
     }
 
     /// Removes a draft as of `revision` and waits for its commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::remove_draft`].
     pub async fn remove_draft(
         &self,
         server: ServerId,
@@ -265,6 +289,10 @@ impl StorageHandle {
     }
 
     /// Records a sent prompt and retires the unsent draft it came from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::submit_draft`].
     pub async fn submit_draft(
         &self,
         server: ServerId,
@@ -281,6 +309,10 @@ impl StorageHandle {
     }
 
     /// Forgets one submission the server proved it accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::settle_submission`].
     pub async fn settle_submission(
         &self,
         server: ServerId,
@@ -302,6 +334,10 @@ impl StorageHandle {
     ///
     /// Returns [`CachePut::Stale`], keeping the submission, when newer unsent
     /// content is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::recover_submission`].
     pub async fn recover_submission(
         &self,
         server: ServerId,
@@ -322,6 +358,10 @@ impl StorageHandle {
     }
 
     /// Discards everything composed for a deleted session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::discard_session_drafts`].
     pub async fn discard_session_drafts(
         &self,
         server: ServerId,
@@ -338,6 +378,10 @@ impl StorageHandle {
     }
 
     /// Accepted prompts of one project, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::history`].
     pub async fn read_history(
         &self,
         server: ServerId,
@@ -352,6 +396,10 @@ impl StorageHandle {
     }
 
     /// Appends an accepted prompt and returns the stored entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::append_history`].
     pub async fn append_history(
         &self,
         server: ServerId,
@@ -368,6 +416,10 @@ impl StorageHandle {
     }
 
     /// Reads one session's plan document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::plan`].
     pub async fn read_plan(
         &self,
         server: ServerId,
@@ -382,6 +434,10 @@ impl StorageHandle {
     }
 
     /// Compare-and-swap write of a plan document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::put_plan`].
     pub async fn write_plan(
         &self,
         server: ServerId,
@@ -400,6 +456,10 @@ impl StorageHandle {
     }
 
     /// Removes the plan of a deleted session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::remove_plan`].
     pub async fn remove_plan(
         &self,
         server: ServerId,
@@ -414,6 +474,10 @@ impl StorageHandle {
     }
 
     /// Applies a queue transition, or reads the queue when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::update_queue`].
     pub async fn update_queue(
         &self,
         server: ServerId,
@@ -430,6 +494,10 @@ impl StorageHandle {
     }
 
     /// Commits an exact queue recall and its destination draft together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::recall_queued_prompt`].
     pub async fn recall_queued_prompt(
         &self,
         session: SessionKey,
@@ -450,6 +518,10 @@ impl StorageHandle {
     }
 
     /// Unsettled submissions for one scope, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::submissions`].
     pub async fn read_submissions(
         &self,
         server: ServerId,
@@ -464,6 +536,10 @@ impl StorageHandle {
     }
 
     /// Writes per-window reading state and waits for its commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::put_view_state`].
     pub async fn write_view_state(
         &self,
         installation: String,
@@ -484,12 +560,20 @@ impl StorageHandle {
     }
 
     /// Reads a preference string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::preference`].
     pub async fn read_preference(&self, name: String) -> Result<Option<String>, StorageError> {
         self.request(|reply| Command::ReadPreference { name, reply })
             .await
     }
 
     /// Writes a preference and waits for its commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::put_preference`].
     pub async fn write_preference(&self, name: String, value: String) -> Result<(), StorageError> {
         self.request(|reply| Command::WritePreference { name, value, reply })
             .await
@@ -497,6 +581,10 @@ impl StorageHandle {
 
     /// Merges a change into one preference atomically; see
     /// [`Store::update_preference`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::update_preference`].
     pub async fn update_preference(
         &self,
         name: String,
@@ -512,21 +600,37 @@ impl StorageHandle {
     }
 
     /// Commits pending cache records and returns the counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and the commit error that kept the pending batch from being written after every retry.
     pub async fn flush(&self) -> Result<WorkerStats, StorageError> {
         self.request(|reply| Command::Flush { reply }).await
     }
 
     /// Returns counters without forcing a commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied.
     pub async fn stats(&self) -> Result<WorkerStats, StorageError> {
         self.request(|reply| Command::Stats { reply }).await
     }
 
     /// Reports writer health, including uncommitted records after a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied.
     pub async fn health(&self) -> Result<WorkerHealth, StorageError> {
         self.request(|reply| Command::Health { reply }).await
     }
 
     /// Highest durable message revision for one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::latest_message_revision`].
     pub async fn latest_message_revision(
         &self,
         server: ServerId,
@@ -551,16 +655,28 @@ impl StorageHandle {
     }
 
     /// Returns retained cache bytes after committing pending records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::cache_bytes`].
     pub async fn cache_bytes(&self) -> Result<u64, StorageError> {
         self.request(|reply| Command::CacheBytes { reply }).await
     }
 
     /// Clears cached messages after committing pending records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::clear_cache`].
     pub async fn clear_cache(&self) -> Result<(), StorageError> {
         self.request(|reply| Command::ClearCache { reply }).await
     }
 
     /// Enforces a byte budget after committing pending records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it replied, and otherwise the errors of [`Store::enforce_cache_budget`].
     pub async fn enforce_cache_budget(&self, max_bytes: u64) -> Result<u64, StorageError> {
         self.request(|reply| Command::EnforceCacheBudget { max_bytes, reply })
             .await
@@ -583,6 +699,7 @@ impl StorageHandle {
 }
 
 /// The worker plus its shutdown handle.
+#[derive(Debug)]
 pub struct StorageWorker {
     handle: StorageHandle,
     join: Option<tokio::task::JoinHandle<()>>,
@@ -590,6 +707,10 @@ pub struct StorageWorker {
 
 impl StorageWorker {
     /// Opens the database and starts the writer task.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Store::open`] if the database cannot be opened, and a transaction, table, value, or commit error if the draft epoch cannot be advanced.
     pub fn spawn(path: impl AsRef<Path>, mut config: StorageConfig) -> Result<Self, StorageError> {
         // tokio::time::interval_at panics on a zero period, which would kill
         // the worker task and fail every later request. Clamp at spawn.
@@ -618,6 +739,10 @@ impl StorageWorker {
     }
 
     /// Commits everything pending, stops the worker and waits for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has already stopped or its task failed, and the error from the final flush if that fails. The worker task is joined in every case.
     pub async fn shutdown(mut self) -> Result<WorkerStats, StorageError> {
         let (reply, response) = oneshot::channel();
         let result = async {
@@ -651,16 +776,17 @@ impl StorageWorker {
 
 impl Drop for StorageWorker {
     fn drop(&mut self) {
-        let _ = self
-            .handle
-            .commands
-            .try_send(Command::Shutdown { reply: None });
+        // Best effort: Drop cannot return an error, so a rejected shutdown request is ignored.
+        drop(
+            self.handle
+                .commands
+                .try_send(Command::Shutdown { reply: None }),
+        );
     }
 }
 
 type Reply<T> = oneshot::Sender<Result<T, StorageError>>;
 
-#[allow(clippy::large_enum_variant)]
 /// A read-modify-write of one preference, run inside its transaction.
 type PreferenceUpdate = Box<dyn FnOnce(Option<String>) -> Option<String> + Send>;
 
@@ -891,7 +1017,6 @@ impl Metrics {
     }
 
     /// Consumes one injected failure, if any.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn take_injected_failure(&self) -> bool {
         let mut current = self.injected_failures.load(Ordering::Relaxed);
         while current > 0 {
@@ -1200,7 +1325,8 @@ async fn handle(
                 store.put_profile(server, &profile)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::WriteDraft {
             server,
@@ -1212,7 +1338,8 @@ async fn handle(
                 store.put_draft(server, &scope, &draft)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::RemoveDraft {
             server,
@@ -1224,7 +1351,8 @@ async fn handle(
                 store.remove_draft(server, &scope, revision)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::SubmitDraft {
             server,
@@ -1236,7 +1364,8 @@ async fn handle(
                 store.submit_draft(server, &scope, &submission)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::SettleSubmission {
             server,
@@ -1249,7 +1378,8 @@ async fn handle(
                 store.settle_submission(server, &scope, revision, operation)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::RecoverSubmission {
             server,
@@ -1263,7 +1393,8 @@ async fn handle(
                 store.recover_submission(server, &scope, revision, operation, &draft)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::DiscardSessionDrafts {
             server,
@@ -1275,7 +1406,8 @@ async fn handle(
                 store.discard_session_drafts(server, &scope, revision)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::ReadHistory {
             server,
@@ -1283,7 +1415,8 @@ async fn handle(
             reply,
         } => {
             let result = blocking(store, move |store| store.history(server, &project)).await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::AppendHistory {
             server,
@@ -1295,7 +1428,8 @@ async fn handle(
                 store.append_history(server, &project, &text)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::UpdateQueue {
             server,
@@ -1307,7 +1441,8 @@ async fn handle(
                 store.update_queue(server, &session, change)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::RecallQueue {
             session,
@@ -1321,7 +1456,8 @@ async fn handle(
                 store.recall_queued_prompt(&session, &scope, id, entry_revision, draft_revision)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::ReadPlan {
             server,
@@ -1329,7 +1465,8 @@ async fn handle(
             reply,
         } => {
             let result = blocking(store, move |store| store.plan(server, &session)).await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::WritePlan {
             server,
@@ -1342,7 +1479,8 @@ async fn handle(
                 store.put_plan(server, &session, expected, &body)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::RemovePlan {
             server,
@@ -1353,7 +1491,8 @@ async fn handle(
                 store.remove_plan(server, &session)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::ReadSubmissions {
             server,
@@ -1361,7 +1500,8 @@ async fn handle(
             reply,
         } => {
             let result = blocking(store, move |store| store.submissions(server, &scope)).await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::ReadDraft {
             server,
@@ -1369,7 +1509,8 @@ async fn handle(
             reply,
         } => {
             let result = blocking(store, move |store| store.draft(server, &scope)).await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::WriteViewState {
             installation,
@@ -1383,18 +1524,21 @@ async fn handle(
                 store.put_view_state(&installation, server, &session, &window, &state)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::ReadPreference { name, reply } => {
             let result = blocking(store, move |store| store.preference(&name)).await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::WritePreference { name, value, reply } => {
             let result = critical(store, pending, metrics, move |store| {
                 store.put_preference(&name, &value)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::UpdatePreference {
             name,
@@ -1405,7 +1549,8 @@ async fn handle(
                 store.update_preference(&name, update)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::Flush { reply } => {
             let result = async {
@@ -1416,13 +1561,16 @@ async fn handle(
                 Ok(metrics.snapshot())
             }
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::Stats { reply } => {
-            let _ = reply.send(Ok(metrics.snapshot()));
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(Ok(metrics.snapshot())));
         }
         Command::Health { reply } => {
-            let _ = reply.send(Ok(metrics.health()));
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(Ok(metrics.health())));
         }
         Command::LatestMessageRevision {
             server,
@@ -1433,11 +1581,13 @@ async fn handle(
                 store.latest_message_revision(server, &session)
             })
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::InjectCommitFailures { count, reply } => {
             metrics.injected_failures.store(count, Ordering::Relaxed);
-            let _ = reply.send(Ok(()));
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(Ok(())));
         }
         Command::CacheBytes { reply } => {
             let result = async {
@@ -1445,7 +1595,8 @@ async fn handle(
                 blocking(store, |store| store.cache_bytes()).await
             }
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::ClearCache { reply } => {
             let result = async {
@@ -1453,7 +1604,8 @@ async fn handle(
                 blocking(store, |store| store.clear_cache()).await
             }
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::EnforceCacheBudget { max_bytes, reply } => {
             let result = async {
@@ -1461,7 +1613,8 @@ async fn handle(
                 blocking(store, move |store| store.enforce_cache_budget(max_bytes)).await
             }
             .await;
-            let _ = reply.send(result);
+            // The caller may have stopped waiting, so a failed send is ignored.
+            drop(reply.send(result));
         }
         Command::Shutdown { reply } => {
             let result = flush(store, pending, metrics)
@@ -1469,7 +1622,8 @@ async fn handle(
                 .map(|_| metrics.snapshot());
             match reply {
                 Some(reply) => {
-                    let _ = reply.send(result);
+                    // The caller may have stopped waiting, so a failed send is ignored.
+                    drop(reply.send(result));
                 }
                 None => {
                     // Drop-driven shutdown has nobody to reply to; the error
@@ -1733,7 +1887,7 @@ mod tests {
             )
             .expect_err("a full queue must not be reported as enqueued");
         assert!(matches!(error, StorageError::QueueFull));
-        let _ = receiver.try_recv();
+        drop(receiver.try_recv());
     }
 
     #[tokio::test]

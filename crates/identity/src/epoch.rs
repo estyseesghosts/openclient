@@ -92,6 +92,10 @@ impl BindingRevision {
     }
 
     /// Returns the next revision, or an error on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Overflow`] if the revision is already `u64::MAX`.
     pub fn checked_next(self) -> Result<Self, IdentityError> {
         match self.0.checked_add(1) {
             Some(value) => Ok(Self(value)),

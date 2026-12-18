@@ -13,6 +13,10 @@ use crate::types::SnapshotTicket;
 impl ConversationStore {
     /// Merge a server-ordered page without overwriting items newer than the ticket.
     /// Every target is validated before the first mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConversationError::WrongSession`] if a message belongs to another session, and [`ConversationError::StaleSnapshot`] if the ticket is older than the oldest safe ticket. A stale ticket also marks the store for reconciliation.
     pub fn apply_snapshot(
         &mut self,
         ticket: SnapshotTicket,
@@ -188,6 +192,10 @@ impl ConversationStore {
     }
 
     /// Prepend older rows in native order, discarding overlapping IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConversationError::WrongSession`] if a message belongs to another session. An older ticket marks the store for reconciliation instead of failing.
     pub fn prepend_history(
         &mut self,
         ticket: SnapshotTicket,
@@ -263,6 +271,10 @@ impl ConversationStore {
     }
 
     /// Insert a fetched authoritative entry immediately after the captured anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConversationError::WrongSession`] if the message or the anchor belongs to another session, and [`ConversationError::StaleSnapshot`] if the ticket is older than the oldest safe ticket.
     pub fn insert_authoritative(
         &mut self,
         ticket: SnapshotTicket,

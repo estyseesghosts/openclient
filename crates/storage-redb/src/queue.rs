@@ -223,6 +223,10 @@ impl QueueRecord {
     }
 
     /// Applies one transition. A refusal leaves the record unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`QueueRefusal`] that rejects the change, such as a stale entry or an entry that is not queued. A refusal leaves the record unchanged.
     pub fn apply(&mut self, change: QueueChange) -> Result<(), QueueRefusal> {
         let before = self.clone();
         self.transition(change)?;

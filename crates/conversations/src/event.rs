@@ -113,6 +113,10 @@ pub(crate) fn append_tool_output(output: &mut Option<ToolOutput>, delta: &str) -
 impl ConversationStore {
     /// Apply a qualified event. Native event identity is independent of local
     /// revision and snapshot tickets. Foreign targets never enter dedup history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConversationError::WrongSession`] if the event belongs to another session, and [`ConversationError::SeenHistoryOverflow`] if duplicate detection has no room left. Change-specific variants such as [`ConversationError::UnknownMessage`] or [`ConversationError::InconsistentPart`] are returned when the change does not fit the stored conversation.
     pub fn apply_event(
         &mut self,
         event: &ConversationEvent,
@@ -714,10 +718,11 @@ impl ConversationStore {
             streamed_entry_bytes(&assistant.parts)
         };
         let assistant = self.assistant_mut(&item)?;
-        let text = match (&mut assistant.parts[index], kind) {
-            (ContentPart::Text(text), TextKind::Answer)
-            | (ContentPart::Reasoning { text, .. }, TextKind::Reasoning) => text,
-            _ => return Err(ConversationError::InconsistentPart { ordinal }),
+        let ((ContentPart::Text(text), TextKind::Answer)
+        | (ContentPart::Reasoning { text, .. }, TextKind::Reasoning)) =
+            (&mut assistant.parts[index], kind)
+        else {
+            return Err(ConversationError::InconsistentPart { ordinal });
         };
         if replace {
             if text == value {

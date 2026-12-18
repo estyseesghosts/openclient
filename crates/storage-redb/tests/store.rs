@@ -123,10 +123,10 @@ fn queue_recall_is_atomic_and_survives_reopen_with_file_references() {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        drop(std::fs::remove_file(&self.path));
         let mut lock_path = self.path.as_os_str().to_os_string();
         lock_path.push(".profile-lock");
-        let _ = std::fs::remove_file(lock_path);
+        drop(std::fs::remove_file(lock_path));
     }
 }
 
@@ -598,7 +598,7 @@ fn reopening_preserves_committed_records_and_admits_a_second_handle() {
 
 #[test]
 fn a_newer_schema_is_rejected_without_destroying_it() {
-    const METADATA: redb::TableDefinition<&str, u64> =
+    const METADATA: redb::TableDefinition<'_, &str, u64> =
         redb::TableDefinition::new("schema_metadata");
     let db = TestDb::new();
     {
@@ -625,7 +625,7 @@ fn a_newer_schema_is_rejected_without_destroying_it() {
     transaction.commit().expect("commit");
     drop(raw);
 
-    let error = Store::open(&db.path).err().expect("newer schema");
+    let error = Store::open(&db.path).expect_err("newer schema");
     assert!(matches!(
         error,
         StorageError::NewerSchema {

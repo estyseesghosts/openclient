@@ -30,6 +30,7 @@ pub(crate) struct MessageEntry {
 }
 
 /// Canonical ordered state for one qualified session.
+#[derive(Debug)]
 pub struct ConversationStore {
     pub(crate) session: SessionKey,
     pub(crate) revision: ConversationRevision,

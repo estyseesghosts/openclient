@@ -46,13 +46,13 @@ fn order_key(millis: i64) -> u64 {
 
 /// Profile key: server UUID only.
 #[must_use]
-pub fn server_profile(server: ServerId) -> Vec<u8> {
+pub(crate) fn server_profile(server: ServerId) -> Vec<u8> {
     server_prefix(server)
 }
 
 /// Session record key: server UUID, then the session ID.
 #[must_use]
-pub fn session_record(server: ServerId, session: &SessionId) -> Vec<u8> {
+pub(crate) fn session_record(server: ServerId, session: &SessionId) -> Vec<u8> {
     let mut key = server_prefix(server);
     push_component(&mut key, session.as_str());
     key
@@ -64,7 +64,7 @@ pub fn session_record(server: ServerId, session: &SessionId) -> Vec<u8> {
 /// different hosts or directories stay distinct; the session ID terminates the
 /// key so equal timestamps cannot overwrite each other.
 #[must_use]
-pub fn session_by_project(
+pub(crate) fn session_by_project(
     server: ServerId,
     project_id: &str,
     location: &str,
@@ -81,7 +81,11 @@ pub fn session_by_project(
 
 /// Prefix of every session index key for one project binding.
 #[must_use]
-pub fn session_by_project_prefix(server: ServerId, project_id: &str, location: &str) -> Vec<u8> {
+pub(crate) fn session_by_project_prefix(
+    server: ServerId,
+    project_id: &str,
+    location: &str,
+) -> Vec<u8> {
     let mut key = server_prefix(server);
     push_component(&mut key, project_id);
     push_component(&mut key, location);
@@ -90,7 +94,7 @@ pub fn session_by_project_prefix(server: ServerId, project_id: &str, location: &
 
 /// Message record key: server, session, message.
 #[must_use]
-pub fn message_record(server: ServerId, session: &SessionId, message_id: &str) -> Vec<u8> {
+pub(crate) fn message_record(server: ServerId, session: &SessionId, message_id: &str) -> Vec<u8> {
     let mut key = server_prefix(server);
     push_component(&mut key, session.as_str());
     push_component(&mut key, message_id);
@@ -99,7 +103,7 @@ pub fn message_record(server: ServerId, session: &SessionId, message_id: &str) -
 
 /// Message index key: server, session, server order key, message.
 #[must_use]
-pub fn message_by_session(
+pub(crate) fn message_by_session(
     server: ServerId,
     session: &SessionId,
     order: i64,
@@ -114,7 +118,7 @@ pub fn message_by_session(
 
 /// Prefix of every message key for one session.
 #[must_use]
-pub fn message_prefix(server: ServerId, session: &SessionId) -> Vec<u8> {
+pub(crate) fn message_prefix(server: ServerId, session: &SessionId) -> Vec<u8> {
     let mut key = server_prefix(server);
     push_component(&mut key, session.as_str());
     key
@@ -123,7 +127,7 @@ pub fn message_prefix(server: ServerId, session: &SessionId) -> Vec<u8> {
 /// Submitted-prompt key: the draft key, then revision and operation, so a
 /// scan of one scope returns submissions in the order they were sent.
 #[must_use]
-pub fn submission(server: ServerId, scope: &str, revision: u64, operation: u64) -> Vec<u8> {
+pub(crate) fn submission(server: ServerId, scope: &str, revision: u64, operation: u64) -> Vec<u8> {
     let mut key = draft(server, scope);
     key.extend_from_slice(&revision.to_be_bytes());
     key.extend_from_slice(&operation.to_be_bytes());
@@ -132,7 +136,7 @@ pub fn submission(server: ServerId, scope: &str, revision: u64, operation: u64) 
 
 /// Draft key: server, then an opaque draft scope (session or composer).
 #[must_use]
-pub fn draft(server: ServerId, scope: &str) -> Vec<u8> {
+pub(crate) fn draft(server: ServerId, scope: &str) -> Vec<u8> {
     let mut key = server_prefix(server);
     push_component(&mut key, scope);
     key
@@ -140,7 +144,7 @@ pub fn draft(server: ServerId, scope: &str) -> Vec<u8> {
 
 /// View-state key: installation, server, session, window.
 #[must_use]
-pub fn view_state(
+pub(crate) fn view_state(
     installation: &str,
     server: ServerId,
     session: &SessionId,
@@ -156,7 +160,7 @@ pub fn view_state(
 
 /// Preference key: a namespaced preference name.
 #[must_use]
-pub fn preference(name: &str) -> Vec<u8> {
+pub(crate) fn preference(name: &str) -> Vec<u8> {
     let mut key = Vec::new();
     push_component(&mut key, name);
     key

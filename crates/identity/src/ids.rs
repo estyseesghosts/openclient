@@ -47,7 +47,10 @@ impl ServerId {
     /// Deliberately not Default: a defaulted ServerId would silently
     /// invent a fresh identity instead of failing closed, so callers
     /// must name the new identity explicitly at profile creation.
-    #[allow(clippy::new_without_default)]
+    #[expect(
+        clippy::new_without_default,
+        reason = "a defaulted ServerId would invent a fresh identity; callers must name it"
+    )]
     #[must_use]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
@@ -109,6 +112,10 @@ macro_rules! upstream_id {
 
         impl $name {
             /// Validates and wraps an upstream identifier.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`IdentityError::Empty`] if `value` is blank, [`IdentityError::ControlCharacter`] if it contains a control character, and [`IdentityError::TooLong`] if it exceeds the byte limit.
             pub fn try_new(value: impl AsRef<str>) -> Result<Self, IdentityError> {
                 let value = value.as_ref();
                 validate_text(stringify!($name), value, MAX_UPSTREAM_ID_BYTES)?;
@@ -240,6 +247,10 @@ pub struct LocationKey(String);
 
 impl LocationKey {
     /// Validates and preserves a server-reported location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Empty`] if `value` is blank, [`IdentityError::ControlCharacter`] if it contains a control character, and [`IdentityError::TooLong`] if it exceeds the byte limit.
     pub fn try_new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
         validate_text("LocationKey", &value, MAX_LOCATION_BYTES)?;
@@ -304,6 +315,10 @@ pub struct ServerAlias(String);
 
 impl ServerAlias {
     /// Validates a display label.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Empty`] if `value` is blank, [`IdentityError::ControlCharacter`] if it contains a control character, and [`IdentityError::TooLong`] if it exceeds the byte limit.
     pub fn try_new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
         validate_text("ServerAlias", &value, MAX_ALIAS_BYTES)?;

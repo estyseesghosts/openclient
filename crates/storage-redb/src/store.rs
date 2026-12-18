@@ -55,30 +55,31 @@ use crate::record::SubmissionRecord;
 use crate::record::ViewStateRecord;
 use crate::StorageError;
 
-const SCHEMA_METADATA: TableDefinition<&str, u64> = TableDefinition::new("schema_metadata");
-const SERVER_PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("server_profiles");
-const PENDING_UNPAIR: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pending_unpair");
-const PROFILE_IDENTITIES: TableDefinition<&[u8], &[u8]> =
+const SCHEMA_METADATA: TableDefinition<'_, &str, u64> = TableDefinition::new("schema_metadata");
+const SERVER_PROFILES: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("server_profiles");
+const PENDING_UNPAIR: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("pending_unpair");
+const PROFILE_IDENTITIES: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("profile_identities");
 /// Credential references a profile write is about to change. Older builds
 /// ignore the table, which only delays cleanup, so the schema version stays.
-const CREDENTIAL_JOURNAL: TableDefinition<&str, ()> = TableDefinition::new("credential_journal");
-const SESSION_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("session_records");
-const SESSION_BY_PROJECT: TableDefinition<&[u8], &[u8]> =
+const CREDENTIAL_JOURNAL: TableDefinition<'_, &str, ()> =
+    TableDefinition::new("credential_journal");
+const SESSION_RECORDS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("session_records");
+const SESSION_BY_PROJECT: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("session_by_project");
-const MESSAGE_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("message_records");
-const MESSAGE_BY_SESSION: TableDefinition<&[u8], &[u8]> =
+const MESSAGE_RECORDS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("message_records");
+const MESSAGE_BY_SESSION: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("message_by_session");
-const DRAFT_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("draft_records");
-const SUBMISSION_RECORDS: TableDefinition<&[u8], &[u8]> =
+const DRAFT_RECORDS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("draft_records");
+const SUBMISSION_RECORDS: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("submission_records");
-const VIEW_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("view_state");
-const PREFERENCES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("preferences");
+const VIEW_STATE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("view_state");
+const PREFERENCES: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("preferences");
 
-const PLAN_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("plan_records");
+const PLAN_RECORDS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("plan_records");
 
-const QUEUE_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("queue_records");
-const HISTORY_RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("history_records");
+const QUEUE_RECORDS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("queue_records");
+const HISTORY_RECORDS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("history_records");
 
 /// Accepted prompts kept per server and project.
 const HISTORY_ENTRIES: usize = 100;
@@ -163,6 +164,7 @@ fn session_id(record: &SessionRecord) -> Result<SessionId, StorageError> {
 }
 
 /// An open profile database.
+#[derive(Debug)]
 pub struct Store {
     db: Database,
     profile_lock_path: PathBuf,
@@ -170,6 +172,10 @@ pub struct Store {
 
 impl Store {
     /// Opens or creates the profile database and checks its schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Open`] if the database cannot be created or opened, [`StorageError::ProfileLock`] if its path cannot be canonicalized, and [`StorageError::NewerSchema`] if an existing database was written by a newer build. Other storage failures during schema setup return the transaction, table, or commit variants.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let db = Builder::new()
             .set_concurrency_mode(ConcurrencyMode::MultiWriter)
@@ -190,6 +196,10 @@ impl Store {
 
     /// Serializes credential operations across processes sharing this database.
     /// The returned file releases the lock on drop; do not hold it across await.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ProfileLock`] if the lock file cannot be opened or the lock cannot be acquired.
     pub fn lock_profile_operations(&self) -> Result<std::fs::File, StorageError> {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -249,6 +259,10 @@ impl Store {
     }
 
     /// Reported schema version.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transaction, table, or value error if the schema version cannot be read.
     pub fn schema_version(&self) -> Result<u64, StorageError> {
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(SCHEMA_METADATA)?;
@@ -258,6 +272,10 @@ impl Store {
 
     /// Records credential references before a profile write stages or displaces
     /// them, so an interrupted write can be cleaned up.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transaction, table, or value error if the references cannot be recorded. The write is one transaction, so either every reference is recorded or none is.
     pub fn journal_credentials(&self, references: &[&str]) -> Result<(), StorageError> {
         let transaction = self.db.begin_write()?;
         {
@@ -271,6 +289,10 @@ impl Store {
     }
 
     /// Credential references whose outcome has not been settled.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transaction, table, or value error if the journal cannot be read.
     pub fn journaled_credentials(&self) -> Result<Vec<String>, StorageError> {
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(CREDENTIAL_JOURNAL)?;
@@ -282,6 +304,10 @@ impl Store {
     }
 
     /// Drops one settled credential reference from the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transaction, table, or value error if the removal cannot be committed.
     pub fn forget_credential(&self, reference: &str) -> Result<(), StorageError> {
         let transaction = self.db.begin_write()?;
         transaction
@@ -292,6 +318,10 @@ impl Store {
     }
 
     /// Returns all unfinished unpair operations, including detached cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Corrupt`] if a journal key is not a server UUID, [`StorageError::Decode`] or [`StorageError::NewerRecord`] if an entry cannot be read, and transaction, table, or value errors if the read fails.
     pub fn pending_unpairs(&self) -> Result<Vec<(ServerId, record::PendingUnpair)>, StorageError> {
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(PENDING_UNPAIR)?;
@@ -311,6 +341,10 @@ impl Store {
     }
 
     /// Reserves an unchanged profile before modifying its protected credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ProfileChanged`] if the record is not in the preparing phase or the stored profile or identity no longer matches it, and [`StorageError::UnpairPending`] if a removal is already journaled for the server. Encoding, decoding, and storage failures are returned as their own variants.
     pub fn begin_unpair(
         &self,
         server: ServerId,
@@ -354,6 +388,10 @@ impl Store {
     }
 
     /// Transitions a journal entry only if its exact previous state matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ProfileChanged`] if the phase change is not allowed or the stored journal entry differs from `expected`, and [`StorageError::UnpairPending`] if a backup-ready entry would be removed. Encoding, decoding, and storage failures are returned as their own variants.
     pub fn replace_pending_unpair(
         &self,
         server: ServerId,
@@ -408,6 +446,10 @@ impl Store {
 
     /// Creates a profile for a never-used server identity.
     /// Updates and deliberate re-pairing must use a captured snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ProfileChanged`] if a profile or identity already exists for the server and differs from `profile`, and any error from [`Store::compare_and_put_profile`].
     pub fn put_profile(
         &self,
         server: ServerId,
@@ -424,6 +466,10 @@ impl Store {
     }
 
     /// Atomically writes a profile only if its captured generation still matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::UnpairPending`] if a removal is journaled for the server, [`StorageError::ProfileChanged`] if the stored profile or identity no longer matches `expected`, [`StorageError::HarnessMismatch`] if the server was paired with a different harness, and [`StorageError::Invalid`] if the profile generation would overflow.
     pub fn compare_and_put_profile(
         &self,
         server: ServerId,
@@ -486,6 +532,10 @@ impl Store {
     }
 
     /// Reads a profile and its persistent generation from one snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::UnpairPending`] if a removal is journaled for the server, and decoding or storage errors otherwise.
     pub fn profile_snapshot(
         &self,
         server: ServerId,
@@ -519,6 +569,10 @@ impl Store {
     }
 
     /// Reads one server profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::profile_snapshot`].
     pub fn profile(&self, server: ServerId) -> Result<Option<ServerProfile>, StorageError> {
         Ok(self.profile_snapshot(server)?.profile)
     }
@@ -529,6 +583,10 @@ impl Store {
     /// reconnect through it without asking the person to enter the endpoint
     /// again. Ordering is the table's byte order; callers that present the
     /// list sort it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::UnpairPending`] if any removal is journaled, [`StorageError::Corrupt`] if a profile key is not a server UUID, and decoding or storage errors otherwise.
     pub fn profiles(&self) -> Result<Vec<(ServerId, ServerProfile)>, StorageError> {
         let transaction = self.db.begin_read()?;
         if transaction
@@ -569,11 +627,19 @@ impl Store {
     /// and view state are deleted in one write transaction. The caller is
     /// responsible for removing any platform credential reference first or
     /// afterwards; credentials are never stored in redb.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::UnpairPending`] if a removal is journaled for the server, and storage or decoding errors otherwise.
     pub fn forget_server(&self, server: ServerId) -> Result<(), StorageError> {
         self.forget_server_if(server, None, None, None)
     }
 
     /// Atomically forgets a server only while its profile matches the observed record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ProfileChanged`] if `expected` has no profile or the stored profile or identity no longer matches it, and the same errors as [`Store::forget_server`] otherwise.
     pub fn compare_and_forget_server(
         &self,
         server: ServerId,
@@ -586,6 +652,10 @@ impl Store {
     }
 
     /// Deletes scoped data and durably records pending backup cleanup atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ProfileChanged`] if the phase is not backup-ready or the stored profile or identity differs from `pending`, [`StorageError::UnpairPending`] if the journal entry no longer matches `pending`, and storage errors otherwise.
     pub fn finish_unpair(
         &self,
         server: ServerId,
@@ -726,6 +796,10 @@ impl Store {
     ///
     /// A lower revision is stale and leaves both the record and the index
     /// untouched, so a delayed page cannot undo a `session.moved`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if the project or location is not a valid key component, [`StorageError::Decode`] if the stored record cannot be decoded, and transaction, table, commit, or value errors if the write fails. A stale revision is not an error; it returns [`CachePut::Stale`].
     pub fn upsert_session(
         &self,
         server: ServerId,
@@ -799,6 +873,10 @@ impl Store {
     /// Stale records are skipped without touching their index entries. Invalid
     /// input rejects the whole batch, so the transaction is not partially
     /// applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if a key component is invalid or a message does not belong to its stated session. Any such error rejects the whole batch. Storage and decoding errors also reject it, while stale records are reported as [`CachePut::Stale`] rather than as errors.
     pub fn commit_batch(&self, batch: &StoreBatch) -> Result<BatchOutcome, StorageError> {
         let transaction = self.db.begin_write()?;
         let mut session_outcomes = Vec::with_capacity(batch.sessions().len());
@@ -914,6 +992,10 @@ impl Store {
     }
 
     /// Reads one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Decode`] if the stored record cannot be decoded, and transaction, table, or value errors if the read fails.
     pub fn session(
         &self,
         server: ServerId,
@@ -928,6 +1010,10 @@ impl Store {
     }
 
     /// Lists one project/location binding, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if the project or location is not a valid key component, and decoding or storage errors if the read fails.
     pub fn sessions_in_project(
         &self,
         server: ServerId,
@@ -965,6 +1051,10 @@ impl Store {
     }
 
     /// Writes a message payload unless a newer revision is cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if an identifier is not a valid key component or the session does not match the record, and encoding, decoding, or storage errors otherwise.
     pub fn put_message(
         &self,
         server: ServerId,
@@ -1027,6 +1117,10 @@ impl Store {
     }
 
     /// Reads one cached message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `message_id` is not a valid key component, and decoding or storage errors if the read fails.
     pub fn message(
         &self,
         server: ServerId,
@@ -1045,6 +1139,10 @@ impl Store {
     }
 
     /// Lists one session's cached messages in server order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Decode`] if a cached message cannot be decoded, and transaction, table, or value errors if the read fails.
     pub fn messages(
         &self,
         server: ServerId,
@@ -1081,6 +1179,10 @@ impl Store {
     ///
     /// The caller seeds its durable sequence from this value so a restarted
     /// process cannot reuse a lower revision after a clock change.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::messages`].
     pub fn latest_message_revision(
         &self,
         server: ServerId,
@@ -1095,6 +1197,10 @@ impl Store {
     }
 
     /// Bytes retained by cached message payloads, keys included.
+    ///
+    /// # Errors
+    ///
+    /// Returns transaction, table, or value errors if the message table cannot be read.
     pub fn cache_bytes(&self) -> Result<u64, StorageError> {
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(MESSAGE_RECORDS)?;
@@ -1112,6 +1218,10 @@ impl Store {
     ///
     /// Payloads and their indexes are removed in one transaction, so a crash
     /// cannot leave an index entry pointing at a missing payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Corrupt`] if a cached message has an invalid session ID, and decoding or storage errors if the scan or eviction fails. Eviction commits in a single transaction, so an error leaves the cache unchanged.
     pub fn enforce_cache_budget(&self, max_bytes: u64) -> Result<u64, StorageError> {
         let total = self.cache_bytes()?;
         if total <= max_bytes {
@@ -1187,6 +1297,10 @@ impl Store {
     }
 
     /// Removes cached messages while keeping drafts, profiles and view state.
+    ///
+    /// # Errors
+    ///
+    /// Returns transaction, table, or commit errors if the cache cannot be cleared; the transaction is then not applied.
     pub fn clear_cache(&self) -> Result<(), StorageError> {
         let transaction = self.db.begin_write()?;
         {
@@ -1200,6 +1314,10 @@ impl Store {
     }
 
     /// Counts one more use of this database for draft revisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns transaction, table, value, or commit errors if the epoch cannot be advanced.
     pub fn begin_draft_epoch(&self) -> Result<u64, StorageError> {
         let transaction = self.db.begin_write()?;
         let next = {
@@ -1213,6 +1331,10 @@ impl Store {
     }
 
     /// Stores a draft unless a newer revision is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, and encoding, decoding, or storage errors if the write fails.
     pub fn put_draft(
         &self,
         server: ServerId,
@@ -1230,6 +1352,10 @@ impl Store {
     }
 
     /// Reads a draft. A removed draft reads as absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, and decoding or storage errors if the read fails.
     pub fn draft(
         &self,
         server: ServerId,
@@ -1243,6 +1369,10 @@ impl Store {
 
     /// Removes a draft as of `revision`, leaving a marker that rejects older
     /// writes still in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::put_draft`].
     pub fn remove_draft(
         &self,
         server: ServerId,
@@ -1254,6 +1384,10 @@ impl Store {
 
     /// Records a sent prompt and, in the same transaction, retires the unsent
     /// draft unless it is newer than the submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, and encoding or storage errors if the transaction fails. The submission and the draft retirement commit together or not at all.
     pub fn submit_draft(
         &self,
         server: ServerId,
@@ -1279,6 +1413,10 @@ impl Store {
     }
 
     /// Forgets exactly one submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, and storage errors if the removal cannot be committed.
     pub fn settle_submission(
         &self,
         server: ServerId,
@@ -1297,6 +1435,10 @@ impl Store {
     }
 
     /// Moves one submission back into the unsent draft, atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, and encoding, decoding, or storage errors if the write fails. The submission is removed only when the draft write is applied.
     pub fn recover_submission(
         &self,
         server: ServerId,
@@ -1322,6 +1464,10 @@ impl Store {
     }
 
     /// Removes the unsent draft and every submission of one scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, and decoding or storage errors if the removal fails.
     pub fn discard_session_drafts(
         &self,
         server: ServerId,
@@ -1351,6 +1497,10 @@ impl Store {
     }
 
     /// Unsettled submissions for one scope, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is not a valid key component, [`StorageError::Decode`] if a submission cannot be decoded, and transaction, table, or value errors if the read fails.
     pub fn submissions(
         &self,
         server: ServerId,
@@ -1376,6 +1526,10 @@ impl Store {
     }
 
     /// Accepted prompts of one project, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `project` is not a valid key component, and decoding or storage errors if the read fails.
     pub fn history(&self, server: ServerId, project: &str) -> Result<Vec<String>, StorageError> {
         validate_key_component("project", project)?;
         let transaction = self.db.begin_read()?;
@@ -1388,6 +1542,10 @@ impl Store {
 
     /// Appends an accepted prompt, moving an identical one to the end, and
     /// returns the entries now stored. Blank and oversized text is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `project` is not a valid key component, and decoding, encoding, or storage errors if the update fails. Blank or oversized text is not an error; the existing entries are returned unchanged.
     pub fn append_history(
         &self,
         server: ServerId,
@@ -1420,6 +1578,10 @@ impl Store {
     }
 
     /// Reads one session's plan document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Decode`] or [`StorageError::NewerRecord`] if the stored plan cannot be read, and transaction, table, or value errors if the read fails.
     pub fn plan(
         &self,
         server: ServerId,
@@ -1435,6 +1597,10 @@ impl Store {
 
     /// Writes a plan only if the stored revision is still `expected`; zero
     /// means no document is stored yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if the revision cannot be advanced, and decoding, encoding, or storage errors otherwise. A stale `expected` revision is not an error; it returns [`PlanWrite::Conflict`] with the stored plan.
     pub fn put_plan(
         &self,
         server: ServerId,
@@ -1474,6 +1640,10 @@ impl Store {
     }
 
     /// Removes the plan of a deleted session.
+    ///
+    /// # Errors
+    ///
+    /// Returns transaction, table, or commit errors if the plan cannot be removed.
     pub fn remove_plan(&self, server: ServerId, session: &SessionId) -> Result<(), StorageError> {
         let transaction = self.db.begin_write()?;
         {
@@ -1486,6 +1656,10 @@ impl Store {
 
     /// Applies one queue transition atomically and returns the stored queue.
     /// A refused transition writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns decoding, encoding, or storage errors if the queue cannot be read or written. A refused transition is not an error; it is reported in the returned outcome and nothing is written.
     pub fn update_queue(
         &self,
         server: ServerId,
@@ -1522,6 +1696,10 @@ impl Store {
     /// The caller supplies the saved draft scope for this exact session and a
     /// revision from its draft writer. Existing drafts and newer removals
     /// cause a refusal with both records intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `scope` is neither the session's own scope nor one of its reader scopes, and decoding, encoding, or storage errors otherwise. Refusals, such as an occupied draft or a stale entry, are returned in [`QueueRecall`] rather than as errors.
     pub fn recall_queued_prompt(
         &self,
         session: &identity::SessionKey,
@@ -1581,6 +1759,10 @@ impl Store {
     }
 
     /// Stores per-window reading state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `installation` or `window` is not a valid key component, and encoding or storage errors if the write fails.
     pub fn put_view_state(
         &self,
         installation: &str,
@@ -1605,6 +1787,10 @@ impl Store {
     }
 
     /// Reads per-window reading state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `installation` or `window` is not a valid key component, and decoding or storage errors if the read fails.
     pub fn view_state(
         &self,
         installation: &str,
@@ -1625,6 +1811,10 @@ impl Store {
     }
 
     /// Stores a non-secret preference string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `name` is not a valid key component, and encoding or storage errors if the write fails.
     pub fn put_preference(&self, name: &str, value: &str) -> Result<(), StorageError> {
         validate_key_component("name", name)?;
         let bytes = record::encode(record::PREFERENCE_VERSION, &value.to_string())?;
@@ -1641,6 +1831,10 @@ impl Store {
     /// transaction, so a concurrent writer's change is merged rather than
     /// overwritten. `update` receives the stored value and returns the value
     /// to store, or `None` to leave it as it is. Returns what is stored after.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `name` is not a valid key component, and decoding, encoding, or storage errors if the read or write fails. When `update` returns `None`, nothing is written.
     pub fn update_preference(
         &self,
         name: &str,
@@ -1674,6 +1868,10 @@ impl Store {
     }
 
     /// Reads a preference string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if `name` is not a valid key component, and decoding or storage errors if the read fails.
     pub fn preference(&self, name: &str) -> Result<Option<String>, StorageError> {
         validate_key_component("name", name)?;
         let transaction = self.db.begin_read()?;
@@ -1770,7 +1968,7 @@ mod tests {
                 .body,
             "last"
         );
-        let _ = std::fs::remove_file(&path);
+        drop(std::fs::remove_file(&path));
     }
 
     #[test]

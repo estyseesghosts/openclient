@@ -13,8 +13,8 @@ use storage_redb::ServerProfile;
 use storage_redb::Store;
 use uuid::Uuid;
 
-const METADATA: TableDefinition<&str, u64> = TableDefinition::new("schema_metadata");
-const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("server_profiles");
+const METADATA: TableDefinition<'_, &str, u64> = TableDefinition::new("schema_metadata");
+const PROFILES: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("server_profiles");
 
 struct TempStore(PathBuf);
 
@@ -26,10 +26,10 @@ impl TempStore {
 
 impl Drop for TempStore {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        drop(std::fs::remove_file(&self.0));
         let mut lock = self.0.as_os_str().to_os_string();
         lock.push(".profile-lock");
-        let _ = std::fs::remove_file(lock);
+        drop(std::fs::remove_file(lock));
     }
 }
 
