@@ -415,7 +415,7 @@ impl CodexConnection {
     ) -> Result<domain::HistoryPage, BackendError> {
         let thread = self.own(session)?;
         // Resuming subscribes to live events. Reading works without it.
-        let _ = self.resume(&thread).await;
+        drop(self.resume(&thread).await);
         let descending = query.order != Some(domain::PageOrder::Ascending);
         let direction = if descending { "desc" } else { "asc" };
         let limit = query

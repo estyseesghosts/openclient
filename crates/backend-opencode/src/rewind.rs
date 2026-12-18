@@ -19,6 +19,15 @@ pub const fn can_stage(model: RewindModel) -> bool {
     model.stages_files()
 }
 
+/// Whether the file preview for the selection was displayed to the reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilePreview {
+    /// The file preview for the selection was displayed.
+    Shown,
+    /// No file preview was displayed.
+    NotShown,
+}
+
 /// What the reader agreed to when the staged confirmation opened.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedConfirmation {
@@ -30,7 +39,7 @@ pub struct StagedConfirmation {
 impl StagedConfirmation {
     /// Captures what the reader is about to confirm.
     ///
-    /// Refused unless `preview_shown` is true (the file preview for the
+    /// Refused unless `preview` is `Shown` (the file preview for the
     /// selection was actually displayed) and `model` stages files. The
     /// `revision` is the review's current revision token: any later
     /// selection change advances it and voids this confirmation.
@@ -39,10 +48,10 @@ impl StagedConfirmation {
         session: SessionKey,
         boundary: MessageId,
         revision: u64,
-        preview_shown: bool,
+        preview: FilePreview,
         model: RewindModel,
     ) -> Option<Self> {
-        if !can_stage(model) || !preview_shown {
+        if !can_stage(model) || preview == FilePreview::NotShown {
             return None;
         }
         Some(Self {
@@ -79,6 +88,7 @@ impl StagedConfirmation {
 
 #[cfg(test)]
 mod tests {
+    use super::FilePreview;
     use harness_api::RewindModel;
     use identity::MessageId;
     use identity::ServerId;
@@ -105,7 +115,8 @@ mod tests {
         ] {
             assert!(!can_stage(model), "{model:?} must not stage");
             assert!(
-                StagedConfirmation::capture(session(), message("a"), 0, true, model).is_none(),
+                StagedConfirmation::capture(session(), message("a"), 0, FilePreview::Shown, model)
+                    .is_none(),
                 "{model:?} captured a stage"
             );
         }
@@ -114,7 +125,7 @@ mod tests {
             session(),
             message("a"),
             0,
-            true,
+            FilePreview::Shown,
             RewindModel::StagedFiles
         )
         .is_some());
@@ -126,7 +137,7 @@ mod tests {
             session(),
             message("a"),
             3,
-            false,
+            FilePreview::NotShown,
             RewindModel::StagedFiles
         )
         .is_none());
@@ -139,7 +150,7 @@ mod tests {
             session.clone(),
             message("a"),
             3,
-            true,
+            FilePreview::Shown,
             RewindModel::StagedFiles,
         )
         .expect("shown");

@@ -336,10 +336,12 @@ async fn compact_command_is_observed_as_a_compaction_event() {
     let (server, connection) = connect(&daemon).await;
     let parent = key(server, PARENT);
     // Attach first so the fake counts this client as attached.
-    let _ = connection
-        .history(&parent, &HistoryQuery::default())
-        .await
-        .expect("attach");
+    drop(
+        connection
+            .history(&parent, &HistoryQuery::default())
+            .await
+            .expect("attach"),
+    );
     let mut source = connection.events().await.expect("events");
 
     let pending = connection
@@ -383,10 +385,12 @@ async fn compact_alias_settles_through_the_read_path() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let parent = key(server, PARENT);
-    let _ = connection
-        .history(&parent, &HistoryQuery::default())
-        .await
-        .expect("attach");
+    drop(
+        connection
+            .history(&parent, &HistoryQuery::default())
+            .await
+            .expect("attach"),
+    );
 
     let compaction = connection
         .inbox()
@@ -434,10 +438,12 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let parent = key(server, PARENT);
-    let _ = connection
-        .history(&parent, &HistoryQuery::default())
-        .await
-        .expect("attach");
+    drop(
+        connection
+            .history(&parent, &HistoryQuery::default())
+            .await
+            .expect("attach"),
+    );
     let mut source = connection.events().await.expect("events");
 
     let view = ViewFrame {
@@ -468,12 +474,12 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
     }
 
     // Once a turn started, the same kind of view names that turn.
-    let _ = daemon.append_event(
+    drop(daemon.append_event(
         PARENT,
         amaretto_proto::events::TURN_STARTED,
         serde_json::json!({"turn_id": "t-live", "trigger": "input"}),
-    );
-    let _ = next_event(&mut source).await;
+    ));
+    drop(next_event(&mut source).await);
     daemon.broadcast_view(PARENT, &view);
     let event = next_event(&mut source).await;
     match event.change {
@@ -591,10 +597,12 @@ async fn dropped_daemon_events_map_to_neutral_changes() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let parent = key(server, PARENT);
-    let _ = connection
-        .history(&parent, &HistoryQuery::default())
-        .await
-        .expect("attach");
+    drop(
+        connection
+            .history(&parent, &HistoryQuery::default())
+            .await
+            .expect("attach"),
+    );
     let mut source = connection.events().await.expect("events");
     let parent_id = SessionId::try_new(PARENT).expect("parent id");
 

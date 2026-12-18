@@ -789,7 +789,11 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
         key.clone(),
         boundary.clone(),
         review.revision(),
-        review.preview_shown(),
+        if review.preview_shown() {
+            backend_opencode::FilePreview::Shown
+        } else {
+            backend_opencode::FilePreview::NotShown
+        },
         backend_opencode::open_code_prompt_policy().rewind_model,
     )
     .expect("previewed");

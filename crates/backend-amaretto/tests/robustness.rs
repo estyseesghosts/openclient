@@ -418,7 +418,8 @@ fn start_error_daemon(code: String) -> PathBuf {
         "openclient-robust-errors-{}-{n}.sock",
         std::process::id()
     ));
-    let _ = std::fs::remove_file(&socket);
+    // Best-effort cleanup; the file may already be gone.
+    drop(std::fs::remove_file(&socket));
     let listener = UnixListener::bind(&socket).expect("bind error daemon");
     tokio::spawn(async move {
         let Ok((mut stream, _)) = listener.accept().await else {
@@ -431,7 +432,8 @@ fn start_error_daemon(code: String) -> PathBuf {
             hello.id.unwrap_or(1),
             serde_json::json!({"protocol": amaretto_proto::PROTOCOL_VERSION, "daemon": "amaretto-daemon/test"}),
         );
-        let _ = amaretto_proto::codec::write_frame(&mut stream, &reply).await;
+        // The peer may already have hung up; a failed write is not an error here.
+        drop(amaretto_proto::codec::write_frame(&mut stream, &reply).await);
         loop {
             let Ok(Some(frame)) = amaretto_proto::codec::read_frame(&mut stream).await else {
                 break;
@@ -472,7 +474,8 @@ async fn every_daemon_error_code_maps_over_the_socket() {
         );
         assert_eq!(error.too_large, code == "too_large", "code {code}");
         drop(connection);
-        let _ = std::fs::remove_file(&socket);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&socket));
     }
 }
 
@@ -596,7 +599,8 @@ async fn failed_hello_settles_first_call_and_second_call_retries() {
         "openclient-robust-hello-{}-{n}.sock",
         std::process::id()
     ));
-    let _ = std::fs::remove_file(&socket);
+    // Best-effort cleanup; the file may already be gone.
+    drop(std::fs::remove_file(&socket));
     let listener = UnixListener::bind(&socket).expect("bind refusing listener");
     tokio::spawn(async move {
         let Ok((mut stream, _)) = listener.accept().await else {
@@ -606,7 +610,8 @@ async fn failed_hello_settles_first_call_and_second_call_retries() {
             return;
         };
         let refused = Envelope::reply_err(hello.id.unwrap_or(1), "refused", "no hello for you");
-        let _ = amaretto_proto::codec::write_frame(&mut stream, &refused).await;
+        // The peer may already have hung up; a failed write is not an error here.
+        drop(amaretto_proto::codec::write_frame(&mut stream, &refused).await);
     });
     let server = ServerId::new();
     let connection = AmarettoConnector::new(socket.clone())
@@ -648,5 +653,6 @@ async fn failed_hello_settles_first_call_and_second_call_retries() {
         info.version
     );
     daemon.shutdown().await;
-    let _ = std::fs::remove_file(&socket);
+    // Best-effort cleanup; the file may already be gone.
+    drop(std::fs::remove_file(&socket));
 }

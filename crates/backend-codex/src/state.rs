@@ -209,7 +209,8 @@ impl Inner {
         self.requests.clear();
         if let Some(events) = self.events.take() {
             // A full queue still ends: dropping the sender closes the stream.
-            let _ = events.try_send(Err(error));
+            // Best-effort delivery; the receiver may be gone or the channel full.
+            drop(events.try_send(Err(error)));
         }
     }
 }

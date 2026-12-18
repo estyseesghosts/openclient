@@ -292,10 +292,17 @@ fn render_patch(file: &SessionDiffFile) -> String {
     patch
 }
 
+/// Whether a `session.diff` reply carried every file or was cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffCompleteness {
+    Complete,
+    Truncated,
+}
+
 /// Translates one `session.diff` file. Renames and type changes
 /// have no word in the harness status enum, so they report
 /// `Unknown` instead of claiming a plain modification.
-pub(crate) fn file_diff(file: &SessionDiffFile, truncated: bool) -> FileDiff {
+pub(crate) fn file_diff(file: &SessionDiffFile, completeness: DiffCompleteness) -> FileDiff {
     use amaretto_proto::core::DiffStatus;
     let status = match file.status {
         DiffStatus::Added => FileStatus::Added,
@@ -317,7 +324,7 @@ pub(crate) fn file_diff(file: &SessionDiffFile, truncated: bool) -> FileDiff {
         // only part of their hunks; the frame has no per-file
         // cut flag, so every non-binary file in a truncated
         // result reports `more` rather than claiming completeness.
-        more: truncated && !file.binary,
+        more: completeness == DiffCompleteness::Truncated && !file.binary,
     }
 }
 
@@ -367,9 +374,8 @@ impl AmarettoConnection {
         // No transport yet means no stage can exist (stages are
         // recorded through a live transport), so that stays
         // Ok(None); a poisoned shared lock surfaces as Err.
-        let transport = match self.transport() {
-            Ok(transport) => transport,
-            Err(_) => return Ok(None),
+        let Ok(transport) = self.transport() else {
+            return Ok(None);
         };
         Ok(transport.staged_rewind(sid)?.map(|staged| RevertState {
             message_id: staged.boundary.clone(),
@@ -471,9 +477,15 @@ impl AmarettoConnection {
             return Ok(false);
         }
         let transport = self.live_transport().await?;
-        let _: serde_json::Value = transport
-            .request_typed(amaretto_proto::client::SESSION_DETACH, Some(sid), json!({}))
-            .await?;
+        drop(
+            transport
+                .request_typed::<serde_json::Value>(
+                    amaretto_proto::client::SESSION_DETACH,
+                    Some(sid),
+                    json!({}),
+                )
+                .await?,
+        );
         if let Ok(mut set) = self.attached.lock() {
             set.remove(sid);
         }
@@ -486,7 +498,7 @@ impl AmarettoConnection {
     /// mask it (the next read attaches again anyway).
     async fn reattach_if_detached(&self, sid: &str, was_detached: bool) {
         if was_detached {
-            let _: Result<SessionAttachRes, BackendError> = self.attach(sid, 0).await;
+            drop(self.attach(sid, 0).await);
         }
     }
 
@@ -547,7 +559,7 @@ impl AmarettoConnection {
                 // failed attach must not leave a stage a retry
                 // could commit into a second fork. (A direct
                 // rewind has no stage; clearing is a no-op.)
-                let _ = transport.clear_staged_rewind(sid);
+                drop(transport.clear_staged_rewind(sid));
                 if let Ok(mut set) = self.attached.lock() {
                     set.remove(sid);
                     set.insert(new_sid.clone());
@@ -654,9 +666,15 @@ impl AmarettoConnection {
         let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionJobsKillReq { id: job.to_owned() })
             .map_err(|error| BackendError::decode(error.to_string()))?;
-        let _: SessionJobsKillRes = transport
-            .request_typed(amaretto_proto::client::SESSION_JOBS_KILL, Some(sid), body)
-            .await?;
+        drop(
+            transport
+                .request_typed::<SessionJobsKillRes>(
+                    amaretto_proto::client::SESSION_JOBS_KILL,
+                    Some(sid),
+                    body,
+                )
+                .await?,
+        );
         // The job is finished now (or already was): prune it so
         // the map only ever names running jobs.
         self.forget_job(job, sid);
@@ -811,9 +829,15 @@ impl ManagementBackend for AmarettoConnection {
                     title: title.to_owned(),
                 })
                 .map_err(|error| BackendError::decode(error.to_string()))?;
-                let _: amaretto_proto::client::SessionRenameRes = transport
-                    .request_typed(amaretto_proto::client::SESSION_RENAME, Some(&sid), body)
-                    .await?;
+                drop(
+                    transport
+                        .request_typed::<amaretto_proto::client::SessionRenameRes>(
+                            amaretto_proto::client::SESSION_RENAME,
+                            Some(&sid),
+                            body,
+                        )
+                        .await?,
+                );
             }
             match archived {
                 Some(true) => {
@@ -822,13 +846,15 @@ impl ManagementBackend for AmarettoConnection {
                         let transport = self.live_transport().await?;
                         let body = serde_json::to_value(SessionArchiveReq {})
                             .map_err(|error| BackendError::decode(error.to_string()))?;
-                        let _: SessionArchiveRes = transport
-                            .request_typed(
-                                amaretto_proto::client::SESSION_ARCHIVE,
-                                Some(&sid),
-                                body,
-                            )
-                            .await?;
+                        drop(
+                            transport
+                                .request_typed::<SessionArchiveRes>(
+                                    amaretto_proto::client::SESSION_ARCHIVE,
+                                    Some(&sid),
+                                    body,
+                                )
+                                .await?,
+                        );
                         Ok::<(), BackendError>(())
                     }
                     .await;
@@ -844,9 +870,15 @@ impl ManagementBackend for AmarettoConnection {
                     let transport = self.live_transport().await?;
                     let body = serde_json::to_value(SessionUnarchiveReq {})
                         .map_err(|error| BackendError::decode(error.to_string()))?;
-                    let _: SessionUnarchiveRes = transport
-                        .request_typed(amaretto_proto::client::SESSION_UNARCHIVE, Some(&sid), body)
-                        .await?;
+                    drop(
+                        transport
+                            .request_typed::<SessionUnarchiveRes>(
+                                amaretto_proto::client::SESSION_UNARCHIVE,
+                                Some(&sid),
+                                body,
+                            )
+                            .await?,
+                    );
                 }
                 None => {}
             }
@@ -884,7 +916,7 @@ impl ManagementBackend for AmarettoConnection {
                 });
             }
             if let Ok(transport) = self.transport() {
-                let _ = transport.clear_staged_rewind(&sid);
+                drop(transport.clear_staged_rewind(&sid));
             }
             self.deferred_agents.remove(&sid);
             self.forget_subagent(&sid);
@@ -1141,13 +1173,15 @@ impl AmarettoConnection {
     /// daemon answers with a turn-ended `interrupted` for that child.
     async fn interrupt_subagent(&self, child: &str) -> Result<(), BackendError> {
         let transport = self.live_transport().await?;
-        let _: serde_json::Value = transport
-            .request_typed(
-                amaretto_proto::client::SESSION_INTERRUPT,
-                Some(child),
-                json!({}),
-            )
-            .await?;
+        drop(
+            transport
+                .request_typed::<serde_json::Value>(
+                    amaretto_proto::client::SESSION_INTERRUPT,
+                    Some(child),
+                    json!({}),
+                )
+                .await?,
+        );
         Ok(())
     }
 }
@@ -1420,9 +1454,15 @@ impl JobBackend for AmarettoConnection {
                 id: shell.to_owned(),
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
-            let _: SessionShellKillRes = transport
-                .request_typed(amaretto_proto::client::SESSION_SHELL_KILL, Some(&sid), body)
-                .await?;
+            drop(
+                transport
+                    .request_typed::<SessionShellKillRes>(
+                        amaretto_proto::client::SESSION_SHELL_KILL,
+                        Some(&sid),
+                        body,
+                    )
+                    .await?,
+            );
             self.forget_job(shell, &sid);
             Ok(())
         })
@@ -1545,12 +1585,12 @@ impl AmarettoConnection {
                     // ack. Consume the stage so no retry forks a
                     // second session (rule 6); the caller gets the
                     // admission-unknown error, not a silent retry.
-                    let _ = transport.clear_staged_rewind(&sid);
+                    drop(transport.clear_staged_rewind(&sid));
                     return Err(error);
                 }
                 Err(error) => return Err(error),
             };
-            let _ = transport.clear_staged_rewind(&sid);
+            drop(transport.clear_staged_rewind(&sid));
             let new_session = identity::SessionId::try_new(new_sid)
                 .map_err(|_| BackendError::decode("amaretto forked an invalid session id"))?;
             return Ok(Some(new_session));
@@ -1582,7 +1622,7 @@ impl AmarettoConnection {
                 // admission-unknown outcome is reported as-is.
                 // An explicit refusal (conflicts below) keeps the
                 // stage for a force retry instead.
-                let _ = transport.clear_staged_rewind(&sid);
+                drop(transport.clear_staged_rewind(&sid));
                 return Err(error);
             }
             Err(error) => return Err(error),
@@ -1606,7 +1646,7 @@ impl AmarettoConnection {
                 // error names the forked session and carries the
                 // conflicting paths typed.
                 let forked = forked_record.id.as_str().to_owned();
-                let _ = transport.clear_staged_rewind(&sid);
+                drop(transport.clear_staged_rewind(&sid));
                 let mut error = BackendError::rewind_conflict(outcome.conflicts.clone());
                 // Keep the fork id, but do not unbound the message:
                 // rewind_conflict already truncated each display name
@@ -1617,7 +1657,7 @@ impl AmarettoConnection {
                 return Err(error);
             }
         }
-        let _ = transport.clear_staged_rewind(&sid);
+        drop(transport.clear_staged_rewind(&sid));
         Ok(outcome.new_session.map(|record| record.id))
     }
 
@@ -1646,7 +1686,7 @@ impl AmarettoConnection {
         // The fork exists now, so the stage is spent: consume it
         // before attaching the fork. Keeping it across a failed
         // attach would invite a retry that forks a second session.
-        let _ = transport.clear_staged_rewind(sid);
+        drop(transport.clear_staged_rewind(sid));
         if let Ok(mut set) = self.attached.lock() {
             set.remove(sid);
             set.insert(new_sid.clone());
@@ -1793,7 +1833,7 @@ mod unit {
             .await
             .expect("bind fake");
         let server = ServerId::new();
-        let (name, stream) = crate::handshake_async(daemon.socket_path())
+        let (name, stream) = crate::connector::handshake_async(daemon.socket_path())
             .await
             .expect("hello");
         let connection = AmarettoConnection::new(
@@ -1880,7 +1920,7 @@ mod direct_rewind_tests {
             .await
             .expect("bind fake");
         let server = ServerId::new();
-        let (name, stream) = crate::handshake_async(daemon.socket_path())
+        let (name, stream) = crate::connector::handshake_async(daemon.socket_path())
             .await
             .expect("hello");
         let connection = AmarettoConnection::new(

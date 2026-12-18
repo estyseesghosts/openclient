@@ -418,11 +418,11 @@ fn synthesized_input(canonical: &str, summary: &str) -> DataValue {
 
 fn entry(
     session: &SessionKey,
-    native: String,
+    native: &str,
     event: &Event,
     content: EntryContent,
 ) -> ConversationEntry {
-    let (item, message) = assistant_ids(session, &native).unwrap_or_else(|| {
+    let (item, message) = assistant_ids(session, native).unwrap_or_else(|| {
         assistant_ids(session, &format!("event-{}", event.seq))
             .expect("fallback native id is valid")
     });
@@ -590,7 +590,7 @@ fn assistant_entry(
         .unwrap_or_default();
     entry(
         session,
-        native,
+        &native,
         event,
         EntryContent::Assistant(Box::new(AssistantContent {
             part_ids,
@@ -684,7 +684,7 @@ fn script_overflow_event(
         Some(LiveTranslator::content_update(
             session,
             event,
-            message.clone(),
+            &message.clone(),
             ConversationChange::Diagnostic(diagnostic("script-children-overflow", synthetic)),
         )),
     )
@@ -808,7 +808,9 @@ fn apply_script_result(
         .ui
         .diff
         .iter()
-        .map(|file| crate::operations::file_diff(file, false))
+        .map(|file| {
+            crate::operations::file_diff(file, crate::operations::DiffCompleteness::Complete)
+        })
         .collect();
     // A summary-only input may be filled from the result when the start
     // gave none (B3 fallback, see `synthesized_input`).
@@ -871,7 +873,9 @@ fn result_changes(payload: &ToolResultPayload) -> Vec<harness_api::FileDiff> {
         .ui
         .diff
         .iter()
-        .map(|file| crate::operations::file_diff(file, false))
+        .map(|file| {
+            crate::operations::file_diff(file, crate::operations::DiffCompleteness::Complete)
+        })
         .collect()
 }
 
@@ -1284,7 +1288,7 @@ impl<'a> Projector<'a> {
                 }
                 let entry = entry(
                     self.session,
-                    format!("user-{}", event.seq),
+                    &format!("user-{}", event.seq),
                     event,
                     EntryContent::User { text, attachments },
                 );
@@ -1435,7 +1439,7 @@ impl<'a> Projector<'a> {
                 });
                 let entry = entry(
                     self.session,
-                    format!("turn-ended-{}", event.seq),
+                    &format!("turn-ended-{}", event.seq),
                     event,
                     EntryContent::Idle { outcome, error },
                 );
@@ -1454,7 +1458,7 @@ impl<'a> Projector<'a> {
                     Some(payload) if payload.source == "subagent" => {
                         let entry = entry(
                             self.session,
-                            format!("turn-note-{}", event.seq),
+                            &format!("turn-note-{}", event.seq),
                             event,
                             EntryContent::Synthetic {
                                 background: Some(amaretto_background(&payload)),
@@ -1477,7 +1481,7 @@ impl<'a> Projector<'a> {
                 };
                 let entry = entry(
                     self.session,
-                    format!("notice-{}", event.seq),
+                    &format!("notice-{}", event.seq),
                     event,
                     EntryContent::System {
                         text: payload.text,
@@ -1502,20 +1506,21 @@ impl<'a> Projector<'a> {
                 if named_model {
                     let entry = entry(
                         self.session,
-                        format!("config-{}", event.seq),
+                        &format!("config-{}", event.seq),
                         event,
                         EntryContent::ModelSelected,
                     );
                     self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
                 }
                 if let Some(agent) = payload.agent {
+                    let native = if named_model {
+                        format!("config-{}-agent", event.seq)
+                    } else {
+                        format!("config-{}", event.seq)
+                    };
                     let entry = entry(
                         self.session,
-                        if named_model {
-                            format!("config-{}-agent", event.seq)
-                        } else {
-                            format!("config-{}", event.seq)
-                        },
+                        &native,
                         event,
                         EntryContent::AgentSelected {
                             agent,
@@ -1532,7 +1537,7 @@ impl<'a> Projector<'a> {
                 };
                 let entry = entry(
                     self.session,
-                    format!("skill-{}", event.seq),
+                    &format!("skill-{}", event.seq),
                     event,
                     EntryContent::Skill {
                         id: payload.name.clone(),
@@ -1569,7 +1574,7 @@ impl<'a> Projector<'a> {
                 }
                 let entry = entry(
                     self.session,
-                    format!("compaction-{}", event.seq),
+                    &format!("compaction-{}", event.seq),
                     event,
                     EntryContent::Compaction(Box::new(CompactionContent {
                         status: CompactionStatus::Completed,
@@ -1613,7 +1618,7 @@ impl<'a> Projector<'a> {
                 };
                 let entry = entry(
                     self.session,
-                    format!("undo-{}", event.seq),
+                    &format!("undo-{}", event.seq),
                     event,
                     EntryContent::System {
                         text,
@@ -1641,7 +1646,7 @@ impl<'a> Projector<'a> {
                 };
                 let entry = entry(
                     self.session,
-                    format!("rewind-{}", event.seq),
+                    &format!("rewind-{}", event.seq),
                     event,
                     EntryContent::System {
                         text,
@@ -1658,7 +1663,7 @@ impl<'a> Projector<'a> {
                 };
                 let entry = entry(
                     self.session,
-                    format!("plan-proposed-{}", event.seq),
+                    &format!("plan-proposed-{}", event.seq),
                     event,
                     EntryContent::System {
                         text: payload.text,
@@ -1680,7 +1685,7 @@ impl<'a> Projector<'a> {
                 };
                 let entry = entry(
                     self.session,
-                    format!("core-exited-{}", event.seq),
+                    &format!("core-exited-{}", event.seq),
                     event,
                     EntryContent::System {
                         text,
@@ -2116,7 +2121,7 @@ impl LiveTranslator {
                 &block_type,
                 text,
                 tool_name,
-                tool_call_id,
+                tool_call_id.as_deref(),
             ),
             LiveFrame::ToolOutput { tool_call_id, data } => {
                 let key = (session.session().as_str().to_owned(), tool_call_id.clone());
@@ -2201,7 +2206,7 @@ impl LiveTranslator {
         block_type: &str,
         text: String,
         tool_name: Option<String>,
-        tool_call_id: Option<String>,
+        tool_call_id: Option<&str>,
     ) -> ServerEvent {
         let key = session.session().as_str().to_owned();
         if !self.streams.contains_key(&key) {
@@ -2242,8 +2247,8 @@ impl LiveTranslator {
             }
             "tool_use" => {
                 let name = tool_name.unwrap_or_default();
-                let native = streamed_tool_native(tool_call_id.as_deref(), block_index);
-                let shadowed = tool_call_id.as_deref().and_then(|call_id| {
+                let native = streamed_tool_native(tool_call_id, block_index);
+                let shadowed = tool_call_id.and_then(|call_id| {
                     Self::register_streamed_tool(&mut self.tools, session, call_id, &item, &message)
                         .map(|earlier| duplicate_tool_call(call_id, &earlier))
                 });
@@ -2503,7 +2508,7 @@ impl LiveTranslator {
     fn content_update(
         session: &SessionKey,
         event: &Event,
-        message: MessageId,
+        message: &MessageId,
         change: ConversationChange,
     ) -> ContentUpdate {
         let Ok(message) = identity::MessageId::try_new(message.native()) else {
@@ -2566,7 +2571,7 @@ impl LiveTranslator {
                     .expect("fallback id is valid"),
             )
         });
-        Self::content_update(session, event, message, wrap(entry))
+        Self::content_update(session, event, &message, wrap(entry))
     }
 
     fn tool_target(loc: &ToolLoc, native: &str) -> Result<ToolTarget, String> {
@@ -2765,7 +2770,7 @@ impl LiveTranslator {
                     Some(Self::content_update(
                         session,
                         event,
-                        message,
+                        &message,
                         change.unwrap_or(ConversationChange::Diagnostic(diagnostic(
                             "tool-started",
                             &payload.tool_call_id,
@@ -2814,7 +2819,7 @@ impl LiveTranslator {
                         Some(Self::content_update(
                             session,
                             event,
-                            message.clone(),
+                            &message.clone(),
                             change,
                         )),
                     ),
@@ -2858,7 +2863,7 @@ impl LiveTranslator {
                                 Some(Self::content_update(
                                     session,
                                     event,
-                                    message.clone(),
+                                    &message.clone(),
                                     change,
                                 )),
                             ),
@@ -2971,7 +2976,7 @@ impl LiveTranslator {
                 });
                 let entry = entry(
                     session,
-                    format!("turn-ended-{}", event.seq),
+                    &format!("turn-ended-{}", event.seq),
                     event,
                     EntryContent::Idle { outcome, error },
                 );
@@ -3073,7 +3078,7 @@ impl LiveTranslator {
                     let content = (payload.source == "subagent").then(|| {
                         let entry = entry(
                             session,
-                            format!("turn-note-{}", event.seq),
+                            &format!("turn-note-{}", event.seq),
                             event,
                             EntryContent::Synthetic {
                                 background: Some(amaretto_background(&payload)),
@@ -3188,7 +3193,7 @@ impl LiveTranslator {
             Some(Self::content_update(
                 session,
                 event,
-                parent.message.clone(),
+                &parent.message.clone(),
                 change,
             )),
         ))
@@ -3282,7 +3287,7 @@ impl LiveTranslator {
                 Some(Self::content_update(
                     session,
                     event,
-                    loc.message.clone(),
+                    &loc.message.clone(),
                     ConversationChange::ToolProgress {
                         target,
                         metadata: result_metadata(payload),
@@ -3305,7 +3310,7 @@ impl LiveTranslator {
                         Some(Self::content_update(
                             session,
                             event,
-                            loc.message.clone(),
+                            &loc.message.clone(),
                             ConversationChange::ToolDelegate { target, delegate },
                         )),
                     )
@@ -3323,7 +3328,7 @@ impl LiveTranslator {
                 created,
                 self.turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
                     .unwrap_or(ServerChange::ToolFinished { session: sid }),
-                Some(Self::content_update(session, event, message, change)),
+                Some(Self::content_update(session, event, &message, change)),
             ),
             Err(_) => checked_server_event(created, ServerChange::Other, None),
         };
@@ -4594,7 +4599,7 @@ mod result_change_tests {
 
     use super::result_changes;
 
-    fn payload(ui: serde_json::Value) -> ToolResultPayload {
+    fn payload(ui: &serde_json::Value) -> ToolResultPayload {
         serde_json::from_value(json!({
             "tool_call_id": "c1", "name": "edit_file", "content": "edited a.txt",
             "is_error": false, "ui": ui,
@@ -4604,7 +4609,7 @@ mod result_change_tests {
 
     #[test]
     fn a_two_file_ui_diff_becomes_two_changes_in_report_order() {
-        let changes = result_changes(&payload(json!({
+        let changes = result_changes(&payload(&json!({
             "summary": "edited two files", "body_kind": "diff", "body": "",
             "diff": [
                 {
@@ -4643,7 +4648,7 @@ mod result_change_tests {
 
     #[test]
     fn a_structured_ui_diff_becomes_one_numbered_change() {
-        let changes = result_changes(&payload(json!({
+        let changes = result_changes(&payload(&json!({
             "summary": "edited a.txt (+1 −1)", "body_kind": "diff", "body": "",
             "diff": [{
                 "path": "a.txt", "status": "modified", "old_path": null,
@@ -4670,7 +4675,7 @@ mod result_change_tests {
 
     #[test]
     fn two_hunks_keep_their_own_line_numbers_in_the_change() {
-        let changes = result_changes(&payload(json!({
+        let changes = result_changes(&payload(&json!({
             "summary": "edited a.txt (+2 −2)", "body_kind": "diff", "body": "",
             "diff": [{
                 "path": "a.txt", "status": "modified", "old_path": null,
@@ -4713,7 +4718,7 @@ mod result_change_tests {
 
     #[test]
     fn a_result_without_ui_diff_reports_no_change() {
-        let changes = result_changes(&payload(json!({
+        let changes = result_changes(&payload(&json!({
             "summary": "wrote a.txt", "body_kind": "text",
             "body": "@@ a.txt\n+ hello\n",
         })));

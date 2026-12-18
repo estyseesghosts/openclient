@@ -18,9 +18,9 @@ use std::sync::OnceLock;
 use protocol_v2::EventEnvelope;
 
 /// Environment variable naming the capture file. Unset means no recording.
-pub const RECORD_ENV: &str = "OPENCLIENT_RECORD_EVENTS";
+pub(crate) const RECORD_ENV: &str = "OPENCLIENT_RECORD_EVENTS";
 /// Environment variable restricting capture to one session ID.
-pub const RECORD_SESSION_ENV: &str = "OPENCLIENT_RECORD_SESSION";
+pub(crate) const RECORD_SESSION_ENV: &str = "OPENCLIENT_RECORD_SESSION";
 
 /// Opens the capture file for appending. A non-empty existing file is
 /// the operator's data from an earlier run: recording refuses it
@@ -93,8 +93,9 @@ pub(crate) fn record_envelope(envelope: &EventEnvelope) {
     };
     line.push('\n');
     if let Ok(mut file) = file.lock() {
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
+        // Write failures are ignored by design; see the function docs.
+        drop(file.write_all(line.as_bytes()));
+        drop(file.flush());
     }
 }
 
@@ -113,7 +114,8 @@ mod tests {
             "openclient-record-test-{}.jsonl",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&path);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&path));
         // The recorder resolves its path once per process; this test runs in
         // its own binary and is the only writer of these variables.
         std::env::set_var(RECORD_ENV, &path);
@@ -152,9 +154,11 @@ mod tests {
             std::fs::read_to_string(&path).expect("seed survives"),
             "operator data\n"
         );
-        let _ = std::fs::remove_file(&path);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&path));
         std::fs::File::create(&path).expect("empty seed");
         assert!(super::open_recorder(&path).is_some());
-        let _ = std::fs::remove_file(&path);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&path));
     }
 }

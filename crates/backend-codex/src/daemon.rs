@@ -63,7 +63,8 @@ pub(crate) async fn bridge(
                 break;
             }
         }
-        let _ = sink.close().await;
+        // The peer may already have closed its end; a failed close is not an error here.
+        drop(sink.close().await);
     });
     Ok((reader, writer))
 }

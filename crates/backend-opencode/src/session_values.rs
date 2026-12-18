@@ -48,7 +48,7 @@ pub fn file_diff(value: &wire::FileDiff) -> domain::FileDiff {
 /// changed file is dropped rather than repaired, and missing `files` means
 /// the tool reported no changes. Nothing is derived from edit input.
 #[must_use]
-pub fn tool_changes(metadata: &Value) -> Vec<domain::FileDiff> {
+pub(crate) fn tool_changes(metadata: &Value) -> Vec<domain::FileDiff> {
     metadata
         .get("files")
         .and_then(Value::as_array)

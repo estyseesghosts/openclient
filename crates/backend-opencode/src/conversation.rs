@@ -167,6 +167,7 @@ const MAX_EXECUTE_CHILD_DIAGNOSTICS: usize = 16;
 /// object at all (no `toolCalls`/`files`, or `toolCalls` is not an
 /// array): callers must not read that as "the script made no calls"
 /// and clear children an earlier event installed.
+#[derive(Debug)]
 pub struct ExecuteChildren {
     /// Whether the metadata was execute-shaped at all. When false,
     /// callers must not read the empty child list as "the script
@@ -583,6 +584,11 @@ fn is_background_result_notice(text: &str) -> bool {
 
 /// Decodes an individual raw history row before wire `Unknown` variants lose
 /// their original data. Input order is retained by the caller.
+/// # Errors
+///
+/// Returns [`TranslationError::History`] when `raw` does not decode as an
+/// OpenCode message. Known messages whose identifiers or numbers are invalid
+/// return the `Identity` or `Number` variant.
 pub fn decode_history_entry(
     session: &SessionKey,
     raw: &Value,
@@ -738,6 +744,10 @@ pub fn decode_history_entry(
 }
 
 /// An OpenCode message is one ordered entry, so its native ID names the item.
+/// # Errors
+///
+/// Never fails: the message identifier is already valid, so the `Result` only
+/// keeps the signature aligned with the other translation functions.
 pub fn item_id(
     session: &SessionKey,
     message: &identity::MessageId,
@@ -748,12 +758,20 @@ pub fn item_id(
 
 /// Decodes one row of a `sandcat.transcript.v1` export, which stored raw
 /// OpenCode messages.
+/// # Errors
+///
+/// Returns the message of the [`decode_history_entry`] error as a `String` when
+/// the row is not a valid OpenCode message.
 pub fn decode_legacy_row(session: &SessionKey, row: &Value) -> Result<HistoryEntry, String> {
     decode_history_entry(session, row).map_err(|error| error.to_string())
 }
 
 /// Translate raw rows. A malformed known row fails the whole page, as a typed
 /// decode of the page did before extraction.
+/// # Errors
+///
+/// Returns the first error from [`decode_history_entry`]: one malformed known
+/// row fails the whole page.
 pub fn decode_history(
     session: &SessionKey,
     rows: &[Value],
@@ -1028,6 +1046,11 @@ fn output_change(
 /// live stream, or compose [`execute_children`] yourself when you
 /// track names. History translation is unaffected: part translation
 /// derives children from the part's own name.
+/// # Errors
+///
+/// Returns [`TranslationError::Event`] when the envelope does not decode as a
+/// v2 event. Fields that fail to translate return the `Identity`, `Number`, or
+/// `EventDiagnostic` variant instead.
 pub fn translate_event(
     server: ServerId,
     envelope: &protocol_v2::EventEnvelope,

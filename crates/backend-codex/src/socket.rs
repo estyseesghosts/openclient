@@ -26,7 +26,8 @@ pub(crate) struct Link(UnixStream);
 impl Drop for Link {
     fn drop(&mut self) {
         // Already closed is the only expected failure.
-        let _ = self.0.shutdown(Shutdown::Both);
+        // Best-effort shutdown; the socket may already be closed.
+        drop(self.0.shutdown(Shutdown::Both));
     }
 }
 
@@ -54,7 +55,8 @@ pub(crate) fn connect(socket: &Path) -> std::io::Result<(DuplexStream, Link)> {
                     break;
                 }
             }
-            let _ = runtime.block_on(incoming.shutdown());
+            // Best-effort shutdown; the socket may already be closed.
+            drop(runtime.block_on(incoming.shutdown()));
         })?;
     thread::Builder::new()
         .name("codex-socket-write".into())
@@ -65,7 +67,8 @@ pub(crate) fn connect(socket: &Path) -> std::io::Result<(DuplexStream, Link)> {
                     break;
                 }
             }
-            let _ = writing.shutdown(Shutdown::Both);
+            // Best-effort shutdown; the socket may already be closed.
+            drop(writing.shutdown(Shutdown::Both));
         })?;
     Ok((near, link))
 }

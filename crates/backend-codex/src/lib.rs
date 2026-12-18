@@ -16,6 +16,7 @@ mod file_uri;
 mod goals;
 mod incoming;
 mod items;
+mod needs_external_setup;
 mod process;
 #[cfg(test)]
 mod replay_tests;
@@ -28,6 +29,7 @@ mod version;
 mod wire;
 
 pub use connection::CodexConnector;
+pub use needs_external_setup::NEEDS_EXTERNAL_SETUP;
 pub use process::CodexSettings;
 pub use socket::daemon_listening;
 pub use version::profile;
@@ -37,7 +39,3 @@ pub use version::VersionProfile;
 pub use version::PROFILES;
 pub use version::VERIFIED_VERSIONS;
 pub use wire::SUPPORTED_VERSION;
-
-/// What the error message starts with when Codex has to be set up outside
-/// Sandcat before it can be used.
-pub const NEEDS_EXTERNAL_SETUP: &str = "Codex needs external setup";

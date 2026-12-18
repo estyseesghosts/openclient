@@ -139,7 +139,8 @@ impl FakeDaemon {
             "openclient-amaretto-fake-{}-{n}.sock",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&socket);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&socket));
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let requests: Arc<Mutex<Vec<Envelope>>> = Arc::new(Mutex::new(Vec::new()));
         // One handler behind a mutex, one task per accepted
@@ -162,21 +163,24 @@ impl FakeDaemon {
                         return;
                     };
                     assert_eq!(hello.t, amaretto_proto::client::HELLO);
-                    let _ = amaretto_proto::codec::write_frame(
-                        &mut stream,
-                        &reply(
-                            &hello,
-                            HelloRes {
-                                protocol: amaretto_proto::PROTOCOL_VERSION,
-                                daemon: "amaretto-daemon/test".to_owned(),
-                            },
-                        ),
-                    )
-                    .await;
+                    // The peer may already have hung up; a failed write is not an error here.
+                    drop(
+                        amaretto_proto::codec::write_frame(
+                            &mut stream,
+                            &reply(
+                                &hello,
+                                HelloRes {
+                                    protocol: amaretto_proto::PROTOCOL_VERSION,
+                                    daemon: "amaretto-daemon/test".to_owned(),
+                                },
+                            ),
+                        )
+                        .await,
+                    );
                     loop {
-                        let frame = match amaretto_proto::codec::read_frame(&mut stream).await {
-                            Ok(Some(frame)) => frame,
-                            _ => break,
+                        let Ok(Some(frame)) = amaretto_proto::codec::read_frame(&mut stream).await
+                        else {
+                            break;
                         };
                         logged.lock().expect("log lock").push(frame.clone());
                         let step = handler.lock().expect("handler lock")(&frame);
@@ -213,7 +217,8 @@ impl FakeDaemon {
 
 impl Drop for FakeDaemon {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&self.socket));
     }
 }
 
@@ -298,7 +303,7 @@ fn turn_note_event(seq: i64, source: &str, text: &str) -> Event {
 /// Serves a history page with the daemon's cursor rules: `Older` reads
 /// below the cursor newest-first, `Newer` above it, and the page comes back
 /// ascending with `has_more` when more lies beyond it.
-fn history_reply(frame: &Envelope, events: Vec<Event>) -> Envelope {
+fn history_reply(frame: &Envelope, events: &[Event]) -> Envelope {
     let req: SessionHistoryReq = serde_json::from_value(frame.body.clone()).expect("history body");
     let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
     let mut matching: Vec<Event> = match req.direction {
@@ -612,7 +617,7 @@ async fn hello_catalog_sessions_and_commands() {
             Step::send(vec![reply(frame, SessionCreateRes { session: meta(SID) })])
         }
         amaretto_proto::client::SESSION_HISTORY => {
-            Step::send(vec![history_reply(frame, vec![user_event(1, "hi")])])
+            Step::send(vec![history_reply(frame, &[user_event(1, "hi")])])
         }
         amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
             frame,
@@ -716,7 +721,7 @@ async fn hello_catalog_sessions_and_commands() {
 async fn history_nests_scripts_and_prompts_flow() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
         amaretto_proto::client::SESSION_HISTORY => {
-            Step::send(vec![history_reply(frame, history_events())])
+            Step::send(vec![history_reply(frame, &history_events())])
         }
         amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
             frame,
@@ -914,7 +919,7 @@ async fn history_nests_scripts_and_prompts_flow() {
 async fn completion_notes_become_synthetic_and_other_notes_stay_out() {
     let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
         amaretto_proto::client::SESSION_HISTORY => {
-            Step::send(vec![history_reply(frame, turn_note_events())])
+            Step::send(vec![history_reply(frame, &turn_note_events())])
         }
         amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
             frame,
@@ -1196,7 +1201,7 @@ async fn cancelling_a_form_with_a_cancel_choice_answers_that_choice() {
     });
     let (server, connection) = daemon.connect();
     let key = session_key(server);
-    let _ = connection.interactions().forms(&key).await.expect("forms");
+    drop(connection.interactions().forms(&key).await.expect("forms"));
 
     let form_id = FormId::try_new(&prompt.prompt_id).expect("form id");
     connection

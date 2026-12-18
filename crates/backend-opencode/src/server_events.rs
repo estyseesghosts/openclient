@@ -95,6 +95,13 @@ pub struct ServerEventTranslator {
     tracking: ToolTracking,
 }
 
+impl std::fmt::Debug for ServerEventTranslator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerEventTranslator")
+            .finish_non_exhaustive()
+    }
+}
+
 impl ServerEventTranslator {
     /// A translator that has learned no tool names yet.
     #[must_use]
@@ -533,7 +540,7 @@ mod tests {
         server: ServerId,
         id: &str,
         kind: &str,
-        data: serde_json::Value,
+        data: &serde_json::Value,
     ) -> Vec<ServerEvent> {
         let envelope: EventEnvelope =
             serde_json::from_value(json!({"id": id, "type": kind, "data": data})).unwrap();
@@ -578,7 +585,7 @@ mod tests {
             server,
             "evt_unknown",
             "session.tool.progress",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped.clone()}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped.clone()}),
         );
         assert!(
             !has_children(&events),
@@ -592,14 +599,14 @@ mod tests {
             server,
             "evt_bash_started",
             "session.tool.input.started",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "name": "bash"}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "name": "bash"}),
         );
         let events = feed(
             &mut translator,
             server,
             "evt_bash_done",
             "session.tool.success",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "content": [{"type": "text", "text": "ok"}], "executed": true, "metadata": shaped.clone()}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_bash", "content": [{"type": "text", "text": "ok"}], "executed": true, "metadata": shaped.clone()}),
         );
         assert!(
             !has_children(&events),
@@ -612,14 +619,14 @@ mod tests {
             server,
             "evt_exec_started",
             "session.tool.input.started",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
         );
         let events = feed(
             &mut translator,
             server,
             "evt_exec_failed",
             "session.tool.failed",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "error": {"type": "failure", "message": "bad"}, "content": [], "executed": true, "metadata": shaped.clone()}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "error": {"type": "failure", "message": "bad"}, "content": [], "executed": true, "metadata": shaped.clone()}),
         );
         assert!(has_children(&events), "execute failure derives children");
 
@@ -630,7 +637,7 @@ mod tests {
             server,
             "evt_exec_late",
             "session.tool.progress",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": shaped}),
         );
         assert!(!has_children(&events), "settled target name was evicted");
     }
@@ -644,7 +651,7 @@ mod tests {
             server,
             "evt_started",
             "session.tool.input.started",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
         );
         // The tool never settles; the session simply goes idle.
         feed(
@@ -652,14 +659,14 @@ mod tests {
             server,
             "evt_idle",
             "session.idle",
-            json!({"sessionID": "ses_test"}),
+            &json!({"sessionID": "ses_test"}),
         );
         let events = feed(
             &mut translator,
             server,
             "evt_after_idle",
             "session.tool.progress",
-            json!({
+            &json!({
                 "sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1",
                 "metadata": {"toolCalls": [{"tool": "read", "status": "completed"}]}
             }),
@@ -679,7 +686,7 @@ mod tests {
             server,
             "evt_started",
             "session.tool.input.started",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}),
         );
         let bad = json!({"toolCalls": {"tool": "bash"}});
         let has_diagnostic = |events: &[ServerEvent]| {
@@ -692,7 +699,7 @@ mod tests {
             server,
             "evt_bad_1",
             "session.tool.progress",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": bad.clone()}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": bad.clone()}),
         );
         assert!(has_diagnostic(&first));
         let second = feed(
@@ -700,7 +707,7 @@ mod tests {
             server,
             "evt_bad_2",
             "session.tool.progress",
-            json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": bad}),
+            &json!({"sessionID": "ses_test", "assistantMessageID": "msg_1", "id": "call_1", "metadata": bad}),
         );
         assert!(
             !has_diagnostic(&second),
@@ -798,7 +805,7 @@ mod audit_regressions {
     fn feed_one(
         translator: &mut ServerEventTranslator,
         kind: &str,
-        data: serde_json::Value,
+        data: &serde_json::Value,
     ) -> ServerEvent {
         let envelope: EventEnvelope =
             serde_json::from_value(json!({"id": "evt_audit", "type": kind, "data": data})).unwrap();
@@ -817,7 +824,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.agent.selected",
-            json!({"sessionID": "ses_1", "agent": "plan"}),
+            &json!({"sessionID": "ses_1", "agent": "plan"}),
         );
         assert_eq!(
             event.change,
@@ -827,7 +834,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.model.selected",
-            json!({"sessionID": "ses_1", "model": {"id": "m1", "providerID": "p1"}}),
+            &json!({"sessionID": "ses_1", "model": {"id": "m1", "providerID": "p1"}}),
         );
         assert_eq!(
             event.change,
@@ -837,7 +844,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.retry.scheduled",
-            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "attempt": 2, "at": 456, "error": {"type": "provider", "message": "busy"}}),
+            &json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "attempt": 2, "at": 456, "error": {"type": "provider", "message": "busy"}}),
         );
         assert!(
             matches!(event.change, ServerChange::SessionStatus { status: SessionStatus::Retry { attempt: 2, ref message, next_ms: 456 }, .. } if message == "busy"),
@@ -847,7 +854,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.step.started",
-            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "agent": "build", "model": {"id": "m1", "providerID": "p1"}, "started": 1}),
+            &json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "agent": "build", "model": {"id": "m1", "providerID": "p1"}, "started": 1}),
         );
         assert!(matches!(
             event.change,
@@ -859,7 +866,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.step.ended",
-            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "finish": "stop", "cost": 0.5, "tokens": {"input": 1, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}}),
+            &json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "finish": "stop", "cost": 0.5, "tokens": {"input": 1, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}}),
         );
         assert!(matches!(
             event.change,
@@ -871,7 +878,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.step.failed",
-            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "error": {"type": "provider", "message": "nope"}}),
+            &json!({"sessionID": "ses_1", "assistantMessageID": "msg_1", "error": {"type": "provider", "message": "nope"}}),
         );
         assert!(matches!(
             event.change,
@@ -883,7 +890,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.step.streamed",
-            json!({"sessionID": "ses_1", "assistantMessageID": "msg_1"}),
+            &json!({"sessionID": "ses_1", "assistantMessageID": "msg_1"}),
         );
         assert!(matches!(
             event.change,
@@ -900,7 +907,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.usage.updated",
-            json!({"sessionID": "ses_1", "cost": 1.5, "tokens": {"input": 10, "output": 5, "reasoning": 1, "cache": {"read": 2, "write": 0}}}),
+            &json!({"sessionID": "ses_1", "cost": 1.5, "tokens": {"input": 10, "output": 5, "reasoning": 1, "cache": {"read": 2, "write": 0}}}),
         );
         let ServerChange::UsageUpdated {
             session,
@@ -920,7 +927,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.compaction.delta",
-            json!({"sessionID": "ses_1", "text": "summary so far"}),
+            &json!({"sessionID": "ses_1", "text": "summary so far"}),
         );
         assert_eq!(
             event.change,
@@ -932,7 +939,7 @@ mod audit_regressions {
         let event = feed_one(
             &mut t,
             "session.message.content.updated",
-            json!({"sessionID": "ses_1", "messageID": "msg_1", "content": []}),
+            &json!({"sessionID": "ses_1", "messageID": "msg_1", "content": []}),
         );
         assert_eq!(
             event.change,
@@ -947,7 +954,7 @@ mod audit_regressions {
     fn pinned_session_scoped_changes_trigger_reload() {
         let mut t = fresh();
         for kind in ["session.forked", "session.synthetic", "session.permissions"] {
-            let event = feed_one(&mut t, kind, json!({"sessionID": "ses_1"}));
+            let event = feed_one(&mut t, kind, &json!({"sessionID": "ses_1"}));
             assert_eq!(
                 event.change,
                 ServerChange::Reload,

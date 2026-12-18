@@ -342,11 +342,12 @@ async fn fetch_seed_tools(
             None => break,
         }
     }
-    let _ = outcome.send(SeedOutcome {
+    // The receiver may already be gone; a closed channel is not an error here.
+    drop(outcome.send(SeedOutcome {
         session_id,
         tools,
         seeded,
-    });
+    }));
 }
 
 struct Events {

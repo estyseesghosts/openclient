@@ -5,6 +5,10 @@ use protocol_v2 as wire;
 use serde_json::Value;
 
 /// Translates a permission request. OpenCode accepts all three replies.
+/// # Panics
+///
+/// Panics only if [`harness_api::PermissionRequest::new`] rejects the request. The decision
+/// list built here is never empty, so that cannot happen.
 #[must_use]
 pub fn permission_request(value: &wire::PermissionRequest) -> domain::PermissionRequest {
     // OpenCode persists a rule for an always reply only when the
@@ -235,7 +239,7 @@ mod tests {
     use super::form_info;
     use super::permission_request;
 
-    fn request(save: Vec<&str>) -> harness_api::PermissionRequest {
+    fn request(save: &[&str]) -> harness_api::PermissionRequest {
         let wire: protocol_v2::PermissionRequest = serde_json::from_value(json!({
             "id": "perm_1",
             "sessionID": "ses_1",
@@ -249,7 +253,7 @@ mod tests {
 
     #[test]
     fn always_offered_only_when_the_server_can_save() {
-        let saved = request(vec!["/tmp/**"]);
+        let saved = request(&["/tmp/**"]);
         assert!(saved
             .decisions
             .contains(&harness_api::PermissionReply::Always));
@@ -258,7 +262,7 @@ mod tests {
             Some(harness_api::PermissionScope::Persistent)
         );
 
-        let unsavable = request(vec![]);
+        let unsavable = request(&[]);
         assert!(
             !unsavable
                 .decisions

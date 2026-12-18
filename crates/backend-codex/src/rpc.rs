@@ -296,7 +296,8 @@ async fn read_loop(
                         let mut error =
                             BackendError::decode("the Codex response exceeded the size limit");
                         error.too_large = true;
-                        let _ = reply.send(Err(error));
+                        // The receiver may already be gone; a closed channel is not an error here.
+                        drop(reply.send(Err(error)));
                         continue;
                     }
                     // A lost notification or server request cannot be
@@ -329,7 +330,8 @@ async fn read_loop(
                     // Never wait here: a full queue means the child stopped
                     // reading, and the request then stays unanswered.
                     if let Some(writer) = writer.upgrade() {
-                        let _ = writer.try_send(line(&body));
+                        // Best-effort delivery; the receiver may be gone or the channel full.
+                        drop(writer.try_send(line(&body)));
                     }
                 }
             }
@@ -345,7 +347,8 @@ async fn read_loop(
                     Some(error) => Err(rejection(&error)),
                     None => Ok(message.remove("result").unwrap_or(Value::Null)),
                 };
-                let _ = reply.send(answer);
+                // The receiver may already be gone; a closed channel is not an error here.
+                drop(reply.send(answer));
             }
             (None, None) => break "Codex sent a message without a method or id",
         }
@@ -354,7 +357,8 @@ async fn read_loop(
         let mut pending = lock(&pending);
         pending.closed = true;
         for (_, reply) in pending.waiting.drain() {
-            let _ = reply.send(Err(closed_error()));
+            // The receiver may already be gone; a closed channel is not an error here.
+            drop(reply.send(Err(closed_error())));
         }
     }
     handler.closed(reason);
@@ -459,7 +463,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Busy);
         for call in calls {
             call.abort();
-            let _ = call.await;
+            drop(call.await);
         }
         let error = rpc
             .call("c", json!({}), Duration::from_millis(10))

@@ -543,10 +543,12 @@ async fn jobs_shells_background_and_detach_lifecycle() {
     // Attach, as a viewing client would: finished jobs are
     // pruned from the remembered set, so cancelling one is found
     // by probing the attached session.
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach"),
+    );
     let jobs = connection.jobs();
 
     let listed = jobs.list(&session).await.expect("list jobs");
@@ -878,10 +880,12 @@ async fn subagent_children_list_as_jobs_with_their_lifecycle_word() {
     let (server, connection) = connect(&daemon).await;
     let session = key(server, SID);
     // Attach the parent, as a viewing client does.
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach parent");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach parent"),
+    );
 
     let listed = connection.jobs().list(&session).await.expect("list jobs");
     assert_eq!(listed_job(&listed, &format!("{SID}#p1")).kind, "shell");
@@ -937,10 +941,12 @@ async fn a_running_child_that_finishes_is_relisted_as_completed() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let session = key(server, SID);
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach parent");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach parent"),
+    );
     let jobs = connection.jobs();
     let first = jobs.list(&session).await.expect("list running");
     assert_eq!(listed_job(&first, RUN).status, "running");
@@ -971,10 +977,12 @@ async fn cancelling_a_child_job_interrupts_that_child() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let session = key(server, SID);
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach parent");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach parent"),
+    );
     let jobs = connection.jobs();
     assert_eq!(
         listed_job(&jobs.list(&session).await.expect("list"), CANCEL).status,
@@ -1058,10 +1066,12 @@ async fn deleting_a_child_prunes_it_from_the_job_memory() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let session = key(server, SID);
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach parent");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach parent"),
+    );
     let jobs = connection.jobs();
     assert_eq!(
         listed_job(&jobs.list(&session).await.expect("list"), DONE).status,
@@ -1123,10 +1133,12 @@ async fn child_spawn_and_end_are_the_parents_job_re_read_hints() {
         .expect("bind fake");
     let (server, connection) = connect(&daemon).await;
     let session = key(server, SID);
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach parent");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach parent"),
+    );
     let mut source = connection.events().await.expect("event source");
 
     // A process start is not a job change for a child; the child's
@@ -1178,8 +1190,8 @@ async fn cancel_with_duplicate_job_ids_refuses_instead_of_guessing() {
     let session_a = key(server, SID);
     let session_b = key(server, OTHER);
     let jobs = connection.jobs();
-    let _ = jobs.list(&session_a).await.expect("list a");
-    let _ = jobs.list(&session_b).await.expect("list b");
+    drop(jobs.list(&session_a).await.expect("list a"));
+    drop(jobs.list(&session_b).await.expect("list b"));
     let error = jobs.cancel("p1").await.expect_err("duplicate p1 cancel");
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
@@ -1231,8 +1243,8 @@ async fn cancel_at_uses_the_target_session_for_a_repeated_bare_job_id() {
     let session_a = key(server, SID);
     let session_b = key(server, OTHER);
     let jobs = connection.jobs();
-    let _ = jobs.list(&session_a).await.expect("list a");
-    let _ = jobs.list(&session_b).await.expect("list b");
+    drop(jobs.list(&session_a).await.expect("list a"));
+    drop(jobs.list(&session_b).await.expect("list b"));
 
     // A qualified id naming the other session is refused against
     // this target instead of killing across sessions.
@@ -1271,14 +1283,18 @@ async fn archive_and_delete_refused_by_another_client_reattach() {
     let session = key(server, SID);
     let (server2, other_connection) = connect(&daemon).await;
     let session2 = key(server2, SID);
-    let _ = connection
-        .history(&session, &HistoryQuery::default())
-        .await
-        .expect("attach first");
-    let _ = other_connection
-        .history(&session2, &HistoryQuery::default())
-        .await
-        .expect("attach second");
+    drop(
+        connection
+            .history(&session, &HistoryQuery::default())
+            .await
+            .expect("attach first"),
+    );
+    drop(
+        other_connection
+            .history(&session2, &HistoryQuery::default())
+            .await
+            .expect("attach second"),
+    );
     let mut events = connection.events().await.expect("events");
     let attaches = |daemon: &FakeDaemon| {
         daemon
@@ -1312,7 +1328,7 @@ async fn archive_and_delete_refused_by_another_client_reattach() {
     assert_eq!(error.kind, ErrorKind::Busy);
     assert_eq!(attaches(&daemon), 4, "re-attached after delete refusal");
     daemon.broadcast_notice(SID, amaretto_proto::events::NoticeLevel::Info, "still here");
-    let _ = next_event(&mut events).await;
+    drop(next_event(&mut events).await);
     let record = connection.session(&session).await.expect("session intact");
     assert!(!record.archived);
     daemon.shutdown().await;

@@ -167,7 +167,8 @@ pub(crate) async fn start(
             format!("{NEEDS_EXTERNAL_SETUP}: sign in with the Codex CLI, then reconnect"),
         ));
     }
-    let _ = shared.rpc.set(rpc.clone());
+    // If another caller set the cell first, the value already stored stays.
+    drop(shared.rpc.set(rpc.clone()));
     Ok(Live {
         rpc,
         version,

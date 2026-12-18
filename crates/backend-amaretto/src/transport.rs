@@ -393,7 +393,7 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
-    let _ = rx.changed().await;
+    drop(rx.changed().await);
 }
 
 fn decode_reply(body: &Value) -> Reply {
@@ -663,7 +663,8 @@ impl Transport {
                                         Err(error) => break error,
                                     };
                                     if let Some(waiter) = waiter {
-                                        let _ = waiter.send(decode_reply(&frame.body));
+                                        // The receiver may already be gone; a closed channel is not an error here.
+                                        drop(waiter.send(decode_reply(&frame.body)));
                                     }
                                 }
                                 continue;
@@ -674,11 +675,12 @@ impl Transport {
                                     "amaretto shared-state lock poisoned",
                                 );
                             }
-                            let _ = notif_tx.send(RawNotif {
+                            // The receiver may already be gone; a closed channel is not an error here.
+                            drop(notif_tx.send(RawNotif {
                                 t: frame.t.clone(),
                                 sid: frame.sid.clone(),
                                 body: frame.body.clone(),
-                            });
+                            }));
                         }
                         Ok(Ok(None)) => {
                             break BackendError::new(
@@ -705,10 +707,12 @@ impl Transport {
                 match lock_pending(&pending) {
                     Ok(mut map) => {
                         for (_, waiter) in map.drain() {
-                            let _ = waiter.send(Err(terminal.clone()));
+                            // The receiver may already be gone; a closed channel is not an error here.
+                            drop(waiter.send(Err(terminal.clone())));
                         }
                     }
                     Err(_) => {
+                        // The receiver may already be gone; a closed channel is not an error here.
                         let _ = shutdown_tx.send(true);
                     }
                 }
@@ -744,6 +748,7 @@ impl Transport {
     /// generation that replaced it.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // The receiver may already be gone; a closed channel is not an error here.
         let _ = self.shutdown.send(true);
         // Waiters wake here by drain when the pending lock
         // allows it, and otherwise through the shutdown
@@ -752,7 +757,8 @@ impl Transport {
         // and never panicked on.
         if let Ok(mut pending) = lock_pending(&self.pending) {
             for (_, waiter) in pending.drain() {
-                let _ = waiter.send(Err(local_shutdown_error()));
+                // The receiver may already be gone; a closed channel is not an error here.
+                drop(waiter.send(Err(local_shutdown_error())));
             }
         }
     }
@@ -799,22 +805,6 @@ impl Transport {
         body: Value,
         budget: Duration,
     ) -> Result<(u64, Value), BackendError> {
-        if self.is_closed() {
-            return Err(self.terminal_error().unwrap_or_else(|| {
-                BackendError::new(ErrorKind::Transport, "amaretto connection is closed")
-            }));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        match lock_pending(&self.pending) {
-            Ok(mut pending) => {
-                pending.insert(id, tx);
-            }
-            Err(error) => {
-                self.mark_closed();
-                return Err(error);
-            }
-        }
         // A caller cancelling this future (dropping it while the
         // writer queue is full) never runs the timeout/send-error
         // cleanup below, and no reply will ever arrive to remove
@@ -836,6 +826,22 @@ impl Transport {
                 if let Ok(mut pending) = lock_pending(&self.pending) {
                     pending.remove(&self.id);
                 }
+            }
+        }
+        if self.is_closed() {
+            return Err(self.terminal_error().unwrap_or_else(|| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection is closed")
+            }));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        match lock_pending(&self.pending) {
+            Ok(mut pending) => {
+                pending.insert(id, tx);
+            }
+            Err(error) => {
+                self.mark_closed();
+                return Err(error);
             }
         }
         let _guard = PendingGuard {
@@ -916,12 +922,9 @@ impl Transport {
         sid: &str,
         attach: &SessionAttachRes,
     ) -> Result<(), BackendError> {
-        let mut state = match self.shared.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                self.mark_closed();
-                return Err(shared_poison());
-            }
+        let Ok(mut state) = self.shared.lock() else {
+            self.mark_closed();
+            return Err(shared_poison());
         };
         let cache = state.cache_for(sid);
         cache.meta = Some(attach.session.clone());
@@ -948,12 +951,9 @@ impl Transport {
 
     /// The cached snapshot for one session, when any frame named it.
     pub(crate) fn session_cache(&self, sid: &str) -> Result<Option<SessionCache>, BackendError> {
-        let state = match self.shared.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                self.mark_closed();
-                return Err(shared_poison());
-            }
+        let Ok(state) = self.shared.lock() else {
+            self.mark_closed();
+            return Err(shared_poison());
         };
         Ok(state.sessions.get(sid).cloned())
     }
@@ -965,12 +965,9 @@ impl Transport {
         sid: &str,
         staged: StagedRewind,
     ) -> Result<(), BackendError> {
-        let mut state = match self.shared.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                self.mark_closed();
-                return Err(shared_poison());
-            }
+        let Ok(mut state) = self.shared.lock() else {
+            self.mark_closed();
+            return Err(shared_poison());
         };
         state.cache_for(sid).staged_rewind = Some(staged);
         Ok(())
@@ -985,12 +982,9 @@ impl Transport {
 
     /// Drops the staged rewind of one session, when one is staged.
     pub(crate) fn clear_staged_rewind(&self, sid: &str) -> Result<(), BackendError> {
-        let mut state = match self.shared.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                self.mark_closed();
-                return Err(shared_poison());
-            }
+        let Ok(mut state) = self.shared.lock() else {
+            self.mark_closed();
+            return Err(shared_poison());
         };
         if let Some(cache) = state.sessions.get_mut(sid) {
             cache.staged_rewind = None;
@@ -1013,12 +1007,9 @@ impl Transport {
         &self,
         directory: &str,
     ) -> Result<Option<String>, BackendError> {
-        let state = match self.shared.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                self.mark_closed();
-                return Err(shared_poison());
-            }
+        let Ok(state) = self.shared.lock() else {
+            self.mark_closed();
+            return Err(shared_poison());
         };
         Ok(state
             .order
@@ -1286,7 +1277,8 @@ mod tests {
                 Some("s-1".to_owned()),
                 serde_json::json!({"event": {"seq": 42, "ts": "2026-01-01T00:00:42.000Z", "kind": "future.thing", "payload": {}}}),
             );
-            let _ = amaretto_proto::codec::write_frame(&mut server_stream, &frame).await;
+            // The peer may already have hung up; a failed write is not an error here.
+            drop(amaretto_proto::codec::write_frame(&mut server_stream, &frame).await);
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let in_flight = {
@@ -1543,7 +1535,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         handle.abort();
-        let _ = handle.await;
+        drop(handle.await);
         assert!(
             transport.pending.lock().expect("lock").is_empty(),
             "a cancelled request must not leak its pending waiter"

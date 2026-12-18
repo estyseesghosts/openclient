@@ -102,6 +102,13 @@ pub(crate) fn wire_model_ref(value: &ModelRef) -> String {
     }
 }
 
+/// Whether a model's provider has a proven key, so the model can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Availability {
+    Enabled,
+    Disabled,
+}
+
 /// Translates one daemon model entry. The daemon lists each
 /// model's defined variant names in sorted order; a model that
 /// defines none stays a plain entry with an empty variant list,
@@ -119,14 +126,14 @@ pub(crate) fn wire_model_ref(value: &ModelRef) -> String {
 /// claimed. The per-session usable context limit does arrive on
 /// the session Status frame and rides SessionStatusDetail.
 #[must_use]
-pub(crate) fn model_info(value: &ModelStatus, enabled: bool) -> ModelInfo {
+pub(crate) fn model_info(value: &ModelStatus, availability: Availability) -> ModelInfo {
     let (provider_id, id) = split_model_ref(&value.model_ref);
     ModelInfo {
         provider_id,
         id,
         name: None,
         kind: None,
-        enabled,
+        enabled: availability == Availability::Enabled,
         variants: value
             .variants
             .iter()
@@ -163,6 +170,11 @@ pub(crate) fn session_record(
     status: Option<&Status>,
     turn: Option<TurnState>,
 ) -> Result<SessionRecord, BackendError> {
+    // Wire totals are signed; negative means unknown. Clamp
+    // the same way status_detail_of filters its figures.
+    fn tokens(value: i64) -> f64 {
+        u64::try_from(value).unwrap_or(0) as f64
+    }
     let id = session_id(&meta.id)?;
     let parent = meta.parent_id.as_deref().map(session_id).transpose()?;
     // Amaretto has no project identity; sessions group by directory,
@@ -198,11 +210,6 @@ pub(crate) fn session_record(
     // cumulative cache total Status never claimed. Reasoning has no
     // Status field, so it stays at the contract's empty zero rather
     // than being invented.
-    // Wire totals are signed; negative means unknown. Clamp
-    // the same way status_detail_of filters its figures.
-    fn tokens(value: i64) -> f64 {
-        u64::try_from(value).unwrap_or(0) as f64
-    }
     let tokens = status.map_or_else(Usage::default, |status| Usage {
         input: tokens(status.input_tokens_total),
         output: tokens(status.output_tokens_total),

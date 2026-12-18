@@ -611,7 +611,7 @@ impl AmarettoConnection {
         }
         #[cfg(not(unix))]
         {
-            let _ = &self.version;
+            drop(&self.version);
             Err(BackendError::new(
                 ErrorKind::Incompatible,
                 "amaretto sockets are only available on Unix platforms",
@@ -674,7 +674,7 @@ impl AmarettoConnection {
                 .transport()
                 .ok()
                 .map(|transport| transport.shared_state());
-            let (daemon, stream) = crate::handshake_async(&socket).await?;
+            let (daemon, stream) = crate::connector::handshake_async(&socket).await?;
             {
                 let mut epoch = self.epoch.lock().map_err(|_| {
                     BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
@@ -1370,17 +1370,6 @@ async fn upload_attachment(
     decoded: &DecodedAttachment,
 ) -> Result<UploadedAttachment, BackendError> {
     use base64::Engine as _;
-    let declared_size = decoded.bytes.len() as u64;
-    let begin_body = serde_json::to_value(BlobBeginReq {
-        size: declared_size,
-        media_type: decoded.media_type.clone(),
-        name: decoded.name.clone(),
-    })
-    .map_err(|error| BackendError::decode(error.to_string()))?;
-    let begin: BlobBeginRes = transport
-        .request_typed(BLOB_BEGIN, None, begin_body)
-        .await?;
-    let upload_id = begin.upload_id;
     // Cancellation guard: if this future is dropped after
     // begin (caller cancels mid-upload), the explicit error
     // paths below never run, so the guard spawns the abort on
@@ -1403,14 +1392,27 @@ async fn upload_attachment(
                     handle.spawn(async move {
                         let body = serde_json::to_value(BlobAbortReq { upload_id })
                             .unwrap_or_else(|_| json!({}));
-                        let _: Result<Value, BackendError> = transport
-                            .request_typed::<Value>(BLOB_ABORT, None, body)
-                            .await;
+                        drop(
+                            transport
+                                .request_typed::<Value>(BLOB_ABORT, None, body)
+                                .await,
+                        );
                     });
                 }
             }
         }
     }
+    let declared_size = decoded.bytes.len() as u64;
+    let begin_body = serde_json::to_value(BlobBeginReq {
+        size: declared_size,
+        media_type: decoded.media_type.clone(),
+        name: decoded.name.clone(),
+    })
+    .map_err(|error| BackendError::decode(error.to_string()))?;
+    let begin: BlobBeginRes = transport
+        .request_typed(BLOB_BEGIN, None, begin_body)
+        .await?;
+    let upload_id = begin.upload_id;
     let mut abort_guard = UploadAbortGuard {
         transport: Some(transport.clone()),
         upload_id: upload_id.clone(),
@@ -1420,9 +1422,11 @@ async fn upload_attachment(
         async move {
             let body =
                 serde_json::to_value(BlobAbortReq { upload_id }).unwrap_or_else(|_| json!({}));
-            let _: Result<Value, BackendError> = transport
-                .request_typed::<Value>(BLOB_ABORT, None, body)
-                .await;
+            drop(
+                transport
+                    .request_typed::<Value>(BLOB_ABORT, None, body)
+                    .await,
+            );
         }
     };
     let mut offset = 0usize;
@@ -2390,13 +2394,15 @@ impl SessionBackend for AmarettoConnection {
                     attach.state.turn != TurnState::Idle
                 }
             };
-            let _: Value = transport
-                .request_typed(
-                    amaretto_proto::client::SESSION_INTERRUPT,
-                    Some(&sid),
-                    json!({}),
-                )
-                .await?;
+            drop(
+                transport
+                    .request_typed::<Value>(
+                        amaretto_proto::client::SESSION_INTERRUPT,
+                        Some(&sid),
+                        json!({}),
+                    )
+                    .await?,
+            );
             Ok(was_running)
         })
     }
@@ -2504,7 +2510,14 @@ impl CatalogBackend for AmarettoConnection {
                     // A provider the daemon never reported has no
                     // proven key, so its models stay disabled.
                     let enabled = auth.get(provider.as_str()).copied().unwrap_or(false);
-                    catalog::model_info(model, enabled)
+                    catalog::model_info(
+                        model,
+                        if enabled {
+                            catalog::Availability::Enabled
+                        } else {
+                            catalog::Availability::Disabled
+                        },
+                    )
                 })
                 .collect())
         })
@@ -2742,13 +2755,15 @@ impl InteractionBackend for AmarettoConnection {
                 Some(choice) => self.respond(&sid, &prompt.prompt_id, &choice, None).await,
                 None => {
                     let transport = self.live_transport().await?;
-                    let _: Value = transport
-                        .request_typed(
-                            amaretto_proto::client::SESSION_INTERRUPT,
-                            Some(&sid),
-                            json!({}),
-                        )
-                        .await?;
+                    drop(
+                        transport
+                            .request_typed::<Value>(
+                                amaretto_proto::client::SESSION_INTERRUPT,
+                                Some(&sid),
+                                json!({}),
+                            )
+                            .await?,
+                    );
                     Ok(())
                 }
             }
@@ -3129,7 +3144,16 @@ impl InspectionBackend for AmarettoConnection {
             Ok(reply
                 .files
                 .iter()
-                .map(|file| crate::operations::file_diff(file, reply.truncated))
+                .map(|file| {
+                    crate::operations::file_diff(
+                        file,
+                        if reply.truncated {
+                            crate::operations::DiffCompleteness::Truncated
+                        } else {
+                            crate::operations::DiffCompleteness::Complete
+                        },
+                    )
+                })
                 .collect())
         })
     }
@@ -3744,7 +3768,7 @@ mod tests {
             .await
             .expect("bind fake");
         let server = ServerId::new();
-        let (daemon_name, stream) = crate::handshake_async(daemon.socket_path())
+        let (daemon_name, stream) = crate::connector::handshake_async(daemon.socket_path())
             .await
             .expect("async hello");
         let connection = AmarettoConnection::new(
@@ -3892,7 +3916,7 @@ mod tests {
         daemon.shutdown().await;
     }
     async fn connection_to(daemon: &FakeDaemon) -> AmarettoConnection {
-        let (daemon_name, stream) = crate::handshake_async(daemon.socket_path())
+        let (daemon_name, stream) = crate::connector::handshake_async(daemon.socket_path())
             .await
             .expect("async hello");
         AmarettoConnection::new(
@@ -4022,9 +4046,12 @@ mod tests {
             "openclient-refused-reattach-{}.sock",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&socket);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&socket));
         refusing_reattach_daemon(&socket);
-        let (daemon_name, stream) = crate::handshake_async(&socket).await.expect("async hello");
+        let (daemon_name, stream) = crate::connector::handshake_async(&socket)
+            .await
+            .expect("async hello");
         let connection = AmarettoConnection::new(
             ServerId::new(),
             ConnectionEpoch::new(7),
@@ -4044,7 +4071,8 @@ mod tests {
             panic!("a reconnect whose re-attach was refused must not hand out a healthy transport");
         };
         assert_eq!(error.kind, ErrorKind::ServerFailure);
-        let _ = std::fs::remove_file(&socket);
+        // Best-effort cleanup; the file may already be gone.
+        drop(std::fs::remove_file(&socket));
     }
 
     fn approval(prompt_id: &str) -> amaretto_proto::client::Prompt {
@@ -4202,7 +4230,7 @@ mod tests {
         assert!(handle.join().is_err(), "the poisoning thread panics");
         // Must panic (propagate poison), not return None as if
         // no deferred agent were recorded.
-        let _ = agents.get(SID);
+        drop(agents.get(SID));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4236,6 +4264,7 @@ mod tests {
                 .expect("append read")
                 .expect("append frame");
             assert_eq!(append.t, BLOB_APPEND);
+            // The receiver may already be gone; a closed channel is not an error here.
             let _ = append_seen_tx.send(());
             let abort = amaretto_proto::codec::read_frame(&mut server_stream)
                 .await
@@ -4248,10 +4277,12 @@ mod tests {
                 .and_then(serde_json::Value::as_str)
                 .expect("abort upload id")
                 .to_owned();
-            let _ = aborted_tx.send(upload_id);
+            // The receiver may already be gone; a closed channel is not an error here.
+            drop(aborted_tx.send(upload_id));
             if let Some(id) = abort.id {
                 let reply = Envelope::reply_ok(id, serde_json::json!({}));
-                let _ = amaretto_proto::codec::write_frame(&mut server_stream, &reply).await;
+                // The peer may already have hung up; a failed write is not an error here.
+                drop(amaretto_proto::codec::write_frame(&mut server_stream, &reply).await);
             }
         });
         let decoded = DecodedAttachment {
@@ -4266,14 +4297,14 @@ mod tests {
             .expect("append must arrive within bound")
             .expect("server task signalled append");
         handle.abort();
-        let _ = handle.await;
+        drop(handle.await);
         let aborted_id = tokio::time::timeout(Duration::from_secs(5), aborted_rx)
             .await
             .expect("abort must arrive within bound")
             .expect("server task signalled abort");
         assert_eq!(aborted_id, "u-cancel");
         transport.mark_closed();
-        let _ = server.await;
+        drop(server.await);
     }
 
     #[test]
