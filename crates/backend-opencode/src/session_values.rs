@@ -59,15 +59,22 @@ pub fn tool_changes(metadata: &Value) -> Vec<domain::FileDiff> {
 }
 
 /// Decodes one `metadata.files` entry. OpenCode omits `patch` for a file it
-/// reports by counts alone; that entry keeps its counts with an empty patch,
-/// the explicit "no hunks" state, and is never dropped. An entry missing
-/// `file`, status-free counts, or a decodable shape still yields `None`.
+/// reports by counts alone, and omits counts where it does not know them.
+/// Such an entry is kept rather than dropped: a missing patch is the empty
+/// "no hunks" state, and missing counts are zero. A missing status already
+/// decodes as `Unknown`. Only an entry without a `file` path yields `None`.
 pub(crate) fn file_change(entry: &Value) -> Option<domain::FileDiff> {
     let mut entry = entry.clone();
     if let Some(object) = entry.as_object_mut() {
         object
             .entry("patch")
             .or_insert_with(|| Value::String(String::new()));
+        object
+            .entry("additions")
+            .or_insert_with(|| Value::from(0u64));
+        object
+            .entry("deletions")
+            .or_insert_with(|| Value::from(0u64));
     }
     serde_json::from_value::<domain::FileDiff>(entry).ok()
 }
@@ -291,8 +298,19 @@ mod tool_change_tests {
     #[test]
     fn missing_files_and_malformed_entries_yield_no_guessed_change() {
         assert!(tool_changes(&json!({"diff": "@@ -1 +1 @@"})).is_empty());
+        // No file path: nothing to attribute, so no change.
+        let unnamed = json!({"files": [{"patch": "x", "additions": 1, "deletions": 0}]});
+        assert!(tool_changes(&unnamed).is_empty());
+    }
+
+    #[test]
+    fn an_entry_without_counts_keeps_zero_counts_and_unknown_status() {
         let metadata = json!({"files": [{"file": "a.rs", "patch": "x"}]});
-        assert!(tool_changes(&metadata).is_empty());
+        let changes = tool_changes(&metadata);
+        assert_eq!(changes.len(), 1, "no drop without counts");
+        assert_eq!((changes[0].additions, changes[0].deletions), (0, 0));
+        assert_eq!(changes[0].patch, "x");
+        assert_eq!(changes[0].status, harness_api::FileStatus::Unknown);
     }
 
     #[test]
