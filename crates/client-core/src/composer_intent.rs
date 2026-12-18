@@ -35,6 +35,15 @@ pub enum CommandCatalog<'a> {
     Unavailable,
 }
 
+/// Whether the composer holds attachments or mentions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerAttachments {
+    /// The composer holds attachments or mentions.
+    Attached,
+    /// The composer holds neither.
+    Absent,
+}
+
 /// The facts classification depends on.
 #[derive(Clone, Copy, Debug)]
 pub struct IntentContext<'a> {

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use client_core::ActionBlocked;
+use client_core::ComposerContent;
 use client_core::SessionMutation;
 use fake_opencode::server::MessageGate;
 use fake_opencode::FakeServer;
@@ -522,7 +523,9 @@ pub(crate) async fn deleted_session_rejects_a_late_result() {
         .await;
     gate.release.add_permits(1);
     let outcome = prompt.await.expect("prompt task");
-    let settled = harness.client.settle_prompt(outcome, Some(&second), true);
+    let settled = harness
+        .client
+        .settle_prompt(outcome, Some(&second), ComposerContent::Empty);
     let client_core::PromptSettlement::Finished(finished) = settled else {
         panic!("the late prompt must settle its stored submission, got {settled:?}");
     };
@@ -603,7 +606,9 @@ pub(crate) async fn shutdown_with_outstanding_work() {
         outcome.result.is_ok(),
         "a dispatched prompt is classified rather than left hanging: {outcome:?}"
     );
-    let settled = harness.client.settle_prompt(outcome, Some(&key), true);
+    let settled = harness
+        .client
+        .settle_prompt(outcome, Some(&key), ComposerContent::Empty);
     assert!(
         matches!(settled, client_core::PromptSettlement::Finished(_)),
         "a classified unknown must settle its draft: {settled:?}"

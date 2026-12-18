@@ -11,6 +11,7 @@ use super::copy_candidates;
 use super::resolve_candidate;
 use super::CopyKind;
 use super::SourceCompleteness;
+use crate::responses::HistoryWindow;
 use crate::responses::ResponseIndex;
 use crate::ItemKind;
 use crate::ItemStatus;
@@ -70,7 +71,12 @@ fn index(values: Vec<serde_json::Value>, incomplete: bool) -> ResponseIndex {
             },
         )
         .collect();
-    ResponseIndex::build(&messages, incomplete)
+    let window = if incomplete {
+        HistoryWindow::Partial
+    } else {
+        HistoryWindow::Complete
+    };
+    ResponseIndex::build(&messages, window)
 }
 
 fn settled() -> ResponseIndex {
@@ -268,7 +274,11 @@ fn huge_tool_output_yields_a_bounded_labelled_preview() {
         .iter()
         .find(|item| item.kind == ItemKind::ToolGroup || item.kind == ItemKind::Tool)
         .expect("tool row");
-    let candidates = copy_candidates(items, &ResponseIndex::build(&[], false), &row.id);
+    let candidates = copy_candidates(
+        items,
+        &ResponseIndex::build(&[], HistoryWindow::Complete),
+        &row.id,
+    );
     let output = candidates
         .iter()
         .find(|c| c.kind == CopyKind::ToolOutput)

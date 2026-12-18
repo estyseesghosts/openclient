@@ -124,7 +124,10 @@ mod tests {
             SessionId::try_new("ses_turn").expect("session"),
         );
         let history = backend_opencode::decode_history(&session, values).expect("fixture history");
-        ResponseIndex::build(&history.entries, false)
+        ResponseIndex::build(
+            &history.entries,
+            projection::responses::HistoryWindow::Complete,
+        )
     }
 
     fn user(id: &str) -> Value {

@@ -11,6 +11,7 @@ use std::time::Duration;
 use client_core::ActionBlocked;
 use client_core::ClientCoordinator;
 use client_core::ComposerAction;
+use client_core::ComposerContent;
 use client_core::SessionSelection;
 use fake_opencode::server::FakeConfig;
 use fake_opencode::server::MessageGate;
@@ -176,13 +177,13 @@ async fn actions_use_the_intended_session_and_settle_by_operation_identity() {
     let second_outcome = second_task.await.expect("second dispatch task");
 
     // Settle the second completion first. It must not consume the first draft.
-    let finished = match client.settle_prompt(second_outcome, Some(&a), true) {
+    let finished = match client.settle_prompt(second_outcome, Some(&a), ComposerContent::Empty) {
         client_core::PromptSettlement::Finished(finished) => finished,
         other => panic!("expected the second prompt to settle, got {other:?}"),
     };
     assert_eq!(finished.pending.session, b);
     assert_eq!(finished.pending.draft, "second");
-    let finished = match client.settle_prompt(first_outcome, Some(&a), true) {
+    let finished = match client.settle_prompt(first_outcome, Some(&a), ComposerContent::Empty) {
         client_core::PromptSettlement::Finished(finished) => finished,
         other => panic!("expected the first prompt to settle, got {other:?}"),
     };

@@ -3,9 +3,11 @@
 
 use client_core::resolve_session_choice;
 use client_core::ChoiceSource;
+use client_core::ComposerContent;
 use client_core::GoalPlan;
 use client_core::PlanEdit;
 use client_core::PromptHistory;
+use client_core::RevertStaging;
 use client_core::SessionPreference;
 use client_core::TurnObserver;
 use client_core::TurnState;
@@ -115,7 +117,8 @@ pub(crate) fn an_idle_session_does_not_finish_a_queued_prompt() {
         SessionId::try_new("ses_queued").expect("session"),
     );
     let history = backend_opencode::decode_history(&session, &rows).expect("history");
-    let index = client_core::ResponseIndex::build(&history.entries, false);
+    let index =
+        client_core::ResponseIndex::build(&history.entries, client_core::HistoryWindow::Complete);
     let state = TurnObserver::new(message).observe(&index);
     assert_eq!(state, TurnState::Waiting);
 }
@@ -218,7 +221,16 @@ pub(crate) fn a_headless_reader_recovers_drafts_like_the_desktop() {
         submissions: store.submissions(server, &scope.key()).expect("sent"),
     };
     let idle = ComposerCapture::new(session.clone(), 0, &"");
-    let decide = |scope| decide_recovery(read(scope), &idle, &idle, true, &[], |_| false);
+    let decide = |scope| {
+        decide_recovery(
+            read(scope),
+            &idle,
+            &idle,
+            ComposerContent::Empty,
+            &[],
+            |_| false,
+        )
+    };
     assert!(
         matches!(decide(&headless), Recovery::RequiresReview(sent) if sent.text == "headless typing")
     );
@@ -298,6 +310,9 @@ pub(crate) fn a_history_boundary_is_exact() {
     assert_eq!(fork_choice(ForkMode::Before, None), None);
     assert_eq!(undo_plan(false), UndoPlan::LocalTakeBack);
     assert_eq!(undo_plan(true), UndoPlan::InterruptThenStage);
-    assert!(redo_clears(true, RewindModel::StagedFiles));
-    assert!(!redo_clears(false, RewindModel::StagedFiles));
+    assert!(redo_clears(RevertStaging::Staged, RewindModel::StagedFiles));
+    assert!(!redo_clears(
+        RevertStaging::NotStaged,
+        RewindModel::StagedFiles
+    ));
 }

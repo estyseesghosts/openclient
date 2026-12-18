@@ -147,6 +147,15 @@ pub enum NoCompleteResponse {
 }
 
 /// Every execution in the loaded history, from one pass.
+/// Whether the loaded messages are the whole conversation history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryWindow {
+    /// The loaded messages are the whole history.
+    Complete,
+    /// The server holds older messages than the loaded window.
+    Partial,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResponseIndex {
     executions: Vec<Execution>,
@@ -156,17 +165,17 @@ pub struct ResponseIndex {
 impl ResponseIndex {
     /// Builds the index from canonical messages in server order.
     ///
-    /// `history_incomplete` says the server holds messages older than the
-    /// loaded window, so the first loaded execution may have started earlier.
+    /// `history` says whether the server holds messages older than the loaded
+    /// window, so the first loaded execution may have started earlier.
     pub fn build<'a>(
         messages: impl IntoIterator<Item = &'a ConversationEntry>,
-        history_incomplete: bool,
+        history: HistoryWindow,
     ) -> Self {
         let mut executions = Vec::new();
         let mut open: Option<Execution> = None;
         // Until a boundary is seen, a loaded window that starts mid-history
         // cannot prove where the first execution began.
-        let mut before_first_boundary = history_incomplete;
+        let mut before_first_boundary = history == HistoryWindow::Partial;
         for message in messages {
             let id = message.item().clone();
             match &message.content {
@@ -217,7 +226,7 @@ impl ResponseIndex {
         }
         Self {
             executions,
-            history_incomplete,
+            history_incomplete: history == HistoryWindow::Partial,
         }
     }
 

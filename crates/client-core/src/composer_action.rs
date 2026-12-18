@@ -25,6 +25,33 @@ pub enum ComposerAction {
     Steer,
 }
 
+/// Whether the session is executing a prompt right now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionActivity {
+    /// The session is executing; a submit must queue or steer.
+    Busy,
+    /// The session is idle; a submit sends.
+    Idle,
+}
+
+/// Whether the transient steer modifier is held for this activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SteerOverride {
+    /// The steer modifier is held.
+    Requested,
+    /// The steer modifier is not held.
+    Absent,
+}
+
+/// Whether the harness has a durable inbox to park a queued draft in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboxSupport {
+    /// A durable inbox exists; a busy submit may queue.
+    Supported,
+    /// No durable inbox; a busy submit steers instead.
+    Unsupported,
+}
+
 impl ComposerAction {
     /// The one wire delivery this action promises.
     #[must_use]
@@ -79,11 +106,14 @@ impl ComposerAction {
 /// A non-empty inbox is deliberately not an input: parked prompts do not make
 /// an idle session busy.
 #[must_use]
-pub const fn resolve(active_execution: bool, steer_override: bool) -> ComposerAction {
+pub const fn resolve(
+    active_execution: SessionActivity,
+    steer_override: SteerOverride,
+) -> ComposerAction {
     match (active_execution, steer_override) {
-        (false, _) => ComposerAction::Send,
-        (true, false) => ComposerAction::Queue,
-        (true, true) => ComposerAction::Steer,
+        (SessionActivity::Idle, _) => ComposerAction::Send,
+        (SessionActivity::Busy, SteerOverride::Absent) => ComposerAction::Queue,
+        (SessionActivity::Busy, SteerOverride::Requested) => ComposerAction::Steer,
     }
 }
 
@@ -94,15 +124,19 @@ pub const fn resolve(active_execution: bool, steer_override: bool) -> ComposerAc
 /// survive unchanged. With an inbox this is exactly [`resolve`].
 #[must_use]
 pub const fn resolve_with_inbox(
-    active_execution: bool,
-    steer_override: bool,
-    inbox_supported: bool,
+    active_execution: SessionActivity,
+    steer_override: SteerOverride,
+    inbox_supported: InboxSupport,
 ) -> ComposerAction {
     match (active_execution, steer_override, inbox_supported) {
-        (false, _, _) => ComposerAction::Send,
-        (true, true, _) => ComposerAction::Steer,
-        (true, false, true) => ComposerAction::Queue,
-        (true, false, false) => ComposerAction::Steer,
+        (SessionActivity::Idle, _, _) => ComposerAction::Send,
+        (SessionActivity::Busy, SteerOverride::Requested, _) => ComposerAction::Steer,
+        (SessionActivity::Busy, SteerOverride::Absent, InboxSupport::Supported) => {
+            ComposerAction::Queue
+        }
+        (SessionActivity::Busy, SteerOverride::Absent, InboxSupport::Unsupported) => {
+            ComposerAction::Steer
+        }
     }
 }
 
@@ -114,11 +148,15 @@ pub const fn resolve_with_inbox(
 /// absent.
 #[must_use]
 pub fn resolve_for_capabilities(
-    active_execution: bool,
-    steer_override: bool,
+    active_execution: SessionActivity,
+    steer_override: SteerOverride,
     capabilities: Capabilities,
 ) -> ComposerAction {
-    let inbox_supported = capabilities.state(Feature::Inbox) != Capability::Unsupported;
+    let inbox_supported = if capabilities.state(Feature::Inbox) == Capability::Unsupported {
+        InboxSupport::Unsupported
+    } else {
+        InboxSupport::Supported
+    };
     resolve_with_inbox(active_execution, steer_override, inbox_supported)
 }
 
@@ -128,34 +166,65 @@ mod tests {
 
     use super::resolve;
     use super::ComposerAction;
+    use super::InboxSupport;
+    use super::SessionActivity;
+    use super::SteerOverride;
 
     #[test]
     fn an_idle_session_sends_even_with_the_steer_modifier() {
-        assert_eq!(resolve(false, false), ComposerAction::Send);
-        assert_eq!(resolve(false, true), ComposerAction::Send);
+        assert_eq!(
+            resolve(SessionActivity::Idle, SteerOverride::Absent),
+            ComposerAction::Send
+        );
+        assert_eq!(
+            resolve(SessionActivity::Idle, SteerOverride::Requested),
+            ComposerAction::Send
+        );
     }
 
     #[test]
     fn a_busy_session_queues_and_the_modifier_steers() {
-        assert_eq!(resolve(true, false), ComposerAction::Queue);
-        assert_eq!(resolve(true, true), ComposerAction::Steer);
+        assert_eq!(
+            resolve(SessionActivity::Busy, SteerOverride::Absent),
+            ComposerAction::Queue
+        );
+        assert_eq!(
+            resolve(SessionActivity::Busy, SteerOverride::Requested),
+            ComposerAction::Steer
+        );
     }
 
     #[test]
     fn without_an_inbox_queue_collapses_to_steer_and_the_rest_survive() {
         use super::resolve_with_inbox;
 
+        let idle = SessionActivity::Idle;
+        let busy = SessionActivity::Busy;
+        let held = SteerOverride::Requested;
+        let released = SteerOverride::Absent;
+        let inbox = InboxSupport::Supported;
+        let no_inbox = InboxSupport::Unsupported;
+
         assert_eq!(
-            resolve_with_inbox(false, false, false),
+            resolve_with_inbox(idle, released, no_inbox),
             ComposerAction::Send
         );
-        assert_eq!(resolve_with_inbox(false, true, false), ComposerAction::Send);
         assert_eq!(
-            resolve_with_inbox(true, false, false),
+            resolve_with_inbox(idle, held, no_inbox),
+            ComposerAction::Send
+        );
+        assert_eq!(
+            resolve_with_inbox(busy, released, no_inbox),
             ComposerAction::Steer
         );
-        assert_eq!(resolve_with_inbox(true, true, false), ComposerAction::Steer);
-        assert_eq!(resolve_with_inbox(true, false, true), ComposerAction::Queue);
+        assert_eq!(
+            resolve_with_inbox(busy, held, no_inbox),
+            ComposerAction::Steer
+        );
+        assert_eq!(
+            resolve_with_inbox(busy, released, inbox),
+            ComposerAction::Queue
+        );
         assert!(!ComposerAction::Queue.is_offered(false));
         assert!(ComposerAction::Queue.is_offered(true));
         assert!(ComposerAction::Send.is_offered(false));

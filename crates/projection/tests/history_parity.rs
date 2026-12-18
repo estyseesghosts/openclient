@@ -72,7 +72,10 @@ fn dump() -> String {
             writeln!(out, "    inspect={full:?}").expect("write");
         }
     }
-    let index = ResponseIndex::build(store.messages(), false);
+    let index = ResponseIndex::build(
+        store.messages(),
+        projection::responses::HistoryWindow::Complete,
+    );
     for execution in index.executions() {
         writeln!(
             out,

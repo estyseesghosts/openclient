@@ -71,6 +71,33 @@ pub struct FinishedSubmission<D> {
     pub disposition: DraftDisposition,
 }
 
+/// Whether the reader is still in the session the submission was sent from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionMatch {
+    /// The reader is still in the submission's session.
+    Same,
+    /// The reader has moved to another session, or to none.
+    Different,
+}
+
+/// Whether the composer changed after the submission began.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditState {
+    /// The composer changed after the submission began.
+    Edited,
+    /// The composer has not changed since the submission began.
+    Unedited,
+}
+
+/// Whether the composer holds any text at decision time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerContent {
+    /// The composer holds no text.
+    Empty,
+    /// The composer holds text.
+    HasText,
+}
+
 /// Decides the fate of a submission's stored draft.
 ///
 /// Only a proved acceptance removes it. A definite rejection restores it when
@@ -79,20 +106,23 @@ pub struct FinishedSubmission<D> {
 #[must_use]
 pub fn draft_disposition(
     outcome: &SubmissionOutcome,
-    same_session: bool,
-    edited_since: bool,
-    composer_empty: bool,
+    same_session: SessionMatch,
+    edited_since: EditState,
+    composer_empty: ComposerContent,
 ) -> DraftDisposition {
     match outcome {
         SubmissionOutcome::Accepted { .. } => {
-            if !same_session || !edited_since {
+            if same_session == SessionMatch::Different || edited_since == EditState::Unedited {
                 DraftDisposition::Remove
             } else {
                 DraftDisposition::Keep
             }
         }
         SubmissionOutcome::NotAdmitted { .. } => {
-            if same_session && !edited_since && composer_empty {
+            if same_session == SessionMatch::Same
+                && edited_since == EditState::Unedited
+                && composer_empty == ComposerContent::Empty
+            {
                 DraftDisposition::Restore
             } else {
                 DraftDisposition::Keep
@@ -224,15 +254,23 @@ impl<D> AdmissionState<D> {
         action: u64,
         outcome: &SubmissionOutcome,
         current_session: Option<&SessionKey>,
-        composer_empty: bool,
+        composer_empty: ComposerContent,
     ) -> Option<FinishedSubmission<D>> {
         let index = self
             .pending
             .iter()
             .position(|pending| pending.action == action)?;
         let pending = self.pending.remove(index)?;
-        let same_session = current_session == Some(&pending.session);
-        let edited_since = self.generation(&pending.session) != pending.generation;
+        let same_session = if current_session == Some(&pending.session) {
+            SessionMatch::Same
+        } else {
+            SessionMatch::Different
+        };
+        let edited_since = if self.generation(&pending.session) == pending.generation {
+            EditState::Unedited
+        } else {
+            EditState::Edited
+        };
         self.notice = match outcome {
             SubmissionOutcome::Accepted { .. } => None,
             SubmissionOutcome::NotAdmitted { reason, .. } => Some(Notice::warning(reason.clone())),
@@ -313,8 +351,11 @@ mod tests {
     use runtime::SubmissionOutcome;
 
     use super::AdmissionState;
+    use super::ComposerContent;
     use super::DraftDisposition;
     use super::DraftTransfer;
+    use super::EditState;
+    use super::SessionMatch;
 
     fn session(name: &str) -> identity::SessionKey {
         identity::SessionKey::new(
@@ -340,11 +381,21 @@ mod tests {
     #[test]
     fn an_unknown_outcome_always_keeps_the_draft() {
         assert_eq!(
-            super::draft_disposition(&unknown(1), true, false, true),
+            super::draft_disposition(
+                &unknown(1),
+                SessionMatch::Same,
+                EditState::Unedited,
+                ComposerContent::Empty
+            ),
             DraftDisposition::Keep
         );
         assert_eq!(
-            super::draft_disposition(&unknown(1), false, true, false),
+            super::draft_disposition(
+                &unknown(1),
+                SessionMatch::Different,
+                EditState::Edited,
+                ComposerContent::HasText
+            ),
             DraftDisposition::Keep
         );
     }
@@ -352,19 +403,39 @@ mod tests {
     #[test]
     fn a_rejection_restores_only_an_untouched_empty_composer() {
         assert_eq!(
-            super::draft_disposition(&rejected(1), true, false, true),
+            super::draft_disposition(
+                &rejected(1),
+                SessionMatch::Same,
+                EditState::Unedited,
+                ComposerContent::Empty
+            ),
             DraftDisposition::Restore
         );
         assert_eq!(
-            super::draft_disposition(&rejected(1), false, false, true),
+            super::draft_disposition(
+                &rejected(1),
+                SessionMatch::Different,
+                EditState::Unedited,
+                ComposerContent::Empty
+            ),
             DraftDisposition::Keep
         );
         assert_eq!(
-            super::draft_disposition(&rejected(1), true, true, true),
+            super::draft_disposition(
+                &rejected(1),
+                SessionMatch::Same,
+                EditState::Edited,
+                ComposerContent::Empty
+            ),
             DraftDisposition::Keep
         );
         assert_eq!(
-            super::draft_disposition(&rejected(1), true, false, false),
+            super::draft_disposition(
+                &rejected(1),
+                SessionMatch::Same,
+                EditState::Unedited,
+                ComposerContent::HasText
+            ),
             DraftDisposition::Keep
         );
     }
@@ -383,7 +454,7 @@ mod tests {
         );
         assert_eq!(state.pending_len(), 1);
         let finished = state
-            .finish(1, &unknown(1), Some(&first), true)
+            .finish(1, &unknown(1), Some(&first), ComposerContent::Empty)
             .expect("the first draft settles");
         assert_eq!(finished.pending.draft, "first");
         // Once settled, the identity may be reused.
@@ -404,14 +475,14 @@ mod tests {
         // The second request finishes first. It must settle the second draft,
         // not consume the first queued entry.
         let finished = state
-            .finish(2, &unknown(1), Some(&second), true)
+            .finish(2, &unknown(1), Some(&second), ComposerContent::Empty)
             .expect("second submission");
         assert_eq!(finished.pending.draft, "second");
         assert_eq!(finished.pending.session, second);
         assert_eq!(state.pending_len(), 1);
 
         let finished = state
-            .finish(1, &rejected(2), Some(&first), true)
+            .finish(1, &rejected(2), Some(&first), ComposerContent::Empty)
             .expect("first submission");
         assert_eq!(finished.pending.draft, "first");
         // Sending in another session is not an edit here, so the older rejection
@@ -429,15 +500,19 @@ mod tests {
 
         drop(
             state
-                .finish(1, &unknown(1), Some(&first), true)
+                .finish(1, &unknown(1), Some(&first), ComposerContent::Empty)
                 .expect("first"),
         );
         assert!(
-            state.finish(1, &unknown(1), Some(&first), true).is_none(),
+            state
+                .finish(1, &unknown(1), Some(&first), ComposerContent::Empty)
+                .is_none(),
             "a repeated action id is ignored"
         );
         assert_eq!(state.pending_len(), 1);
-        assert!(state.finish(99, &unknown(9), Some(&first), true).is_none());
+        assert!(state
+            .finish(99, &unknown(9), Some(&first), ComposerContent::Empty)
+            .is_none());
         assert_eq!(state.pending_len(), 1);
     }
 
@@ -450,9 +525,11 @@ mod tests {
         assert_eq!(finished.pending.draft, "first");
         assert_eq!(finished.disposition, DraftDisposition::Keep);
         assert_eq!(state.pending_len(), 1);
-        assert!(state.finish(1, &unknown(2), None, true).is_none());
+        assert!(state
+            .finish(1, &unknown(2), None, ComposerContent::Empty)
+            .is_none());
         let second = state
-            .finish(2, &unknown(2), None, true)
+            .finish(2, &unknown(2), None, ComposerContent::Empty)
             .expect("second submission");
         assert_eq!(second.pending.draft, "second");
     }
@@ -484,7 +561,7 @@ mod tests {
         state.begin_submission(1, session.clone(), "sent".to_owned());
         state.edited(&session);
         let finished = state
-            .finish(1, &rejected(1), Some(&session), true)
+            .finish(1, &rejected(1), Some(&session), ComposerContent::Empty)
             .expect("submission");
         assert_eq!(finished.disposition, DraftDisposition::Keep);
     }

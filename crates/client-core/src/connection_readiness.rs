@@ -23,18 +23,27 @@ pub enum ConnectionReadiness {
     Disconnected,
 }
 
+/// Whether the harness executable is on disk, as checked by the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutableFile {
+    /// The executable is present.
+    Present,
+    /// The executable is missing.
+    Missing,
+}
+
 /// Classifies one connection from its published status.
 ///
-/// `executable_present` is checked by the host. A live connection stays ready
+/// `executable` is checked by the host. A live connection stays ready
 /// even if the file has since been replaced on disk.
 #[must_use]
 pub fn connection_readiness(
     status: ConnectionStatus,
-    executable_present: bool,
+    executable: ExecutableFile,
 ) -> ConnectionReadiness {
     match status {
         ConnectionStatus::Ready => ConnectionReadiness::Ready,
-        _ if !executable_present => ConnectionReadiness::ExecutableMissing,
+        _ if executable == ExecutableFile::Missing => ConnectionReadiness::ExecutableMissing,
         ConnectionStatus::Connecting => ConnectionReadiness::Connecting,
         ConnectionStatus::Unauthorized => ConnectionReadiness::ExternalSetupNeeded,
         ConnectionStatus::Incompatible => ConnectionReadiness::Incompatible,
@@ -48,15 +57,16 @@ mod tests {
 
     use super::connection_readiness;
     use super::ConnectionReadiness;
+    use super::ExecutableFile;
 
     #[test]
     fn a_missing_executable_is_not_reported_as_a_version_problem() {
         assert_eq!(
-            connection_readiness(ConnectionStatus::Incompatible, false),
+            connection_readiness(ConnectionStatus::Incompatible, ExecutableFile::Missing),
             ConnectionReadiness::ExecutableMissing
         );
         assert_eq!(
-            connection_readiness(ConnectionStatus::Incompatible, true),
+            connection_readiness(ConnectionStatus::Incompatible, ExecutableFile::Present),
             ConnectionReadiness::Incompatible
         );
     }
@@ -64,7 +74,7 @@ mod tests {
     #[test]
     fn a_missing_sign_in_asks_for_setup_in_the_harness() {
         assert_eq!(
-            connection_readiness(ConnectionStatus::Unauthorized, true),
+            connection_readiness(ConnectionStatus::Unauthorized, ExecutableFile::Present),
             ConnectionReadiness::ExternalSetupNeeded
         );
     }
@@ -72,7 +82,7 @@ mod tests {
     #[test]
     fn a_live_connection_stays_ready() {
         assert_eq!(
-            connection_readiness(ConnectionStatus::Ready, false),
+            connection_readiness(ConnectionStatus::Ready, ExecutableFile::Missing),
             ConnectionReadiness::Ready
         );
     }

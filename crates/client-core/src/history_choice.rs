@@ -92,14 +92,23 @@ pub fn undo_plan(delivered: bool) -> UndoPlan {
     }
 }
 
+/// Whether the server holds a staged revert for the session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RevertStaging {
+    /// The server has a staged revert that redo can clear.
+    Staged,
+    /// No revert is staged on the server.
+    NotStaged,
+}
+
 /// Whether redo may clear a staged revert.
 ///
 /// Redo clears the server's staged state; it never replays text as a turn.
 /// Only a staged-files harness has server-staged state to clear: other
 /// models take effect at their own commit and are not cleared by redo.
 #[must_use]
-pub const fn redo_clears(staged: bool, model: RewindModel) -> bool {
-    staged && model.stages_files()
+pub const fn redo_clears(staged: RevertStaging, model: RewindModel) -> bool {
+    matches!(staged, RevertStaging::Staged) && model.stages_files()
 }
 
 /// The rewind path a reported model takes.
@@ -246,14 +255,20 @@ mod tests {
 
     #[test]
     fn redo_only_clears_a_staged_revert_on_a_staged_files_harness() {
-        assert!(redo_clears(true, RewindModel::StagedFiles));
-        assert!(!redo_clears(false, RewindModel::StagedFiles));
+        assert!(redo_clears(RevertStaging::Staged, RewindModel::StagedFiles));
+        assert!(!redo_clears(
+            RevertStaging::NotStaged,
+            RewindModel::StagedFiles
+        ));
         for model in [
             RewindModel::None,
             RewindModel::HistoryRevert,
             RewindModel::ForkCheckpoint,
         ] {
-            assert!(!redo_clears(true, model), "{model:?} has no stage to clear");
+            assert!(
+                !redo_clears(RevertStaging::Staged, model),
+                "{model:?} has no stage to clear"
+            );
         }
     }
 }

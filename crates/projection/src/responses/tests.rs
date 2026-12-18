@@ -11,6 +11,7 @@ use identity::SessionKey;
 use serde_json::json;
 use serde_json::Value;
 
+use super::HistoryWindow;
 use super::NoCompleteResponse;
 use super::ResponseIndex;
 use super::ResponseState;
@@ -89,7 +90,7 @@ fn a_multi_step_response_joins_every_assistant_message_byte_for_byte() {
         assistant("msg_a4", &[text("Done.")]),
         idle("msg_i1", "succeeded"),
     ]);
-    let index = ResponseIndex::build(&history, false);
+    let index = ResponseIndex::build(&history, HistoryWindow::Complete);
     let last = index.last_complete_response().expect("complete");
     assert!(!last.older);
     assert_eq!(
@@ -113,7 +114,7 @@ fn a_steered_prompt_stays_in_its_execution_and_a_queued_one_starts_the_next() {
         user("msg_queued", "now docs"),
         assistant("msg_a3", &[text("Writing docs")]),
     ]);
-    let index = ResponseIndex::build(&history, false);
+    let index = ResponseIndex::build(&history, HistoryWindow::Complete);
     assert_eq!(index.executions().len(), 2);
     let first = ResponseState::Complete(Box::new(super::CompleteResponse {
         opened_by: id("msg_u1"),
@@ -147,7 +148,7 @@ fn compaction_inside_an_execution_does_not_split_its_response() {
         assistant("msg_a2", &[text("Part two.")]),
         idle("msg_i1", "succeeded"),
     ]);
-    let index = ResponseIndex::build(&history, false);
+    let index = ResponseIndex::build(&history, HistoryWindow::Complete);
     assert_eq!(
         index
             .last_complete_response()
@@ -171,7 +172,7 @@ fn failed_and_interrupted_executions_are_never_complete_answers() {
         assistant("msg_a3", &[text("Cut")]),
         idle("msg_i3", "interrupted"),
     ]);
-    let index = ResponseIndex::build(&history, false);
+    let index = ResponseIndex::build(&history, HistoryWindow::Complete);
     assert_eq!(
         index.response_for_admitted_message(&id("msg_u2")),
         ResponseState::Failed
@@ -196,7 +197,7 @@ fn a_partially_loaded_history_cannot_prove_its_first_execution() {
         assistant("msg_a2", &[text("Next answer.")]),
         idle("msg_i2", "succeeded"),
     ]);
-    let index = ResponseIndex::build(&history, true);
+    let index = ResponseIndex::build(&history, HistoryWindow::Partial);
     assert!(
         !index.executions()[0].grounded,
         "an ungrounded opening is not a whole response"
@@ -217,7 +218,7 @@ fn a_partially_loaded_history_cannot_prove_its_first_execution() {
         assistant("msg_a9", &[text("Answer")]),
         idle("msg_i9", "succeeded"),
     ]);
-    let index = ResponseIndex::build(&partial, true);
+    let index = ResponseIndex::build(&partial, HistoryWindow::Partial);
     assert_eq!(
         index.response_for_admitted_message(&id("msg_u9")),
         ResponseState::UnprovenHistory,
@@ -231,7 +232,7 @@ fn a_partially_loaded_history_cannot_prove_its_first_execution() {
 
 #[test]
 fn idle_without_bounded_history_and_empty_text_are_not_answers() {
-    let index = ResponseIndex::build(&messages(vec![]), false);
+    let index = ResponseIndex::build(&messages(vec![]), HistoryWindow::Complete);
     assert_eq!(
         index.last_complete_response(),
         Err(NoCompleteResponse::None)
@@ -242,7 +243,7 @@ fn idle_without_bounded_history_and_empty_text_are_not_answers() {
         assistant("msg_a1", &[reasoning("hmm"), tool("call_1"), text("   ")]),
         idle("msg_i1", "succeeded"),
     ]);
-    let index = ResponseIndex::build(&tools_only, false);
+    let index = ResponseIndex::build(&tools_only, HistoryWindow::Complete);
     assert_eq!(index.latest(), Some(ResponseState::NoText));
     assert_eq!(
         index.last_complete_response(),
@@ -257,7 +258,7 @@ fn a_later_prompt_before_final_idle_does_not_close_the_turn() {
         assistant("msg_a1", &[text("Step one.")]),
         user("msg_u2", "steer"),
     ]);
-    let index = ResponseIndex::build(&history, false);
+    let index = ResponseIndex::build(&history, HistoryWindow::Complete);
     assert_eq!(index.executions().len(), 1);
     assert_eq!(
         index.response_for_admitted_message(&id("msg_u1")),

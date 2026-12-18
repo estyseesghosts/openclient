@@ -18,6 +18,7 @@ use runtime::SubmissionOutcome;
 
 use crate::admission::plan_draft_transfer;
 use crate::admission::AdmissionState;
+use crate::admission::ComposerContent;
 use crate::admission::DraftTransfer;
 use crate::admission::FinishedSubmission;
 use crate::admission::PendingSubmission;
@@ -177,7 +178,7 @@ impl<D> DraftCoordinator<D> {
         operation: OperationId,
         outcome: &SubmissionOutcome,
         current_session: Option<&SessionKey>,
-        composer_empty: bool,
+        composer_empty: ComposerContent,
     ) -> Option<FinishedSubmission<D>> {
         self.admission
             .finish(operation.get(), outcome, current_session, composer_empty)
@@ -255,6 +256,7 @@ mod tests {
     use runtime::SubmissionOutcome;
 
     use super::DraftCoordinator;
+    use crate::admission::ComposerContent;
     use crate::admission::DraftDisposition;
     use crate::operation::OperationId;
 
@@ -292,13 +294,13 @@ mod tests {
         drafts.begin_submission(second, b.clone(), "second".to_owned());
 
         let finished = drafts
-            .finish(second, &outcome(), Some(&a), true)
+            .finish(second, &outcome(), Some(&a), ComposerContent::Empty)
             .expect("second submission");
         assert_eq!(finished.pending.draft, "second", "wrong draft settled");
         assert_eq!(drafts.pending_len(), 1);
 
         let finished = drafts
-            .finish(first, &outcome(), Some(&a), true)
+            .finish(first, &outcome(), Some(&a), ComposerContent::Empty)
             .expect("first submission");
         assert_eq!(finished.pending.draft, "first");
         assert_eq!(drafts.pending_len(), 0);
@@ -324,7 +326,12 @@ mod tests {
         let guard = drafts.guard(OperationId::new(2));
         drop(guard);
         let finished = drafts
-            .finish(OperationId::new(2), &outcome(), Some(&a), true)
+            .finish(
+                OperationId::new(2),
+                &outcome(),
+                Some(&a),
+                ComposerContent::Empty,
+            )
             .expect("settled by its outcome");
         assert_eq!(finished.pending.draft, "second");
         assert!(drafts.take_dropped().is_empty());
@@ -362,7 +369,12 @@ mod tests {
             reason: "refused".into(),
         };
         let finished = drafts
-            .finish(OperationId::new(1), &rejected, Some(&a), true)
+            .finish(
+                OperationId::new(1),
+                &rejected,
+                Some(&a),
+                ComposerContent::Empty,
+            )
             .expect("pending");
         assert_eq!(finished.disposition, DraftDisposition::Restore);
     }
@@ -373,7 +385,12 @@ mod tests {
         let mut drafts = DraftCoordinator::new();
         drafts.begin_submission(OperationId::new(1), a.clone(), "only".to_owned());
         assert!(drafts
-            .finish(OperationId::new(2), &outcome(), Some(&a), true)
+            .finish(
+                OperationId::new(2),
+                &outcome(),
+                Some(&a),
+                ComposerContent::Empty
+            )
             .is_none());
         assert_eq!(
             drafts.pending_len(),
@@ -381,7 +398,12 @@ mod tests {
             "the real submission is still pending"
         );
         assert!(drafts
-            .finish(OperationId::new(1), &outcome(), Some(&a), true)
+            .finish(
+                OperationId::new(1),
+                &outcome(),
+                Some(&a),
+                ComposerContent::Empty
+            )
             .is_some());
     }
 }

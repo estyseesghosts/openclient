@@ -17,6 +17,7 @@ use runtime::RevertOutcome;
 use runtime::ServerHandle;
 
 use crate::action_origin::DraftActionOrigin;
+use crate::composer_action::InboxSupport;
 use crate::operation::OperationId;
 use crate::operation::OperationKind;
 use crate::operation::OperationOutcome;
@@ -453,12 +454,13 @@ impl PreparedQueueMutation {
         target: OperationTarget,
         mutation: QueueMutation,
         handle: ServerHandle,
-        inbox_supported: bool,
+        inbox_supported: InboxSupport,
     ) -> Option<Self> {
         // Every queue mutation needs a durable server inbox: a harness
         // that only steers has no parked item to retarget or cancel, so
         // nothing is prepared without one.
-        inbox_supported.then(|| Self::new(operation, session, target, mutation, handle))
+        (inbox_supported == InboxSupport::Supported)
+            .then(|| Self::new(operation, session, target, mutation, handle))
     }
 
     /// Dispatches once and returns the runtime's classified outcome.
@@ -494,6 +496,7 @@ mod tests {
 
     use super::PreparedQueueMutation;
     use super::QueueMutation;
+    use crate::composer_action::InboxSupport;
     use crate::operation::OperationId;
 
     #[tokio::test]
@@ -537,7 +540,7 @@ mod tests {
                 target.clone(),
                 mutation.clone(),
                 handle.clone(),
-                false,
+                InboxSupport::Unsupported,
             )
             .is_none(),
             "without a durable inbox nothing is prepared"
@@ -549,7 +552,7 @@ mod tests {
                 target,
                 mutation,
                 handle.clone(),
-                true,
+                InboxSupport::Supported,
             )
             .is_some(),
             "with a durable inbox the mutation is prepared"

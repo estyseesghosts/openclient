@@ -10,6 +10,8 @@ use client_core::Boundary;
 use client_core::ClientCoordinator;
 use client_core::CommandError;
 use client_core::ComposerAction;
+use client_core::ComposerAttachments;
+use client_core::ComposerContent;
 use client_core::ComposerIntent;
 use client_core::ContextReading;
 use client_core::DraftDisposition;
@@ -112,7 +114,8 @@ pub(crate) async fn stopped_supervisor_preserves_other_submissions() {
         outcome.result.is_err(),
         "first supervisor must have stopped"
     );
-    let PromptSettlement::Finished(finished) = client.settle_prompt(outcome, Some(&running), true)
+    let PromptSettlement::Finished(finished) =
+        client.settle_prompt(outcome, Some(&running), ComposerContent::Empty)
     else {
         panic!("stopped operation must return its draft");
     };
@@ -127,7 +130,8 @@ pub(crate) async fn stopped_supervisor_preserves_other_submissions() {
 
     let outcome = second.await;
     assert!(accepted(&outcome.result));
-    let PromptSettlement::Finished(finished) = client.settle_prompt(outcome, Some(&running), true)
+    let PromptSettlement::Finished(finished) =
+        client.settle_prompt(outcome, Some(&running), ComposerContent::Empty)
     else {
         panic!("second operation must settle independently");
     };
@@ -240,7 +244,10 @@ pub(crate) async fn prompt_admission_and_out_of_order_settlement() {
         .expect("prepare accepted prompt");
     let outcome = prepared.dispatch().await;
     assert!(accepted(&outcome.result), "expected admission: {outcome:?}");
-    let finished = match harness.client.settle_prompt(outcome, Some(&key), true) {
+    let finished = match harness
+        .client
+        .settle_prompt(outcome, Some(&key), ComposerContent::Empty)
+    {
         PromptSettlement::Finished(finished) => finished,
         other => panic!("expected a settled prompt, got {other:?}"),
     };
@@ -287,7 +294,10 @@ pub(crate) async fn prompt_admission_and_out_of_order_settlement() {
         unknown(&outcome.result),
         "a dropped response must be unknown, got {outcome:?}"
     );
-    let finished = match harness.client.settle_prompt(outcome, Some(&key), true) {
+    let finished = match harness
+        .client
+        .settle_prompt(outcome, Some(&key), ComposerContent::Empty)
+    {
         PromptSettlement::Finished(finished) => finished,
         other => panic!("expected a settled prompt, got {other:?}"),
     };
@@ -329,24 +339,26 @@ pub(crate) async fn prompt_admission_and_out_of_order_settlement() {
 
     // The second request finishes first. It must settle the second draft, not
     // consume the first queued entry.
-    let finished = match harness
-        .client
-        .settle_prompt(second_outcome, Some(&key), true)
-    {
-        PromptSettlement::Finished(finished) => finished,
-        other => panic!("expected the second submission, got {other:?}"),
-    };
+    let finished =
+        match harness
+            .client
+            .settle_prompt(second_outcome, Some(&key), ComposerContent::Empty)
+        {
+            PromptSettlement::Finished(finished) => finished,
+            other => panic!("expected the second submission, got {other:?}"),
+        };
     assert_eq!(finished.pending.draft, "second draft");
     assert_eq!(finished.disposition, DraftDisposition::Remove);
     assert_eq!(harness.client.drafts().pending_len(), 1);
 
-    let finished = match harness
-        .client
-        .settle_prompt(first_outcome, Some(&key), true)
-    {
-        PromptSettlement::Finished(finished) => finished,
-        other => panic!("expected the first submission, got {other:?}"),
-    };
+    let finished =
+        match harness
+            .client
+            .settle_prompt(first_outcome, Some(&key), ComposerContent::Empty)
+        {
+            PromptSettlement::Finished(finished) => finished,
+            other => panic!("expected the first submission, got {other:?}"),
+        };
     assert_eq!(finished.pending.draft, "first draft");
     assert_eq!(harness.client.drafts().pending_len(), 0);
     let admitted = harness.state(0).lock().await.admitted_prompts.clone();
@@ -380,7 +392,11 @@ pub(crate) async fn composer_commands_classify() {
     harness
         .wait(0, |snapshot| !snapshot.commands.is_empty())
         .await;
-    let intent = |text: &str| harness.client.composer_intent(Some(&key), text, false);
+    let intent = |text: &str| {
+        harness
+            .client
+            .composer_intent(Some(&key), text, ComposerAttachments::Absent)
+    };
     assert_eq!(
         intent("/compact"),
         ComposerIntent::LocalCommand(LocalInvocation::Compact)
@@ -397,7 +413,9 @@ pub(crate) async fn composer_commands_classify() {
         ComposerIntent::Invalid(CommandError::Unknown("nonsense".into()))
     );
     assert_eq!(
-        harness.client.composer_intent(None, "/usage", false),
+        harness
+            .client
+            .composer_intent(None, "/usage", ComposerAttachments::Absent),
         ComposerIntent::Invalid(CommandError::NeedsSession("/usage".into()))
     );
     assert!(harness.shutdown().await, "storage file was not released");
@@ -1034,7 +1052,7 @@ pub(crate) async fn drafts_follow_sessions() {
             }),
         ),
         Some(&second),
-        true,
+        ComposerContent::Empty,
     ) {
         PromptSettlement::Finished(finished) => finished,
         other => panic!("expected a settled prompt, got {other:?}"),

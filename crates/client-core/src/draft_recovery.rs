@@ -23,6 +23,8 @@ use storage_redb::AttachmentDescriptor;
 use storage_redb::DraftRecord;
 use storage_redb::SubmissionRecord;
 
+use crate::admission::ComposerContent;
+
 /// The stable name of a non-desktop reader.
 ///
 /// The name must be non-empty and carry no control characters, because it is
@@ -232,11 +234,11 @@ pub fn decide_recovery(
     stored: StoredComposer,
     captured: &ComposerCapture,
     now: &ComposerCapture,
-    composer_empty: bool,
+    composer_empty: ComposerContent,
     awaiting: &[u64],
     mut confirmed: impl FnMut(&SubmissionRecord) -> bool,
 ) -> Recovery {
-    if captured != now || !composer_empty {
+    if captured != now || composer_empty == ComposerContent::HasText {
         return Recovery::KeepCurrent;
     }
     if let Some(draft) = stored.draft.filter(|draft| !draft.removed) {

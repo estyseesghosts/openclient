@@ -1,5 +1,7 @@
 //! The one usage selector every client display reads.
 
+use projection::responses::HistoryWindow;
+use projection::usage::Staleness;
 use projection::usage::UsageSnapshot;
 use projection::ModelContextLimit;
 use runtime::ConnectionStatus;
@@ -35,7 +37,15 @@ pub fn usage_snapshot(
         &summary.tokens,
         summary.cost,
         &limits,
-        detail.older_available,
-        snapshot.status != ConnectionStatus::Ready || detail.requires_reconciliation,
+        if detail.older_available {
+            HistoryWindow::Partial
+        } else {
+            HistoryWindow::Complete
+        },
+        if snapshot.status != ConnectionStatus::Ready || detail.requires_reconciliation {
+            Staleness::Stale
+        } else {
+            Staleness::Fresh
+        },
     ))
 }

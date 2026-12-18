@@ -9,6 +9,7 @@ use runtime::ServerSnapshot;
 use super::ClientCoordinator;
 use crate::composer_intent::classify;
 use crate::composer_intent::CommandCatalog;
+use crate::composer_intent::ComposerAttachments;
 use crate::composer_intent::ComposerIntent;
 use crate::composer_intent::IntentContext;
 
@@ -19,7 +20,7 @@ impl<D> ClientCoordinator<D> {
         &self,
         session: Option<&SessionKey>,
         text: &str,
-        has_attachments: bool,
+        attachments: ComposerAttachments,
     ) -> ComposerIntent {
         let server = session
             .map(SessionKey::server)
@@ -32,7 +33,7 @@ impl<D> ClientCoordinator<D> {
                 connected: snapshot
                     .as_deref()
                     .is_some_and(|snapshot| snapshot.status == ConnectionStatus::Ready),
-                has_attachments,
+                has_attachments: attachments == ComposerAttachments::Attached,
                 catalog: command_catalog(snapshot.as_ref(), session),
                 capabilities: snapshot
                     .as_deref()

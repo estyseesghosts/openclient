@@ -43,9 +43,14 @@ impl ConversationView {
                 return index.clone();
             }
         }
+        let window = if incomplete {
+            projection::responses::HistoryWindow::Partial
+        } else {
+            projection::responses::HistoryWindow::Complete
+        };
         let index = Arc::new(projection::responses::ResponseIndex::build(
             self.store.messages(),
-            incomplete,
+            window,
         ));
         self.responses = Some((revision, incomplete, index.clone()));
         index

@@ -14,6 +14,7 @@ use super::DraftOrigin;
 use super::DraftScope;
 use super::Recovery;
 use super::StoredComposer;
+use crate::admission::ComposerContent;
 
 fn reader_origin(name: &str) -> DraftOrigin {
     DraftOrigin::reader(name).expect("valid reader name")
@@ -54,7 +55,14 @@ fn idle(session: &SessionKey) -> ComposerCapture {
 }
 
 fn decide(stored: StoredComposer, session: &SessionKey) -> Recovery {
-    decide_recovery(stored, &idle(session), &idle(session), true, &[], |_| false)
+    decide_recovery(
+        stored,
+        &idle(session),
+        &idle(session),
+        ComposerContent::Empty,
+        &[],
+        |_| false,
+    )
 }
 
 #[test]
@@ -160,7 +168,7 @@ fn a_crash_between_admission_and_acknowledgement_is_reviewed_not_resent() {
         read(&store, &scope),
         &idle(&a),
         &idle(&a),
-        true,
+        ComposerContent::Empty,
         &[2],
         |_| false,
     );
@@ -170,7 +178,7 @@ fn a_crash_between_admission_and_acknowledgement_is_reviewed_not_resent() {
         read(&store, &scope),
         &idle(&a),
         &idle(&a),
-        true,
+        ComposerContent::Empty,
         &[2],
         |s| s.text == "ship it",
     );
@@ -202,7 +210,14 @@ fn a_draft_comes_back_after_restart_but_not_over_new_typing() {
     let elsewhere = idle(&session(a.server(), "ses_b"));
     for now in [&typed, &elsewhere] {
         assert_eq!(
-            decide_recovery(read(&store, &scope), &idle(&a), now, true, &[], |_| false),
+            decide_recovery(
+                read(&store, &scope),
+                &idle(&a),
+                now,
+                ComposerContent::Empty,
+                &[],
+                |_| false
+            ),
             Recovery::KeepCurrent
         );
     }
@@ -211,7 +226,7 @@ fn a_draft_comes_back_after_restart_but_not_over_new_typing() {
             read(&store, &scope),
             &idle(&a),
             &idle(&a),
-            false,
+            ComposerContent::HasText,
             &[],
             |_| false
         ),

@@ -14,6 +14,7 @@ use harness_api::ObservedModel;
 use harness_api::ToolState;
 use harness_api::Usage;
 
+use crate::responses::HistoryWindow;
 use crate::tools::ToolCategory;
 
 /// Tool calls in the loaded messages, by category.
@@ -283,6 +284,15 @@ pub struct UsageSnapshot {
     pub stale: bool,
 }
 
+/// Whether the usage figures may be out of date.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Staleness {
+    /// The figures are current.
+    Fresh,
+    /// The figures may be out of date.
+    Stale,
+}
+
 /// Combines message figures with the session's totals and the model catalog.
 #[must_use]
 pub fn usage_snapshot(
@@ -290,8 +300,8 @@ pub fn usage_snapshot(
     lifetime: &Usage,
     cost: Option<f64>,
     models: &[ModelContextLimit],
-    loaded_only: bool,
-    stale: bool,
+    loaded_only: HistoryWindow,
+    stale: Staleness,
 ) -> UsageSnapshot {
     let context = match &messages.latest_step {
         None if messages.compactions > 0 => Context::AwaitingStep,
@@ -320,8 +330,8 @@ pub fn usage_snapshot(
         cost,
         context,
         messages: messages.clone(),
-        loaded_only,
-        stale,
+        loaded_only: loaded_only == HistoryWindow::Partial,
+        stale: stale == Staleness::Stale,
     }
 }
 
@@ -340,7 +350,9 @@ mod tests {
     use super::Context;
     use super::MessageUsage;
     use super::ModelContextLimit;
+    use super::Staleness;
     use super::TurnUsage;
+    use crate::responses::HistoryWindow;
 
     fn read(values: &[serde_json::Value]) -> MessageUsage {
         let session = SessionKey::new(
@@ -415,7 +427,14 @@ mod tests {
             input: 9_999.0,
             ..Usage::default()
         };
-        let snapshot = usage_snapshot(&usage, &lifetime, Some(0.5), &catalog(), false, false);
+        let snapshot = usage_snapshot(
+            &usage,
+            &lifetime,
+            Some(0.5),
+            &catalog(),
+            HistoryWindow::Complete,
+            Staleness::Fresh,
+        );
         let Context::Measured {
             tokens,
             limit,
@@ -432,7 +451,14 @@ mod tests {
     #[test]
     fn a_model_without_a_limit_has_tokens_but_no_percentage() {
         let usage = read(&[user("msg_u1"), step("msg_a1", "new", 1.0, &[])]);
-        let snapshot = usage_snapshot(&usage, &Usage::default(), None, &catalog(), true, false);
+        let snapshot = usage_snapshot(
+            &usage,
+            &Usage::default(),
+            None,
+            &catalog(),
+            HistoryWindow::Partial,
+            Staleness::Fresh,
+        );
         assert!(matches!(
             snapshot.context,
             Context::Measured {
@@ -454,7 +480,14 @@ mod tests {
         assert_eq!(done.latest_step, None);
         assert_eq!(done.since_compaction, Some(0.0));
         assert_eq!(done.last_compaction_ms, Some(7.0));
-        let snapshot = usage_snapshot(&done, &Usage::default(), None, &catalog(), false, false);
+        let snapshot = usage_snapshot(
+            &done,
+            &Usage::default(),
+            None,
+            &catalog(),
+            HistoryWindow::Complete,
+            Staleness::Fresh,
+        );
         assert_eq!(snapshot.context, Context::AwaitingStep);
     }
 
@@ -464,7 +497,14 @@ mod tests {
         absent.as_object_mut().expect("object").remove("tokens");
         let usage = read(&[user("msg_u1"), absent, step("msg_a2", "old", -1.0, &[])]);
         assert_eq!(usage.latest_step, None);
-        let snapshot = usage_snapshot(&usage, &Usage::default(), None, &catalog(), false, false);
+        let snapshot = usage_snapshot(
+            &usage,
+            &Usage::default(),
+            None,
+            &catalog(),
+            HistoryWindow::Complete,
+            Staleness::Fresh,
+        );
         assert_eq!(snapshot.context, Context::Unknown);
         assert_eq!(snapshot.cost, None, "unreported cost is absent, never zero");
     }
