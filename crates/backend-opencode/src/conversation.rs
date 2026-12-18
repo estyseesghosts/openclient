@@ -704,20 +704,27 @@ pub fn decode_history(
         .collect()
 }
 
-fn ordinal_part(ordinal: u64) -> domain::PartId {
-    domain::PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
-}
-
+/// Opencode has no part id on the wire. A part is named by its message, its
+/// kind and its ordinal. The ordinal is stable within a kind because opencode
+/// counts text and reasoning fragments separately, so the triple does not
+/// shift when the other kind interleaves.
 fn part_target(
     server: ServerId,
     session: &SessionId,
     message: &identity::MessageId,
     ordinal: u64,
+    kind: domain::TextKind,
 ) -> Result<domain::PartTarget, TranslationError> {
     let message =
         domain::MessageId::from_upstream(SessionKey::new(server, session.clone()), message);
+    let kind_name = match kind {
+        domain::TextKind::Answer => "text",
+        domain::TextKind::Reasoning => "reasoning",
+    };
+    let part = domain::PartId::try_new(format!("{}/{kind_name}/{ordinal}", message.native()))
+        .map_err(|error| TranslationError::Identity(error.to_string()))?;
     let item = domain::ItemId::from_message(&message);
-    domain::PartTarget::new(item, Some(message), ordinal_part(ordinal), ordinal)
+    domain::PartTarget::new(item, Some(message), part, ordinal)
         .map_err(|error| TranslationError::Identity(error.to_string()))
 }
 
@@ -985,7 +992,13 @@ pub(crate) fn translate_decoded_event(
         } => (
             session_id,
             domain::ConversationChange::TextStarted {
-                target: part_target(server, session_id, message_id, *ordinal)?,
+                target: part_target(
+                    server,
+                    session_id,
+                    message_id,
+                    *ordinal,
+                    domain::TextKind::Answer,
+                )?,
                 kind: domain::TextKind::Answer,
             },
         ),
@@ -997,7 +1010,13 @@ pub(crate) fn translate_decoded_event(
         } => (
             session_id,
             domain::ConversationChange::TextDelta {
-                target: part_target(server, session_id, message_id, *ordinal)?,
+                target: part_target(
+                    server,
+                    session_id,
+                    message_id,
+                    *ordinal,
+                    domain::TextKind::Answer,
+                )?,
                 kind: domain::TextKind::Answer,
                 delta: delta.clone(),
             },
@@ -1010,7 +1029,13 @@ pub(crate) fn translate_decoded_event(
         } => (
             session_id,
             domain::ConversationChange::TextFinalized {
-                target: part_target(server, session_id, message_id, *ordinal)?,
+                target: part_target(
+                    server,
+                    session_id,
+                    message_id,
+                    *ordinal,
+                    domain::TextKind::Answer,
+                )?,
                 kind: domain::TextKind::Answer,
                 text: text.clone(),
             },
@@ -1022,7 +1047,13 @@ pub(crate) fn translate_decoded_event(
         } => (
             session_id,
             domain::ConversationChange::TextStarted {
-                target: part_target(server, session_id, message_id, *ordinal)?,
+                target: part_target(
+                    server,
+                    session_id,
+                    message_id,
+                    *ordinal,
+                    domain::TextKind::Reasoning,
+                )?,
                 kind: domain::TextKind::Reasoning,
             },
         ),
@@ -1034,7 +1065,13 @@ pub(crate) fn translate_decoded_event(
         } => (
             session_id,
             domain::ConversationChange::TextDelta {
-                target: part_target(server, session_id, message_id, *ordinal)?,
+                target: part_target(
+                    server,
+                    session_id,
+                    message_id,
+                    *ordinal,
+                    domain::TextKind::Reasoning,
+                )?,
                 kind: domain::TextKind::Reasoning,
                 delta: delta.clone(),
             },
@@ -1047,7 +1084,13 @@ pub(crate) fn translate_decoded_event(
         } => (
             session_id,
             domain::ConversationChange::TextFinalized {
-                target: part_target(server, session_id, message_id, *ordinal)?,
+                target: part_target(
+                    server,
+                    session_id,
+                    message_id,
+                    *ordinal,
+                    domain::TextKind::Reasoning,
+                )?,
                 kind: domain::TextKind::Reasoning,
                 text: text.clone(),
             },
@@ -1497,6 +1540,32 @@ mod tests {
         assert_eq!(event.native_event().unwrap().native(), "evt_1");
         let other = translate_event(ServerId::new(), &envelope).unwrap()[0].clone();
         assert_ne!(event.native_event(), other.native_event());
+    }
+
+    #[test]
+    fn colliding_ordinals_of_different_kinds_keep_separate_part_ids() {
+        let server = ServerId::new();
+        let part_of = |value: serde_json::Value| -> String {
+            let envelope: protocol_v2::EventEnvelope =
+                serde_json::from_value(value).expect("well-formed envelope");
+            let mut events = translate_event(server, &envelope).expect("translates");
+            let event = events.pop().expect("one change");
+            match event.change() {
+                domain::ConversationChange::TextStarted { target, .. }
+                | domain::ConversationChange::TextDelta { target, .. }
+                | domain::ConversationChange::TextFinalized { target, .. } => {
+                    target.part().as_str().to_owned()
+                }
+                other => panic!("expected a text change, got {other:?}"),
+            }
+        };
+        let text = json!({"id":"evt_text","type":"session.text.delta","data":{"sessionID":"ses_test","assistantMessageID":"msg_1","ordinal":0,"delta":"a"}});
+        let reasoning = json!({"id":"evt_reason","type":"session.reasoning.delta","data":{"sessionID":"ses_test","assistantMessageID":"msg_1","ordinal":0,"delta":"b"}});
+        let text_part = part_of(text.clone());
+        let reasoning_part = part_of(reasoning);
+        assert_ne!(text_part, reasoning_part);
+        assert_eq!(text_part, part_of(text), "redelivery names the same part");
+        assert!(text_part.ends_with("/text/0"), "{text_part}");
     }
 
     #[test]
