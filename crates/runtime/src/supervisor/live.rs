@@ -715,6 +715,7 @@ mod tests {
             name: "shell".to_owned(),
             executed: true,
             state: ToolState::Completed {
+                output: None,
                 input: harness_api::DataValue::Null,
                 content: Vec::new(),
                 metadata: harness_api::DataValue::Null,

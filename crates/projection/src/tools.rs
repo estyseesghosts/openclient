@@ -353,7 +353,9 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
             let (body, truncated) = clip(input, BODY_CHARS);
             (ItemStatus::Running, body, false, truncated)
         }
-        ToolState::Running { input, metadata } => {
+        ToolState::Running {
+            input, metadata, ..
+        } => {
             if let Some(status) =
                 object_string(metadata, "output").or_else(|| object_string(metadata, "progress"))
             {
@@ -750,6 +752,7 @@ mod tests {
             name: name.into(),
             executed: true,
             state: ToolState::Completed {
+                output: None,
                 input: value(input),
                 content: Vec::new(),
                 metadata: DataValue::Null,
@@ -780,6 +783,7 @@ mod tests {
             serde_json::json!({ "filePath": "src/lib.rs" }),
         );
         tool.state = ToolState::Completed {
+            output: None,
             input: value(serde_json::json!({ "filePath": "src/lib.rs" })),
             content: Vec::new(),
             metadata: DataValue::Null,
@@ -853,6 +857,7 @@ mod tests {
             serde_json::json!({ "filePath": "big.rs" }),
         );
         tool.state = ToolState::Completed {
+            output: None,
             input: value(serde_json::json!({ "filePath": "big.rs" })),
             content: vec![
                 ToolContent::Text("x".repeat(2_000_000)),
@@ -874,6 +879,7 @@ mod tests {
             serde_json::json!({ "filePath": "a.rs" }),
         );
         tool.state = ToolState::Completed {
+            output: None,
             input: value(serde_json::json!({ "filePath": "a.rs" })),
             content: vec![
                 ToolContent::Text(String::new()),
@@ -989,6 +995,7 @@ mod tests {
             name: "edit".into(),
             executed: true,
             state: ToolState::Error {
+                output: None,
                 input: value(
                     serde_json::json!({"filePath": "src/lib.rs", "oldString": "old", "newString": "new"}),
                 ),

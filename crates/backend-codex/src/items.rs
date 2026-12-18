@@ -130,13 +130,19 @@ fn tool_state(
     failure: Option<String>,
 ) -> ToolState {
     match status {
-        "inProgress" => ToolState::Running { input, metadata },
+        "inProgress" => ToolState::Running {
+            input,
+            metadata,
+            output: None,
+        },
         "completed" => ToolState::Completed {
+            output: None,
             input,
             content,
             metadata,
         },
         "failed" | "declined" => ToolState::Error {
+            output: None,
             input,
             error: content_error(failure.unwrap_or_else(|| status.to_owned())),
             content,
@@ -357,6 +363,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
         }
         Item::WebSearch { query } => {
             let state = ToolState::Completed {
+                output: None,
                 input: object([("query", DataValue::Text(query))]),
                 content: Vec::new(),
                 metadata: DataValue::Null,

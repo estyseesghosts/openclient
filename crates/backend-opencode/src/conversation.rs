@@ -245,6 +245,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
             let (state, executed) = match row_object.get("status").and_then(Value::as_str) {
                 Some("running") => (
                     domain::ToolState::Running {
+                        output: None,
                         input,
                         metadata: domain::DataValue::Null,
                     },
@@ -252,6 +253,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 ),
                 Some("completed") => (
                     domain::ToolState::Completed {
+                        output: None,
                         input,
                         content: Vec::new(),
                         metadata: domain::DataValue::Null,
@@ -260,6 +262,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 ),
                 Some("error") => (
                     domain::ToolState::Error {
+                        output: None,
                         input,
                         // The wire row carries no per-call error text;
                         // the host call's own error/context stands for
@@ -359,6 +362,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 name: "edit".to_owned(),
                 executed: true,
                 state: domain::ToolState::Completed {
+                    output: None,
                     input: domain::DataValue::Object(
                         [(
                             "filePath".to_owned(),
@@ -447,10 +451,12 @@ fn tool(
     let state = match value.state {
         wire::ToolState::Streaming { input } => domain::ToolState::Streaming { input },
         wire::ToolState::Running(state) => domain::ToolState::Running {
+            output: None,
             input: owned_data(state.input)?,
             metadata: owned_data(state.metadata)?,
         },
         wire::ToolState::Completed(state) => domain::ToolState::Completed {
+            output: None,
             input: owned_data(state.input)?,
             content: contents(
                 state.content,
@@ -459,6 +465,7 @@ fn tool(
             metadata: owned_data(state.metadata)?,
         },
         wire::ToolState::Error(state) => domain::ToolState::Error {
+            output: None,
             input: owned_data(state.input)?,
             error: error(&state.error),
             content: contents(

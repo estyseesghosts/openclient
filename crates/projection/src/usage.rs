@@ -515,6 +515,7 @@ mod tests {
                 executed: true,
                 time: ConversationTime::default(),
                 state: ToolState::Completed {
+                    output: None,
                     input: DataValue::Null,
                     content: Vec::new(),
                     metadata: DataValue::Null,

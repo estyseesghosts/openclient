@@ -447,6 +447,7 @@ fn tool_children_replace_the_parent_and_stale_targets_error() {
         name: "read".into(),
         executed: true,
         state: ToolState::Running {
+            output: None,
             input: DataValue::Null,
             metadata: DataValue::Null,
         },

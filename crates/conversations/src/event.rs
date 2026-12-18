@@ -272,6 +272,7 @@ impl ConversationStore {
                         let tool = self.tool_mut(target)?;
                         tool.executed = *executed;
                         tool.state = ToolState::Running {
+                            output: None,
                             input: input.clone(),
                             metadata: DataValue::Null,
                         };
@@ -336,6 +337,7 @@ impl ConversationStore {
                         // final metadata as a progress update just before
                         // settling, and history carries it on the part.
                         tool.state = ToolState::Completed {
+                            output: None,
                             input,
                             content: content.clone(),
                             metadata,
@@ -363,6 +365,7 @@ impl ConversationStore {
                         };
                         tool.executed = *executed;
                         tool.state = ToolState::Error {
+                            output: None,
                             input,
                             error: error.clone(),
                             content: content.clone(),

@@ -1967,6 +1967,7 @@ mod tests {
 
     fn completed_state() -> harness_api::ToolState {
         harness_api::ToolState::Completed {
+            output: None,
             input: DataValue::Null,
             content: Vec::new(),
             metadata: DataValue::Null,
@@ -2019,6 +2020,7 @@ mod tests {
             "call_shell",
             "bash",
             harness_api::ToolState::Completed {
+                output: None,
                 input: data_object(&[("command", "cargo test")]),
                 content: vec![harness_api::ToolContent::Text("ok".into())],
                 metadata: DataValue::Null,
@@ -2030,6 +2032,7 @@ mod tests {
             "call_edit",
             "edit",
             harness_api::ToolState::Completed {
+                output: None,
                 input: data_object(&[("filePath", "src/lib.rs")]),
                 content: Vec::new(),
                 metadata: DataValue::Null,
@@ -2049,6 +2052,7 @@ mod tests {
             "call_read",
             "read",
             harness_api::ToolState::Completed {
+                output: None,
                 input: data_object(&[("path", "src/lib.rs")]),
                 content: vec![harness_api::ToolContent::Text("contents".into())],
                 metadata: DataValue::Null,
@@ -2060,6 +2064,7 @@ mod tests {
             "call_grep",
             "grep",
             harness_api::ToolState::Error {
+                output: None,
                 input: data_object(&[("pattern", "needle")]),
                 error: harness_api::ContentError {
                     kind: "tool".into(),
@@ -2078,6 +2083,7 @@ mod tests {
             "call_execute",
             "execute",
             harness_api::ToolState::Completed {
+                output: None,
                 input: data_object(&[("code", "script")]),
                 content: vec![harness_api::ToolContent::Text("script result".into())],
                 metadata: DataValue::Null,
@@ -2114,6 +2120,7 @@ mod tests {
             "call_execute",
             "execute",
             harness_api::ToolState::Completed {
+                output: None,
                 input: data_object(&[("code", "script")]),
                 content: vec![harness_api::ToolContent::Text("script result".into())],
                 metadata: DataValue::Null,
@@ -2135,6 +2142,7 @@ mod tests {
             "call_read",
             "read",
             harness_api::ToolState::Completed {
+                output: None,
                 input: data_object(&[("path", "src/lib.rs")]),
                 content: Vec::new(),
                 metadata: DataValue::Null,
@@ -2146,6 +2154,7 @@ mod tests {
             "call_execute",
             "execute",
             harness_api::ToolState::Error {
+                output: None,
                 input: data_object(&[("code", "script")]),
                 error: harness_api::ContentError {
                     kind: "tool".into(),
@@ -2904,6 +2913,7 @@ mod tests {
             executed: true,
             time: ConversationTime::default(),
             state: harness_api::ToolState::Completed {
+                output: None,
                 input: DataValue::Null,
                 content: vec![harness_api::ToolContent::Text("ok".into())],
                 metadata: DataValue::Null,

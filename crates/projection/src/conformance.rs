@@ -93,6 +93,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
                 ..ConversationTime::default()
             },
             state: ToolState::Completed {
+                output: None,
                 input: DataValue::Object(
                     [(key.into(), DataValue::Text(value.into()))]
                         .into_iter()

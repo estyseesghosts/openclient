@@ -223,6 +223,19 @@ pub enum ToolContent {
     Unknown(Option<Diagnostic>),
 }
 
+/// Output a tool has produced, as one typed field shared by every harness.
+/// Running tools fill it from output deltas; a settled tool keeps what it
+/// accumulated, so the output stays visible after the call finishes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ToolOutput {
+    /// Output text accumulated so far, bounded by the store.
+    pub text: String,
+    /// True when the store cut `text` at its bound and later output was dropped.
+    pub truncated: bool,
+    /// True while the tool is still running and more output may arrive.
+    pub streaming: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ToolState {
     Streaming {
@@ -231,17 +244,23 @@ pub enum ToolState {
     Running {
         input: DataValue,
         metadata: DataValue,
+        #[serde(default)]
+        output: Option<ToolOutput>,
     },
     Completed {
         input: DataValue,
         content: Vec<ToolContent>,
         metadata: DataValue,
+        #[serde(default)]
+        output: Option<ToolOutput>,
     },
     Error {
         input: DataValue,
         error: ContentError,
         content: Vec<ToolContent>,
         metadata: DataValue,
+        #[serde(default)]
+        output: Option<ToolOutput>,
     },
     Unknown(Option<Diagnostic>),
 }
@@ -893,6 +912,7 @@ mod tests {
             state: ToolState::Running {
                 input: DataValue::Null,
                 metadata: DataValue::Null,
+                output: None,
             },
             time: ConversationTime::default(),
             children,

@@ -478,7 +478,11 @@ fn tool_part(
         id: native_id,
         name: canonical_name(original_name),
         executed: false,
-        state: ToolState::Running { input, metadata },
+        state: ToolState::Running {
+            input,
+            metadata,
+            output: None,
+        },
         time: ConversationTime::default(),
         children: Vec::new(),
         changes: Vec::new(),
@@ -509,6 +513,7 @@ fn assistant_entry(
                 let state = match input_raw {
                     Some(raw) => ToolState::Streaming { input: raw.clone() },
                     None => ToolState::Running {
+                        output: None,
                         input: canonical_input(input),
                         metadata: tool_metadata(name, Vec::new()),
                     },
@@ -649,6 +654,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         name: canonical_name(&payload.name),
         executed: true,
         state: ToolState::Running {
+            output: None,
             input: synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, ""),
             metadata,
         },
@@ -697,6 +703,7 @@ fn settle_script_child(
         name: canonical_name(&payload.name),
         executed: false,
         state: ToolState::Running {
+            output: None,
             input: synthesized.clone(),
             metadata,
         },
@@ -777,6 +784,7 @@ fn settle_tool(tool: &mut ToolCall, is_error: bool, content_text: &str, metadata
             content_text.to_owned()
         };
         ToolState::Error {
+            output: None,
             input,
             error: ContentError {
                 kind: "tool_error".to_owned(),
@@ -790,6 +798,7 @@ fn settle_tool(tool: &mut ToolCall, is_error: bool, content_text: &str, metadata
         }
     } else {
         ToolState::Completed {
+            output: None,
             input,
             content,
             metadata,
@@ -1058,7 +1067,11 @@ impl<'a> Projector<'a> {
             id: synthetic.clone(),
             name: canonical_name(&payload.name),
             executed: true,
-            state: ToolState::Running { input, metadata },
+            state: ToolState::Running {
+                input,
+                metadata,
+                output: None,
+            },
             time: ConversationTime::default(),
             children: Vec::new(),
             changes: Vec::new(),
