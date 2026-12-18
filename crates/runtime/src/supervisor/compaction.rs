@@ -36,6 +36,25 @@ struct Tracked {
     /// The request that asked for this compaction, while its outcome is
     /// still only `Requested`, so a dead task can be reaped by identity.
     request: Option<super::RequestId>,
+    /// Summary text streamed while this compaction runs. It is progress only,
+    /// bounded to its newest bytes, and it resets whenever the phase changes.
+    progress: String,
+}
+
+/// Newest summary bytes kept for one running compaction.
+const MAX_PROGRESS_BYTES: usize = 16 * 1024;
+
+/// Drops the oldest bytes so `progress` fits [`MAX_PROGRESS_BYTES`], moving
+/// forward to a char boundary so the tail stays valid UTF-8.
+fn keep_newest_progress(progress: &mut String) {
+    if progress.len() <= MAX_PROGRESS_BYTES {
+        return;
+    }
+    let mut start = progress.len() - MAX_PROGRESS_BYTES;
+    while !progress.is_char_boundary(start) {
+        start += 1;
+    }
+    progress.drain(..start);
 }
 
 /// The latest compaction known for each session.
@@ -55,6 +74,42 @@ impl Compactions {
         self.sessions.remove(session);
     }
 
+    /// Appends streamed summary text to the session's running compaction.
+    /// Progress for a compaction the server has not reported yet starts it as
+    /// running. Progress after an outcome is stale and changes nothing. Returns
+    /// whether a compaction was started, which changes the published phase.
+    pub(super) fn append_progress(&mut self, session: SessionKey, text: &str) -> bool {
+        match self.sessions.get_mut(&session) {
+            Some(tracked) if tracked.phase == CompactionPhase::Running => {
+                tracked.progress.push_str(text);
+                keep_newest_progress(&mut tracked.progress);
+                false
+            }
+            Some(_) => false,
+            None => {
+                let mut progress = text.to_owned();
+                keep_newest_progress(&mut progress);
+                self.sessions.insert(
+                    session,
+                    Tracked {
+                        phase: CompactionPhase::Running,
+                        input: None,
+                        request: None,
+                        progress,
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn progress(&self, session: &SessionKey) -> Option<&str> {
+        self.sessions
+            .get(session)
+            .map(|tracked| tracked.progress.as_str())
+    }
+
     fn outstanding(&self, session: &SessionKey) -> bool {
         matches!(
             self.phase(session),
@@ -70,6 +125,7 @@ impl Compactions {
                     phase,
                     input,
                     request: None,
+                    progress: String::new(),
                 },
             );
             return;
@@ -78,12 +134,18 @@ impl Compactions {
         let request = (phase == CompactionPhase::Requested)
             .then_some(existing.request)
             .flatten();
+        let progress = if existing.phase == phase {
+            existing.progress.clone()
+        } else {
+            String::new()
+        };
         self.sessions.insert(
             session,
             Tracked {
                 phase,
                 input,
                 request,
+                progress,
             },
         );
     }
@@ -95,6 +157,7 @@ impl Compactions {
                 phase: CompactionPhase::Requested,
                 input: None,
                 request: Some(request),
+                progress: String::new(),
             },
         );
     }
@@ -469,8 +532,31 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
-    use super::Compactions;
+    use super::{Compactions, MAX_PROGRESS_BYTES};
     use crate::snapshot::CompactionPhase;
+
+    #[test]
+    fn compaction_progress_is_kept_bounded_and_reset_by_the_outcome() {
+        let key = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_progress").expect("session id"),
+        );
+        let mut compactions = Compactions::default();
+        assert!(compactions.append_progress(key.clone(), "summ"));
+        assert!(!compactions.append_progress(key.clone(), "ary"));
+        assert_eq!(compactions.progress(&key), Some("summary"));
+        let long = "x".repeat(MAX_PROGRESS_BYTES * 2);
+        compactions.append_progress(key.clone(), &long);
+        assert_eq!(
+            compactions.progress(&key).map(str::len),
+            Some(MAX_PROGRESS_BYTES)
+        );
+        compactions.set(key.clone(), CompactionPhase::Completed, None);
+        assert_eq!(compactions.progress(&key), Some(""));
+        // Progress after the outcome is stale: nothing is stored.
+        assert!(!compactions.append_progress(key.clone(), "late"));
+        assert_eq!(compactions.progress(&key), Some(""));
+    }
 
     #[test]
     fn only_the_named_request_owns_the_session_until_an_event_supersedes_it() {

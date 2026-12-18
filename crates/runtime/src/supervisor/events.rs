@@ -643,8 +643,14 @@ impl Actor {
                 let key = SessionKey::new(self.config.server, session.clone());
                 self.request_history_tail(key);
             }
-            // Summary progress has no live slot yet; see the report.
-            ServerChange::CompactionProgress { .. } => {}
+            // Summary progress is kept on the session's compaction state. It
+            // is not published yet: a new phase is the only visible change.
+            ServerChange::CompactionProgress { session, text } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                if self.compactions.append_progress(key, text) {
+                    self.publish();
+                }
+            }
             _ => {}
         }
 
