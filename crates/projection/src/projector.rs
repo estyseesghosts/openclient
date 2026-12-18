@@ -427,6 +427,7 @@ fn plain_item(
     status: ItemStatus,
 ) -> TranscriptItem {
     TranscriptItem {
+        level: None,
         background: None,
         id,
         session: entry.item().session().clone(),
@@ -504,18 +505,21 @@ fn project_message(
             items.push(row);
         }
         EntryContent::Assistant(assistant) => project_assistant(session, entry, assistant, items),
-        EntryContent::System { text, .. } => {
-            // Level and marker are typed on the entry; the row body is the
-            // display text alone, so the projection stays unchanged.
-            items.push(plain_item(
+        EntryContent::System { text, level, .. } => {
+            // The severity is typed on the row so a client can route an
+            // error notice (for example to a throbber) without parsing text.
+            // The row body stays the display text alone.
+            let mut row = plain_item(
                 TranscriptItemId::entry(item, message, "system"),
                 entry,
                 ItemKind::System,
-                fingerprint(&[text]),
+                fingerprint(&[text, &format!("{level:?}")]),
                 String::new(),
                 text.clone(),
                 ItemStatus::None,
-            ));
+            );
+            row.level = *level;
+            items.push(row);
         }
         EntryContent::Synthetic {
             text,
@@ -848,6 +852,7 @@ fn tool_group(
         Vec::new()
     };
     TranscriptItem {
+        level: None,
         background: None,
         id: TranscriptItemId::group(&first.id),
         session: session.clone(),
@@ -2318,6 +2323,24 @@ mod tests {
             items[0].marker,
             Some(crate::model::MarkerKind::BackgroundResult)
         );
+    }
+
+    #[test]
+    fn a_system_notice_keeps_its_severity_on_the_row() {
+        let error = project_entry(EntryContent::System {
+            text: "provider returned 500".to_owned(),
+            level: Some(harness_api::NoticeSeverity::Error),
+            marker: None,
+        });
+        assert_eq!(error[0].kind, ItemKind::System);
+        assert_eq!(error[0].body, "provider returned 500");
+        assert_eq!(error[0].level, Some(harness_api::NoticeSeverity::Error));
+        let plain = project_entry(EntryContent::System {
+            text: "note".to_owned(),
+            level: None,
+            marker: None,
+        });
+        assert_eq!(plain[0].level, None);
     }
 
     #[test]

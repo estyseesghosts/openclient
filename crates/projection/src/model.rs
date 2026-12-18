@@ -146,6 +146,7 @@ impl TranscriptItem {
             shell_end: None,
             marker: None,
             background: None,
+            level: None,
         })
     }
 }
@@ -263,6 +264,9 @@ pub struct TranscriptItem {
     /// Typed background-result payload, for a background-result notice row
     /// (the same rows that carry [`MarkerKind::BackgroundResult`]).
     pub background: Option<harness_api::BackgroundResult>,
+    /// Severity of a system notice row, as the server typed it. `None` for every
+    /// other kind of row, and for a system row whose server sent no level.
+    pub level: Option<harness_api::NoticeSeverity>,
 }
 
 /// What a compact-visible marker means.

@@ -156,6 +156,7 @@ mod tests {
 
     fn row(id: &str, message: MessageId, kind: ItemKind, body: &str) -> TranscriptItem {
         TranscriptItem {
+            level: None,
             background: None,
             id: TranscriptItemId::from_encoded(id),
             session: session(),
@@ -284,6 +285,7 @@ mod tests {
             truncated: false,
         };
         let group = TranscriptItem {
+            level: None,
             background: None,
             id: TranscriptItemId::from_encoded("g1"),
             session: session(),
