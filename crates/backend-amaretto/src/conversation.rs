@@ -1703,6 +1703,13 @@ pub(crate) struct LiveTranslator {
     /// Counts provisional stream identities so each unannounced stream
     /// gets its own id.
     provisional_streams: u64,
+    /// Committed assistant messages per (session native id, message native
+    /// id). A seed naming one of these is a stale attach snapshot, because
+    /// the message already settled.
+    committed_messages: HashSet<(String, String)>,
+    /// Sessions that committed an assistant message since their last
+    /// stream opened. A seed carrying no message id here is stale too.
+    committed_since_open: HashSet<String>,
 }
 
 /// One streamed response in flight: the ids its parts and its committed
@@ -1901,6 +1908,7 @@ impl LiveTranslator {
         session: &SessionKey,
         message_id: Option<&str>,
     ) -> Option<(ItemId, MessageId)> {
+        self.committed_since_open.remove(session.session().as_str());
         let identity = stream_identity(session, message_id, self.provisional_streams);
         let native = match identity {
             StreamIdentity::Declared(native) => native,
@@ -2066,6 +2074,19 @@ impl LiveTranslator {
         let key = session.session().as_str().to_owned();
         if self.streams.contains_key(&key) || (live.message_id.is_none() && live.blocks.is_empty())
         {
+            return Vec::new();
+        }
+        // Attach replies are read asynchronously, so a snapshot taken while
+        // a message streamed can arrive after that message committed. Its
+        // blocks would reopen the committed message, so drop the seed: the
+        // commit already settled those parts, and the seed is not a fault.
+        let stale = match live.message_id.as_deref() {
+            Some(id) => self
+                .committed_messages
+                .contains(&(key.clone(), id.to_owned())),
+            None => self.committed_since_open.contains(&key),
+        };
+        if stale {
             return Vec::new();
         }
         self.open_stream(session, live.message_id.as_deref());
@@ -2288,6 +2309,10 @@ impl LiveTranslator {
         else {
             return;
         };
+        let key = session.session().as_str().to_owned();
+        self.committed_messages
+            .insert((key.clone(), message.native().to_owned()));
+        self.committed_since_open.insert(key);
         if let EntryContent::Assistant(assistant) = &entry.content {
             for part in &assistant.parts {
                 if let ContentPart::Tool(tool) = part {
@@ -4013,7 +4038,7 @@ mod identified_streaming_tests {
         }
     }
 
-    fn committed(seq: i64, message_id: &str, content: Vec<IrBlock>) -> Event {
+    pub(super) fn committed(seq: i64, message_id: &str, content: Vec<IrBlock>) -> Event {
         Event {
             seq,
             ts: "2026-01-01T00:00:00.000Z".to_owned(),
@@ -4510,6 +4535,7 @@ mod identified_streaming_tests {
 
 #[cfg(test)]
 mod stream_identity_tests {
+    use super::identified_streaming_tests::committed;
     use super::*;
 
     fn session() -> SessionKey {
@@ -4603,5 +4629,52 @@ mod stream_identity_tests {
             }
             other => panic!("expected TextDelta, got {other:?}"),
         }
+    }
+
+    fn live_text(message_id: Option<&str>, text: &str) -> amaretto_proto::live::LiveState {
+        amaretto_proto::live::LiveState {
+            message_id: message_id.map(str::to_owned),
+            blocks: vec![amaretto_proto::live::LiveBlock {
+                block_index: 0,
+                block_type: "text".to_owned(),
+                text: text.to_owned(),
+                tool_name: None,
+                tool_call_id: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_seed_for_a_committed_message_is_dropped() {
+        let session = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&session, &committed(90, "msg_1", Vec::new()));
+        let seeded = translator.seed_stream(&session, &live_text(Some("msg_1"), "Hel"));
+        assert!(
+            seeded.is_empty(),
+            "a stale attach snapshot must not reopen a committed message",
+        );
+    }
+
+    #[test]
+    fn a_seed_without_message_id_is_dropped_after_a_commit() {
+        let session = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&session, &committed(91, "msg_1", Vec::new()));
+        let seeded = translator.seed_stream(&session, &live_text(None, "Hel"));
+        assert!(seeded.is_empty());
+    }
+
+    #[test]
+    fn a_seed_for_an_open_uncommitted_message_still_seeds() {
+        let session = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&session, &committed(92, "msg_1", Vec::new()));
+        let seeded = translator.seed_stream(&session, &live_text(Some("msg_2"), "Hel"));
+        assert!(
+            !seeded.is_empty(),
+            "a message that has not committed is still seeded",
+        );
     }
 }
