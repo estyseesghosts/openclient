@@ -346,23 +346,57 @@ fn word(count: usize, singular: &'static str) -> &'static str {
 /// changed, so a multi-file label reports the whole call.
 pub fn label(tool: &ToolCall, path: Option<&str>, totals: Option<(usize, usize)>) -> String {
     let category = ToolCategory::from(tool.kind);
-    let input = input(tool);
+    let target = &tool.input_target;
     let subject = match category {
-        ToolCategory::Read => path
-            .map(str::to_owned)
-            .or_else(|| string_arg(input, &["path", "filePath", "file", "pattern"])),
-        ToolCategory::Search => string_arg(input, &["pattern", "query", "description", "path"]),
-        ToolCategory::Edit => path
-            .map(str::to_owned)
-            .or_else(|| string_arg(input, &["path", "filePath", "file", "patchText"])),
-        ToolCategory::Shell => string_arg(input, &["command", "description"]),
-        ToolCategory::Code => string_arg(input, &["description", "language", "code"]),
-        ToolCategory::Web => string_arg(input, &["url", "query", "description"]),
-        ToolCategory::Delegate => string_arg(
-            input,
-            &["description", "prompt", "task", "agent", "name", "id"],
-        ),
-        ToolCategory::Other => string_arg(input, &["description", "path", "command", "query"]),
+        ToolCategory::Read => path.map(str::to_owned).or_else(|| {
+            first_text(&[
+                target.path.as_deref(),
+                target.file_path.as_deref(),
+                target.file.as_deref(),
+                target.pattern.as_deref(),
+            ])
+        }),
+        ToolCategory::Search => first_text(&[
+            target.pattern.as_deref(),
+            target.query.as_deref(),
+            target.description.as_deref(),
+            target.path.as_deref(),
+        ]),
+        ToolCategory::Edit => path.map(str::to_owned).or_else(|| {
+            first_text(&[
+                target.path.as_deref(),
+                target.file_path.as_deref(),
+                target.file.as_deref(),
+                target.patch_text.as_deref(),
+            ])
+        }),
+        ToolCategory::Shell => {
+            first_text(&[target.command.as_deref(), target.description.as_deref()])
+        }
+        ToolCategory::Code => first_text(&[
+            target.description.as_deref(),
+            target.language.as_deref(),
+            target.code.as_deref(),
+        ]),
+        ToolCategory::Web => first_text(&[
+            target.url.as_deref(),
+            target.query.as_deref(),
+            target.description.as_deref(),
+        ]),
+        ToolCategory::Delegate => first_text(&[
+            target.description.as_deref(),
+            target.prompt.as_deref(),
+            target.task.as_deref(),
+            target.agent.as_deref(),
+            target.name.as_deref(),
+            target.id.as_deref(),
+        ]),
+        ToolCategory::Other => first_text(&[
+            target.description.as_deref(),
+            target.path.as_deref(),
+            target.command.as_deref(),
+            target.query.as_deref(),
+        ]),
     };
     let prefix = match category {
         ToolCategory::Read => "Read",
@@ -511,21 +545,22 @@ fn append_content_bounded(output: &mut crate::preview::BoundedPreview, part: &To
 /// File path an edit-like call claims to touch.
 #[must_use]
 pub fn tool_path(tool: &ToolCall) -> Option<String> {
-    let input = input(tool);
-    for key in ["filePath", "path", "file", "fileName"] {
-        if let Some(value) = object_string(input, key) {
-            if !value.is_empty() {
-                return Some(value.to_owned());
+    let target = &tool.input_target;
+    first_text(&[
+        target.file_path.as_deref(),
+        target.path.as_deref(),
+        target.file.as_deref(),
+        target.file_name.as_deref(),
+    ])
+    .or_else(|| {
+        metadata(tool).and_then(|metadata| {
+            for key in ["diffFile", "file", "path", "filePath"] {
+                if let Some(value) = object_string(metadata, key) {
+                    return Some(value.to_owned());
+                }
             }
-        }
-    }
-    metadata(tool).and_then(|metadata| {
-        for key in ["diffFile", "file", "path", "filePath"] {
-            if let Some(value) = object_string(metadata, key) {
-                return Some(value.to_owned());
-            }
-        }
-        None
+            None
+        })
     })
 }
 
@@ -712,15 +747,6 @@ fn object_string<'a>(value: &'a DataValue, key: &str) -> Option<&'a str> {
     }
 }
 
-fn input(tool: &ToolCall) -> &DataValue {
-    match &tool.state {
-        ToolState::Running { input, .. }
-        | ToolState::Completed { input, .. }
-        | ToolState::Error { input, .. } => input,
-        ToolState::Streaming { .. } | ToolState::Unknown(_) => &DataValue::Null,
-    }
-}
-
 fn metadata(tool: &ToolCall) -> Option<&DataValue> {
     match &tool.state {
         ToolState::Running { metadata, .. }
@@ -730,15 +756,13 @@ fn metadata(tool: &ToolCall) -> Option<&DataValue> {
     }
 }
 
-fn string_arg(input: &DataValue, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        if let Some(value) = object_string(input, key) {
-            if !value.is_empty() {
-                return Some(value.to_owned());
-            }
-        }
-    }
-    None
+/// The first non-empty value, in the order the keys were listed.
+fn first_text(values: &[Option<&str>]) -> Option<String> {
+    values
+        .iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .map(|value| (*value).to_owned())
 }
 
 fn first_line(text: &str) -> &str {
@@ -791,7 +815,7 @@ mod tests {
     fn edit(kind: harness_api::ToolKind, name: &str, input: Value) -> ToolCall {
         ToolCall {
             delegate: None,
-            input_target: Default::default(),
+            input_target: harness_api::ToolInputTarget::from_input(&value(input.clone())),
             title: None,
             summary: None,
             kind,
@@ -1089,7 +1113,9 @@ mod tests {
     fn a_failed_edit_keeps_its_error_text_instead_of_the_diff_summary() {
         let tool = ToolCall {
             delegate: None,
-            input_target: Default::default(),
+            input_target: harness_api::ToolInputTarget::from_input(&value(
+                serde_json::json!({"filePath": "src/lib.rs", "oldString": "old", "newString": "new"}),
+            )),
             title: None,
             summary: None,
             kind: harness_api::ToolKind::Edit,
