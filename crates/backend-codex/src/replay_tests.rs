@@ -92,6 +92,32 @@ fn mcp_progress_qualifies_reused_items_by_turn() {
 }
 
 #[test]
+fn command_output_deltas_reach_the_tool_as_tool_output() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    incoming.notification(
+        "item/commandExecution/outputDelta",
+        json!({
+            "threadId": "thread",
+            "turnId": "turn",
+            "itemId": "command",
+            "delta": "building crate\n",
+        }),
+    );
+    let event = events
+        .try_recv()
+        .expect("output delta notification")
+        .expect("valid event");
+    let content = event.content.expect("transcript update");
+    let change = content.event.expect("valid update").expect("typed update");
+    let ConversationChange::ToolOutputDelta { target, delta } = change.change() else {
+        panic!("expected tool output delta");
+    };
+    assert_eq!(target.native(), "command");
+    assert_eq!(delta, "building crate\n");
+}
+
+#[test]
 fn a_patch_update_after_item_completion_cannot_replace_the_final_entry() {
     let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
     let incoming = Incoming(Arc::new(shared));
