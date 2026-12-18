@@ -827,14 +827,20 @@ fn project_assistant(
     let created_ms = entry.time.created.map(|time| time as i64);
     let created_key = created_ms.map_or_else(|| "<absent>".to_owned(), |time| time.to_string());
     let mut pending: Vec<ToolChild> = Vec::new();
-    for (ordinal, part) in assistant.parts.iter().enumerate() {
+    let identities = assistant.part_identities(item, message);
+    let owner = message.map_or_else(
+        || item.native().to_owned(),
+        |message| message.native().to_owned(),
+    );
+    for (ordinal, (part, identity)) in assistant.parts.iter().zip(identities.iter()).enumerate() {
         match part {
             ContentPart::Text(text) => {
                 if text.trim().is_empty() {
                     continue;
                 }
                 flush_tools(session, entry, &mut pending, &model, items);
-                let id = TranscriptItemId::entry_part(item, message, &format!("text/{ordinal}"));
+                let id =
+                    TranscriptItemId::entry_part(item, message, part_segment(identity, &owner));
                 let mut row = plain_item(
                     id,
                     entry,
@@ -855,7 +861,7 @@ fn project_assistant(
             } => {
                 flush_tools(session, entry, &mut pending, &model, items);
                 let id =
-                    TranscriptItemId::entry_part(item, message, &format!("reasoning/{ordinal}"));
+                    TranscriptItemId::entry_part(item, message, part_segment(identity, &owner));
                 let running = created.is_some() && completed.is_none();
                 let mut row = plain_item(
                     id,
@@ -897,7 +903,8 @@ fn project_assistant(
             }
             ContentPart::Unknown(_) => {
                 flush_tools(session, entry, &mut pending, &model, items);
-                let id = TranscriptItemId::entry_part(item, message, &format!("unknown/{ordinal}"));
+                let id =
+                    TranscriptItemId::entry_part(item, message, part_segment(identity, &owner));
                 let mut row = plain_item(
                     id,
                     entry,
@@ -1176,15 +1183,26 @@ pub fn idle_marker_id(session: &SessionKey, message: &MessageId) -> TranscriptIt
     TranscriptItemId::message(&MessageKey::new(session.clone(), message.clone()), "idle")
 }
 
+/// The segment of an item id that a part contributes. The entry's id already
+/// carries its message, so the segment is the part identity without that
+/// prefix: `text/0` for opencode's first text part.
+fn part_segment<'a>(identity: &'a harness_api::PartId, owner: &str) -> &'a str {
+    let identity = identity.as_str();
+    identity
+        .strip_prefix(owner)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(identity)
+}
+
 /// Returns the stable identity of an assistant text part.
 #[must_use]
 pub fn assistant_text_id(
     session: &SessionKey,
     message: &MessageId,
-    ordinal: usize,
+    part: &harness_api::PartId,
 ) -> TranscriptItemId {
     let key = MessageKey::new(session.clone(), message.clone());
-    part_id(&key, &format!("text/{ordinal}"))
+    part_id(&key, part_segment(part, &message.shared_spelling()))
 }
 
 #[cfg(test)]
@@ -1446,7 +1464,15 @@ mod tests {
                     assert_eq!(changes.inserted.len(), 1);
                     assert_eq!(
                         projection.items()[0].id,
-                        assistant_text_id(&session, &message_id, 0)
+                        assistant_text_id(
+                            &session,
+                            &message_id,
+                            &harness_api::PartId::try_new(format!(
+                                "{}/text/0",
+                                message_id.shared_spelling()
+                            ))
+                            .expect("valid part id")
+                        )
                     );
                 }
                 _ => {
@@ -2062,6 +2088,75 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), DataValue::Text((*value).to_owned())))
                 .collect(),
         )
+    }
+
+    fn text_row_ids(part_ids: Vec<harness_api::PartId>, parts: Vec<ContentPart>) -> Vec<String> {
+        let session = session();
+        let item = ItemId::try_new(session.clone(), None, "msg_ids").expect("item");
+        let message = DomainMessageId::try_new(session.clone(), "msg_ids").expect("message");
+        let entry = ConversationEntry::new(
+            item,
+            Some(message),
+            ConversationTime::default(),
+            EntryContent::Assistant(Box::new(AssistantContent {
+                part_ids,
+                agent: None,
+                model: None,
+                parts,
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                usage: None,
+            })),
+        )
+        .expect("entry");
+        let mut items = Vec::new();
+        project_message(&session, &entry, &mut items);
+        items
+            .iter()
+            .map(|item| item.id.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn text_item_ids_follow_part_identity_not_position() {
+        let id = |native: &str| harness_api::PartId::try_new(native).expect("valid part id");
+        // An unknown part ahead of the text used to shift the text's id from
+        // text/0 to text/1. The identity is the same part either way.
+        let with_leading_unknown = text_row_ids(
+            vec![id("msg_ids/unknown/0"), id("msg_ids/text/0")],
+            vec![
+                ContentPart::Unknown(None),
+                ContentPart::Text("hi".to_owned()),
+            ],
+        );
+        let without = text_row_ids(
+            vec![id("msg_ids/text/0")],
+            vec![ContentPart::Text("hi".to_owned())],
+        );
+        let text_of = |ids: &[String]| {
+            ids.iter()
+                .find(|id| id.contains(":text/"))
+                .and_then(|id| id.split_once(':').map(|(_, rest)| rest.to_owned()))
+        };
+        assert!(text_of(&without).is_some(), "{without:?}");
+        assert_eq!(text_of(&with_leading_unknown), text_of(&without));
+    }
+
+    #[test]
+    fn derived_identities_project_like_explicit_ones_for_old_data() {
+        let explicit = text_row_ids(
+            vec![harness_api::PartId::try_new("msg_ids/text/0").expect("valid part id")],
+            vec![ContentPart::Text("hi".to_owned())],
+        );
+        let derived = text_row_ids(Vec::new(), vec![ContentPart::Text("hi".to_owned())]);
+        let strip = |ids: Vec<String>| -> Vec<String> {
+            ids.iter()
+                .filter_map(|id| id.split_once(':').map(|(_, rest)| rest.to_owned()))
+                .collect()
+        };
+        assert_eq!(strip(explicit), strip(derived));
     }
 
     fn project_single_tool(tool: harness_api::ToolCall) -> Vec<TranscriptItem> {

@@ -11,7 +11,6 @@ use harness_api::ConversationEntry;
 use harness_api::Diagnostic;
 use harness_api::EntryContent;
 use harness_api::ItemId;
-use harness_api::MessageId;
 use harness_api::NativeEventId;
 use harness_api::PartId;
 use identity::SessionKey;
@@ -394,19 +393,14 @@ impl ConversationStore {
         let mut positions: Vec<(usize, bool, PartId)> = Vec::new();
         if let Some(entry) = self.message(item) {
             if let EntryContent::Assistant(assistant) = &entry.content {
-                let ids = committed_part_ids(
-                    item,
-                    entry.message(),
-                    &assistant.parts,
-                    &assistant.part_ids,
-                );
-                for (index, (part, id)) in assistant.parts.iter().zip(ids).enumerate() {
+                let ids = assistant.part_identities(item, entry.message());
+                for (index, (part, id)) in assistant.parts.iter().zip(ids.iter()).enumerate() {
                     let reasoning = match part {
                         ContentPart::Text(_) => false,
                         ContentPart::Reasoning { .. } => true,
                         _ => continue,
                     };
-                    positions.push((index, reasoning, id));
+                    positions.push((index, reasoning, id.clone()));
                 }
             }
         }
@@ -494,58 +488,4 @@ impl Write for ByteCounter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// Names the parts of committed content. The backend's ids are used when they
-/// cover every part; otherwise the ids are derived from kind and position.
-pub(crate) fn committed_part_ids(
-    item: &ItemId,
-    message: Option<&MessageId>,
-    parts: &[ContentPart],
-    explicit: &[PartId],
-) -> Vec<PartId> {
-    if !explicit.is_empty() && explicit.len() == parts.len() {
-        return explicit.to_vec();
-    }
-    derived_part_ids(item, message, parts)
-}
-
-/// The one derivation of part identity for committed content that carries no
-/// ids: data written before `part_ids` existed, or a backend that cannot supply
-/// them. Text and reasoning are named `{message}/{kind}/{k}`, where k is the
-/// part's position among parts of its own kind, which is how opencode numbers
-/// its streams. Tool and unknown parts are named by their position. The
-/// message is its native id, or the item's native id when it has none.
-pub(crate) fn derived_part_ids(
-    item: &ItemId,
-    message: Option<&MessageId>,
-    parts: &[ContentPart],
-) -> Vec<PartId> {
-    let owner = message.map_or_else(
-        || item.native().to_owned(),
-        |message| message.native().to_owned(),
-    );
-    let mut texts = 0_usize;
-    let mut reasonings = 0_usize;
-    parts
-        .iter()
-        .enumerate()
-        .map(|(index, part)| {
-            let native = match part {
-                ContentPart::Text(_) => {
-                    texts += 1;
-                    format!("{owner}/text/{}", texts - 1)
-                }
-                ContentPart::Reasoning { .. } => {
-                    reasonings += 1;
-                    format!("{owner}/reasoning/{}", reasonings - 1)
-                }
-                ContentPart::Tool(_) => format!("{owner}/tool/{index}"),
-                ContentPart::Unknown(_) => format!("{owner}/unknown/{index}"),
-            };
-            PartId::try_new(native)
-                .or_else(|_| PartId::try_new(format!("part/{index}")))
-                .expect("a short fixed part id is valid")
-        })
-        .collect()
 }

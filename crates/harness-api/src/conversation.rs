@@ -359,6 +359,61 @@ pub struct AssistantContent {
     pub usage: Option<Usage>,
 }
 
+impl AssistantContent {
+    /// The identity of each part, in order, for the entry that holds it. The
+    /// backend's `part_ids` are used when they cover every part. Otherwise the
+    /// identities are derived from kind and position: text and reasoning are
+    /// `{message}/{kind}/{k}`, where k counts parts of that kind (how opencode
+    /// numbers its streams), and tool and unknown parts are named by position.
+    /// The message is its native id, or the item's when the entry has none.
+    /// The derivation is the only one; the store and the projection both call it.
+    #[must_use]
+    pub fn part_identities<'a>(
+        &'a self,
+        item: &ItemId,
+        message: Option<&MessageId>,
+    ) -> std::borrow::Cow<'a, [PartId]> {
+        if !self.part_ids.is_empty() && self.part_ids.len() == self.parts.len() {
+            return std::borrow::Cow::Borrowed(&self.part_ids);
+        }
+        std::borrow::Cow::Owned(derived_part_ids(item, message, &self.parts))
+    }
+}
+
+fn derived_part_ids(
+    item: &ItemId,
+    message: Option<&MessageId>,
+    parts: &[ContentPart],
+) -> Vec<PartId> {
+    let owner = message.map_or_else(
+        || item.native().to_owned(),
+        |message| message.native().to_owned(),
+    );
+    let mut texts = 0_usize;
+    let mut reasonings = 0_usize;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let native = match part {
+                ContentPart::Text(_) => {
+                    texts += 1;
+                    format!("{owner}/text/{}", texts - 1)
+                }
+                ContentPart::Reasoning { .. } => {
+                    reasonings += 1;
+                    format!("{owner}/reasoning/{}", reasonings - 1)
+                }
+                ContentPart::Tool(_) => format!("{owner}/tool/{index}"),
+                ContentPart::Unknown(_) => format!("{owner}/unknown/{index}"),
+            };
+            PartId::try_new(native)
+                .or_else(|_| PartId::try_new(format!("part/{index}")))
+                .expect("a short fixed part id is valid")
+        })
+        .collect()
+}
+
 /// Details of a native context compaction.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CompactionContent {
