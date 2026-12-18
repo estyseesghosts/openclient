@@ -66,6 +66,13 @@ impl TranscriptItemId {
         Self(format!("{}/group", first.0))
     }
 
+    /// Stable identity for one changed file inside a call: the call's own
+    /// identity plus the file's position in the report.
+    #[must_use]
+    pub fn change(call: &Self, file: usize) -> Self {
+        Self(format!("{}/change/{file}", call.0))
+    }
+
     /// Builds an identity from an already-encoded value, for tests and
     /// diagnostics. It does not validate the encoding.
     #[doc(hidden)]
@@ -195,8 +202,8 @@ pub struct TranscriptItem {
     pub model: Option<ObservedModel>,
     /// Folded tool children, for [`ItemKind::ToolGroup`].
     pub children: Vec<ToolChild>,
-    /// Parsed edit patch for a standalone tool row or a one-child group.
-    pub diff: Option<DiffPreview>,
+    /// Parsed edit patches, one per changed file, for a standalone tool row or a one-child group.
+    pub diffs: Vec<DiffPreview>,
     /// Server message creation time in epoch milliseconds, when known. Used
     /// only for the speaker strip's help tag; never for ordering.
     pub created_ms: Option<i64>,

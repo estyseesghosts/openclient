@@ -141,7 +141,7 @@ mod tests {
             shell_id: None,
             model: None,
             children: Vec::new(),
-            diff: None,
+            diffs: Vec::new(),
             created_ms: None,
             duration_ms: None,
             exit_code: None,
@@ -183,7 +183,7 @@ mod tests {
             label: "Read src/lib.rs".into(),
             status: ItemStatus::Completed,
             body: String::new(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content: true,
             truncated: false,
         });

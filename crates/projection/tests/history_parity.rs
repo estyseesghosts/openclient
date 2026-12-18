@@ -63,7 +63,7 @@ fn dump() -> String {
             row.created_ms, row.duration_ms, row.exit_code, row.shell_end
         )
         .expect("write");
-        writeln!(out, "  diff={:?}", row.diff).expect("write");
+        writeln!(out, "  diffs={:?}", row.diffs).expect("write");
         let full = inspect_item(&store, &session, &row.id);
         writeln!(out, "  inspect={full:?}").expect("write");
         for child in &row.children {

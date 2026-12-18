@@ -144,7 +144,7 @@ pub fn copy_candidates<T: Borrow<TranscriptItem>>(
                         failed: child.failed(),
                         truncated: child.truncated,
                         recoverable: child.has_full_content,
-                        diff: child.diff.as_ref(),
+                        diffs: &child.diffs,
                     },
                 );
             }
@@ -234,7 +234,7 @@ struct Parts<'a> {
     failed: bool,
     truncated: bool,
     recoverable: bool,
-    diff: Option<&'a crate::DiffPreview>,
+    diffs: &'a [crate::DiffPreview],
 }
 
 fn item_parts(item: &TranscriptItem) -> Parts<'_> {
@@ -243,7 +243,7 @@ fn item_parts(item: &TranscriptItem) -> Parts<'_> {
         failed: item.status == ItemStatus::Failed,
         truncated: item.truncated,
         recoverable: item.has_full_content,
-        diff: item.diff.as_ref(),
+        diffs: &item.diffs,
     }
 }
 
@@ -255,14 +255,15 @@ fn tool_like(out: &mut Candidates<'_>, id: &TranscriptItemId, parts: Parts<'_>) 
         CopyKind::ToolOutput
     };
     out.push(id, kind, parts.body.to_owned(), source);
-    if let Some(diff) = parts.diff {
-        let text = diff
-            .lines
+    if !parts.diffs.is_empty() {
+        // One copy candidate per row: every file's lines in report order.
+        let text = parts
+            .diffs
             .iter()
-            .map(|line| line.text.as_str())
+            .flat_map(|diff| diff.lines.iter().map(|line| line.text.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        let source = if diff.hidden > 0 {
+        let source = if parts.diffs.iter().any(|diff| diff.hidden > 0) {
             SourceCompleteness::ClientPreview
         } else {
             SourceCompleteness::Complete

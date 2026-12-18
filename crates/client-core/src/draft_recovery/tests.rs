@@ -264,7 +264,7 @@ fn only_a_matching_prompt_sent_after_the_record_confirms_it() {
             shell_id: None,
             model: None,
             children: Vec::new(),
-            diff: None,
+            diffs: Vec::new(),
             created_ms: created,
             duration_ms: None,
             exit_code: None,

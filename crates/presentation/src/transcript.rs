@@ -217,8 +217,13 @@ impl fmt::Display for PresentationId {
 /// One edit inside a change row.
 #[derive(Clone, Debug)]
 pub struct ChangeEntry {
-    /// Canonical child identity. Context commands act on this child.
+    /// Identity of this change: the call identity plus the file position, so
+    /// every file of a multi-file call has its own entry.
     pub id: TranscriptItemId,
+    /// Canonical child call that made this change.
+    pub child: TranscriptItemId,
+    /// Position of this file in the call's report, from zero.
+    pub file: usize,
     /// Normalized path, when the edit exposed one.
     pub path: Option<String>,
     /// Safe per-edit `+N −M` counts, when a patch was recoverable.
@@ -1365,7 +1370,7 @@ fn activity_burst(children: &[ToolChild]) -> ActivityBurst {
                     burst.commands.push(bounded(subject_of(&child.label), 56));
                 }
             }
-            ToolCategory::Edit => burst.changes.push(change_entry(child)),
+            ToolCategory::Edit => burst.changes.extend(change_entries(child)),
             // Searches and other tools stay represented by their source ids;
             // they do not contribute a named file or command line.
             ToolCategory::Search | ToolCategory::Other | ToolCategory::Delegate => {}
@@ -1481,25 +1486,38 @@ fn bounded(text: &str, limit: usize) -> String {
     shortened
 }
 
-fn change_entry(child: &ToolChild) -> ChangeEntry {
-    let path = child
-        .diff
-        .as_ref()
-        .and_then(|diff| diff.path.as_deref())
-        .or_else(|| {
-            child
-                .label
-                .strip_prefix("Edit ")
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-        })
-        .map(normalize_path);
-    ChangeEntry {
-        id: child.id.clone(),
-        path,
-        counts: child.diff.as_ref().map(DiffPreview::counts),
-        diff: child.diff.clone(),
+/// One change entry per changed file, in report order. A call with no
+/// reported file still gets one entry, so its label can name the path.
+fn change_entries(child: &ToolChild) -> Vec<ChangeEntry> {
+    if child.diffs.is_empty() {
+        let path = child
+            .label
+            .strip_prefix("Edit ")
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(normalize_path);
+        return vec![ChangeEntry {
+            id: child.id.clone(),
+            child: child.id.clone(),
+            file: 0,
+            path,
+            counts: None,
+            diff: None,
+        }];
     }
+    child
+        .diffs
+        .iter()
+        .enumerate()
+        .map(|(file, diff)| ChangeEntry {
+            id: TranscriptItemId::change(&child.id, file),
+            child: child.id.clone(),
+            file,
+            path: diff.path.as_deref().map(normalize_path),
+            counts: Some(DiffPreview::counts(diff)),
+            diff: Some(diff.clone()),
+        })
+        .collect()
 }
 
 /// Normalizes a path for unique-file counting only. It never rewrites what the
@@ -1543,7 +1561,7 @@ fn push_child_material(material: &mut Vec<String>, child: &ToolChild) {
     material.push(child.body.clone());
     material.push(if child.truncated { "truncated" } else { "" }.to_owned());
     material.push(if child.has_full_content { "full" } else { "" }.to_owned());
-    if let Some(diff) = &child.diff {
+    for diff in &child.diffs {
         material.push(diff.path.clone().unwrap_or_default());
         material.push(diff.counts());
         material.push(diff.hidden.to_string());
@@ -1594,6 +1612,7 @@ mod tests {
     use projection::TranscriptItemId;
     use runtime::ActiveConversation;
 
+    use super::change_entries;
     use super::ListPlan;
     use super::PresentationId;
     use super::PresentationKind;
@@ -1627,7 +1646,7 @@ mod tests {
             shell_id: None,
             model: None,
             children: Vec::new(),
-            diff: None,
+            diffs: Vec::new(),
             created_ms: None,
             duration_ms: None,
             exit_code: None,
@@ -1644,7 +1663,7 @@ mod tests {
             label: format!("{name} {id}"),
             status,
             body: String::new(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content: true,
             truncated: false,
         }
@@ -1658,17 +1677,55 @@ mod tests {
             label: format!("Edit {path}"),
             status: ItemStatus::Completed,
             body: String::new(),
-            diff: Some(DiffPreview {
+            diffs: vec![DiffPreview {
                 path: Some(path.into()),
                 lines: Vec::new(),
                 additions,
                 deletions: 1,
                 hidden: 0,
                 numbered: false,
-            }),
+            }],
             has_full_content: true,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn each_file_of_one_call_resolves_to_its_own_change() {
+        let child = ToolChild {
+            id: TranscriptItemId::from_encoded("call"),
+            name: "edit".into(),
+            kind: harness_api::ToolKind::Edit,
+            label: "Edit a.rs".into(),
+            status: ItemStatus::Completed,
+            body: String::new(),
+            diffs: ["a.rs", "b.rs"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| DiffPreview {
+                    path: Some(path.into()),
+                    lines: Vec::new(),
+                    additions: index + 1,
+                    deletions: 0,
+                    hidden: 0,
+                    numbered: false,
+                })
+                .collect(),
+            has_full_content: false,
+            truncated: false,
+        };
+        let entries = change_entries(&child);
+        assert_eq!(entries.len(), 2);
+        assert_ne!(
+            entries[0].id, entries[1].id,
+            "each file has its own identity"
+        );
+        assert!(entries.iter().all(|entry| entry.child == child.id));
+        // The command for file 2 reads file 2: its position and its diff agree.
+        assert_eq!(entries[1].file, 1);
+        assert_eq!(entries[1].path.as_deref(), Some("b.rs"));
+        assert_eq!(entries[1].diff.as_ref().map(|diff| diff.additions), Some(2));
+        assert_eq!(entries[1].counts.as_deref(), Some("+2 −0"));
     }
 
     #[test]
@@ -1683,12 +1740,12 @@ mod tests {
         let mut by_path = edit("c1", "other.rs", 1);
         assert_ne!(base_material, material(&by_path));
         let mut by_hidden = edit("c1", "file.rs", 1);
-        by_hidden.diff.as_mut().expect("diff").hidden = 3;
+        by_hidden.diffs[0].hidden = 3;
         assert_ne!(base_material, material(&by_hidden));
         let mut by_numbered = edit("c1", "file.rs", 1);
-        by_numbered.diff.as_mut().expect("diff").numbered = true;
+        by_numbered.diffs[0].numbered = true;
         assert_ne!(base_material, material(&by_numbered));
-        by_path.diff = None;
+        by_path.diffs.clear();
         assert_ne!(base_material, material(&by_path));
     }
 
@@ -1709,7 +1766,7 @@ mod tests {
             shell_id: None,
             model: None,
             children,
-            diff: None,
+            diffs: Vec::new(),
             created_ms: None,
             duration_ms: None,
             exit_code: None,
@@ -2363,7 +2420,7 @@ mod tests {
                     shell_id: Some("sh_watch".into()),
                     model: None,
                     children: Vec::new(),
-                    diff: None,
+                    diffs: Vec::new(),
                     created_ms: None,
                     duration_ms: None,
                     exit_code: None,

@@ -50,7 +50,7 @@ fn row(
         shell_id: None,
         model: None,
         children: Vec::new(),
-        diff: None,
+        diffs: Vec::new(),
         created_ms: None,
         duration_ms: None,
         exit_code: None,
@@ -156,7 +156,7 @@ fn bounded_tool_output_is_labelled_by_who_truncated_it() {
         label: id.into(),
         status,
         body: "preview".into(),
-        diff: None,
+        diffs: Vec::new(),
         has_full_content: recoverable,
         truncated: true,
     };

@@ -275,7 +275,7 @@ fn row_bytes(row: &projection::TranscriptItem) -> usize {
                 .capacity()
                 .saturating_mul(size_of::<projection::ToolChild>()),
         );
-    if let Some(diff) = &row.diff {
+    for diff in &row.diffs {
         bytes = bytes.saturating_add(diff_bytes(diff));
     }
     for child in &row.children {
@@ -284,7 +284,7 @@ fn row_bytes(row: &projection::TranscriptItem) -> usize {
             .saturating_add(child.name.capacity())
             .saturating_add(child.label.capacity())
             .saturating_add(child.body.capacity());
-        if let Some(diff) = &child.diff {
+        for diff in &child.diffs {
             bytes = bytes.saturating_add(diff_bytes(diff));
         }
     }

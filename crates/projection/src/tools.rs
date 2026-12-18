@@ -119,8 +119,8 @@ pub struct ToolChild {
     pub status: ItemStatus,
     /// Bounded result preview.
     pub body: String,
-    /// Parsed edit patch, when this is an edit-like call.
-    pub diff: Option<DiffPreview>,
+    /// Parsed edit patches, one per changed file in report order.
+    pub diffs: Vec<DiffPreview>,
     /// Whether the inspector can retrieve more for this call.
     pub has_full_content: bool,
     /// Whether `body` is a truncation.
@@ -156,24 +156,34 @@ impl From<ToolKind> for ToolCategory {
 #[must_use]
 pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
     let (status, mut body, has_full_content, mut truncated) = presentation(tool);
-    let diff = edit_diff(tool);
+    let diffs = edit_diffs(tool);
     let path = tool_path(tool);
-    let label = sanitize_terminal_text(&label(tool, path.as_deref(), diff.as_ref()));
-    if let Some(diff) = &diff {
-        if status != ItemStatus::Failed {
-            // The patch is the useful evidence, not the raw input JSON. A
-            // failed edit keeps its error text so the failure is never hidden.
-            body = format!(
-                "{}{}",
-                diff.path.as_deref().unwrap_or("file"),
-                if diff.additions + diff.deletions == 0 {
-                    String::new()
-                } else {
-                    format!("  {}", diff.counts())
-                }
-            );
-            truncated = diff.hidden > 0;
-        }
+    let totals = (!diffs.is_empty()).then(|| {
+        diffs.iter().fold((0, 0), |(added, removed), diff| {
+            (added + diff.additions, removed + diff.deletions)
+        })
+    });
+    let label = sanitize_terminal_text(&label(tool, path.as_deref(), totals));
+    if !diffs.is_empty() && status != ItemStatus::Failed {
+        // The patch is the useful evidence, not the raw input JSON. One line
+        // per file keeps every changed path visible. A failed edit keeps its
+        // error text so the failure is never hidden.
+        body = diffs
+            .iter()
+            .map(|diff| {
+                format!(
+                    "{}{}",
+                    diff.path.as_deref().unwrap_or("file"),
+                    if diff.additions + diff.deletions == 0 {
+                        String::new()
+                    } else {
+                        format!("  {}", diff.counts())
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        truncated = diffs.iter().any(|diff| diff.hidden > 0);
     }
     ToolChild {
         kind: tool.kind,
@@ -182,7 +192,7 @@ pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
         label,
         status,
         body: sanitize_terminal_text(&body),
-        diff,
+        diffs,
         has_full_content,
         truncated,
     }
@@ -305,7 +315,9 @@ fn word(count: usize, singular: &'static str) -> &'static str {
 
 /// Best single-line label for a tool call.
 #[must_use]
-pub fn label(tool: &ToolCall, path: Option<&str>, diff: Option<&DiffPreview>) -> String {
+/// `totals` is the summed `(additions, deletions)` over every file the call
+/// changed, so a multi-file label reports the whole call.
+pub fn label(tool: &ToolCall, path: Option<&str>, totals: Option<(usize, usize)>) -> String {
     let category = ToolCategory::from(tool.kind);
     let input = input(tool);
     let subject = match category {
@@ -339,10 +351,9 @@ pub fn label(tool: &ToolCall, path: Option<&str>, diff: Option<&DiffPreview>) ->
         Some(subject) => format!("{prefix} {}", first_line(subject)),
         None => prefix.to_owned(),
     };
-    if let Some(diff) = diff {
-        if diff.additions + diff.deletions > 0 {
-            text.push_str("  ");
-            text.push_str(&diff.counts());
+    if let Some((additions, deletions)) = totals {
+        if additions + deletions > 0 {
+            text.push_str(&format!("  +{additions} −{deletions}"));
         }
     }
     clip(&text, SUBJECT_CHARS).0
@@ -491,28 +502,22 @@ pub fn tool_path(tool: &ToolCall) -> Option<String> {
     })
 }
 
-/// The file changes a tool call reported, as one bounded diff for inline
-/// display.
+/// The file changes a tool call reported, as one bounded diff per file, in
+/// the order the server reported them.
 ///
 /// Reads only the typed `changes` that the backend adapter filled from the
 /// server's own report. Nothing is synthesized from edit input or write
 /// content, so a call without reported changes has no diff, and every
-/// numbered line comes from a server hunk header. Several files in one call
-/// share one preview under the first path.
+/// numbered line comes from a server hunk header. Each file keeps its own
+/// path and hunks, so a call that touches three files yields three previews.
+/// A file with no patch text has nothing to show and is skipped.
 #[must_use]
-pub fn edit_diff(tool: &ToolCall) -> Option<DiffPreview> {
-    let first = tool.changes.first()?;
-    let patch = tool
-        .changes
+pub fn edit_diffs(tool: &ToolCall) -> Vec<DiffPreview> {
+    tool.changes
         .iter()
-        .map(|change| change.patch.as_str())
-        .filter(|patch| !patch.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if patch.is_empty() {
-        return None;
-    }
-    Some(parse_patch(Some(first.file.clone()), &patch, true))
+        .filter(|change| !change.patch.trim().is_empty())
+        .map(|change| parse_patch(Some(change.file.clone()), &change.patch, true))
+        .collect()
 }
 
 fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview {
@@ -779,7 +784,7 @@ mod tests {
     #[test]
     fn a_reported_change_renders_with_its_counts() {
         let tool = server_patch_tool("@@ -1,1 +1,1 @@\n-old\n+new\n");
-        let diff = edit_diff(&tool).expect("diff");
+        let diff = edit_diffs(&tool).into_iter().next().expect("diff");
         assert_eq!(diff.path.as_deref(), Some("src/lib.rs"));
         assert_eq!((diff.additions, diff.deletions), (1, 1));
         assert!(diff.lines.iter().any(|line| line.kind == DiffLineKind::Add));
@@ -787,6 +792,39 @@ mod tests {
             .lines
             .iter()
             .any(|line| line.kind == DiffLineKind::Remove));
+    }
+
+    #[test]
+    fn each_changed_file_keeps_its_own_preview_in_report_order() {
+        let mut tool = server_patch_tool("");
+        tool.changes = ["src/a.rs", "src/b.rs", "src/c.rs"]
+            .into_iter()
+            .map(|file| harness_api::FileDiff {
+                file: file.to_owned(),
+                patch: "@@ -1 +1 @@\n-old\n+new\n".to_owned(),
+                additions: 1,
+                deletions: 1,
+                status: harness_api::FileStatus::Modified,
+                more: false,
+            })
+            .collect();
+        let diffs = edit_diffs(&tool);
+        let paths: Vec<Option<&str>> = diffs.iter().map(|diff| diff.path.as_deref()).collect();
+        assert_eq!(
+            paths,
+            [Some("src/a.rs"), Some("src/b.rs"), Some("src/c.rs")]
+        );
+        assert!(diffs
+            .iter()
+            .all(|diff| (diff.additions, diff.deletions) == (1, 1) && diff.lines.len() == 3));
+        let child = build_child(&tool, TranscriptItemId::from_encoded("multi"));
+        assert_eq!(child.diffs, diffs);
+        assert_eq!(child.body.lines().count(), 3, "one body line per file");
+        assert!(
+            child.label.ends_with("+3 −3"),
+            "the label sums every file: {}",
+            child.label
+        );
     }
 
     fn server_patch_tool(patch: &str) -> ToolCall {
@@ -815,7 +853,10 @@ mod tests {
     #[test]
     fn server_patch_numbers_restart_at_each_hunk() {
         let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +20,3 @@\n ctx\n-old\n+new\n@@ -100,2 +200,2 @@\n ctx2\n+added\n";
-        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let diff = edit_diffs(&server_patch_tool(patch))
+            .into_iter()
+            .next()
+            .expect("diff");
         assert!(diff.numbered);
         let numbered: Vec<(DiffLineKind, Option<u32>, Option<u32>)> = diff
             .lines
@@ -839,7 +880,10 @@ mod tests {
     #[test]
     fn malformed_hunk_header_leaves_the_hunk_unnumbered() {
         let patch = "--- a/f\n+++ b/f\n@@ nonsense @@\n ctx\n+new\n";
-        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let diff = edit_diffs(&server_patch_tool(patch))
+            .into_iter()
+            .next()
+            .expect("diff");
         assert!(diff.numbered, "provenance is still the server");
         assert!(diff
             .lines
@@ -854,7 +898,7 @@ mod tests {
             "edit",
             serde_json::json!({"filePath": "src/lib.rs", "oldString": "old", "newString": "new"}),
         );
-        assert!(edit_diff(&tool).is_none());
+        assert!(edit_diffs(&tool).is_empty());
     }
 
     #[test]
@@ -911,7 +955,7 @@ mod tests {
             "write",
             serde_json::json!({"filePath": "src/new.rs", "content": "fn main() {}\n"}),
         );
-        assert!(edit_diff(&tool).is_none());
+        assert!(edit_diffs(&tool).is_empty());
     }
 
     #[test]
@@ -920,7 +964,10 @@ mod tests {
         // content starts "++" are content inside a hunk, not file headers.
         // The "\ No newline" note advances neither counter.
         let patch = "--- a/f\n+++ b/f\n@@ -10,3 +20,3 @@\n ctx\n---not-a-header\n\\ No newline at end of file\n+++not-a-header\n";
-        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let diff = edit_diffs(&server_patch_tool(patch))
+            .into_iter()
+            .next()
+            .expect("diff");
         assert_eq!((diff.additions, diff.deletions), (1, 1), "{diff:?}");
         let numbered: Vec<(DiffLineKind, Option<u32>, Option<u32>)> = diff
             .lines
@@ -941,7 +988,10 @@ mod tests {
     #[test]
     fn patch_preamble_is_dropped_leaving_only_hunk_rows() {
         let patch = "Index: src/lib.rs\n===================================================================\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,2 +10,2 @@\n-old\n+new\n ctx\n";
-        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let diff = edit_diffs(&server_patch_tool(patch))
+            .into_iter()
+            .next()
+            .expect("diff");
         let kinds: Vec<(DiffLineKind, &str)> = diff
             .lines
             .iter()
@@ -963,7 +1013,10 @@ mod tests {
     fn trailing_newline_adds_no_empty_row_and_blank_context_is_kept() {
         // " " is a real empty context line; the final "\n" is not a row.
         let patch = "@@ -1,3 +1,3 @@\n a\n \n-b\n+c\n";
-        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let diff = edit_diffs(&server_patch_tool(patch))
+            .into_iter()
+            .next()
+            .expect("diff");
         let texts: Vec<&str> = diff.lines.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, vec!["@@ -1,3 +1,3 @@", " a", " ", "-b", "+c"]);
         assert!(diff.lines.iter().all(|line| !line.text.is_empty()));
@@ -973,7 +1026,10 @@ mod tests {
     #[test]
     fn a_hunk_header_with_a_non_numeric_count_is_malformed() {
         let patch = "--- a/f\n+++ b/f\n@@ -10,x +20,2 @@\n ctx\n";
-        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let diff = edit_diffs(&server_patch_tool(patch))
+            .into_iter()
+            .next()
+            .expect("diff");
         assert!(diff
             .lines
             .iter()
@@ -1039,7 +1095,7 @@ mod tests {
         assert_eq!(child.status, ItemStatus::Failed);
         assert!(child.body.contains("the file changed on disk"));
         assert!(
-            child.diff.is_some(),
+            !child.diffs.is_empty(),
             "the failed patch is still inspectable"
         );
     }

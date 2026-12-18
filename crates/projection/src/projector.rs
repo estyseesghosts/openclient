@@ -494,7 +494,7 @@ fn plain_item(
         shell_id: None,
         model: None,
         children: Vec::new(),
-        diff: None,
+        diffs: Vec::new(),
         created_ms: None,
         duration_ms: None,
         exit_code: None,
@@ -994,7 +994,7 @@ fn tool_group(
         material.push(child.body.clone());
         material.push(if child.truncated { "truncated" } else { "" }.to_owned());
         material.push(if child.has_full_content { "full" } else { "" }.to_owned());
-        if let Some(diff) = &child.diff {
+        for diff in &child.diffs {
             material.push(diff.path.clone().unwrap_or_default());
             material.push(diff.counts());
             material.push(diff.hidden.to_string());
@@ -1006,10 +1006,12 @@ fn tool_group(
     }
     let refs: Vec<&str> = material.iter().map(String::as_str).collect();
     let truncated = children.iter().any(|child| child.truncated);
-    let diff = if children.len() == 1 {
-        first.diff.clone()
+    // A group of one call shows that call's cards. A folded run of several
+    // calls shows each call's own cards inside its children instead.
+    let diffs = if children.len() == 1 {
+        first.diffs.clone()
     } else {
-        None
+        Vec::new()
     };
     TranscriptItem {
         background: None,
@@ -1027,7 +1029,7 @@ fn tool_group(
         shell_id: None,
         model: model.clone(),
         children,
-        diff,
+        diffs,
         created_ms: None,
         duration_ms: None,
         exit_code: None,
@@ -2277,7 +2279,7 @@ mod tests {
             .collect();
         assert_eq!(label_prefixes, ["Shell", "Edit", "Read", "Search"]);
         assert!(
-            children[1].diff.is_some(),
+            !children[1].diffs.is_empty(),
             "the edit child keeps its metadata patch as a diff"
         );
         assert_eq!(children[3].status, ItemStatus::Failed);
@@ -2487,7 +2489,7 @@ mod tests {
             label: format!("Read file_{index}.rs"),
             status: ItemStatus::Completed,
             body: String::new(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content: true,
             truncated: false,
         };
@@ -2558,7 +2560,7 @@ mod tests {
             label: "Read file.rs".into(),
             status: ItemStatus::Completed,
             body: "body".into(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content,
             truncated,
         };
@@ -2601,7 +2603,7 @@ mod tests {
                     label: "Edit file.rs".into(),
                     status: ItemStatus::Completed,
                     body: "body".into(),
-                    diff: Some(DiffPreview {
+                    diffs: vec![DiffPreview {
                         path: path.map(Into::into),
                         lines: vec![DiffLine {
                             kind: crate::tools::DiffLineKind::Add,
@@ -2613,7 +2615,7 @@ mod tests {
                         deletions: 0,
                         hidden,
                         numbered,
-                    }),
+                    }],
                     has_full_content: true,
                     truncated: false,
                 }],
@@ -2644,7 +2646,7 @@ mod tests {
                 label: "Read lone.rs".into(),
                 status: ItemStatus::Completed,
                 body: String::new(),
-                diff: None,
+                diffs: Vec::new(),
                 has_full_content: true,
                 truncated: false,
             }],
@@ -2671,7 +2673,7 @@ mod tests {
             label: format!("Read file_{index}.rs"),
             status: ItemStatus::Completed,
             body: String::new(),
-            diff: None,
+            diffs: Vec::new(),
             has_full_content: true,
             truncated: false,
         };
