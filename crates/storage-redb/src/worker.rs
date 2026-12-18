@@ -183,7 +183,10 @@ impl StorageHandle {
                 session,
                 record,
             })
-            .map_err(|_| StorageError::Worker("cache queue is full or closed".into()))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => StorageError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => StorageError::QueueClosed,
+            })
     }
 
     /// Writes a profile and waits for its commit.
@@ -1729,8 +1732,34 @@ mod tests {
                 record,
             )
             .expect_err("a full queue must not be reported as enqueued");
-        assert!(matches!(error, StorageError::Worker(_)));
+        assert!(matches!(error, StorageError::QueueFull));
         let _ = receiver.try_recv();
+    }
+
+    #[tokio::test]
+    async fn a_closed_command_queue_rejects_a_cache_write_distinctly() {
+        let (commands, receiver) = mpsc::channel(1);
+        let handle = StorageHandle {
+            commands,
+            draft_revision: Arc::default(),
+        };
+        drop(receiver);
+        let record = MessageRecord {
+            message_id: "msg_1".into(),
+            session_id: "ses_1".into(),
+            order_ms: 1,
+            payload: serde_json::json!({"id": "msg_1"}),
+            revision: 1,
+            observed_ms: 1,
+        };
+        let error = handle
+            .try_cache_message(
+                ServerId::new(),
+                SessionId::try_new("ses_1").expect("session id"),
+                record,
+            )
+            .expect_err("a closed queue must not be reported as enqueued");
+        assert!(matches!(error, StorageError::QueueClosed));
     }
 
     #[test]

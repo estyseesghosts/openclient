@@ -131,6 +131,13 @@ pub enum StorageError {
     /// The storage worker stopped or rejected a command.
     #[error("storage worker failed: {0}")]
     Worker(String),
+    /// The bounded command queue is at capacity. The write was not accepted,
+    /// and retrying it later is safe.
+    #[error("storage command queue is full")]
+    QueueFull,
+    /// The storage worker is no longer running, so no write can be accepted.
+    #[error("storage worker is no longer running")]
+    QueueClosed,
 }
 
 /// Harness family assigned to a persisted server.
