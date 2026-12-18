@@ -73,6 +73,7 @@ use harness_api::SessionStatus;
 use harness_api::TextKind;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
+use harness_api::ToolKind;
 use harness_api::ToolState;
 use harness_api::ToolTarget;
 use harness_api::TurnOutcome;
@@ -282,6 +283,24 @@ fn canonical_name(original: &str) -> String {
     }
 }
 
+/// Maps an Amaretto tool's catalogue name to its typed kind. Runs on the native
+/// name, before [`canonical_name`] renames the file tools.
+fn tool_kind(original: &str) -> ToolKind {
+    match original.to_ascii_lowercase().as_str() {
+        "read_file" | "read" | "view" => ToolKind::Read,
+        "write_file" | "write" => ToolKind::Write,
+        "edit_file" | "edit" | "patch" | "apply_patch" | "multiedit" | "replace" => ToolKind::Edit,
+        "list" | "ls" | "glob" | "grep" | "search" | "codesearch" => ToolKind::Search,
+        "bash" | "shell" => ToolKind::Shell,
+        "execute" => ToolKind::Code,
+        "webfetch" | "websearch" | "fetch" => ToolKind::Web,
+        "task" | "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
+        | "agent_integrate" | "subagent" => ToolKind::Delegate,
+        "todowrite" | "todoread" => ToolKind::Todo,
+        _ => ToolKind::Other,
+    }
+}
+
 /// Canonical input for a top-level call: Amaretto's `old_string` and
 /// `new_string` become projection's `oldString` and `newString`.
 fn canonical_input(value: &Value) -> DataValue {
@@ -454,7 +473,7 @@ fn tool_part(
     metadata: DataValue,
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
-        kind: Default::default(),
+        kind: tool_kind(original_name),
         id: native_id,
         name: canonical_name(original_name),
         executed: false,
@@ -493,7 +512,7 @@ fn assistant_entry(
                     },
                 };
                 ContentPart::Tool(Box::new(ToolCall {
-                    kind: Default::default(),
+                    kind: tool_kind(name),
                     id: id.clone(),
                     name: canonical_name(name),
                     executed: false,
@@ -622,7 +641,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         ],
     );
     ToolCall {
-        kind: Default::default(),
+        kind: tool_kind(&payload.name),
         id: synthetic.to_owned(),
         name: canonical_name(&payload.name),
         executed: true,
@@ -669,7 +688,7 @@ fn settle_script_child(
             .collect::<Vec<_>>(),
     );
     let mut child = ToolCall {
-        kind: Default::default(),
+        kind: tool_kind(&payload.name),
         id: synthetic.to_owned(),
         name: canonical_name(&payload.name),
         executed: false,
@@ -1018,7 +1037,7 @@ impl<'a> Projector<'a> {
                 .collect::<Vec<_>>(),
         );
         let mut tool = ToolCall {
-            kind: Default::default(),
+            kind: tool_kind(&payload.name),
             id: synthetic.clone(),
             name: canonical_name(&payload.name),
             executed: true,

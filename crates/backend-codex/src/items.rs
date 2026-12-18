@@ -25,6 +25,7 @@ use harness_api::ItemId;
 use harness_api::MessageId;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
+use harness_api::ToolKind;
 use harness_api::ToolState;
 use harness_api::TurnId;
 use harness_api::TurnOutcome;
@@ -145,9 +146,15 @@ fn tool_state(
     }
 }
 
-fn tool(id: String, name: String, state: ToolState, time: ConversationTime) -> ContentPart {
+fn tool(
+    id: String,
+    name: String,
+    kind: ToolKind,
+    state: ToolState,
+    time: ConversationTime,
+) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
-        kind: Default::default(),
+        kind,
         id,
         name,
         executed: false,
@@ -276,7 +283,13 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
             let failure = exit_code.map(|code| format!("{status} with exit code {code}"));
             let state = tool_state(&status, input, output, metadata, failure);
             assistant(
-                vec![tool(native.clone(), "shell".into(), state, time)],
+                vec![tool(
+                    native.clone(),
+                    "shell".into(),
+                    ToolKind::Shell,
+                    state,
+                    time,
+                )],
                 None,
             )
         }
@@ -297,6 +310,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                     tool(
                         format!("{native}:{index}"),
                         "apply_patch".into(),
+                        ToolKind::Edit,
                         state,
                         time,
                     )
@@ -324,7 +338,10 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                 error.map(|error| error.message),
             );
             let name = format!("{server}_{name}");
-            assistant(vec![tool(native.clone(), name, state, time)], None)
+            assistant(
+                vec![tool(native.clone(), name, ToolKind::Other, state, time)],
+                None,
+            )
         }
         Item::DynamicToolCall {
             tool: name,
@@ -332,7 +349,10 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
             arguments,
         } => {
             let state = tool_state(&status, data(arguments), Vec::new(), DataValue::Null, None);
-            assistant(vec![tool(native.clone(), name, state, time)], None)
+            assistant(
+                vec![tool(native.clone(), name, ToolKind::Other, state, time)],
+                None,
+            )
         }
         Item::WebSearch { query } => {
             let state = ToolState::Completed {
@@ -341,7 +361,13 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                 metadata: DataValue::Null,
             };
             assistant(
-                vec![tool(native.clone(), "websearch".into(), state, time)],
+                vec![tool(
+                    native.clone(),
+                    "websearch".into(),
+                    ToolKind::Web,
+                    state,
+                    time,
+                )],
                 None,
             )
         }

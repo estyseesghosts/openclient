@@ -286,7 +286,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 break;
             }
             children.push(domain::ToolCall {
-                kind: Default::default(),
+                kind: tool_kind(tool_name),
                 id: format!("{parent_id}/call-{index}"),
                 name: tool_name.to_owned(),
                 executed,
@@ -354,7 +354,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
             // `children.len()`-based `call-` id could collide with a
             // surviving derived row.
             children.push(domain::ToolCall {
-                kind: Default::default(),
+                kind: domain::ToolKind::Edit,
                 id: format!("{parent_id}/file-{synthetic_index}"),
                 name: "edit".to_owned(),
                 executed: true,
@@ -547,7 +547,7 @@ fn tool(
     };
     Ok((
         domain::ToolCall {
-            kind: Default::default(),
+            kind: tool_kind(&value.name),
             id: value.id,
             name: value.name,
             executed: value.executed,
@@ -2002,5 +2002,23 @@ mod audit_regressions {
             events[1].change(),
             domain::ConversationChange::ToolSucceeded { .. }
         ));
+    }
+}
+
+/// Maps an OpenCode tool name to its typed kind. OpenCode's names are its own
+/// vocabulary, so this table is the only place they are interpreted.
+fn tool_kind(name: &str) -> domain::ToolKind {
+    match name.to_ascii_lowercase().as_str() {
+        "read" | "view" => domain::ToolKind::Read,
+        "list" | "ls" | "glob" | "grep" | "search" | "codesearch" => domain::ToolKind::Search,
+        "edit" | "patch" | "apply_patch" | "multiedit" | "replace" => domain::ToolKind::Edit,
+        "write" => domain::ToolKind::Write,
+        "bash" | "shell" => domain::ToolKind::Shell,
+        "execute" => domain::ToolKind::Code,
+        "webfetch" | "websearch" | "fetch" => domain::ToolKind::Web,
+        "task" | "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
+        | "agent_integrate" | "subagent" => domain::ToolKind::Delegate,
+        "todowrite" | "todoread" => domain::ToolKind::Todo,
+        _ => domain::ToolKind::Other,
     }
 }
