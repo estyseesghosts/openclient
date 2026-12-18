@@ -2977,6 +2977,130 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_tool_messages_form_one_run_with_a_stable_id() {
+        fn time() -> MessageTime {
+            MessageTime {
+                created: 0.0,
+                first_token: None,
+                streamed: None,
+                completed: None,
+                ran: None,
+            }
+        }
+        fn read(call: &str) -> AssistantPart {
+            AssistantPart::Tool(ToolPart {
+                id: call.into(),
+                name: "read".into(),
+                executed: true,
+                state: ToolState::Completed(Box::new(ToolCompleted {
+                    input: serde_json::json!({ "filePath": format!("{call}.rs") }),
+                    content: Vec::new(),
+                    metadata: serde_json::Value::Null,
+                })),
+                time: time(),
+            })
+        }
+        fn failing_shell(call: &str) -> AssistantPart {
+            AssistantPart::Tool(ToolPart {
+                id: call.into(),
+                name: "shell".into(),
+                executed: true,
+                state: ToolState::Error(Box::new(protocol_v2::ToolError {
+                    input: serde_json::json!({ "command": "false" }),
+                    error: protocol_v2::error::StructuredError {
+                        kind: "tool".into(),
+                        message: "exit 1".into(),
+                        status: None,
+                        response: None,
+                        retry_after_ms: None,
+                    },
+                    content: Vec::new(),
+                    metadata: serde_json::Value::Null,
+                })),
+                time: time(),
+            })
+        }
+        fn message(id: &str, content: Vec<AssistantPart>) -> Message {
+            Message::Assistant(AssistantMessage {
+                id: MessageId::try_new(id).expect("message id"),
+                time: time(),
+                agent: None,
+                model: None,
+                content,
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                tokens: None,
+            })
+        }
+
+        // Three single-read messages arrive one at a time. The run keeps its
+        // first row id and gains children in place on every arrival.
+        let session = session();
+        let mut store = ConversationStore::new(session.clone());
+        let messages = [
+            message("msg_r1", vec![read("c1")]),
+            message("msg_r2", vec![read("c2")]),
+            message("msg_r3", vec![read("c3")]),
+        ];
+        let mut projection = Projection::new(session.clone());
+        let mut run_id = None;
+        for count in 1..=messages.len() {
+            store.apply_snapshot(store.snapshot_ticket(), messages[..count].to_vec());
+            let changes = store.drain_changes();
+            projection.refresh_changes(&store, &changes);
+            assert_eq!(projection.items().len(), 1, "a run is one row");
+            let id = projection.items()[0].id.clone();
+            assert_eq!(*run_id.get_or_insert_with(|| id.clone()), id);
+            assert_eq!(projection.items()[0].children.len(), count);
+        }
+        assert_eq!(projection.items()[0].heading, "Read 3 files");
+
+        // A failed call splits the run; a text part ends it outright.
+        let mut store = ConversationStore::new(session.clone());
+        store.apply_snapshot(
+            store.snapshot_ticket(),
+            vec![
+                message("msg_s1", vec![read("s1")]),
+                message("msg_s2", vec![read("s2"), failing_shell("s3")]),
+                message("msg_s3", vec![read("s4")]),
+            ],
+        );
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        let statuses: Vec<ItemStatus> = projection.items().iter().map(|item| item.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                ItemStatus::Completed,
+                ItemStatus::Failed,
+                ItemStatus::Completed
+            ],
+            "the failed call stays split out between two runs"
+        );
+
+        let mut store = ConversationStore::new(session.clone());
+        store.apply_snapshot(
+            store.snapshot_ticket(),
+            vec![
+                message("msg_t1", vec![read("t1")]),
+                message(
+                    "msg_t2",
+                    vec![AssistantPart::Text(protocol_v2::TextPart {
+                        text: "between".into(),
+                    })],
+                ),
+                message("msg_t3", vec![read("t2")]),
+            ],
+        );
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+        assert_eq!(projection.items().len(), 3, "text ends a run");
+        assert_eq!(projection.items()[1].kind, ItemKind::AssistantText);
+    }
+
+    #[test]
     fn a_server_truncated_shell_is_neither_full_nor_complete() {
         let session = session();
         let entry = canonical_entry(
