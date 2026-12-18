@@ -496,6 +496,7 @@ fn tool_part(
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
         delegate: None,
+        input_target: Default::default(),
         title: None,
         summary: None,
         kind: tool_kind(original_name),
@@ -559,6 +560,7 @@ fn assistant_entry(
                 };
                 ContentPart::Tool(Box::new(ToolCall {
                     delegate: None,
+                    input_target: Default::default(),
                     title: None,
                     summary: None,
                     kind: tool_kind(name),
@@ -706,6 +708,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
     );
     ToolCall {
         delegate: None,
+        input_target: Default::default(),
         title: Some(payload.ui.title.clone()).filter(|value| !value.is_empty()),
         summary: None,
         kind: tool_kind(&payload.name),
@@ -754,6 +757,7 @@ fn settle_script_child(
     );
     let mut child = ToolCall {
         delegate: None,
+        input_target: Default::default(),
         title: None,
         summary: None,
         kind: tool_kind(&payload.name),
@@ -1184,6 +1188,7 @@ impl<'a> Projector<'a> {
         );
         let mut tool = ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind: tool_kind(&payload.name),
@@ -5719,6 +5724,7 @@ mod streamed_input_tests {
     fn a_streamed_delegate_call_settles_with_its_named_input() {
         let raw = r#"{"description":"Audit the scout crate","subagent_type":"explore"}"#;
         let mut tool = ToolCall {
+            input_target: Default::default(),
             delegate: None,
             title: None,
             summary: None,

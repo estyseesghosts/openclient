@@ -791,6 +791,7 @@ mod tests {
         );
         let tool = harness_api::ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind: harness_api::ToolKind::Shell,

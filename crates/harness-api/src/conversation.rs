@@ -307,6 +307,69 @@ pub struct DelegateLaunch {
     pub background: bool,
 }
 
+/// Input values the presentation shows for a tool call, typed at the adapter
+/// boundary so rendering never reads a tool's raw input by key name.
+///
+/// Each field is the text the harness sent under that key. Presentation skips
+/// empty values, in the order it always has.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ToolInputTarget {
+    pub path: Option<String>,
+    pub file_path: Option<String>,
+    pub file: Option<String>,
+    pub file_name: Option<String>,
+    pub pattern: Option<String>,
+    pub query: Option<String>,
+    pub description: Option<String>,
+    pub patch_text: Option<String>,
+    pub command: Option<String>,
+    pub language: Option<String>,
+    pub code: Option<String>,
+    pub url: Option<String>,
+    pub prompt: Option<String>,
+    pub task: Option<String>,
+    pub agent: Option<String>,
+    pub name: Option<String>,
+    pub id: Option<String>,
+}
+
+impl ToolInputTarget {
+    /// Reads the presentation keys from a harness's tool input. A key that
+    /// holds anything other than text stays unset.
+    #[must_use]
+    pub fn from_input(input: &DataValue) -> Self {
+        Self {
+            path: text_key(input, "path"),
+            file_path: text_key(input, "filePath"),
+            file: text_key(input, "file"),
+            file_name: text_key(input, "fileName"),
+            pattern: text_key(input, "pattern"),
+            query: text_key(input, "query"),
+            description: text_key(input, "description"),
+            patch_text: text_key(input, "patchText"),
+            command: text_key(input, "command"),
+            language: text_key(input, "language"),
+            code: text_key(input, "code"),
+            url: text_key(input, "url"),
+            prompt: text_key(input, "prompt"),
+            task: text_key(input, "task"),
+            agent: text_key(input, "agent"),
+            name: text_key(input, "name"),
+            id: text_key(input, "id"),
+        }
+    }
+}
+
+fn text_key(input: &DataValue, key: &str) -> Option<String> {
+    let DataValue::Object(values) = input else {
+        return None;
+    };
+    match values.get(key)? {
+        DataValue::Text(text) => Some(text.to_string()),
+        _ => None,
+    }
+}
+
 /// The tool id is scoped to its containing message, not globally unique.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolCall {
@@ -331,6 +394,10 @@ pub struct ToolCall {
     /// synthesized from edit input. Missing on older persisted data.
     #[serde(default)]
     pub changes: Vec<FileDiff>,
+    /// Input values presentation reads, filled by the adapter from this
+    /// call's input. Missing on older persisted data.
+    #[serde(default)]
+    pub input_target: ToolInputTarget,
     /// Server-provided display title for the call. Set when the call settles
     /// from the harness result; `None` when the harness sends none.
     #[serde(default)]
@@ -1118,6 +1185,7 @@ mod tests {
     fn tool_call(id: &str, children: Vec<ToolCall>) -> ToolCall {
         ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind: ToolKind::Code,

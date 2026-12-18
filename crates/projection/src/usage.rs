@@ -510,6 +510,7 @@ mod tests {
         fn tool(kind: harness_api::ToolKind, name: &str, children: Vec<ToolCall>) -> ToolCall {
             ToolCall {
                 delegate: None,
+                input_target: Default::default(),
                 title: None,
                 summary: None,
                 kind,

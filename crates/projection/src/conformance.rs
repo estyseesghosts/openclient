@@ -84,6 +84,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
                 completed| {
         ContentPart::Tool(Box::new(ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind,

@@ -162,6 +162,7 @@ fn tool(
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
         delegate: None,
+        input_target: Default::default(),
         title: None,
         summary: None,
         kind,

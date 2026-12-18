@@ -791,6 +791,7 @@ mod tests {
     fn edit(kind: harness_api::ToolKind, name: &str, input: Value) -> ToolCall {
         ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind,
@@ -1088,6 +1089,7 @@ mod tests {
     fn a_failed_edit_keeps_its_error_text_instead_of_the_diff_summary() {
         let tool = ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind: harness_api::ToolKind::Edit,

@@ -1940,6 +1940,7 @@ mod tests {
     ) -> harness_api::ToolCall {
         harness_api::ToolCall {
             delegate: None,
+            input_target: Default::default(),
             title: None,
             summary: None,
             kind,
