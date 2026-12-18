@@ -748,10 +748,6 @@ pub enum ConversationChange {
         executed: bool,
         summary: Option<String>,
     },
-    ToolReplaced {
-        target: PartTarget,
-        tool: Box<ToolCall>,
-    },
     /// Replaces, wholesale, the calls made inside the target call.
     ToolChildrenReplaced {
         target: ToolTarget,
@@ -777,8 +773,7 @@ impl ConversationChange {
             Self::EntryRemoved(id) => Some(id),
             Self::TextStarted { target, .. }
             | Self::TextDelta { target, .. }
-            | Self::TextFinalized { target, .. }
-            | Self::ToolReplaced { target, .. } => Some(&target.item),
+            | Self::TextFinalized { target, .. } => Some(&target.item),
             _ => None,
         }
     }
@@ -790,8 +785,7 @@ impl ConversationChange {
             Self::EntryRemoved(id) => Some(id.session()),
             Self::TextStarted { target, .. }
             | Self::TextDelta { target, .. }
-            | Self::TextFinalized { target, .. }
-            | Self::ToolReplaced { target, .. } => Some(target.item.session()),
+            | Self::TextFinalized { target, .. } => Some(target.item.session()),
             Self::ToolInputStarted { target, .. }
             | Self::ToolInputDelta { target, .. }
             | Self::ToolInputFinalized { target, .. }

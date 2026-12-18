@@ -134,8 +134,7 @@ impl ConversationStore {
             ConversationChange::EntryRemoved(item) => item,
             ConversationChange::TextStarted { target, .. }
             | ConversationChange::TextDelta { target, .. }
-            | ConversationChange::TextFinalized { target, .. }
-            | ConversationChange::ToolReplaced { target, .. } => target.item(),
+            | ConversationChange::TextFinalized { target, .. } => target.item(),
             ConversationChange::ToolInputStarted { target, .. }
             | ConversationChange::ToolInputDelta { target, .. }
             | ConversationChange::ToolInputFinalized { target, .. }
@@ -348,9 +347,6 @@ impl ConversationStore {
                         };
                         let transition = self.apply_tool(target, event)?;
                         self.resolve_tool_transition(transition)
-                    }
-                    ConversationChange::ToolReplaced { target, tool } => {
-                        self.replace_tool(target, tool)?
                     }
                     ConversationChange::ToolChildrenReplaced { target, children } => {
                         let tool = self.tool_mut(target)?;
@@ -822,49 +818,6 @@ impl ConversationStore {
                 self.record_diagnostics([diagnostic]);
                 false
             }
-        }
-    }
-    fn replace_tool(
-        &mut self,
-        target: &PartTarget,
-        tool: &ToolCall,
-    ) -> Result<bool, ConversationError> {
-        let ordinal =
-            usize::try_from(target.ordinal()).map_err(|_| ConversationError::OrdinalTooLarge)?;
-        if ordinal >= MAX_PARTS_PER_MESSAGE {
-            return Err(ConversationError::OrdinalTooLarge);
-        }
-        if !self.index.contains_key(target.item()) && ordinal > MAX_PART_GAP {
-            return Err(ConversationError::SparsePartGap {
-                ordinal,
-                current: 0,
-            });
-        }
-        self.ensure_assistant(target.item(), target.message())?;
-        let assistant = self.assistant_mut(target.item())?;
-        if ordinal > assistant.parts.len().saturating_add(MAX_PART_GAP) {
-            return Err(ConversationError::SparsePartGap {
-                ordinal,
-                current: assistant.parts.len(),
-            });
-        }
-        while assistant.parts.len() < ordinal {
-            assistant.parts.push(ContentPart::Unknown(None));
-        }
-        let replacement = ContentPart::Tool(Box::new(tool.clone()));
-        if ordinal == assistant.parts.len() {
-            assistant.parts.push(replacement);
-            Ok(true)
-        } else if assistant.parts[ordinal] == replacement {
-            Ok(false)
-        } else if matches!(
-            &assistant.parts[ordinal],
-            ContentPart::Tool(_) | ContentPart::Unknown(None)
-        ) {
-            assistant.parts[ordinal] = replacement;
-            Ok(true)
-        } else {
-            Err(ConversationError::InconsistentPart { ordinal })
         }
     }
 }

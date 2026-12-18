@@ -1003,45 +1003,6 @@ fn interleaved_kinds_do_not_cross_append() {
     assert!(matches!(&assistant.parts[1], ContentPart::Text(text) if text == "A"));
 }
 
-/// A tool placed over streaming text at the same slot is a genuine
-/// inconsistency: it must still reject (the runtime reconciles it through
-/// the history tail), never overwrite visible text.
-#[test]
-fn tool_over_streaming_text_still_rejects() {
-    let s = session();
-    let mut store = ConversationStore::new(s.clone());
-    store
-        .apply_event(&delta(&s, "t1", 0, "visible"))
-        .expect("text applies");
-    let tool = harness_api::ToolCall {
-        title: None,
-        summary: None,
-        kind: harness_api::ToolKind::Shell,
-        id: "call_1".into(),
-        name: "bash".into(),
-        executed: false,
-        state: ToolState::Streaming {
-            input: String::new(),
-        },
-        time: harness_api::ConversationTime::default(),
-        children: Vec::new(),
-        changes: Vec::new(),
-    };
-    let replaced = event(
-        &s,
-        "tool-replace",
-        ConversationChange::ToolReplaced {
-            target: target(&s, 0),
-            tool: Box::new(tool),
-        },
-    );
-    assert!(matches!(
-        store.apply_event(&replaced),
-        Err(ConversationError::InconsistentPart { .. })
-    ));
-    assert_eq!(assistant_text(&store), Some("visible"));
-}
-
 #[test]
 fn snapshot_merge_keeps_newer_local_entries_at_their_original_neighbors() {
     let s = session();
