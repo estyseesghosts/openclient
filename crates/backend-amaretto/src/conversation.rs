@@ -253,6 +253,20 @@ pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
     Some(total as f64)
 }
 
+/// The diagnostic for a live resource whose kind this adapter does not
+/// interpret. The change still carries the resource; this records that the
+/// kind had no interpretation, so it is not dropped without a trace.
+fn resource_kind_diagnostic(session: SessionId, kind: &str) -> ServerEvent {
+    checked_server_event(
+        None,
+        ServerChange::SessionDiagnostic {
+            session,
+            diagnostic: diagnostic("resource-kind", kind),
+        },
+        None,
+    )
+}
+
 /// The duplicate-call report for a streamed or committed tool call id that an
 /// earlier message in the same session already held.
 fn duplicate_tool_call(call_id: &str, earlier: &str) -> ConversationChange {
@@ -1822,6 +1836,11 @@ pub(crate) struct LiveTranslator {
     /// Settled synthetic script ids, keyed like `tools` so one
     /// session's turn end cannot clear another session's set.
     script_settled: HashSet<(String, String)>,
+    /// Live tool output whose call no committed entry had named when it
+    /// arrived, keyed like `tools`. A committed entry can still name the call
+    /// later, so each is diagnosed only at its turn end, and only when it is
+    /// still unnamed then.
+    unnamed_live_tools: HashSet<(String, String)>,
     /// Server events queued behind the event currently being
     /// translated (a parent's synthetic child failures ride behind
     /// the children replacement that carries them, ahead of the
@@ -2011,6 +2030,8 @@ impl LiveTranslator {
                 let Some(loc) = self.tools.get(&key) else {
                     // The committed entry has not named this tool yet; the
                     // committed tool events settle it, so no live change.
+                    // Remember it so the turn end can say it never was named.
+                    self.unnamed_live_tools.insert(key);
                     return plain(ServerChange::Other);
                 };
                 let message = loc.message.clone();
@@ -2770,6 +2791,31 @@ impl LiveTranslator {
                 };
                 let ended_sid = sid.as_str().to_owned();
                 self.script_settled.retain(|(owner, _)| owner != &ended_sid);
+                // Live output for a call no committed entry ever named is a
+                // dropped frame; say so, once the turn can name no more calls.
+                let unnamed: Vec<(String, String)> = self
+                    .unnamed_live_tools
+                    .iter()
+                    .filter(|(owner, call)| {
+                        owner == &ended_sid && self.tools.get(&(owner.clone(), call.clone())).is_none()
+                    })
+                    .cloned()
+                    .collect();
+                self.unnamed_live_tools.retain(|(owner, _)| owner != &ended_sid);
+                for (_, call) in unnamed {
+                    let diagnostic = diagnostic(
+                        "live-tool-output",
+                        &format!("{call} was never named by a committed entry"),
+                    );
+                    self.pending.push_back(checked_server_event(
+                        None,
+                        ServerChange::SessionDiagnostic {
+                            session: sid.clone(),
+                            diagnostic,
+                        },
+                        None,
+                    ));
+                }
                 // Open script children synthetic-fail as in batch
                 // when their parent's turn ends; the replacements
                 // queue behind this event for the connection to
@@ -2865,13 +2911,17 @@ impl LiveTranslator {
                 match payload_of::<ResourceStartedPayload>(event) {
                     Some(payload) => match ResourceKind::from_wire(payload.kind) {
                         ResourceKind::Subagent => plain(ServerChange::ToolCalled { session: sid }),
-                        ResourceKind::Other(kind) => plain(ServerChange::ResourceChanged {
-                            session: sid,
-                            kind,
-                            id: payload.id,
-                            name: Some(payload.name),
-                            outcome: None,
-                        }),
+                        ResourceKind::Other(kind) => {
+                            self.pending
+                                .push_back(resource_kind_diagnostic(sid.clone(), &kind));
+                            plain(ServerChange::ResourceChanged {
+                                session: sid,
+                                kind,
+                                id: payload.id,
+                                name: Some(payload.name),
+                                outcome: None,
+                            })
+                        }
                     },
                     None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
@@ -2882,13 +2932,17 @@ impl LiveTranslator {
                         ResourceKind::Subagent => {
                             plain(ServerChange::ToolFinished { session: sid })
                         }
-                        ResourceKind::Other(kind) => plain(ServerChange::ResourceChanged {
-                            session: sid,
-                            kind,
-                            id: payload.id,
-                            name: None,
-                            outcome: Some(payload.outcome),
-                        }),
+                        ResourceKind::Other(kind) => {
+                            self.pending
+                                .push_back(resource_kind_diagnostic(sid.clone(), &kind));
+                            plain(ServerChange::ResourceChanged {
+                                session: sid,
+                                kind,
+                                id: payload.id,
+                                name: None,
+                                outcome: Some(payload.outcome),
+                            })
+                        }
                     },
                     None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
@@ -4751,6 +4805,83 @@ mod identified_streaming_tests {
             }
             other => panic!("expected ToolOutputDelta, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn live_output_for_a_call_nothing_names_is_diagnosed_at_turn_end() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let output = translator.translate_live(
+            &key,
+            LiveFrame::ToolOutput {
+                tool_call_id: "ghost".to_owned(),
+                data: "tail\n".to_owned(),
+            },
+        );
+        let mut before = vec![output];
+        before.extend(translator.take_pending());
+        assert!(
+            !before
+                .iter()
+                .any(|event| matches!(event.change, ServerChange::SessionDiagnostic { .. })),
+            "a call may still be named later, so no diagnostic yet: {before:?}"
+        );
+
+        let turn_end = TurnEndedPayload {
+            turn_id: "t-1".to_owned(),
+            reason: "end_turn".to_owned(),
+            detail: None,
+            wait: None,
+        };
+        let ended = translator.translate(
+            &key,
+            &Event {
+                seq: 9,
+                ts: "2026-01-01T00:00:00.000Z".to_owned(),
+                kind: amaretto_proto::events::TURN_ENDED.to_owned(),
+                payload: serde_json::to_value(turn_end).expect("payload serialises"),
+            },
+        );
+        let mut after = vec![ended];
+        after.extend(translator.take_pending());
+        let diagnostics: Vec<&Diagnostic> = after
+            .iter()
+            .filter_map(|event| match &event.change {
+                ServerChange::SessionDiagnostic { diagnostic, .. } => Some(diagnostic),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "one diagnostic at turn end: {after:?}");
+        assert_eq!(diagnostics[0].kind(), "live-tool-output");
+    }
+
+    #[test]
+    fn a_resource_kind_this_adapter_does_not_interpret_is_diagnosed() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let started = translator.translate(
+            &key,
+            &Event {
+                seq: 6,
+                ts: "2026-01-01T00:00:00.000Z".to_owned(),
+                kind: amaretto_proto::events::RESOURCE_STARTED.to_owned(),
+                payload: serde_json::json!({"kind": "process", "id": "p-1", "name": "watch"}),
+            },
+        );
+        assert!(
+            matches!(started.change, ServerChange::ResourceChanged { .. }),
+            "{:?}",
+            started.change
+        );
+        let pending: Vec<ServerEvent> = translator.take_pending().into_iter().collect();
+        assert!(
+            pending.iter().any(|event| matches!(
+                &event.change,
+                ServerChange::SessionDiagnostic { diagnostic, .. }
+                    if diagnostic.kind() == "resource-kind"
+            )),
+            "the unknown kind must leave a trace: {pending:?}"
+        );
     }
 
     #[test]
