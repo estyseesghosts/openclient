@@ -17,8 +17,9 @@ pub struct FileDiff {
     pub additions: u64,
     /// Deleted line count.
     pub deletions: u64,
-    /// Change kind.
-    #[serde(default)]
+    /// Change kind. A missing status deserializes as [`FileStatus::Unknown`],
+    /// matching harness-api, rather than guessing `Modified`.
+    #[serde(default = "FileStatus::unknown")]
     pub status: FileStatus,
     /// Whether the server truncated or omitted further changes.
     #[serde(default)]
@@ -26,7 +27,7 @@ pub struct FileDiff {
 }
 
 /// Change kind for one file.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileStatus {
     /// New file.
@@ -34,11 +35,17 @@ pub enum FileStatus {
     /// Removed file.
     Deleted,
     /// Existing file changed.
-    #[default]
     Modified,
-    /// A future status this client does not interpret.
+    /// A future status this client does not interpret, or none reported.
     #[serde(other)]
     Unknown,
+}
+
+impl FileStatus {
+    /// The status used when the wire omits one.
+    fn unknown() -> Self {
+        Self::Unknown
+    }
 }
 
 /// `GET /api/session/{id}/diff` response body.

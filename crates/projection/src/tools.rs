@@ -83,10 +83,9 @@ pub struct DiffPreview {
     pub deletions: usize,
     /// Lines omitted from `lines`.
     pub hidden: usize,
-    /// Whether the patch came from server metadata or `patchText` with
-    /// real hunk headers. `false` for synthesised `oldString`/`newString`
-    /// diffs, whose file position is unknown; only `true` previews carry
-    /// line numbers.
+    /// Whether the patch came from a server change report with real hunk
+    /// headers. `false` when no hunk header is present, so the file position
+    /// is unknown; only `true` previews carry line numbers.
     pub numbered: bool,
 }
 
@@ -479,82 +478,28 @@ pub fn tool_path(tool: &ToolCall) -> Option<String> {
     })
 }
 
-/// A unified diff for an edit-like call, bounded for inline display.
+/// The file changes a tool call reported, as one bounded diff for inline
+/// display.
 ///
-/// Prefers the server's own patch, then `patchText`, then a patch synthesised
-/// from `oldString`/`newString` (or `content` for `write`). A synthesised
-/// patch carries no hunk header and no line numbers: the file position of the
-/// edit is unknown, so none are fabricated.
+/// Reads only the typed `changes` that the backend adapter filled from the
+/// server's own report. Nothing is synthesized from edit input or write
+/// content, so a call without reported changes has no diff, and every
+/// numbered line comes from a server hunk header. Several files in one call
+/// share one preview under the first path.
 #[must_use]
 pub fn edit_diff(tool: &ToolCall) -> Option<DiffPreview> {
-    let category = ToolCategory::from(tool.kind);
-    if category != ToolCategory::Edit {
+    let first = tool.changes.first()?;
+    let patch = tool
+        .changes
+        .iter()
+        .map(|change| change.patch.as_str())
+        .filter(|patch| !patch.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if patch.is_empty() {
         return None;
     }
-    let input = input(tool);
-    let path = tool_path(tool);
-    // Provenance decides numbering: a server patch or `patchText` carries
-    // real `@@` headers; a synthesised diff does not know where in the
-    // file the edit is, so it is never numbered from 1.
-    let (patch, numbered) = metadata(tool)
-        .and_then(|metadata| {
-            for key in ["diff", "patch", "patchText"] {
-                if let Some(value) = object_string(metadata, key) {
-                    if !value.trim().is_empty() {
-                        return Some((value.to_owned(), true));
-                    }
-                }
-            }
-            None
-        })
-        .or_else(|| {
-            object_string(input, "patchText")
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| (value.to_owned(), true))
-        })
-        .or_else(|| {
-            let old = object_string(input, "oldString")?;
-            let new = object_string(input, "newString")?;
-            Some((unified(path.as_deref(), old, new), false))
-        })
-        .or_else(|| {
-            if tool.name.eq_ignore_ascii_case("write") {
-                let content = object_string(input, "content")?;
-                Some((unified(path.as_deref(), "", content), false))
-            } else {
-                None
-            }
-        })?;
-    Some(parse_patch(path, &patch, numbered))
-}
-
-fn unified(path: Option<&str>, removed: &str, added: &str) -> String {
-    let path = path.unwrap_or("file");
-    let removed = normalized_lines(removed);
-    let added = normalized_lines(added);
-    // No hunk header: the edit's position in the file is unknown, and a
-    // fabricated `@@ -1,N +1,N @@` would display invented line numbers.
-    let mut out = format!("--- a/{path}\n+++ b/{path}");
-    for line in &removed {
-        out.push('\n');
-        out.push('-');
-        out.push_str(line);
-    }
-    for line in &added {
-        out.push('\n');
-        out.push('+');
-        out.push_str(line);
-    }
-    out
-}
-
-fn normalized_lines(text: &str) -> Vec<String> {
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
+    Some(parse_patch(Some(first.file.clone()), &patch, true))
 }
 
 fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview {
@@ -800,16 +745,8 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_synthesises_a_patch_and_counts() {
-        let tool = edit(
-            harness_api::ToolKind::Edit,
-            "edit",
-            serde_json::json!({
-                "filePath": "src/lib.rs",
-                "oldString": "old",
-                "newString": "new",
-            }),
-        );
+    fn a_reported_change_renders_with_its_counts() {
+        let tool = server_patch_tool("@@ -1,1 +1,1 @@\n-old\n+new\n");
         let diff = edit_diff(&tool).expect("diff");
         assert_eq!(diff.path.as_deref(), Some("src/lib.rs"));
         assert_eq!((diff.additions, diff.deletions), (1, 1));
@@ -829,8 +766,16 @@ mod tests {
         tool.state = ToolState::Completed {
             input: value(serde_json::json!({ "filePath": "src/lib.rs" })),
             content: Vec::new(),
-            metadata: value(serde_json::json!({ "diff": patch })),
+            metadata: DataValue::Null,
         };
+        tool.changes = vec![harness_api::FileDiff {
+            file: "src/lib.rs".to_owned(),
+            patch: patch.to_owned(),
+            additions: 0,
+            deletions: 0,
+            status: harness_api::FileStatus::Modified,
+            more: false,
+        }];
         tool
     }
 
@@ -873,22 +818,13 @@ mod tests {
     }
 
     #[test]
-    fn synthesised_diff_is_unnumbered() {
+    fn edit_input_without_reported_changes_has_no_diff() {
         let tool = edit(
             harness_api::ToolKind::Edit,
             "edit",
-            serde_json::json!({
-                "filePath": "src/lib.rs",
-                "oldString": "old",
-                "newString": "new",
-            }),
+            serde_json::json!({"filePath": "src/lib.rs", "oldString": "old", "newString": "new"}),
         );
-        let diff = edit_diff(&tool).expect("diff");
-        assert!(!diff.numbered);
-        assert!(diff
-            .lines
-            .iter()
-            .all(|line| line.old_line.is_none() && line.new_line.is_none()));
+        assert!(edit_diff(&tool).is_none());
     }
 
     #[test]
@@ -937,22 +873,13 @@ mod tests {
     }
 
     #[test]
-    fn synthesised_diff_has_no_fabricated_hunk_header() {
+    fn write_content_without_reported_changes_has_no_diff() {
         let tool = edit(
-            harness_api::ToolKind::Edit,
-            "edit",
-            serde_json::json!({
-                "filePath": "src/lib.rs",
-                "oldString": "old",
-                "newString": "new",
-            }),
+            harness_api::ToolKind::Write,
+            "write",
+            serde_json::json!({"filePath": "src/new.rs", "content": "fn main() {}\n"}),
         );
-        let diff = edit_diff(&tool).expect("diff");
-        assert!(
-            diff.lines.iter().all(|line| !line.text.starts_with("@@")),
-            "a synthesised patch must not invent hunk positions: {:?}",
-            diff.lines
-        );
+        assert!(edit_diff(&tool).is_none());
     }
 
     #[test]
@@ -1035,7 +962,14 @@ mod tests {
             },
             time: ConversationTime::default(),
             children: Vec::new(),
-            changes: Vec::new(),
+            changes: vec![harness_api::FileDiff {
+                file: "src/lib.rs".into(),
+                patch: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                additions: 1,
+                deletions: 1,
+                status: harness_api::FileStatus::Modified,
+                more: false,
+            }],
         };
         let child = build_child(&tool, TranscriptItemId::from_encoded("failed"));
         assert_eq!(child.status, ItemStatus::Failed);

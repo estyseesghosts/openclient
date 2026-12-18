@@ -164,7 +164,15 @@
       }
      ],
      "metadata": {
-      "diff": "@@ -1 +1 @@\n-old\n+new"
+      "files": [
+       {
+        "file": "src/a.rs",
+        "patch": "@@ -1 +1 @@\n-old\n+new",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1
+       }
+      ]
      }
     },
     "time": {

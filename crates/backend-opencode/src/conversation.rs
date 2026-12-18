@@ -190,7 +190,7 @@ pub struct ExecuteChildren {
 /// patch?}]}`), in order. Rows that do not parse are skipped and
 /// noted, never invented. A file patch attaches to the one derived
 /// child naming that file; with no unambiguous match it becomes a
-/// synthetic `edit` child carrying `{filePath, patchText}`, so a
+/// synthetic `edit` child carrying it as a typed change, so a
 /// patch is never dropped silently.
 pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
     let not_applicable = |diagnostics: Vec<domain::Diagnostic>| ExecuteChildren {
@@ -321,23 +321,23 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 note("execute-files", entry);
                 continue;
             };
-            // An entry without a patch (or with an empty one) is
-            // counts-only evidence; there is nothing to attach or
-            // synthesise from it.
-            let Some(patch) = entry_object
-                .get("patch")
-                .and_then(Value::as_str)
-                .filter(|patch| !patch.is_empty())
-            else {
+            // An entry that does not decode as a changed file is dropped
+            // with a diagnostic. An entry with an empty patch is counts-only
+            // evidence: there is nothing to attach or synthesise from it.
+            let Ok(change) = serde_json::from_value::<domain::FileDiff>(entry.clone()) else {
+                note("execute-files", entry);
                 continue;
             };
+            if change.patch.is_empty() {
+                continue;
+            }
             let matches: Vec<usize> = (0..derived_count)
                 .filter(|&index| {
                     child_input_file(&children[index]) == Some(file)
-                        && !child_carries_patch(&children[index])
+                        && children[index].changes.is_empty()
                 })
                 .collect();
-            if matches.len() == 1 && attach_patch(&mut children[matches[0]], patch) {
+            if matches.len() == 1 && attach_change(&mut children[matches[0]], &change) {
                 continue;
             }
             if children.len() >= MAX_EXECUTE_CHILDREN {
@@ -345,9 +345,8 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 continue;
             }
             // No unambiguous owner: synthesise an edit child for the
-            // file, after the derived calls, carrying the patch as
-            // input `patchText` (the derivation projection's
-            // `edit_diff` reads). Its metadata origin marks it as
+            // file, after the derived calls, carrying the reported change
+            // as its typed `changes`. Its metadata origin marks it as
             // synthesised from execute file metadata, not reported
             // as a call row. Its id uses a `file-` namespace with its
             // own counter: derived rows keep raw toolCalls indexes
@@ -361,16 +360,10 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 executed: true,
                 state: domain::ToolState::Completed {
                     input: domain::DataValue::Object(
-                        [
-                            (
-                                "filePath".to_owned(),
-                                domain::DataValue::Text(file.to_owned()),
-                            ),
-                            (
-                                "patchText".to_owned(),
-                                domain::DataValue::Text(patch.to_owned()),
-                            ),
-                        ]
+                        [(
+                            "filePath".to_owned(),
+                            domain::DataValue::Text(file.to_owned()),
+                        )]
                         .into_iter()
                         .collect(),
                     ),
@@ -386,7 +379,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 },
                 time: domain::ConversationTime::default(),
                 children: Vec::new(),
-                changes: Vec::new(),
+                changes: vec![change],
             });
             synthetic_index += 1;
         }
@@ -416,88 +409,14 @@ fn child_input_file(child: &domain::ToolCall) -> Option<&str> {
     }
 }
 
-/// Whether the child already carries a patch anywhere projection's
-/// `edit_diff` would read one.
-fn child_carries_patch(child: &domain::ToolCall) -> bool {
-    let (input, metadata) = match &child.state {
-        domain::ToolState::Running {
-            input, metadata, ..
-        }
-        | domain::ToolState::Completed {
-            input, metadata, ..
-        }
-        | domain::ToolState::Error {
-            input, metadata, ..
-        } => (input, metadata),
-        _ => return false,
-    };
-    let has = |value: &domain::DataValue, keys: &[&str]| match value {
-        domain::DataValue::Object(fields) => keys.iter().any(|key| fields.contains_key(*key)),
-        _ => false,
-    };
-    has(input, &["patchText", "patch"]) || has(metadata, &["patch", "patchText", "diff"])
-}
-
-/// Attaches a file patch to its owning child: as input `patchText`
-/// when the input is an object (or absent), else as a metadata
-/// `patch`, which `edit_diff` also reads.
-fn attach_patch(child: &mut domain::ToolCall, patch: &str) -> bool {
-    let (input, metadata) = match &mut child.state {
-        domain::ToolState::Running {
-            input, metadata, ..
-        }
-        | domain::ToolState::Completed {
-            input, metadata, ..
-        }
-        | domain::ToolState::Error {
-            input, metadata, ..
-        } => (input, metadata),
-        _ => return false,
-    };
-    match input {
-        domain::DataValue::Object(fields) => {
-            if fields.contains_key("patchText") || fields.contains_key("patch") {
-                return false;
-            }
-            fields.insert(
-                "patchText".to_owned(),
-                domain::DataValue::Text(patch.to_owned()),
-            );
-            true
-        }
-        domain::DataValue::Null => {
-            *input = domain::DataValue::Object(
-                [(
-                    "patchText".to_owned(),
-                    domain::DataValue::Text(patch.to_owned()),
-                )]
-                .into_iter()
-                .collect(),
-            );
-            true
-        }
-        _ => match metadata {
-            domain::DataValue::Object(fields) => {
-                fields.insert(
-                    "patch".to_owned(),
-                    domain::DataValue::Text(patch.to_owned()),
-                );
-                true
-            }
-            domain::DataValue::Null => {
-                *metadata = domain::DataValue::Object(
-                    [(
-                        "patch".to_owned(),
-                        domain::DataValue::Text(patch.to_owned()),
-                    )]
-                    .into_iter()
-                    .collect(),
-                );
-                true
-            }
-            _ => false,
-        },
+/// Attaches a file change to the derived child that owns it, when that child
+/// has none yet. The change is typed and is never written into call input.
+fn attach_change(child: &mut domain::ToolCall, change: &domain::FileDiff) -> bool {
+    if !child.changes.is_empty() {
+        return false;
     }
+    child.changes = vec![change.clone()];
+    true
 }
 
 /// The metadata a settled or running tool state carries, or `Null` when the
@@ -1565,7 +1484,7 @@ mod tests {
                         ],
                         "files": [
                             {"file": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1, "patch": patch_lib},
-                            {"file": "src/other.rs", "status": "added", "patch": patch_other}
+                            {"file": "src/other.rs", "status": "added", "additions": 1, "deletions": 0, "patch": patch_other}
                         ]
                     },
                     "content": [{"type": "text", "text": "script done"}]
@@ -1603,8 +1522,8 @@ mod tests {
             matches!(&children[2].state, domain::ToolState::Error { error, .. }
             if error.message == "tool failed")
         );
-        // The matched edit carries the patch as input patchText, which is
-        // what projection's edit_diff renders as a DiffPreview.
+        // The matched edit's patch is a typed file change, not an input
+        // field: projection builds its DiffPreview from `changes` alone.
         let domain::DataValue::Object(edit_input) = (match &children[1].state {
             domain::ToolState::Completed { input, .. } => input,
             other => panic!("edit child not completed: {other:?}"),
@@ -1615,10 +1534,8 @@ mod tests {
             edit_input.get("filePath"),
             Some(&domain::DataValue::Text("src/lib.rs".to_owned()))
         );
-        assert_eq!(
-            edit_input.get("patchText"),
-            Some(&domain::DataValue::Text(patch_lib.to_owned()))
-        );
+        assert_eq!(children[1].changes[0].patch, patch_lib);
+        assert!(edit_input.get("patchText").is_none());
         // The unmatched patch became a synthetic edit child.
         let synthetic = &children[3];
         assert_eq!(synthetic.name, "edit");
@@ -1637,10 +1554,8 @@ mod tests {
             synthetic_input.get("filePath"),
             Some(&domain::DataValue::Text("src/other.rs".to_owned()))
         );
-        assert_eq!(
-            synthetic_input.get("patchText"),
-            Some(&domain::DataValue::Text(patch_other.to_owned()))
-        );
+        assert_eq!(children[3].changes[0].patch, patch_other);
+        assert!(synthetic_input.get("patchText").is_none());
         assert!(
             matches!(synthetic_metadata, domain::DataValue::Object(fields)
             if fields.get("origin") == Some(&domain::DataValue::Text("execute-metadata-file".to_owned())))
@@ -1829,7 +1744,7 @@ mod tests {
                     {"status": "completed"},
                     {"tool": "bash", "status": "completed", "input": {"command": "x"}}
                 ],
-                "files": [{"file": "src/other.rs", "status": "added", "patch": "patch"}]
+                "files": [{"file": "src/other.rs", "status": "added", "additions": 1, "deletions": 0, "patch": "patch"}]
             }),
         );
         assert!(derived.applicable);
@@ -1892,7 +1807,7 @@ mod tests {
 
         let derived = execute_children(
             "call_1",
-            &json!({"toolCalls": [], "files": [{"file": "src/x.rs", "status": "modified", "patch": ""}]}),
+            &json!({"toolCalls": [], "files": [{"file": "src/x.rs", "status": "modified", "additions": 0, "deletions": 0, "patch": ""}]}),
         );
         assert!(derived.applicable);
         assert!(derived.children.is_empty(), "an empty patch is no patch");

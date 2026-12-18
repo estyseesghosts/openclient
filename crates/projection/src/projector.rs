@@ -2025,21 +2025,25 @@ mod tests {
             },
             Vec::new(),
         );
-        let edit = domain_tool(
+        let mut edit = domain_tool(
             harness_api::ToolKind::Edit,
             "call_edit",
             "edit",
             harness_api::ToolState::Completed {
                 input: data_object(&[("filePath", "src/lib.rs")]),
                 content: Vec::new(),
-                metadata: DataValue::Object(
-                    [("diff".to_owned(), DataValue::Text(patch.into()))]
-                        .into_iter()
-                        .collect(),
-                ),
+                metadata: DataValue::Null,
             },
             Vec::new(),
         );
+        edit.changes = vec![harness_api::FileDiff {
+            file: "src/lib.rs".into(),
+            patch: patch.into(),
+            additions: 1,
+            deletions: 1,
+            status: harness_api::FileStatus::Modified,
+            more: false,
+        }];
         let read = domain_tool(
             harness_api::ToolKind::Read,
             "call_read",
