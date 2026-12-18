@@ -111,6 +111,43 @@ impl TranscriptItem {
             .and_then(|message| identity::MessageId::try_new(message.native()).ok())
             .map(|message| identity::MessageKey::new(self.session.clone(), message))
     }
+
+    /// A client-local user-text row for an echo the server does not persist
+    /// (for example a `/goal` confirmation).
+    ///
+    /// `key` names the row within `session`, so the same key always yields the
+    /// same identity. The row is never sent to the server and carries no message
+    /// id. Fails when `key` cannot form a valid item identity.
+    pub fn local_user_text(
+        session: &SessionKey,
+        key: &str,
+        text: &str,
+    ) -> Result<Self, harness_api::ItemIdError> {
+        let item = ItemId::try_new(session.clone(), None, format!("local-{key}"))?;
+        Ok(Self {
+            id: TranscriptItemId(format!("local/{key}")),
+            session: session.clone(),
+            message: None,
+            item,
+            kind: ItemKind::UserText,
+            content_rev: 0,
+            heading: String::new(),
+            body: text.to_owned(),
+            status: ItemStatus::None,
+            has_full_content: false,
+            truncated: false,
+            shell_id: None,
+            model: None,
+            children: Vec::new(),
+            diffs: Vec::new(),
+            created_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            shell_end: None,
+            marker: None,
+            background: None,
+        })
+    }
 }
 
 impl fmt::Display for TranscriptItemId {
@@ -313,5 +350,29 @@ mod identity_tests {
             TranscriptItemId::entry_part(&item_a, None, "text/0"),
             TranscriptItemId::entry_part(&item_b, None, "text/0")
         );
+    }
+}
+
+#[cfg(test)]
+mod local_item_tests {
+    use super::ItemKind;
+    use super::TranscriptItem;
+    use identity::SessionKey;
+
+    #[test]
+    fn local_user_text_is_a_stable_user_row_without_a_message() {
+        let session = SessionKey::new(
+            identity::ServerId::new(),
+            identity::SessionId::try_new("ses_local").expect("session id"),
+        );
+        let first = TranscriptItem::local_user_text(&session, "goal-set-1", "Goal set: ship it")
+            .expect("valid key");
+        let again = TranscriptItem::local_user_text(&session, "goal-set-1", "Goal set: ship it")
+            .expect("valid key");
+        assert_eq!(first.kind, ItemKind::UserText);
+        assert_eq!(first.body, "Goal set: ship it");
+        assert_eq!(first.message, None);
+        assert_eq!(first.id, again.id, "the same key names the same row");
+        assert_eq!(first, again);
     }
 }
