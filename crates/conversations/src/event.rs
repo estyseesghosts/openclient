@@ -137,6 +137,7 @@ impl ConversationStore {
             | ConversationChange::ToolInputFinalized { target, .. }
             | ConversationChange::ToolCalled { target, .. }
             | ConversationChange::ToolProgress { target, .. }
+            | ConversationChange::ToolDelegate { target, .. }
             | ConversationChange::ToolOutputDelta { target, .. }
             | ConversationChange::ToolSucceeded { target, .. }
             | ConversationChange::ToolFailed { target, .. }
@@ -299,6 +300,11 @@ impl ConversationStore {
                             changes,
                             title: title.as_deref(),
                         };
+                        let transition = self.apply_tool(target, event)?;
+                        self.resolve_tool_transition(transition)
+                    }
+                    ConversationChange::ToolDelegate { target, delegate } => {
+                        let event = ToolEvent::Delegate { delegate };
                         let transition = self.apply_tool(target, event)?;
                         self.resolve_tool_transition(transition)
                     }

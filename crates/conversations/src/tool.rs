@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use harness_api::ContentError;
 use harness_api::DataValue;
+use harness_api::DelegateLaunch;
 use harness_api::Diagnostic;
 use harness_api::FileDiff;
 use harness_api::ToolCall;
@@ -49,6 +50,8 @@ pub(crate) enum ToolEvent<'a> {
         changes: &'a [FileDiff],
         title: Option<&'a str>,
     },
+    /// `ToolDelegate`: the launch facts of a delegate call, in any state.
+    Delegate { delegate: &'a DelegateLaunch },
     /// `ToolOutputDelta`: streamed output while running.
     Output { delta: &'a str },
     /// `ToolSucceeded`: the tool completes. A `Some` summary replaces the stored one.
@@ -75,6 +78,7 @@ impl ToolEvent<'_> {
             Self::Input { replace: false, .. } => "ToolInputDelta",
             Self::Called { .. } => "ToolCalled",
             Self::Progress { .. } => "ToolProgress",
+            Self::Delegate { .. } => "ToolDelegate",
             Self::Output { .. } => "ToolOutputDelta",
             Self::Succeeded { .. } => "ToolSucceeded",
             Self::Failed { .. } => "ToolFailed",
@@ -117,8 +121,20 @@ pub(crate) fn apply(
             ToolState::Streaming { .. } => ToolTransition::Unchanged,
             other => dropped(tool, ToolEvent::Started.name(), other),
         }),
+        ToolEvent::Delegate { delegate } => Ok(apply_delegate(tool, delegate)),
         event => Ok(apply_by_value(tool, event)),
     }
+}
+
+/// Stores a delegate call's launch facts. Every state accepts them, since they
+/// describe the call rather than its run, and an unchanged value reports no
+/// change.
+fn apply_delegate(tool: &mut ToolCall, delegate: &DelegateLaunch) -> ToolTransition {
+    if tool.delegate.as_ref() == Some(delegate) {
+        return ToolTransition::Unchanged;
+    }
+    tool.delegate = Some(delegate.clone());
+    ToolTransition::Changed
 }
 
 /// Input text only grows a streaming tool, or replaces its whole text when

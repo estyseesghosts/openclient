@@ -874,6 +874,24 @@ fn result_summary(payload: &ToolResultPayload) -> Option<String> {
     Some(payload.ui.summary.clone()).filter(|value| !value.is_empty())
 }
 
+/// The launch facts an agent launch's result carries, typed from the result's
+/// `ui` (the child session and the background flag), never from the prose.
+/// `None` for every other tool, and for a launch that names no child session
+/// and is not background.
+fn delegate_result(payload: &ToolResultPayload) -> Option<harness_api::DelegateLaunch> {
+    if tool_kind(&payload.name) != ToolKind::Delegate {
+        return None;
+    }
+    let ui = &payload.ui;
+    if ui.child_session.is_none() && !ui.background {
+        return None;
+    }
+    Some(harness_api::DelegateLaunch {
+        child_session: ui.child_session.clone(),
+        background: ui.background,
+    })
+}
+
 fn result_metadata(payload: &ToolResultPayload) -> DataValue {
     let mut pairs: Vec<(&str, DataValue)> = vec![
         ("synthetic", DataValue::Boolean(payload.synthetic)),
@@ -1318,6 +1336,7 @@ impl<'a> Projector<'a> {
                 let summary = result_summary(&payload);
                 self.with_tool(index, &payload.tool_call_id, |tool| {
                     settle_tool(tool, payload.is_error, &text, metadata);
+                    tool.delegate = delegate_result(&payload);
                     // The result is authoritative for the change report: a
                     // result without `ui.diff` settles with no changes.
                     tool.changes = changes;
@@ -3266,6 +3285,31 @@ impl LiveTranslator {
             )),
             _ => None,
         };
+        // The launch facts go out ahead of the settle, so the settled call
+        // already names its child session when the row reads it.
+        let delegate_event = delegate_result(payload).and_then(|delegate| {
+            Self::tool_target(&loc, &payload.tool_call_id)
+                .ok()
+                .map(|target| {
+                    checked_server_event(
+                        created,
+                        ServerChange::Other,
+                        Some(Self::content_update(
+                            session,
+                            event,
+                            loc.message.clone(),
+                            ConversationChange::ToolDelegate { target, delegate },
+                        )),
+                    )
+                })
+        });
+        let progress = match (delegate_event, progress) {
+            (Some(delegate_event), Some(progress)) => {
+                self.pending.push_back(progress);
+                Some(delegate_event)
+            }
+            (delegate_event, progress) => delegate_event.or(progress),
+        };
         let host_event = match change {
             Ok(change) => checked_server_event(
                 created,
@@ -3350,6 +3394,34 @@ mod tests {
         )
     }
 
+    #[test]
+    fn an_agent_launch_result_names_its_child_session_and_background_status() {
+        // A recorded launch result, as the daemon sends it. The child session
+        // and the background flag come from `ui`; the prose is not parsed.
+        let launch = r#"{"tool_call_id":"call_1","name":"agent","content":"Started background agent scout (01CHILD). You will be notified when it finishes.","is_error":false,"blob":null,"synthetic":false,"duration_ms":3,"ui":{"summary":"started 01CHILD","body_kind":"none","body":"","child_session":"01CHILDSESSIONULID","background":true}}"#;
+        let payload: ToolResultPayload =
+            serde_json::from_str(launch).expect("the recorded launch is a tool-result");
+        assert_eq!(
+            delegate_result(&payload),
+            Some(harness_api::DelegateLaunch {
+                child_session: Some("01CHILDSESSIONULID".to_owned()),
+                background: true,
+            })
+        );
+        let blocking = r#"{"tool_call_id":"call_2","name":"agent","content":"done","is_error":false,"blob":null,"synthetic":false,"duration_ms":3,"ui":{"summary":"done","body_kind":"none","body":""}}"#;
+        let payload: ToolResultPayload =
+            serde_json::from_str(blocking).expect("the recorded result is a tool-result");
+        assert_eq!(delegate_result(&payload), None);
+        let other = r#"{"tool_call_id":"call_3","name":"execute","content":"ok","is_error":false,"blob":null,"synthetic":false,"duration_ms":3,"ui":{"summary":"ok","body_kind":"none","body":"","child_session":"01CHILD","background":true}}"#;
+        let payload: ToolResultPayload =
+            serde_json::from_str(other).expect("the recorded result is a tool-result");
+        assert_eq!(
+            delegate_result(&payload),
+            None,
+            "only delegate calls carry launch facts"
+        );
+    }
+
     fn tool_result(seq: i64, is_error: bool, content: &str) -> Event {
         event(
             seq,
@@ -3367,6 +3439,8 @@ mod tests {
                     body_kind: "code".to_owned(),
                     body: String::new(),
                     diff: Vec::new(),
+                    child_session: None,
+                    background: false,
                 },
             },
         )
@@ -3415,6 +3489,8 @@ mod tests {
                     body_kind: "text".to_owned(),
                     body: body.to_owned(),
                     diff: Vec::new(),
+                    child_session: None,
+                    background: false,
                 },
             },
         )
@@ -5611,6 +5687,27 @@ mod background_result_tests {
         assert_eq!(result.agent, "error-handler");
         assert_eq!(result.outcome, harness_api::BackgroundOutcome::Succeeded);
         assert_eq!(result.session.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn the_background_note_keys_by_the_child_session_its_launch_named() {
+        // A recorded background launch: the adapter reads the child session
+        // from the launch result, and the child's turn note carries the same sid.
+        let launch = r#"{"tool_call_id":"call_1","name":"agent","content":"Started background agent error-handler (s).","is_error":false,"blob":null,"synthetic":false,"duration_ms":3,"ui":{"summary":"started s","body_kind":"none","body":"","child_session":"s","background":true}}"#;
+        let payload: ToolResultPayload =
+            serde_json::from_str(launch).expect("the recorded launch is a tool-result");
+        let launched = delegate_result(&payload).expect("a background launch carries facts");
+        let finished = amaretto_background(&note(Some("end_turn")));
+        assert_eq!(launched.child_session, finished.session);
+        assert_eq!(
+            amaretto_background(&note(Some("waiting"))).outcome,
+            harness_api::BackgroundOutcome::Running,
+            "a child still busy reports running, so its launch row stays running",
+        );
+        assert_eq!(
+            amaretto_background(&note(Some("error"))).outcome,
+            harness_api::BackgroundOutcome::Failed,
+        );
     }
 }
 

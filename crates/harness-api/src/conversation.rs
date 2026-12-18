@@ -880,6 +880,13 @@ pub enum ConversationChange {
         changes: Vec<FileDiff>,
         title: Option<String>,
     },
+    /// The typed launch facts of a delegate call, sent once when its result
+    /// settles. Replaces the call's launch facts; `None` clears them.
+    /// Backends without a typed source never send it.
+    ToolDelegate {
+        target: ToolTarget,
+        delegate: DelegateLaunch,
+    },
     /// Output from a running tool. Its terminal result supplies canonical output.
     ToolOutputDelta {
         target: ToolTarget,
@@ -943,6 +950,7 @@ impl ConversationChange {
             | Self::ToolInputFinalized { target, .. }
             | Self::ToolCalled { target, .. }
             | Self::ToolProgress { target, .. }
+            | Self::ToolDelegate { target, .. }
             | Self::ToolOutputDelta { target, .. }
             | Self::ToolSucceeded { target, .. }
             | Self::ToolFailed { target, .. }
