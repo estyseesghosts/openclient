@@ -366,11 +366,14 @@ pub(crate) async fn long_transcript_is_on_demand() {
             .find(|resource| resource.key == long)
             .map(|r| (&r.transcript, &r.history_error))
     );
+    // Presentation, not projection, groups repeated calls: one row must hold
+    // more than one call.
+    let mut presented = presentation::TranscriptState::new();
+    presented.apply(Some(complete_active), false, &[]);
     assert!(
-        complete_active
-            .items
-            .iter()
-            .any(|item| item.children.len() > 1),
+        (0..presented.ids().len()).any(|index| presented
+            .row(index)
+            .is_some_and(|row| row.children.len() > 1)),
         "repeated tool calls are presented as a group"
     );
 

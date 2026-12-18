@@ -201,7 +201,9 @@ pub const fn kind_label(kind: ItemKind) -> &'static str {
 /// Expected semantic row order for the shared fixture.
 #[must_use]
 pub const fn expected_shape() -> &'static [&'static str] {
-    &["user", "reasoning", "text", "tool_group"]
+    // Projection emits one item per tool call, so the fixture's two calls in
+    // one message are two items. Presentation groups them.
+    &["user", "reasoning", "text", "tool_group", "tool_group"]
 }
 
 /// A renderer-independent trace of the projected transcript.

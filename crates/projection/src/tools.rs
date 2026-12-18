@@ -125,6 +125,27 @@ pub struct ToolChild {
     pub has_full_content: bool,
     /// Whether `body` is a truncation.
     pub truncated: bool,
+    /// The MCP server named by this call's prefix, set only when the
+    /// location's catalog reported that server.
+    pub mcp_server: Option<String>,
+}
+
+/// Records the MCP server a call's prefix names, but only when the
+/// location's catalog reported that server. An unknown prefix stays
+/// unattributed.
+pub fn attribute_mcp_server(
+    child: &mut ToolChild,
+    known_servers: &std::collections::BTreeSet<String>,
+) {
+    child.mcp_server = match ToolCategory::from(child.kind) {
+        ToolCategory::Other => child
+            .name
+            .split_once('.')
+            .map(|(server, _)| server)
+            .filter(|server| known_servers.contains(*server))
+            .map(str::to_owned),
+        _ => None,
+    };
 }
 
 impl ToolChild {
@@ -186,6 +207,7 @@ pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
         truncated = diffs.iter().any(|diff| diff.hidden > 0);
     }
     ToolChild {
+        mcp_server: None,
         kind: tool.kind,
         id,
         name: tool.name.clone(),
@@ -205,16 +227,6 @@ pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
 /// unknown tool is never attributed to a server that did not claim it.
 #[must_use]
 pub fn summarize(children: &[ToolChild]) -> String {
-    summarize_with(children, &std::collections::BTreeSet::new())
-}
-
-/// Summary that attributes a tool prefix to an MCP server only when the
-/// location's catalog named that server.
-#[must_use]
-pub fn summarize_with(
-    children: &[ToolChild],
-    known_servers: &std::collections::BTreeSet<String>,
-) -> String {
     struct Bucket {
         key: String,
         phrase: String,
@@ -232,12 +244,8 @@ pub fn summarize_with(
             ToolCategory::Code => ("code".to_owned(), "Ran".to_owned()),
             ToolCategory::Web => ("web".to_owned(), "Fetched".to_owned()),
             ToolCategory::Delegate => ("delegate".to_owned(), "Delegated".to_owned()),
-            ToolCategory::Other => match child
-                .name
-                .split_once('.')
-                .filter(|(server, _)| known_servers.contains(*server))
-            {
-                Some((server, _)) => (format!("server:{server}"), format!("Called {server}")),
+            ToolCategory::Other => match child.mcp_server.as_deref() {
+                Some(server) => (format!("server:{server}"), format!("Called {server}")),
                 None => ("other".to_owned(), "Ran".to_owned()),
             },
         };
@@ -1110,13 +1118,19 @@ mod tests {
             ),
             TranscriptItemId::from_encoded("mcp"),
         );
-        let known = std::collections::BTreeSet::from(["github".to_owned()]);
-        assert_eq!(
-            summarize_with(std::slice::from_ref(&tool), &known),
-            "Called github 1 time"
+        let mut attributed = tool.clone();
+        attribute_mcp_server(
+            &mut attributed,
+            &std::collections::BTreeSet::from(["github".to_owned()]),
         );
+        assert_eq!(attributed.mcp_server.as_deref(), Some("github"));
+        assert_eq!(summarize(&[attributed]), "Called github 1 time");
+
+        let mut unknown = tool;
+        attribute_mcp_server(&mut unknown, &std::collections::BTreeSet::new());
+        assert_eq!(unknown.mcp_server, None);
         assert_eq!(
-            summarize_with(&[tool], &std::collections::BTreeSet::new()),
+            summarize(&[unknown]),
             "Ran 1 other tool",
             "an unknown prefix is never attributed to a server"
         );

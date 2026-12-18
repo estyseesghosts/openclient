@@ -271,6 +271,7 @@ mod tests {
     #[test]
     fn a_tool_group_summary_lists_its_children() {
         let child = |name: &str| ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded(name),
             name: "read".into(),
             kind: harness_api::ToolKind::Read,

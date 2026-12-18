@@ -9,9 +9,9 @@ use crate::model::INLINE_PREVIEW_CHARS;
 use crate::tools::ToolChild;
 
 use crate::preview::text_preview;
+use crate::tools::attribute_mcp_server;
 use crate::tools::build_child;
 use crate::tools::summarize;
-use crate::tools::summarize_with;
 use conversations::ConversationRevision;
 use conversations::ConversationStore;
 use harness_api::AssistantContent;
@@ -200,10 +200,6 @@ impl Projection {
             return self.refresh(store);
         }
 
-        if let Some(published) = self.extend_tail_run(store, changes) {
-            return published;
-        }
-
         let mut recomputed = 0;
         let mut replacements = Vec::new();
         let mut same_shape = true;
@@ -239,9 +235,11 @@ impl Projection {
                 // adjacent tool runs or shift any published row.
                 if same_shape
                     && entry.rows.len() == rows.len()
-                    && entry.rows.iter().zip(&rows).all(|(old, new)| {
-                        old.id == new.id && !is_mergeable_group(old) && !is_mergeable_group(new)
-                    })
+                    && entry
+                        .rows
+                        .iter()
+                        .zip(&rows)
+                        .all(|(old, new)| old.id == new.id)
                 {
                     replacements.extend(rows.iter().cloned());
                 } else {
@@ -293,66 +291,6 @@ impl Projection {
         self.rebuild_items()
     }
 
-    /// Appends one new message that joins the open tool run at the transcript
-    /// tail. The run row is rebuilt from its own children plus the joining
-    /// call and replaced in place, so the merge is never recomputed over every
-    /// row. Anything else (a text, reasoning or marker row, a failed call, an
-    /// update to an older message, several changes at once) returns `None` and
-    /// takes the general path, which produces the same rows.
-    fn extend_tail_run(
-        &mut self,
-        store: &ConversationStore,
-        changes: &conversations::StoreChanges,
-    ) -> Option<ChangeSet> {
-        let [id] = changes.updated.as_slice() else {
-            return None;
-        };
-        if changes.full_rebuild || !changes.moved.is_empty() || self.slots.contains_key(id) {
-            return None;
-        }
-        if store.messages().last().map(ConversationEntry::item) != Some(id) {
-            return None;
-        }
-        let revision = store.message_revision(id)?;
-        let tail = self.items.last()?.clone();
-        if !is_mergeable_group(&tail) {
-            return None;
-        }
-        let rows = project_rows(&self.session, store.messages().last()?, &self.mcp_servers);
-        let [joining] = rows.as_slice() else {
-            return None;
-        };
-        if !is_mergeable_group(joining) || joining.model != tail.model {
-            return None;
-        }
-        let mut children = tail.children.clone();
-        children.extend(joining.children.iter().cloned());
-        let merged = Arc::new(tool_group(
-            &tail.session,
-            tail.item.clone(),
-            tail.message.clone(),
-            children,
-            &tail.model,
-            Some(&self.mcp_servers),
-        ));
-        if merged.id != tail.id {
-            return None;
-        }
-
-        let mut published = ChangeSet::default();
-        if merged.content_rev != tail.content_rev {
-            published.updated.push(merged.id.clone());
-            self.revision += 1;
-        }
-        let index = self.items.len() - 1;
-        self.items[index] = merged;
-        self.raw.push(RawMessage { revision, rows });
-        self.slots.insert(id.clone(), self.raw.len() - 1);
-        self.recomputed_last = 1;
-        published.revision = self.revision;
-        Some(published)
-    }
-
     /// Flattens the cached message rows, merges adjacent tool runs and reuses
     /// the previous `Arc` for any run whose content revision did not move.
     fn rebuild_items(&mut self) -> ChangeSet {
@@ -361,8 +299,7 @@ impl Projection {
         for entry in &self.raw {
             flat.extend(entry.rows.iter().cloned());
         }
-        let trees = merge_delegate_trees(flat, &self.mcp_servers);
-        let merged = merge_adjacent_tool_groups(trees, &self.mcp_servers);
+        let merged = flat;
         let next_items: Vec<Arc<TranscriptItem>> = merged
             .into_iter()
             .map(|item| {
@@ -463,7 +400,10 @@ fn project_rows(
         .into_iter()
         .map(|mut item| {
             if item.kind == ItemKind::ToolGroup && !item.children.is_empty() {
-                item.heading = summarize_with(&item.children, mcp_servers);
+                for child in &mut item.children {
+                    attribute_mcp_server(child, mcp_servers);
+                }
+                item.heading = summarize(&item.children);
             }
             Arc::new(item)
         })
@@ -519,160 +459,6 @@ fn shell_exit_code(exit: Option<&DataValue>) -> Option<i32> {
         DataValue::Unsigned(value) => i32::try_from(*value).ok(),
         DataValue::Text(value) => value.trim().parse().ok(),
         _ => None,
-    }
-}
-
-/// Whether a failed call is split into its own row.
-///
-/// Failed calls split out, so a failure is never hidden inside a folded run
-/// (E2). Delegate launches are the exception (M8): a failed delegate stays in
-/// its tree with its failed status.
-fn splits_out(child: &ToolChild) -> bool {
-    child.failed() && child.kind != harness_api::ToolKind::Delegate
-}
-
-/// Whether a row is a group made only of delegate launches.
-fn is_delegate_group(item: &TranscriptItem) -> bool {
-    item.kind == ItemKind::ToolGroup
-        && !item.children.is_empty()
-        && item
-            .children
-            .iter()
-            .all(|child| child.kind == harness_api::ToolKind::Delegate)
-}
-
-/// Whether a row sits between two delegate launches without ending their
-/// agent tree. Reasoning and markers are the only such rows.
-fn is_tree_interruption(item: &TranscriptItem) -> bool {
-    matches!(item.kind, ItemKind::Reasoning | ItemKind::Marker)
-}
-
-/// Joins delegate launches into one agent tree across reasoning and markers
-/// (M8).
-///
-/// Consecutive delegate-only groups of one model become one group whose
-/// children are the launches in order. The interrupting rows still appear,
-/// placed after the tree in their original order, so the reasoning is kept
-/// and the tree stays whole. Any other row ends the tree. A tree of one
-/// group keeps its original `Arc`.
-fn merge_delegate_trees(
-    items: Vec<Arc<TranscriptItem>>,
-    mcp_servers: &std::collections::BTreeSet<String>,
-) -> Vec<Arc<TranscriptItem>> {
-    let mut out: Vec<Arc<TranscriptItem>> = Vec::with_capacity(items.len());
-    let mut items = items.into_iter().peekable();
-    while let Some(first) = items.next() {
-        if !is_delegate_group(&first) {
-            out.push(first);
-            continue;
-        }
-        // The children are copied only once a second launch joins, so a row
-        // that stays alone is never cloned.
-        let mut children: Vec<ToolChild> = Vec::new();
-        let mut trailing: Vec<Arc<TranscriptItem>> = Vec::new();
-        let mut joined = false;
-        loop {
-            let mut interruptions = Vec::new();
-            while items.peek().is_some_and(|next| is_tree_interruption(next)) {
-                interruptions.extend(items.next());
-            }
-            let continues = items
-                .peek()
-                .is_some_and(|next| is_delegate_group(next) && next.model == first.model);
-            if !continues {
-                trailing.extend(interruptions);
-                break;
-            }
-            if let Some(next) = items.next() {
-                if !joined {
-                    children.extend(first.children.iter().cloned());
-                }
-                children.extend(next.children.iter().cloned());
-                joined = true;
-                trailing.extend(interruptions);
-            }
-        }
-        if joined {
-            out.push(Arc::new(tool_group(
-                &first.session,
-                first.item.clone(),
-                first.message.clone(),
-                children,
-                &first.model,
-                Some(mcp_servers),
-            )));
-        } else {
-            out.push(first);
-        }
-        out.extend(trailing);
-    }
-    out
-}
-
-/// Merges adjacent folded rows produced by consecutive tool-only messages.
-///
-/// A user turn, assistant prose or a failed call breaks the run. The run is
-/// collected first and emitted once, so a long run does not copy its growing
-/// child list at every step. A run of one keeps its original `Arc`; a longer
-/// run rebuilds one row with the concatenated children, which keeps the same
-/// row identity (the first group's) and the same content revision.
-fn merge_adjacent_tool_groups(
-    items: Vec<Arc<TranscriptItem>>,
-    mcp_servers: &std::collections::BTreeSet<String>,
-) -> Vec<Arc<TranscriptItem>> {
-    let mut merged: Vec<Arc<TranscriptItem>> = Vec::new();
-    let mut run: Vec<Arc<TranscriptItem>> = Vec::new();
-    for item in items {
-        let mergeable = is_mergeable_group(&item);
-        let continues = mergeable && run.first().is_some_and(|first| first.model == item.model);
-        if continues {
-            run.push(item);
-            continue;
-        }
-        flush_tool_run(&mut merged, &mut run, mcp_servers);
-        if mergeable {
-            run.push(item);
-        } else {
-            merged.push(item);
-        }
-    }
-    flush_tool_run(&mut merged, &mut run, mcp_servers);
-    merged
-}
-
-/// Whether one row can join a folded tool run.
-fn is_mergeable_group(item: &TranscriptItem) -> bool {
-    item.kind == ItemKind::ToolGroup
-        && item.status != ItemStatus::Failed
-        && !item.children.is_empty()
-}
-
-/// Emits one collected run: a single group is republished as-is, and a longer
-/// run is rebuilt once from its concatenated children.
-fn flush_tool_run(
-    merged: &mut Vec<Arc<TranscriptItem>>,
-    run: &mut Vec<Arc<TranscriptItem>>,
-    mcp_servers: &std::collections::BTreeSet<String>,
-) {
-    match run.len() {
-        0 => {}
-        1 => merged.push(run.remove(0)),
-        _ => {
-            let first = &run[0];
-            let mut children = Vec::new();
-            for group in run.iter() {
-                children.extend(group.children.iter().cloned());
-            }
-            merged.push(Arc::new(tool_group(
-                &first.session,
-                first.item.clone(),
-                first.message.clone(),
-                children,
-                &first.model,
-                Some(mcp_servers),
-            )));
-            run.clear();
-        }
     }
 }
 
@@ -914,7 +700,6 @@ fn project_assistant(
         .unwrap_or_default();
     let created_ms = entry.time.created.map(|time| time as i64);
     let created_key = created_ms.map_or_else(|| "<absent>".to_owned(), |time| time.to_string());
-    let mut pending: Vec<ToolChild> = Vec::new();
     let identities = assistant.part_identities(item, message);
     let owner = message.map_or_else(
         || item.native().to_owned(),
@@ -926,7 +711,6 @@ fn project_assistant(
                 if text.trim().is_empty() {
                     continue;
                 }
-                flush_tools(session, entry, &mut pending, &model, items);
                 let id =
                     TranscriptItemId::entry_part(item, message, part_segment(identity, &owner));
                 let mut row = plain_item(
@@ -947,7 +731,6 @@ fn project_assistant(
                 created,
                 completed,
             } => {
-                flush_tools(session, entry, &mut pending, &model, items);
                 let id =
                     TranscriptItemId::entry_part(item, message, part_segment(identity, &owner));
                 let running = created.is_some() && completed.is_none();
@@ -973,24 +756,19 @@ fn project_assistant(
                 items.push(row);
             }
             ContentPart::Tool(tool) => {
+                // One item per call. Presentation decides how calls fold into
+                // groups, trees and runs; projection keeps each call identified.
                 for child in expanded_tool_children(entry, tool, ordinal) {
-                    if splits_out(&child) {
-                        flush_tools(session, entry, &mut pending, &model, items);
-                        items.push(tool_group(
-                            session,
-                            item.clone(),
-                            message.cloned(),
-                            vec![child],
-                            &model,
-                            None,
-                        ));
-                    } else {
-                        pending.push(child);
-                    }
+                    items.push(tool_group(
+                        session,
+                        item.clone(),
+                        message.cloned(),
+                        vec![child],
+                        &model,
+                    ));
                 }
             }
             ContentPart::Unknown(_) => {
-                flush_tools(session, entry, &mut pending, &model, items);
                 let id =
                     TranscriptItemId::entry_part(item, message, part_segment(identity, &owner));
                 let mut row = plain_item(
@@ -1007,32 +785,6 @@ fn project_assistant(
             }
         }
     }
-    flush_tools(session, entry, &mut pending, &model, items);
-}
-
-/// Emits one folded row for the pending tools.
-///
-/// A single call keeps its own label so a lone edit is not reduced to a vague
-/// category. Two or more consecutive calls share a category summary.
-fn flush_tools(
-    session: &SessionKey,
-    entry: &ConversationEntry,
-    pending: &mut Vec<ToolChild>,
-    model: &Option<ObservedModel>,
-    items: &mut Vec<TranscriptItem>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    let children = std::mem::take(pending);
-    items.push(tool_group(
-        session,
-        entry.item().clone(),
-        entry.message().cloned(),
-        children,
-        model,
-        None,
-    ));
 }
 
 fn tool_group(
@@ -1041,16 +793,12 @@ fn tool_group(
     message: Option<DomainMessageId>,
     children: Vec<ToolChild>,
     model: &Option<ObservedModel>,
-    mcp_servers: Option<&std::collections::BTreeSet<String>>,
 ) -> TranscriptItem {
     let first = children.first().expect("a tool group has a child");
     let heading = if children.len() == 1 {
         first.label.clone()
     } else {
-        match mcp_servers {
-            Some(servers) => summarize_with(&children, servers),
-            None => summarize(&children),
-        }
+        summarize(&children)
     };
     let body = children
         .iter()
@@ -1439,7 +1187,7 @@ mod tests {
             ItemId::try_new(session.clone(), None, message.message().as_str()).expect("item");
         let qualified =
             DomainMessageId::try_new(session.clone(), message.message().as_str()).expect("message");
-        super::tool_group(session, item, Some(qualified), children, model, None)
+        super::tool_group(session, item, Some(qualified), children, model)
     }
 
     fn legacy_tool(tool: &ToolPart) -> harness_api::ToolCall {
@@ -2042,65 +1790,6 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_successful_tools_fold_into_one_summary_row() {
-        fn tool(id: &str, name: &str, input: serde_json::Value) -> AssistantPart {
-            AssistantPart::Tool(ToolPart {
-                id: id.into(),
-                name: name.into(),
-                executed: true,
-                state: ToolState::Completed(Box::new(ToolCompleted {
-                    input,
-                    content: Vec::new(),
-                    metadata: serde_json::Value::Null,
-                })),
-                time: MessageTime {
-                    created: 0.0,
-                    first_token: None,
-                    streamed: None,
-                    completed: None,
-                    ran: None,
-                },
-            })
-        }
-
-        let session = session();
-        let assistant = AssistantMessage {
-            id: MessageId::try_new("msg_tools").expect("message id"),
-            time: MessageTime {
-                created: 0.0,
-                first_token: None,
-                streamed: None,
-                completed: None,
-                ran: None,
-            },
-            agent: Some("build".into()),
-            model: None,
-            content: vec![
-                tool("t1", "read", serde_json::json!({ "filePath": "a.rs" })),
-                AssistantPart::Text(protocol_v2::TextPart { text: " ".into() }),
-                tool("t2", "read", serde_json::json!({ "filePath": "b.rs" })),
-                tool(
-                    "t3",
-                    "shell",
-                    serde_json::json!({ "command": "cargo test" }),
-                ),
-            ],
-            finish: None,
-            raw_finish: None,
-            error: None,
-            cost: None,
-            tokens: None,
-        };
-        let mut items = Vec::new();
-        legacy_project_assistant(&session, &assistant, &mut items);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].kind, ItemKind::ToolGroup);
-        assert_eq!(items[0].children.len(), 3);
-        assert_eq!(items[0].heading, "Read 2 files, ran 1 shell command");
-        assert_eq!(items[0].children[0].label, "Read a.rs");
-    }
-
-    #[test]
     fn a_timed_out_shell_is_not_reported_as_failed() {
         let session = session();
         let shell = |status: &str, exit: serde_json::Value| -> Message {
@@ -2568,73 +2257,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_of_tool_groups_keeps_identity_order_and_revision() {
-        let session = session();
-        let child = |index: usize| ToolChild {
-            id: TranscriptItemId::from_encoded(format!("msg_run/tool/call_{index}")),
-            name: "read".into(),
-            kind: harness_api::ToolKind::Read,
-            label: format!("Read file_{index}.rs"),
-            status: ItemStatus::Completed,
-            body: String::new(),
-            diffs: Vec::new(),
-            has_full_content: true,
-            truncated: false,
-        };
-        let message = MessageKey::new(
-            session.clone(),
-            MessageId::try_new("msg_run").expect("message id"),
-        );
-        let first = Arc::new(legacy_tool_group(
-            &session,
-            Some(message.clone()),
-            vec![child(1)],
-            &None,
-        ));
-        let first_id = first.id.clone();
-        let second = Arc::new(legacy_tool_group(
-            &session,
-            Some(message.clone()),
-            vec![child(2), child(3)],
-            &None,
-        ));
-        let third = Arc::new(legacy_tool_group(
-            &session,
-            Some(message),
-            vec![child(4)],
-            &None,
-        ));
-
-        let merged = merge_adjacent_tool_groups(
-            vec![first, second, third],
-            &std::collections::BTreeSet::new(),
-        );
-
-        assert_eq!(merged.len(), 1, "a mergeable run is one row");
-        assert_eq!(merged[0].id, first_id, "the first group owns the row id");
-        assert_eq!(merged[0].heading, "Read 4 files");
-        assert_eq!(
-            merged[0].content_rev, 17_935_666_245_601_538_285,
-            "the merged row keeps the revision the old merge produced"
-        );
-        let labels: Vec<&str> = merged[0]
-            .children
-            .iter()
-            .map(|child| child.label.as_str())
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                "Read file_1.rs",
-                "Read file_2.rs",
-                "Read file_3.rs",
-                "Read file_4.rs"
-            ],
-            "children concatenate in transcript order"
-        );
-    }
-
-    #[test]
     fn tool_group_revision_moves_when_child_truncation_flags_change() {
         let session = session();
         let message = MessageKey::new(
@@ -2642,6 +2264,7 @@ mod tests {
             MessageId::try_new("msg_flags").expect("message id"),
         );
         let child = |truncated: bool, has_full_content: bool| ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded("msg_flags/tool/call_1"),
             name: "read".into(),
             kind: harness_api::ToolKind::Read,
@@ -2685,6 +2308,7 @@ mod tests {
                 &session,
                 Some(message.clone()),
                 vec![ToolChild {
+                    mcp_server: None,
                     id: TranscriptItemId::from_encoded("msg_diff/tool/call_1"),
                     name: "edit".into(),
                     kind: harness_api::ToolKind::Edit,
@@ -2715,190 +2339,6 @@ mod tests {
         assert_ne!(base, make(Some("other.rs"), 0, false));
         assert_ne!(base, make(Some("file.rs"), 3, false));
         assert_ne!(base, make(Some("file.rs"), 0, true));
-    }
-
-    fn fixture_message(session: &SessionKey) -> MessageKey {
-        MessageKey::new(
-            session.clone(),
-            MessageId::try_new("msg_m8").expect("message id"),
-        )
-    }
-
-    fn delegate_launch(id: &str, status: ItemStatus) -> ToolChild {
-        ToolChild {
-            id: TranscriptItemId::from_encoded(id),
-            name: "task".into(),
-            kind: harness_api::ToolKind::Delegate,
-            label: format!("Delegate {id}"),
-            status,
-            body: String::new(),
-            diffs: Vec::new(),
-            has_full_content: false,
-            truncated: false,
-        }
-    }
-
-    fn reasoning_row(session: &SessionKey) -> Arc<TranscriptItem> {
-        let mut row = legacy_tool_group(
-            session,
-            Some(fixture_message(session)),
-            vec![delegate_launch("reason", ItemStatus::Completed)],
-            &None,
-        );
-        row.kind = ItemKind::Reasoning;
-        row.children.clear();
-        Arc::new(row)
-    }
-
-    #[test]
-    fn delegate_launches_form_one_tree_across_reasoning_and_keep_a_failed_one() {
-        let session = session();
-        let launch = |id: &str, status: ItemStatus| {
-            Arc::new(legacy_tool_group(
-                &session,
-                Some(fixture_message(&session)),
-                vec![delegate_launch(id, status)],
-                &None,
-            ))
-        };
-        let items = vec![
-            launch("a", ItemStatus::Completed),
-            reasoning_row(&session),
-            launch("b", ItemStatus::Failed),
-            launch("c", ItemStatus::Completed),
-        ];
-
-        let merged = merge_delegate_trees(items, &std::collections::BTreeSet::new());
-
-        assert_eq!(
-            merged.len(),
-            2,
-            "one tree, then the reasoning it interrupted"
-        );
-        let tree = &merged[0];
-        assert_eq!(tree.kind, ItemKind::ToolGroup);
-        let children: Vec<&str> = tree
-            .children
-            .iter()
-            .map(|child| child.id.as_str())
-            .collect();
-        assert_eq!(children.len(), 3);
-        assert!(children[0].ends_with("a"));
-        assert!(children[2].ends_with("c"));
-        assert_eq!(
-            tree.status,
-            ItemStatus::Failed,
-            "the failed launch stays in the tree"
-        );
-        assert!(tree.children[1].failed());
-        assert_eq!(
-            merged[1].kind,
-            ItemKind::Reasoning,
-            "the reasoning still shows"
-        );
-    }
-
-    #[test]
-    fn reasoning_still_splits_a_run_of_ordinary_tools() {
-        let session = session();
-        let read = |id: &str| {
-            Arc::new(legacy_tool_group(
-                &session,
-                Some(fixture_message(&session)),
-                vec![ToolChild {
-                    id: TranscriptItemId::from_encoded(id),
-                    name: "read".into(),
-                    kind: harness_api::ToolKind::Read,
-                    label: format!("Read {id}.rs"),
-                    status: ItemStatus::Completed,
-                    body: String::new(),
-                    diffs: Vec::new(),
-                    has_full_content: true,
-                    truncated: false,
-                }],
-                &None,
-            ))
-        };
-        let items = vec![read("a"), reasoning_row(&session), read("b")];
-
-        let merged = merge_adjacent_tool_groups(items, &std::collections::BTreeSet::new());
-
-        assert_eq!(
-            merged.len(),
-            3,
-            "[read, reasoning, read] keeps its order and splits"
-        );
-    }
-
-    #[test]
-    fn a_lone_tool_group_keeps_its_published_reference() {
-        let session = session();
-        let message = MessageKey::new(
-            session.clone(),
-            MessageId::try_new("msg_lone").expect("message id"),
-        );
-        let group = Arc::new(legacy_tool_group(
-            &session,
-            Some(message),
-            vec![ToolChild {
-                id: TranscriptItemId::from_encoded("msg_lone/tool/call_1"),
-                name: "read".into(),
-                kind: harness_api::ToolKind::Read,
-                label: "Read lone.rs".into(),
-                status: ItemStatus::Completed,
-                body: String::new(),
-                diffs: Vec::new(),
-                has_full_content: true,
-                truncated: false,
-            }],
-            &None,
-        ));
-
-        let merged =
-            merge_adjacent_tool_groups(vec![group.clone()], &std::collections::BTreeSet::new());
-
-        assert_eq!(merged.len(), 1);
-        assert!(
-            Arc::ptr_eq(&merged[0], &group),
-            "a run of one is not rebuilt"
-        );
-    }
-
-    #[test]
-    fn adjacent_tool_only_messages_merge_into_one_row() {
-        let session = session();
-        let child = |index: usize| ToolChild {
-            id: TranscriptItemId::from_encoded(format!("msg_{index}/tool/call_{index}")),
-            name: "read".into(),
-            kind: harness_api::ToolKind::Read,
-            label: format!("Read file_{index}.rs"),
-            status: ItemStatus::Completed,
-            body: String::new(),
-            diffs: Vec::new(),
-            has_full_content: true,
-            truncated: false,
-        };
-        let message = MessageKey::new(
-            session.clone(),
-            MessageId::try_new("msg_tools").expect("message id"),
-        );
-        let first = Arc::new(legacy_tool_group(
-            &session,
-            Some(message.clone()),
-            vec![child(1)],
-            &None,
-        ));
-        let second = Arc::new(legacy_tool_group(
-            &session,
-            Some(message),
-            vec![child(2)],
-            &None,
-        ));
-        let merged =
-            merge_adjacent_tool_groups(vec![first, second], &std::collections::BTreeSet::new());
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].children.len(), 2);
-        assert_eq!(merged[0].heading, "Read 2 files");
     }
 
     #[test]
@@ -3288,61 +2728,6 @@ mod tests {
         .expect("entry")
     }
 
-    fn mcp_tool(kind: harness_api::ToolKind, name: &str) -> ContentPart {
-        ContentPart::Tool(Box::new(harness_api::ToolCall {
-            title: None,
-            summary: None,
-            kind,
-            id: format!("call-{name}"),
-            name: name.into(),
-            executed: true,
-            time: ConversationTime::default(),
-            state: harness_api::ToolState::Completed {
-                output: None,
-                input: DataValue::Null,
-                content: vec![harness_api::ToolContent::Text("ok".into())],
-                metadata: DataValue::Null,
-            },
-            changes: Vec::new(),
-            children: Vec::new(),
-        }))
-    }
-
-    #[test]
-    fn a_merged_tool_run_keeps_its_mcp_attribution() {
-        let session = session();
-        let assistant = |id: &str| {
-            canonical_entry(
-                &session,
-                id,
-                EntryContent::Assistant(Box::new(harness_api::AssistantContent {
-                    part_ids: Vec::new(),
-                    agent: None,
-                    model: None,
-                    parts: vec![mcp_tool(harness_api::ToolKind::Other, "github.issue")],
-                    finish: None,
-                    raw_finish: None,
-                    error: None,
-                    cost: None,
-                    usage: None,
-                })),
-            )
-        };
-        let mut store = ConversationStore::new(session.clone());
-        store
-            .0
-            .apply_snapshot(
-                store.snapshot_ticket(),
-                vec![assistant("msg_mcp_1"), assistant("msg_mcp_2")],
-            )
-            .expect("snapshot");
-        let mut projection = Projection::new(session);
-        projection.set_mcp_servers(["github"]);
-        projection.refresh(&store);
-        assert_eq!(projection.items().len(), 1, "adjacent runs still merge");
-        assert_eq!(projection.items()[0].heading, "Called github 2 times");
-    }
-
     #[test]
     fn applying_messages_one_by_one_matches_a_full_rebuild() {
         let session = crate::fixture_session();
@@ -3360,136 +2745,6 @@ mod tests {
             full.refresh(&store);
             assert_eq!(incremental.items(), full.items(), "after {count} messages");
         }
-    }
-
-    #[test]
-    fn consecutive_tool_messages_form_one_run_with_a_stable_id() {
-        fn time() -> MessageTime {
-            MessageTime {
-                created: 0.0,
-                first_token: None,
-                streamed: None,
-                completed: None,
-                ran: None,
-            }
-        }
-        fn read(call: &str) -> AssistantPart {
-            AssistantPart::Tool(ToolPart {
-                id: call.into(),
-                name: "read".into(),
-                executed: true,
-                state: ToolState::Completed(Box::new(ToolCompleted {
-                    input: serde_json::json!({ "filePath": format!("{call}.rs") }),
-                    content: Vec::new(),
-                    metadata: serde_json::Value::Null,
-                })),
-                time: time(),
-            })
-        }
-        fn failing_shell(call: &str) -> AssistantPart {
-            AssistantPart::Tool(ToolPart {
-                id: call.into(),
-                name: "shell".into(),
-                executed: true,
-                state: ToolState::Error(Box::new(protocol_v2::ToolError {
-                    input: serde_json::json!({ "command": "false" }),
-                    error: protocol_v2::error::StructuredError {
-                        kind: "tool".into(),
-                        message: "exit 1".into(),
-                        status: None,
-                        response: None,
-                        retry_after_ms: None,
-                    },
-                    content: Vec::new(),
-                    metadata: serde_json::Value::Null,
-                })),
-                time: time(),
-            })
-        }
-        fn message(id: &str, content: Vec<AssistantPart>) -> Message {
-            Message::Assistant(AssistantMessage {
-                id: MessageId::try_new(id).expect("message id"),
-                time: time(),
-                agent: None,
-                model: None,
-                content,
-                finish: None,
-                raw_finish: None,
-                error: None,
-                cost: None,
-                tokens: None,
-            })
-        }
-
-        // Three single-read messages arrive one at a time. The run keeps its
-        // first row id and gains children in place on every arrival.
-        let session = session();
-        let mut store = ConversationStore::new(session.clone());
-        let messages = [
-            message("msg_r1", vec![read("c1")]),
-            message("msg_r2", vec![read("c2")]),
-            message("msg_r3", vec![read("c3")]),
-        ];
-        let mut projection = Projection::new(session.clone());
-        let mut run_id = None;
-        for count in 1..=messages.len() {
-            store.apply_snapshot(store.snapshot_ticket(), messages[..count].to_vec());
-            let changes = store.drain_changes();
-            projection.refresh_changes(&store, &changes);
-            assert_eq!(projection.items().len(), 1, "a run is one row");
-            let id = projection.items()[0].id.clone();
-            assert_eq!(*run_id.get_or_insert_with(|| id.clone()), id);
-            assert_eq!(projection.items()[0].children.len(), count);
-            if count > 1 {
-                assert_eq!(
-                    projection.recomputed_last, 1,
-                    "only the joining message is projected"
-                );
-            }
-        }
-        assert_eq!(projection.items()[0].heading, "Read 3 files");
-
-        // A failed call splits the run; a text part ends it outright.
-        let mut store = ConversationStore::new(session.clone());
-        store.apply_snapshot(
-            store.snapshot_ticket(),
-            vec![
-                message("msg_s1", vec![read("s1")]),
-                message("msg_s2", vec![read("s2"), failing_shell("s3")]),
-                message("msg_s3", vec![read("s4")]),
-            ],
-        );
-        let mut projection = Projection::new(session.clone());
-        projection.refresh(&store);
-        let statuses: Vec<ItemStatus> = projection.items().iter().map(|item| item.status).collect();
-        assert_eq!(
-            statuses,
-            [
-                ItemStatus::Completed,
-                ItemStatus::Failed,
-                ItemStatus::Completed
-            ],
-            "the failed call stays split out between two runs"
-        );
-
-        let mut store = ConversationStore::new(session.clone());
-        store.apply_snapshot(
-            store.snapshot_ticket(),
-            vec![
-                message("msg_t1", vec![read("t1")]),
-                message(
-                    "msg_t2",
-                    vec![AssistantPart::Text(protocol_v2::TextPart {
-                        text: "between".into(),
-                    })],
-                ),
-                message("msg_t3", vec![read("t2")]),
-            ],
-        );
-        let mut projection = Projection::new(session.clone());
-        projection.refresh(&store);
-        assert_eq!(projection.items().len(), 3, "text ends a run");
-        assert_eq!(projection.items()[1].kind, ItemKind::AssistantText);
     }
 
     #[test]

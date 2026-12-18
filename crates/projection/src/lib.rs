@@ -54,6 +54,7 @@ pub use search::search_transcript_rows;
 pub use search::SearchField;
 pub use search::SearchHit;
 pub use tools::sanitize_terminal_text;
+pub use tools::summarize;
 pub use tools::DiffLine;
 pub use tools::DiffLineKind;
 pub use tools::DiffPreview;

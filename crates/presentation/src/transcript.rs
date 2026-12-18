@@ -1204,10 +1204,12 @@ fn build_rows_from(
     // Parent identity is kept with each child so search and Inspector can
     // still resolve the canonical tool group that produced the work.
     let mut burst: Vec<(TranscriptItemId, ToolChild)> = Vec::new();
-    // Reasoning and markers keep their canonical position. Each one closes
-    // the open activity burst before it, so rows read in the order they
-    // happened: `[Tool A, Reasoning, Tool B]` is `Burst(A)`, reasoning,
-    // `Burst(B)`.
+    // The open delegate run: the canonical item where it began, and its
+    // launches so far. A run is one agent tree (M8). Reasoning and markers
+    // keep their canonical order but wait behind an open run, so the tree
+    // stays whole; every other row ends it. Routine calls split bursts (F3).
+    let mut delegates: Option<(&TranscriptItem, Vec<ToolChild>)> = None;
+    let mut held: Vec<PresentationRow> = Vec::new();
 
     fn flush_burst(
         rows: &mut Vec<PresentationRow>,
@@ -1247,82 +1249,80 @@ fn build_rows_from(
         rows.push(activity_box_row(&first, sources, children, detailed));
     }
 
-    for item in active.items.iter().skip(start) {
-        match item.kind {
-            ItemKind::Reasoning | ItemKind::Skill => {
-                if detailed {
-                    flush_burst(&mut rows, &mut burst, &owners, detailed);
-                    rows.push(content_row(item));
-                }
-            }
-            ItemKind::System => {
-                // A background-result notice is an outcome fact (a
-                // finished agent's answer), like an interruption:
-                // visible in Compact too. Every other System marker
-                // stays detailed-only scaffolding.
-                if detailed || item.marker == Some(projection::MarkerKind::BackgroundResult) {
-                    flush_burst(&mut rows, &mut burst, &owners, detailed);
-                    rows.push(content_row(item));
-                }
-            }
-            ItemKind::Marker => {
-                // Interruption and cancellation markers are outcome facts
-                // the reader must see in Compact too; every other marker
-                // stays detailed-only scaffolding.
-                if detailed || item.marker.is_some() {
-                    flush_burst(&mut rows, &mut burst, &owners, detailed);
-                    rows.push(content_row(item));
-                }
-            }
-            ItemKind::UserText | ItemKind::AssistantText | ItemKind::Compaction => {
-                flush_burst(&mut rows, &mut burst, &owners, detailed);
-                rows.push(content_row(item));
-            }
-            ItemKind::Shell => {
-                flush_burst(&mut rows, &mut burst, &owners, detailed);
-                rows.push(shell_row(item, shell_outputs));
-            }
-            ItemKind::ToolGroup | ItemKind::Tool => {
-                if item.children.is_empty() {
-                    flush_burst(&mut rows, &mut burst, &owners, detailed);
-                    rows.push(activity_row(item, Vec::new()));
-                    continue;
-                }
-                let mut used_parent = false;
-                // Consecutive delegate launches form one agent row (M8). A
-                // routine call ends the run.
-                let mut delegates: Vec<ToolChild> = Vec::new();
-                for child in &item.children {
-                    if ToolCategory::from(child.kind) == ToolCategory::Delegate {
-                        // Delegation is its own long-lived work stream.
-                        if delegates.is_empty() {
-                            flush_burst(&mut rows, &mut burst, &owners, detailed);
-                        }
-                        delegates.push(child.clone());
-                    } else {
-                        if !delegates.is_empty() {
-                            rows.push(activity_row_for_delegates(
-                                item,
-                                std::mem::take(&mut delegates),
-                                &mut used_parent,
-                            ));
-                        }
-                        // Completed, running and failed routine work all stay
-                        // in the same burst. Status changes content, never the
-                        // top-level presentation identity.
-                        burst.push((item.id.clone(), child.clone()));
-                    }
-                }
-                if !delegates.is_empty() {
-                    rows.push(activity_row_for_delegates(
-                        item,
-                        delegates,
-                        &mut used_parent,
-                    ));
-                }
-            }
+    /// Ends the open delegate run, then places the rows that waited behind it.
+    fn close_delegates(
+        rows: &mut Vec<PresentationRow>,
+        delegates: &mut Option<(&TranscriptItem, Vec<ToolChild>)>,
+        held: &mut Vec<PresentationRow>,
+    ) {
+        if let Some((owner, children)) = delegates.take() {
+            let mut used_parent = false;
+            rows.push(activity_row_for_delegates(
+                owner,
+                children,
+                &mut used_parent,
+            ));
         }
+        rows.append(held);
     }
+
+    for item in active.items.iter().skip(start) {
+        if matches!(item.kind, ItemKind::ToolGroup | ItemKind::Tool) {
+            if item.children.is_empty() {
+                close_delegates(&mut rows, &mut delegates, &mut held);
+                flush_burst(&mut rows, &mut burst, &owners, detailed);
+                rows.push(activity_row(item, Vec::new()));
+                continue;
+            }
+            for child in &item.children {
+                if ToolCategory::from(child.kind) == ToolCategory::Delegate {
+                    // Delegation is its own long-lived work stream.
+                    match delegates.as_mut() {
+                        Some((_, children)) => children.push(child.clone()),
+                        None => {
+                            flush_burst(&mut rows, &mut burst, &owners, detailed);
+                            delegates = Some((item, vec![child.clone()]));
+                        }
+                    }
+                } else {
+                    close_delegates(&mut rows, &mut delegates, &mut held);
+                    // Completed, running and failed routine work all stay
+                    // in the same burst. Status changes content, never the
+                    // top-level presentation identity.
+                    burst.push((item.id.clone(), child.clone()));
+                }
+            }
+            continue;
+        }
+        let row = match item.kind {
+            ItemKind::Reasoning | ItemKind::Skill => detailed.then(|| content_row(item)),
+            ItemKind::System => (detailed
+                || item.marker == Some(projection::MarkerKind::BackgroundResult))
+            .then(|| content_row(item)),
+            // Interruption and cancellation markers are outcome facts the
+            // reader must see in Compact too; every other marker stays
+            // detailed-only scaffolding.
+            ItemKind::Marker => (detailed || item.marker.is_some()).then(|| content_row(item)),
+            ItemKind::UserText | ItemKind::AssistantText | ItemKind::Compaction => {
+                Some(content_row(item))
+            }
+            ItemKind::Shell => Some(shell_row(item, shell_outputs)),
+            ItemKind::ToolGroup | ItemKind::Tool => None,
+        };
+        let Some(row) = row else { continue };
+        let interruption = matches!(
+            item.kind,
+            ItemKind::Reasoning | ItemKind::Skill | ItemKind::System | ItemKind::Marker
+        );
+        if delegates.is_some() && interruption {
+            held.push(row);
+            continue;
+        }
+        close_delegates(&mut rows, &mut delegates, &mut held);
+        flush_burst(&mut rows, &mut burst, &owners, detailed);
+        rows.push(row);
+    }
+    close_delegates(&mut rows, &mut delegates, &mut held);
     flush_burst(&mut rows, &mut burst, &owners, detailed);
     rows.into_iter().map(std::sync::Arc::new).collect()
 }
@@ -1357,7 +1357,7 @@ fn activity_row(item: &TranscriptItem, children: Vec<ToolChild>) -> Presentation
     let heading = if children.len() == 1 {
         children[0].label.clone()
     } else {
-        item.heading.clone()
+        projection::summarize(&children)
     };
     let status = if children.is_empty() {
         item.status
@@ -1796,6 +1796,7 @@ mod tests {
 
     fn child(id: &str, kind: harness_api::ToolKind, name: &str, status: ItemStatus) -> ToolChild {
         ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
             kind,
             name: name.into(),
@@ -1810,6 +1811,7 @@ mod tests {
 
     fn edit(id: &str, path: &str, additions: usize) -> ToolChild {
         ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
             name: "edit".into(),
             kind: harness_api::ToolKind::Edit,
@@ -1934,6 +1936,7 @@ mod tests {
                         let (kind, name, status) =
                             variants[(code / variants.len().pow(position as u32)) % variants.len()];
                         ToolChild {
+                            mcp_server: None,
                             id: TranscriptItemId::from_encoded(format!("call-{position}")),
                             name: name.into(),
                             kind,
@@ -1960,8 +1963,153 @@ mod tests {
     }
 
     #[test]
+    fn delegate_launches_across_reasoning_form_one_tree_with_its_failed_launch() {
+        let key = session("ses_a");
+        let launch = |id: &str, status: ItemStatus| {
+            group(
+                &format!("g-{id}"),
+                vec![child(id, harness_api::ToolKind::Delegate, "task", status)],
+            )
+        };
+        let active = conversation(
+            key,
+            vec![
+                launch("a", ItemStatus::Completed),
+                reasoning("r"),
+                launch("b", ItemStatus::Failed),
+                launch("c", ItemStatus::Completed),
+            ],
+        );
+        let rows = super::build_rows(&active, true, &[]);
+        assert_eq!(rows.len(), 2, "one tree, then the reasoning it interrupted");
+        let tree = &rows[0];
+        let calls: Vec<&str> = tree.children.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(
+            tree.status,
+            ItemStatus::Failed,
+            "the failed launch stays in the tree"
+        );
+        assert!(tree.children[1].failed());
+        assert_eq!(
+            rows[1].kind,
+            PresentationKind::Content,
+            "the reasoning still shows"
+        );
+    }
+
+    #[test]
+    fn reasoning_splits_a_run_of_ordinary_tools() {
+        let key = session("ses_a");
+        let read = |id: &str| {
+            group(
+                &format!("g-{id}"),
+                vec![child(
+                    id,
+                    harness_api::ToolKind::Read,
+                    "read",
+                    ItemStatus::Completed,
+                )],
+            )
+        };
+        let active = conversation(key, vec![read("a"), reasoning("r"), read("b")]);
+        let rows = super::build_rows(&active, true, &[]);
+        assert_eq!(
+            rows.len(),
+            3,
+            "[read, reasoning, read] keeps its order and splits"
+        );
+    }
+
+    #[test]
+    fn a_merged_tool_run_keeps_its_mcp_attribution() {
+        let issue = |id: &str, server: Option<&str>| {
+            let mut call = child(
+                id,
+                harness_api::ToolKind::Other,
+                "github.issue",
+                ItemStatus::Completed,
+            );
+            call.mcp_server = server.map(str::to_owned);
+            call
+        };
+        let attributed = group(
+            "g",
+            vec![
+                issue("issue-a", Some("github")),
+                issue("issue-b", Some("github")),
+            ],
+        );
+        let row = super::activity_row(&attributed, attributed.children.clone());
+        assert_eq!(row.heading, "Called github 2 times");
+
+        let unattributed = group("g", vec![issue("issue-a", None), issue("issue-b", None)]);
+        let row = super::activity_row(&unattributed, unattributed.children.clone());
+        assert_eq!(
+            row.heading, "Ran 2 other tools",
+            "an unknown prefix is never named as a server"
+        );
+    }
+
+    #[test]
+    fn a_failed_call_is_not_folded_but_stays_in_its_row() {
+        let key = session("ses_a");
+        let read =
+            |id: &str, status: ItemStatus| child(id, harness_api::ToolKind::Read, "read", status);
+        let active = conversation(
+            key,
+            vec![group(
+                "g",
+                vec![
+                    read("ok-a", ItemStatus::Completed),
+                    read("bad", ItemStatus::Failed),
+                    read("ok-b", ItemStatus::Completed),
+                ],
+            )],
+        );
+        let rows = super::build_rows(&active, false, &[]);
+        assert_eq!(rows.len(), 1, "the failure is shown in the same row");
+        assert_eq!(
+            rows[0].nodes(false),
+            vec![
+                super::RowNode::Group {
+                    range: 0..1,
+                    edit: false
+                },
+                super::RowNode::Call(1),
+                super::RowNode::Group {
+                    range: 2..3,
+                    edit: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_growing_run_keeps_the_row_identity_of_its_first_call() {
+        let key = session("ses_a");
+        let read = |id: &str| {
+            group(
+                &format!("g-{id}"),
+                vec![child(
+                    id,
+                    harness_api::ToolKind::Read,
+                    "read",
+                    ItemStatus::Completed,
+                )],
+            )
+        };
+        let before = super::build_rows(&conversation(key.clone(), vec![read("a")]), false, &[]);
+        let after = super::build_rows(&conversation(key, vec![read("a"), read("b")]), false, &[]);
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1, "the joining call extends the same run");
+        assert_eq!(before[0].id, after[0].id);
+    }
+
+    #[test]
     fn each_file_of_one_call_resolves_to_its_own_change() {
         let child = ToolChild {
+            mcp_server: None,
             id: TranscriptItemId::from_encoded("call"),
             name: "edit".into(),
             kind: harness_api::ToolKind::Edit,
