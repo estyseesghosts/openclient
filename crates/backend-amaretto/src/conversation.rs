@@ -321,9 +321,7 @@ fn tool_kind(original: &str) -> ToolKind {
         "write_file" => ToolKind::Write,
         "edit_file" => ToolKind::Edit,
         "glob" | "grep" | "mcp_search" => ToolKind::Search,
-        // `bash` is not an Amaretto catalogue name, but the daemon's core_router
-        // test emits a tool result named `bash`, so it stays until that fixture moves.
-        "bash" | "shell" | "shell_output" => ToolKind::Shell,
+        "shell" | "shell_output" => ToolKind::Shell,
         "execute" | "repl_start" | "repl_send" | "repl_read" | "repl_stop" => ToolKind::Code,
         "webfetch" => ToolKind::Web,
         "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
@@ -4475,6 +4473,11 @@ mod result_change_tests {
 mod tool_kind_tests {
     use super::tool_kind;
     use harness_api::ToolKind;
+
+    #[test]
+    fn bash_is_not_an_amaretto_tool_name() {
+        assert!(matches!(tool_kind("bash"), ToolKind::Other));
+    }
 
     #[test]
     fn tool_kind_maps_catalogue_tools() {
