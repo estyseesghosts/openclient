@@ -779,6 +779,7 @@ impl ConversationStore {
             },
             time: ConversationTime::default(),
             children: Vec::new(),
+            changes: Vec::new(),
         })));
         Ok(true)
     }

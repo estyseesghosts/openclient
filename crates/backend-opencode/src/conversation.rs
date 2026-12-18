@@ -293,6 +293,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 state,
                 time: domain::ConversationTime::default(),
                 children: Vec::new(),
+                changes: Vec::new(),
             });
         }
     }
@@ -385,6 +386,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 },
                 time: domain::ConversationTime::default(),
                 children: Vec::new(),
+                changes: Vec::new(),
             });
             synthetic_index += 1;
         }
@@ -554,6 +556,7 @@ fn tool(
             state,
             time: time(value.time),
             children,
+            changes: Vec::new(),
         },
         children_diagnostics,
     ))

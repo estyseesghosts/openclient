@@ -452,6 +452,7 @@ fn tool_children_replace_the_parent_and_stale_targets_error() {
         },
         time: ConversationTime::default(),
         children: Vec::new(),
+        changes: Vec::new(),
     };
     store
         .apply_event(&event(
@@ -1004,6 +1005,7 @@ fn tool_over_streaming_text_still_rejects() {
         },
         time: harness_api::ConversationTime::default(),
         children: Vec::new(),
+        changes: Vec::new(),
     };
     let replaced = event(
         &s,

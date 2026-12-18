@@ -480,6 +480,7 @@ fn tool_part(
         state: ToolState::Running { input, metadata },
         time: ConversationTime::default(),
         children: Vec::new(),
+        changes: Vec::new(),
     }))
 }
 
@@ -519,6 +520,7 @@ fn assistant_entry(
                     state,
                     time: ConversationTime::default(),
                     children: Vec::new(),
+                    changes: Vec::new(),
                 }))
             }
             IrBlock::Image { .. } | IrBlock::Document { .. } => {
@@ -651,6 +653,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         },
         time: ConversationTime::default(),
         children: Vec::new(),
+        changes: Vec::new(),
     }
 }
 
@@ -698,6 +701,7 @@ fn settle_script_child(
         },
         time: ConversationTime::default(),
         children: Vec::new(),
+        changes: Vec::new(),
     };
     apply_script_result(&mut child, payload, synthesized);
     children.push(child);
@@ -1044,6 +1048,7 @@ impl<'a> Projector<'a> {
             state: ToolState::Running { input, metadata },
             time: ConversationTime::default(),
             children: Vec::new(),
+            changes: Vec::new(),
         };
         let metadata = tool_metadata_of(&tool);
         settle_tool(&mut tool, payload.is_error, &message, metadata);

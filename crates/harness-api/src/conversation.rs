@@ -12,6 +12,7 @@ use crate::identity::ItemId;
 use crate::identity::MessageId;
 use crate::identity::NativeEventId;
 use crate::identity::TurnId;
+use crate::session_values::FileDiff;
 
 /// A neutral tree for opaque provider data, such as tool input or attachments.
 /// Consumers must not treat its fields as an application-level protocol.
@@ -291,6 +292,12 @@ pub struct ToolCall {
     /// calls leave this empty. Missing on older persisted data.
     #[serde(default)]
     pub children: Vec<ToolCall>,
+    /// File changes this call made, typed by the backend adapter from the
+    /// server's own change report (opencode `metadata.files`, amaretto's
+    /// structured result diff). Empty when the harness reported none; never
+    /// synthesized from edit input. Missing on older persisted data.
+    #[serde(default)]
+    pub changes: Vec<FileDiff>,
 }
 
 /// Vector order is native part order; no sorting by content kind is permitted.
@@ -885,6 +892,7 @@ mod tests {
             },
             time: ConversationTime::default(),
             children,
+            changes: Vec::new(),
         }
     }
 

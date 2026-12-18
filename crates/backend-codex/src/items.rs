@@ -161,6 +161,7 @@ fn tool(
         state,
         time,
         children: Vec::new(),
+        changes: Vec::new(),
     }))
 }
 

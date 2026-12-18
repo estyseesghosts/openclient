@@ -28,8 +28,9 @@ pub struct FileDiff {
     pub additions: u64,
     /// Deleted line count.
     pub deletions: u64,
-    /// Change kind.
-    #[serde(default)]
+    /// Change kind. A missing status deserializes as [`FileStatus::Unknown`],
+    /// never as a guessed `Modified`.
+    #[serde(default = "FileStatus::unknown")]
     pub status: FileStatus,
     /// Whether the server truncated or omitted further changes.
     #[serde(default)]
@@ -37,7 +38,7 @@ pub struct FileDiff {
 }
 
 /// Change kind for one file.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileStatus {
     /// New file.
@@ -45,11 +46,19 @@ pub enum FileStatus {
     /// Removed file.
     Deleted,
     /// Existing file changed.
-    #[default]
     Modified,
     /// A future status this client does not interpret.
     #[serde(other)]
     Unknown,
+}
+
+impl FileStatus {
+    /// The serde default for a missing status: the change kind is not known,
+    /// so it is reported as `Unknown` rather than assumed.
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self::Unknown
+    }
 }
 
 /// Server-owned goal state for one session.

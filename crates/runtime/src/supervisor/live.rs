@@ -721,6 +721,7 @@ mod tests {
             },
             time: harness_api::ConversationTime::default(),
             children: Vec::new(),
+            changes: Vec::new(),
         };
         let change = ConversationChange::EntryStarted(assistant_entry(vec![ContentPart::Tool(
             Box::new(tool),

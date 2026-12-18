@@ -1961,6 +1961,7 @@ mod tests {
             state,
             time: ConversationTime::default(),
             children,
+            changes: Vec::new(),
         }
     }
 
@@ -2903,6 +2904,7 @@ mod tests {
                 content: vec![harness_api::ToolContent::Text("ok".into())],
                 metadata: DataValue::Null,
             },
+            changes: Vec::new(),
             children: Vec::new(),
         }))
     }

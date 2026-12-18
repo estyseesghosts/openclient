@@ -795,6 +795,7 @@ mod tests {
             },
             time: ConversationTime::default(),
             children: Vec::new(),
+            changes: Vec::new(),
         }
     }
 
@@ -1034,6 +1035,7 @@ mod tests {
             },
             time: ConversationTime::default(),
             children: Vec::new(),
+            changes: Vec::new(),
         };
         let child = build_child(&tool, TranscriptItemId::from_encoded("failed"));
         assert_eq!(child.status, ItemStatus::Failed);

@@ -520,6 +520,7 @@ mod tests {
                     metadata: DataValue::Null,
                 },
                 children,
+                changes: Vec::new(),
             }
         }
         let session = SessionKey::new(
