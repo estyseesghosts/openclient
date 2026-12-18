@@ -166,6 +166,77 @@ pub fn add_amaretto_request(
     store_amaretto_profile(store, request)
 }
 
+/// Replaces the name, daemon socket and working folder of a stored Amaretto
+/// profile. The identity is kept. A socket change is an endpoint change, so
+/// the caller must reconnect the profile before it takes effect.
+///
+/// Returns `Ok(false)` when `server` is not a stored Amaretto profile.
+///
+/// # Errors
+///
+/// Returns the errors of [`add_amaretto_request`] when the request is refused,
+/// and [`ProfileError::Storage`] when the profile cannot be read or written.
+pub fn update_amaretto_request(
+    store: &Store,
+    server: ServerId,
+    request: &AmarettoRequest,
+) -> Result<bool, ProfileError> {
+    let launch = validate(request)?;
+    let _lock = store.lock_profile_operations()?;
+    let snapshot = store.profile_snapshot(server)?;
+    let Some(mut profile) = snapshot.profile.clone() else {
+        return Ok(false);
+    };
+    if profile.harness != HarnessKind::Amaretto {
+        return Ok(false);
+    }
+    let alias = request
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .unwrap_or("Amaretto")
+        .to_owned();
+    profile.alias = Some(crate::pairing::unique_alias(store, server, &alias)?);
+    profile.amaretto = Some(launch);
+    store.compare_and_put_profile(server, &snapshot, &profile)?;
+    Ok(true)
+}
+
+fn autoconnect_preference(server: ServerId) -> String {
+    format!("profiles.amaretto.disconnected.{server}")
+}
+
+/// Records whether this Amaretto profile connects when Sandcat starts. The
+/// preference stores the disconnected state, so a profile saved before the
+/// preference existed keeps connecting at launch, as it always did.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the preference cannot be written.
+pub fn set_amaretto_autoconnect(
+    store: &Store,
+    server: ServerId,
+    enabled: bool,
+) -> Result<(), ProfileError> {
+    let value = if enabled { "off" } else { "on" };
+    store.put_preference(&autoconnect_preference(server), value)?;
+    Ok(())
+}
+
+/// Whether this Amaretto profile connects when Sandcat starts. Absent or
+/// unrecognised values mean it does.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the preference cannot be read.
+pub fn amaretto_autoconnect(store: &Store, server: ServerId) -> Result<bool, ProfileError> {
+    Ok(store
+        .preference(&autoconnect_preference(server))?
+        .as_deref()
+        != Some("on"))
+}
+
 /// Every Amaretto profile, newest first.
 ///
 /// # Errors
@@ -241,6 +312,67 @@ mod tests {
         assert!(amaretto_connector(&store, ServerId::new())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn updating_keeps_the_identity_and_replaces_the_launch_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("profiles.redb")).unwrap();
+        let first_socket = directory.path().join("first.sock");
+        let server = add_amaretto_profile(&store, &first_socket, directory.path()).unwrap();
+        let other = directory.path().join("work");
+        std::fs::create_dir(&other).unwrap();
+        let second_socket = directory.path().join("second.sock");
+        let updated = update_amaretto_request(
+            &store,
+            server,
+            &AmarettoRequest {
+                alias: Some("Lab daemon".into()),
+                socket: second_socket.clone(),
+                working_directory: other.clone(),
+                environment: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert!(updated);
+        let listed = amaretto_profiles(&store).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].server(), server);
+        assert_eq!(listed[0].alias(), Some("Lab daemon"));
+        let launch = listed[0].profile().amaretto.clone().unwrap();
+        assert_eq!(launch.socket, second_socket.to_str().unwrap());
+        assert_eq!(launch.working_directory, other.to_str().unwrap());
+    }
+
+    #[test]
+    fn updating_an_unknown_or_non_amaretto_server_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("profiles.redb")).unwrap();
+        let request = AmarettoRequest {
+            alias: None,
+            socket: directory.path().join("amaretto.sock"),
+            working_directory: directory.path().to_path_buf(),
+            environment: BTreeMap::new(),
+        };
+        assert!(!update_amaretto_request(&store, ServerId::new(), &request).unwrap());
+        assert!(amaretto_profiles(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_amaretto_profile_connects_at_launch_until_disconnected() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("profiles.redb")).unwrap();
+        let server = add_amaretto_profile(
+            &store,
+            &directory.path().join("amaretto.sock"),
+            directory.path(),
+        )
+        .unwrap();
+        assert!(amaretto_autoconnect(&store, server).unwrap());
+        set_amaretto_autoconnect(&store, server, false).unwrap();
+        assert!(!amaretto_autoconnect(&store, server).unwrap());
+        set_amaretto_autoconnect(&store, server, true).unwrap();
+        assert!(amaretto_autoconnect(&store, server).unwrap());
     }
 
     #[test]
