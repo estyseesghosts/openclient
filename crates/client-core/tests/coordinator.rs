@@ -212,11 +212,11 @@ async fn removing_a_server_refuses_actions_without_dispatching() {
     client.attach(handle.clone());
     client.select_server(server).expect("select server");
     client.detach(server);
-    let error =
-        match client.prepare_prompt(&a, ComposerAction::Send, "lost".to_owned(), prompt("lost")) {
-            Ok(_) => panic!("a detached server cannot prepare an action"),
-            Err(error) => error,
-        };
+    let Err(error) =
+        client.prepare_prompt(&a, ComposerAction::Send, "lost".to_owned(), prompt("lost"))
+    else {
+        panic!("a detached server cannot prepare an action");
+    };
     assert_eq!(error, ActionBlocked::ServerNotAttached(server));
 
     handle
@@ -621,12 +621,12 @@ mod plain_fork {
     use std::sync::Arc;
     use std::sync::Mutex;
 
-    pub type Forks = Arc<Mutex<Vec<Option<MessageId>>>>;
+    pub(crate) type Forks = Arc<Mutex<Vec<Option<MessageId>>>>;
     /// Backend rewind calls, in order: `stage:<message>`, `commit`, `clear`.
-    pub type Rewinds = Arc<Mutex<Vec<String>>>;
+    pub(crate) type Rewinds = Arc<Mutex<Vec<String>>>;
 
     #[derive(Debug)]
-    pub struct PlainFork {
+    pub(crate) struct PlainFork {
         pub forks: Forks,
         pub rewinds: Rewinds,
     }

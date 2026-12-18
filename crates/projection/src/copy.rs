@@ -133,13 +133,13 @@ pub fn copy_candidates<T: Borrow<TranscriptItem>>(
             }
             out.push(&item.id, CopyKind::Message, text, source);
         }
-        ItemKind::Tool | ItemKind::Skill => tool_like(&mut out, &item.id, item_parts(item)),
+        ItemKind::Tool | ItemKind::Skill => tool_like(&mut out, &item.id, &item_parts(item)),
         ItemKind::ToolGroup => {
             for child in &item.children {
                 tool_like(
                     &mut out,
                     &child.id,
-                    Parts {
+                    &Parts {
                         body: &child.body,
                         failed: child.failed(),
                         truncated: child.truncated,
@@ -247,7 +247,7 @@ fn item_parts(item: &TranscriptItem) -> Parts<'_> {
     }
 }
 
-fn tool_like(out: &mut Candidates<'_>, id: &TranscriptItemId, parts: Parts<'_>) {
+fn tool_like(out: &mut Candidates<'_>, id: &TranscriptItemId, parts: &Parts<'_>) {
     let source = preview_source(parts.truncated, parts.recoverable);
     let kind = if parts.failed {
         CopyKind::Error

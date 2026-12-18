@@ -44,6 +44,10 @@ impl<D> ClientCoordinator<D> {
     ///
     /// The captured origin identifies the draft that a successful result may
     /// clear. The prompt-only `resume` field is not sent by named commands.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_named_command(
         &mut self,
         session: &SessionKey,
@@ -55,6 +59,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares a named command against a previously displayed session binding.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_captured_named_command(
         &mut self,
         captured: SessionActionTarget,
@@ -76,6 +84,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares a compaction of the intended session.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_compaction(
         &mut self,
         session: &SessionKey,
@@ -92,6 +104,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Captures one shell command for the session's own server.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_shell(
         &mut self,
         session: &SessionKey,
@@ -117,6 +133,10 @@ impl<D> ClientCoordinator<D> {
     /// unattached server falls back to the fail-closed default policy,
     /// which is likewise plain text. Callers holding an explicit policy
     /// keep using `draft_references_with_policy` directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the boxed [`RefusedReference`] for the first reference in `text` that cannot be sent, such as a span that does not map to UTF-16 offsets.
     pub fn draft_references(
         &self,
         session: &SessionKey,
@@ -184,6 +204,10 @@ impl<D> ClientCoordinator<D> {
     /// Only the reported history-revert model prepares one, and only
     /// while the harness offers `Feature::HistoryRevert`; anything else
     /// is refused here rather than sent to a harness that cannot do it.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state. [`ActionBlocked::UnsupportedFeature`] if the harness does not support history revert.
     pub fn prepare_history_revert(
         &mut self,
         session: &SessionKey,
@@ -258,6 +282,10 @@ impl<D> ClientCoordinator<D> {
     /// refuse on a harness whose reported rewind `model` does not go
     /// through the backend stage/commit mechanism: there is no staged
     /// state to commit or clear there.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_revert_commit(
         &mut self,
         session: &SessionKey,
@@ -279,6 +307,10 @@ impl<D> ClientCoordinator<D> {
     /// conversation-only choice forks without restoring. The outcome
     /// of a conflicting commit names the blocking files typed, so
     /// this retry never parses them out of a reason string.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_revert_commit_with_options(
         &mut self,
         session: &SessionKey,
@@ -297,6 +329,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares cancellation of the staged revert.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_revert_clear(
         &mut self,
         session: &SessionKey,
@@ -309,6 +345,10 @@ impl<D> ClientCoordinator<D> {
     /// the session's harness reported (for fork-checkpoint, the commit
     /// that forks and restores). An unattached server has no reported
     /// model and refuses rather than assuming a backend stage.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_revert_commit_reported(
         &mut self,
         session: &SessionKey,
@@ -322,6 +362,10 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares that commit under explicit RewindOptions and the
     /// model the session's harness reported.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_revert_commit_reported_with_options(
         &mut self,
         session: &SessionKey,
@@ -337,6 +381,10 @@ impl<D> ClientCoordinator<D> {
     /// Prepares cancellation of the backend-staged revert under the
     /// reported model. An unattached server refuses rather than
     /// assuming a backend stage.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_revert_clear_reported(
         &mut self,
         session: &SessionKey,
@@ -368,6 +416,10 @@ impl<D> ClientCoordinator<D> {
     ///
     /// An already-viewed or never-idle candidate is refused locally. The
     /// receipt is scoped to the captured connection and is never replayed.
+    ///
+    /// # Errors
+    ///
+    /// [`ViewBlocked::AlreadyViewed`] if the candidate was already viewed, [`ViewBlocked::NoIdleTransition`] if the server reported no finite idle transition, or [`ViewBlocked::Action`] wrapping the [`ActionBlocked`] from the session target.
     pub fn prepare_mark_view(
         &mut self,
         candidate: ViewCandidate,
@@ -391,6 +443,10 @@ impl<D> ClientCoordinator<D> {
     /// The job identity must come from the server's job inventory; the runtime
     /// revalidates the captured target before sending. A stale target cannot be
     /// silently retargeted to another session.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_job_cancel(
         &mut self,
         session: &SessionKey,
@@ -412,6 +468,10 @@ impl<D> ClientCoordinator<D> {
     ///
     /// The server remains authoritative about whether the item exists and can
     /// be changed. A stale target cannot be silently retargeted to a new route.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_queue_mutation(
         &mut self,
         session: &SessionKey,
@@ -422,6 +482,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares an inbox change against a previously displayed session binding.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state. [`ActionBlocked::UnsupportedFeature`] if the harness does not support the inbox.
     pub fn prepare_captured_queue_mutation(
         &mut self,
         captured: SessionActionTarget,
@@ -441,6 +505,10 @@ impl<D> ClientCoordinator<D> {
     /// The server remains responsible for classifying creation while offline or
     /// reconnecting. A successful creation only changes the visible route when
     /// its captured navigation intent is still eligible.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if `server` is not attached.
     pub fn prepare_create_session(
         &mut self,
         server: ServerId,
@@ -463,6 +531,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Captures a session binding for an action requiring later confirmation.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn capture_session_action(
         &self,
         session: &SessionKey,
@@ -480,6 +552,10 @@ impl<D> ClientCoordinator<D> {
     ///
     /// Forking also captures the current route so the completion cannot steer a
     /// window after navigation or a connection replacement.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_session_mutation(
         &mut self,
         session: &SessionKey,
@@ -490,6 +566,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares a deferred mutation only while its captured authority remains current.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_captured_session_mutation(
         &mut self,
         captured: SessionActionTarget,

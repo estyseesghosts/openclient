@@ -188,7 +188,8 @@ async fn a_verified_grandchild_answers_while_the_parent_stays_displayed() {
     let prepared = client
         .prepare_permission_reply(&parent, &child_request, PermissionReply::Once)
         .expect("verified child may answer");
-    let _ = prepared.dispatch().await;
+    // The reply is checked through the fake server state below.
+    drop(prepared.dispatch().await);
     let replies = fake.state().lock().await.permission_replies.clone();
     assert_eq!(
         replies

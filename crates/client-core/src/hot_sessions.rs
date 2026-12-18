@@ -19,6 +19,7 @@ use runtime::ChildrenOutcome;
 use runtime::ServerHandle;
 use runtime::SessionViewError;
 use runtime::SessionViewSnapshot;
+use std::fmt;
 use tokio::sync::watch;
 
 /// A live view of one hot session.
@@ -57,6 +58,12 @@ pub struct HotSessions {
     capacity: usize,
     order: VecDeque<SessionKey>,
     views: HashMap<SessionKey, SessionView>,
+}
+
+impl fmt::Debug for HotSessions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotSessions").finish_non_exhaustive()
+    }
 }
 
 impl HotSessions {

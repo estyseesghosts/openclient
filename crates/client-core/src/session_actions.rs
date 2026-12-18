@@ -14,6 +14,7 @@ use crate::navigation::NavigationIntent;
 use crate::operation::OperationId;
 use crate::operation::OperationKind;
 use crate::operation::OperationOutcome;
+use std::fmt;
 
 /// A session binding captured when the reader starts a deferred action.
 ///
@@ -23,6 +24,13 @@ use crate::operation::OperationOutcome;
 pub struct SessionActionTarget {
     pub(crate) target: OperationTarget,
     pub(crate) handle: ServerHandle,
+}
+
+impl fmt::Debug for SessionActionTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionActionTarget")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionActionTarget {
@@ -53,6 +61,13 @@ pub struct PreparedCreateSession {
     model: Option<ModelRef>,
     title: Option<String>,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedCreateSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedCreateSession")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedCreateSession {
@@ -133,6 +148,13 @@ pub struct PreparedSessionMutation {
     mutation: SessionMutation,
     intent: Option<NavigationIntent>,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedSessionMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedSessionMutation")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedSessionMutation {

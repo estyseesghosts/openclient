@@ -155,6 +155,12 @@ pub struct ServerSet {
     servers: BTreeMap<ServerId, ServerHandle>,
 }
 
+impl fmt::Debug for ServerSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerSet").finish_non_exhaustive()
+    }
+}
+
 impl ServerSet {
     /// Creates an empty set.
     #[must_use]
@@ -226,6 +232,10 @@ impl ServerSet {
     /// The target is derived from the owning server's latest catalog and
     /// connection epoch. It is not derived from the displayed conversation, so
     /// B can be mutated while A is visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn action_target(&self, session: &SessionKey) -> Result<OperationTarget, ActionBlocked> {
         let handle = self
             .handle(session.server())
@@ -244,6 +254,10 @@ impl ServerSet {
     }
 
     /// Resolves the target and refuses a conversation that must reconcile.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn ready_action_target(
         &self,
         session: &SessionKey,

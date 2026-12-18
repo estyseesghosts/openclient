@@ -281,6 +281,10 @@ impl GoalPlan {
     }
 
     /// Reads a stored document, checking its version, owner and tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::Malformed`] if `body` is not valid plan JSON, [`PlanError::NewerSchema`] if its version is newer than this client reads, [`PlanError::WrongOwner`] if it belongs to another session, or a task-graph error from its checks: [`PlanError::DuplicateTask`], [`PlanError::MissingDependency`], or [`PlanError::Cycle`].
     pub fn decode(owner: &SessionKey, body: &str) -> Result<Self, PlanError> {
         #[derive(Deserialize)]
         struct Version {
@@ -300,11 +304,19 @@ impl GoalPlan {
     }
 
     /// The stored form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::Malformed`] if the plan cannot be serialized.
     pub fn encode(&self) -> Result<String, PlanError> {
         serde_json::to_string(self).map_err(|_| PlanError::Malformed)
     }
 
     /// Applies one change, leaving the document untouched when refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::NoSteps`] for an edit with no steps, [`PlanError::NoProposal`] when accepting or discarding without a proposal, [`PlanError::NoTask`] when a task the edit names is not in the plan, or a task-graph error from rewriting the tasks.
     pub fn apply(&mut self, edit: &PlanEdit) -> Result<(), PlanError> {
         match edit {
             PlanEdit::SetCriteria(criteria) => {

@@ -34,6 +34,7 @@ use identity::SessionKey;
 use identity::ToolCallId;
 
 /// Materialized transcript with stable identities.
+#[derive(Debug)]
 pub struct Projection {
     session: SessionKey,
     items: Vec<Arc<TranscriptItem>>,
@@ -49,6 +50,7 @@ pub struct Projection {
     mcp_servers: std::collections::BTreeSet<String>,
 }
 
+#[derive(Debug)]
 struct RawMessage {
     revision: ConversationRevision,
     rows: Vec<Arc<TranscriptItem>>,
@@ -775,7 +777,7 @@ fn project_assistant(
                         item.clone(),
                         message.cloned(),
                         vec![child],
-                        &model,
+                        model.as_ref(),
                     ));
                 }
             }
@@ -803,7 +805,7 @@ fn tool_group(
     item: ItemId,
     message: Option<DomainMessageId>,
     children: Vec<ToolChild>,
-    model: &Option<ObservedModel>,
+    model: Option<&ObservedModel>,
 ) -> TranscriptItem {
     let first = children.first().expect("a tool group has a child");
     let heading = if children.len() == 1 {
@@ -866,7 +868,7 @@ fn tool_group(
         has_full_content: false,
         truncated,
         shell_id: None,
-        model: model.clone(),
+        model: model.cloned(),
         children,
         diffs,
         created_ms: None,
@@ -1281,7 +1283,7 @@ mod tests {
         session: &SessionKey,
         message: Option<MessageKey>,
         children: Vec<ToolChild>,
-        model: &Option<ObservedModel>,
+        model: Option<&ObservedModel>,
     ) -> TranscriptItem {
         let message = message.expect("group fixture has a message");
         let item =
@@ -2475,15 +2477,15 @@ mod tests {
             &session,
             Some(message.clone()),
             vec![child(false, true)],
-            &None,
+            None,
         );
         let truncated = legacy_tool_group(
             &session,
             Some(message.clone()),
             vec![child(true, true)],
-            &None,
+            None,
         );
-        let partial = legacy_tool_group(&session, Some(message), vec![child(false, false)], &None);
+        let partial = legacy_tool_group(&session, Some(message), vec![child(false, false)], None);
         assert_ne!(base.content_rev, truncated.content_rev);
         assert_ne!(base.content_rev, partial.content_rev);
         assert!(truncated.truncated);
@@ -2528,7 +2530,7 @@ mod tests {
                     has_full_content: true,
                     truncated: false,
                 }],
-                &None,
+                None,
             )
             .content_rev
         };

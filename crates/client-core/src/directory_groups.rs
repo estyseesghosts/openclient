@@ -62,6 +62,10 @@ impl<'a> DirectoryGroup<'a> {
 
     /// The member that supplies the group's spelling and locality.
     #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the group has no projects, which the constructor rejects.
     pub fn first(&self) -> &'a OverviewProject {
         self.projects
             .first()
@@ -126,6 +130,10 @@ fn key(project: &OverviewProject) -> DirectoryKey {
 impl SessionOverview {
     /// Projects grouped by directory, most recently active first.
     #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a group is created without its first project, which the grouping loop never produces.
     pub fn directory_groups(&self) -> Vec<DirectoryGroup<'_>> {
         let mut groups: Vec<DirectoryGroup<'_>> = Vec::new();
         let mut seen: HashMap<DirectoryKey, usize> = HashMap::new();

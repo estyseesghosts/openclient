@@ -100,6 +100,10 @@ impl FormEditorState {
     /// Rejects a payload whose own session or form id disagrees with
     /// the key, so an adapter mismatch cannot silently edit and answer
     /// under the wrong qualified session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::WrongSession`] if the payload's session differs from the key's session, and [`InteractionError::WrongForm`] if the payload's form id differs from the key's id.
     pub fn new(key: FormKey, form: &FormInfo) -> Result<Self, InteractionError> {
         if form.session_id != *key.session().session() {
             return Err(InteractionError::WrongSession);
@@ -115,6 +119,10 @@ impl FormEditorState {
     /// Rejects a payload whose form id disagrees with the key. A
     /// location form's payload session is the wire placeholder, not an
     /// owner, so only its id is checked here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::WrongForm`] if the payload's form id differs from the key's id.
     pub fn new_location(key: LocationFormKey, form: &FormInfo) -> Result<Self, InteractionError> {
         if form.id != *key.id() {
             return Err(InteractionError::WrongForm);
@@ -215,6 +223,10 @@ impl FormEditorState {
     /// A select field takes free text here too, for its custom-text
     /// answer when it allows one; validation still rejects text it did
     /// not declare.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, and [`InteractionError::WrongType`] if the field is not a string or select field.
     pub fn set_text(&mut self, key: &str, value: String) -> Result<(), InteractionError> {
         self.require_kinds(key, &["string", "select"], "string or select")?;
         self.values.insert(key.to_owned(), FormValue::Text(value));
@@ -222,6 +234,10 @@ impl FormEditorState {
     }
 
     /// Sets a floating-point value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, and [`InteractionError::WrongType`] if the field is not a number field.
     pub fn set_number(&mut self, key: &str, value: f64) -> Result<(), InteractionError> {
         self.require_kind(key, "number")?;
         self.values.insert(key.to_owned(), FormValue::Number(value));
@@ -229,6 +245,10 @@ impl FormEditorState {
     }
 
     /// Sets an integer value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, and [`InteractionError::WrongType`] if the field is not an integer field.
     pub fn set_integer(&mut self, key: &str, value: i64) -> Result<(), InteractionError> {
         self.require_kind(key, "integer")?;
         self.values
@@ -237,6 +257,10 @@ impl FormEditorState {
     }
 
     /// Sets a boolean value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, and [`InteractionError::WrongType`] if the field is not a boolean field.
     pub fn set_boolean(&mut self, key: &str, value: bool) -> Result<(), InteractionError> {
         self.require_kind(key, "boolean")?;
         self.values
@@ -245,6 +269,10 @@ impl FormEditorState {
     }
 
     /// Selects one declared option for a string or select field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, [`InteractionError::WrongType`] if the field is not a string or select field, and [`InteractionError::InvalidOption`] if `value` is not a declared option and the field does not accept custom values.
     pub fn set_selection(&mut self, key: &str, value: String) -> Result<(), InteractionError> {
         let field = self.require_kinds(key, &["string", "select"], "string or select")?;
         self.require_option(field, &value)?;
@@ -254,6 +282,10 @@ impl FormEditorState {
     }
 
     /// Replaces the selected options of a multiselect field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, [`InteractionError::WrongType`] if the field is not a multiselect field, and [`InteractionError::InvalidOption`] if any value is not a declared option and the field does not accept custom values.
     pub fn set_multiselect(
         &mut self,
         key: &str,
@@ -269,6 +301,10 @@ impl FormEditorState {
     }
 
     /// Adds or removes one option of a multiselect field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, [`InteractionError::UnknownField`] if no field has `key`, [`InteractionError::UnsupportedFieldKind`] if the field's kind is not supported, [`InteractionError::WrongType`] if the field is not a multiselect field, and [`InteractionError::InvalidOption`] if `value` is not a declared option and the field does not accept custom values.
     pub fn toggle_multiselect(&mut self, key: &str, value: String) -> Result<(), InteractionError> {
         let field = self.require_kind(key, "multiselect")?;
         self.require_option(field, &value)?;
@@ -287,6 +323,10 @@ impl FormEditorState {
     }
 
     /// Clears one field's answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, and [`InteractionError::UnknownField`] if no field has `key`.
     pub fn clear(&mut self, key: &str) -> Result<(), InteractionError> {
         self.ensure_editable()?;
         if !self.fields.iter().any(|field| field.key == key) {
@@ -308,11 +348,23 @@ impl FormEditorState {
     }
 
     /// Validates the current answer without changing the submission state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure from `validate_form_answer`: a missing or
+    /// empty required field, a value of the wrong type or outside a field's
+    /// declared options, an answer key that names no field, an invalid
+    /// visibility condition, or an active external field this client cannot
+    /// complete.
     pub fn validate(&self) -> Result<(), InteractionError> {
         validate_form_answer(&self.fields, &self.answer())
     }
 
     /// Returns fields visible for the editor's current values in schema order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::InvalidCondition`] if a field's visibility condition cannot be evaluated against the current values.
     pub fn visible_fields(&self) -> Result<Vec<&FormField>, InteractionError> {
         let active = validation::active_fields(&self.fields, &self.answer())?;
         Ok(self
@@ -328,6 +380,10 @@ impl FormEditorState {
     /// editor in [`FormSubmissionState::Editing`] so the user can correct it.
     /// A second call while an answer is in flight is rejected instead of
     /// dispatching a duplicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] once the form is settled or cancelled, [`InteractionError::AlreadyAnswering`] while an answer is in flight, or the first validation failure described in [`Self::validate`]. A validation failure is also stored in [`Self::last_error`].
     pub fn begin_submit(&mut self) -> Result<FormAnswer, InteractionError> {
         self.ensure_editable()?;
         let answer = match validation::prepare_form_answer(&self.fields, self.answer()) {

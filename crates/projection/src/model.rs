@@ -118,6 +118,10 @@ impl TranscriptItem {
     /// `key` names the row within `session`, so the same key always yields the
     /// same identity. The row is never sent to the server and carries no message
     /// id. Fails when `key` cannot form a valid item identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`harness_api::ItemIdError`] if `key` cannot form a valid item identity.
     pub fn local_user_text(
         session: &SessionKey,
         key: &str,

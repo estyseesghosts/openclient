@@ -30,6 +30,10 @@ pub enum ActionBlocker {
 /// This is the portable "is the session ready?" decision. Renderers map the
 /// blocker to a notice or disabled command; they do not re-derive readiness
 /// from status strings or a spinner.
+///
+/// # Errors
+///
+/// Returns [`ActionBlocker::Connecting`] while the server is connecting or has no snapshot, [`ActionBlocker::Offline`] when it is not ready, [`ActionBlocker::NoSession`] when no session is active, or [`ActionBlocker::NeedsReconciliation`] when the session must be reconciled first.
 pub fn ready_action_target(
     snapshot: Option<&ServerSnapshot>,
 ) -> Result<OperationTarget, ActionBlocker> {

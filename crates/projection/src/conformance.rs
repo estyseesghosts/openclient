@@ -31,11 +31,15 @@ use crate::TranscriptItem;
 
 /// Fixed identity for the shared fixture. Tests are deterministic across
 /// renderers because both decode the same UUID spelling.
-pub const FIXTURE_SERVER_ID: &str = "11111111-1111-4111-8111-111111111111";
+pub(crate) const FIXTURE_SERVER_ID: &str = "11111111-1111-4111-8111-111111111111";
 /// Fixed upstream session identity for the shared fixture.
-pub const FIXTURE_SESSION_ID: &str = "ses_conformance";
+pub(crate) const FIXTURE_SESSION_ID: &str = "ses_conformance";
 
 /// Builds the qualified fixture session.
+///
+/// # Panics
+///
+/// Panics if either fixture constant stops parsing. Both are literals that parse today.
 #[must_use]
 pub fn fixture_session() -> SessionKey {
     let server = FIXTURE_SERVER_ID
@@ -50,6 +54,10 @@ pub fn fixture_session() -> SessionKey {
 /// The content is synthetic: no real prompt, credential or tool output is
 /// copied into fixtures. It intentionally contains a reasoning part, prose and
 /// a folded tool run. The trailing idle marker is reconciled but emits no row.
+///
+/// # Errors
+///
+/// Returns `Err` with the message of the first fixture entry whose identity or content fails to build.
 pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
     let session = fixture_session();
     let entry = |id: &str, created: f64, completed: Option<f64>, content| {
@@ -185,7 +193,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
 
 /// Stable label for one semantic row family.
 #[must_use]
-pub const fn kind_label(kind: ItemKind) -> &'static str {
+pub(crate) const fn kind_label(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::UserText => "user",
         ItemKind::AssistantText => "text",
@@ -234,6 +242,10 @@ pub enum PlaybackFault {
 /// applied last, modelling the reconciliation every renderer must perform
 /// after duplicates or reordering. This function never reads a network or a
 /// renderer widget.
+///
+/// # Errors
+///
+/// Returns `Err` if a playback fault names an index outside `messages`, or if an entry's identity or content cannot be rebuilt; the error is the message of the failing conversion.
 pub fn replay(
     messages: Vec<ConversationEntry>,
     faults: &[PlaybackFault],
@@ -293,6 +305,10 @@ pub fn trace(items: &[Arc<TranscriptItem>]) -> ConformanceTrace {
 }
 
 /// Reports any difference between a renderer trace and the canonical fixture.
+///
+/// # Panics
+///
+/// Panics if the canonical fixture fails to decode or its canonical replay fails. Both are fixed inputs.
 #[must_use]
 pub fn conformance_errors(actual: &ConformanceTrace) -> Vec<String> {
     let expected = replay(fixture_messages().expect("the fixture decodes"), &[])

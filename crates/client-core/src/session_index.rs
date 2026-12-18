@@ -22,6 +22,7 @@ use runtime::SessionSummary;
 /// from the index (or names the session itself) makes the session a root; a
 /// cycle cannot create a root and callers should still guard recursion with a
 /// `seen` set.
+#[derive(Debug)]
 pub struct SessionIndex<'a> {
     sessions: &'a [SessionSummary],
     by_key: HashMap<SessionKey, usize>,

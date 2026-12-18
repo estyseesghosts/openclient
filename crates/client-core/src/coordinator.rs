@@ -69,6 +69,7 @@ use crate::overview_coordinator::OverviewCoordinator;
 use crate::selection::SessionSelection;
 use crate::server_set::ActionBlocked;
 use crate::server_set::ServerSet;
+use std::fmt;
 
 /// A prompt retired without a server outcome. Its draft is never restored or
 /// resent automatically.
@@ -354,6 +355,12 @@ pub struct ClientCoordinator<D> {
     overview: OverviewCoordinator,
 }
 
+impl<D> fmt::Debug for ClientCoordinator<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCoordinator").finish_non_exhaustive()
+    }
+}
+
 impl<D> ClientCoordinator<D> {
     /// Creates an empty coordinator.
     #[must_use]
@@ -592,6 +599,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Classifies an attached server for overview presentation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::ServerNotAttached`] if `server` is not attached.
     pub fn set_server_locality(
         &mut self,
         server: ServerId,
@@ -659,6 +670,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Selects one conversation without changing another server or session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::ServerNotAttached`] if the selection's server is not attached, or [`ActionBlocked::UnknownSession`] if the selection names a session the server does not know.
     pub fn select(
         &mut self,
         selection: SessionSelection,
@@ -684,6 +699,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Selects a server without selecting one of its conversations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::ServerNotAttached`] if `server` is not attached.
     pub fn select_server(&mut self, server: ServerId) -> Result<RouteGeneration, ActionBlocked> {
         if !self.servers.contains(server) {
             return Err(ActionBlocked::ServerNotAttached(server));
@@ -697,11 +716,19 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Resolves one session's authoritative target from its owning server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn action_target(&self, session: &SessionKey) -> Result<OperationTarget, ActionBlocked> {
         self.servers.ready_action_target(session)
     }
 
     /// Captures the current binding for session inspection, paging and tool control.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn session_access(
         &self,
         session: &SessionKey,
@@ -748,6 +775,10 @@ impl<D> ClientCoordinator<D> {
     /// Validation uses the intended session's owning server, not the currently
     /// displayed conversation. The draft enters admission when dispatch is
     /// started, so abandoning preparation leaves no pending operation.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_prompt(
         &mut self,
         session: &SessionKey,
@@ -801,6 +832,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares an interrupt for one session.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_interrupt(
         &mut self,
         session: &SessionKey,
@@ -824,6 +859,10 @@ impl<D> ClientCoordinator<D> {
     ///
     /// The target is captured before dispatch; a later navigation cannot
     /// retarget the answer to another conversation.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_side_question(
         &mut self,
         session: &SessionKey,
@@ -847,6 +886,10 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares a permission reply for a request owned by the displayed session
     /// or one of its descendants.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_permission_reply(
         &mut self,
         displayed: &SessionKey,
@@ -876,6 +919,10 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares a form reply for a request owned by the displayed session or one
     /// of its descendants.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_form_reply(
         &mut self,
         displayed: &SessionKey,
@@ -905,6 +952,10 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares cancellation of a form owned by the displayed session or one of
     /// its descendants.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_form_cancel(
         &mut self,
         displayed: &SessionKey,
@@ -933,6 +984,10 @@ impl<D> ClientCoordinator<D> {
 
     /// Prepares an answer to a location-owned form against the connection it
     /// was observed on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::StaleLocation`] if the form is no longer current on its connection, and the connection errors for the form's server, such as [`ActionBlocked::ServerNotAttached`].
     pub fn prepare_location_form_reply(
         &mut self,
         form: &LocationFormView,
@@ -951,6 +1006,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares cancellation of a location-owned form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionBlocked::StaleLocation`] if the form is no longer current on its connection, and the connection errors for the form's server, such as [`ActionBlocked::ServerNotAttached`].
     pub fn prepare_location_form_cancel(
         &mut self,
         form: &LocationFormView,
@@ -1022,6 +1081,10 @@ impl<D> ClientCoordinator<D> {
     /// When that catalog is not loaded, the result is an explicit
     /// [`ActionBlocked::CatalogUnavailable`] rather than a guess that uses the
     /// displayed conversation's catalog.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::NotSelectable`] if the model cannot be selected in the session's current state.
     pub fn prepare_switch_model(
         &mut self,
         session: &SessionKey,
@@ -1066,6 +1129,10 @@ impl<D> ClientCoordinator<D> {
     }
 
     /// Prepares an agent switch for one intended session.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::NotSelectable`] if the agent cannot be selected in the session's current state.
     pub fn prepare_switch_agent(
         &mut self,
         session: &SessionKey,

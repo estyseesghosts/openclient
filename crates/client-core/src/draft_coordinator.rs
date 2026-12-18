@@ -113,6 +113,7 @@ impl<D> DraftCoordinator<D> {
     }
 
     /// Decides where outgoing composer text belongs during a session change.
+    #[must_use]
     pub fn transfer(
         previous: Option<&SessionKey>,
         current: Option<&SessionKey>,

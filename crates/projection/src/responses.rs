@@ -237,6 +237,10 @@ impl ResponseIndex {
 
     /// The newest complete response. When a newer execution has not
     /// completed, the previous complete one is returned with `older` set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoCompleteResponse::HistoryIncomplete`] when no execution has completed and the history is incomplete, and [`NoCompleteResponse::None`] when no execution has completed.
     pub fn last_complete_response(&self) -> Result<LastResponse, NoCompleteResponse> {
         let Some(index) = self.executions.iter().rposition(Execution::is_complete) else {
             return Err(if self.history_incomplete {

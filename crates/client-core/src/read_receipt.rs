@@ -14,6 +14,7 @@ use crate::ActionBlocked;
 use crate::OperationId;
 use crate::OperationKind;
 use crate::OperationOutcome;
+use std::fmt;
 
 /// The idle transition a reader actually presented.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +44,10 @@ pub enum ViewBlocked {
 /// Only a finite, non-negative idle transition is authoritative. A
 /// missing, negative or non-finite value is refused as no transition:
 /// a receipt must never name a transition the server did not report.
+///
+/// # Errors
+///
+/// Returns [`ViewBlocked::AlreadyViewed`] if the session was already viewed, or [`ViewBlocked::NoIdleTransition`] if the idle transition is missing, negative, or not finite.
 pub fn view_eligibility(candidate: &ViewCandidate) -> Result<f64, ViewBlocked> {
     if candidate.viewed {
         return Err(ViewBlocked::AlreadyViewed(candidate.session.clone()));
@@ -61,6 +66,12 @@ pub struct PreparedMarkView {
     target: OperationTarget,
     idle: f64,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedMarkView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedMarkView").finish_non_exhaustive()
+    }
 }
 
 impl PreparedMarkView {

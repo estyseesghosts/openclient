@@ -427,9 +427,11 @@ mod tests {
         state.begin_submission(1, first.clone(), "first".to_owned());
         state.begin_submission(2, session("ses_2"), "second".to_owned());
 
-        let _ = state
-            .finish(1, &unknown(1), Some(&first), true)
-            .expect("first");
+        drop(
+            state
+                .finish(1, &unknown(1), Some(&first), true)
+                .expect("first"),
+        );
         assert!(
             state.finish(1, &unknown(1), Some(&first), true).is_none(),
             "a repeated action id is ignored"

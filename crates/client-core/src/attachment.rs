@@ -28,6 +28,7 @@ pub enum ImageKind {
 
 impl ImageKind {
     /// Wire MIME type.
+    #[must_use]
     pub fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -111,6 +112,10 @@ impl std::error::Error for AdmissionError {}
 /// UTF-8 without NUL bytes. The byte limit and the admitted kinds come from
 /// the policy, reported by the connected harness; the default policy refuses
 /// every payload.
+///
+/// # Errors
+///
+/// Returns [`AdmissionError::Empty`] for an empty payload, [`AdmissionError::TooLarge`] when it exceeds the policy's byte limit, [`AdmissionError::ImageMismatch`] when a claimed image extension disagrees with the magic bytes, and [`AdmissionError::Unsupported`] when the policy does not admit the payload's kind.
 pub fn admit_bytes(
     name: &str,
     bytes: &[u8],

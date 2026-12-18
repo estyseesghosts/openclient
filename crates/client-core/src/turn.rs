@@ -118,12 +118,12 @@ mod tests {
     use super::TurnObserver;
     use super::TurnState;
 
-    fn index(values: Vec<Value>) -> ResponseIndex {
+    fn index(values: &[Value]) -> ResponseIndex {
         let session = SessionKey::new(
             ServerId::new(),
             SessionId::try_new("ses_turn").expect("session"),
         );
-        let history = backend_opencode::decode_history(&session, &values).expect("fixture history");
+        let history = backend_opencode::decode_history(&session, values).expect("fixture history");
         ResponseIndex::build(&history.entries, false)
     }
 
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn a_queued_prompt_waits_while_another_execution_finishes() {
-        let history = index(vec![
+        let history = index(&[
             user("msg_first"),
             answer("msg_a1", "First."),
             idle("msg_i1", "succeeded"),
@@ -160,13 +160,13 @@ mod tests {
 
     #[test]
     fn a_steered_follow_up_does_not_finish_the_turn_early() {
-        let open = index(vec![
+        let open = index(&[
             user("msg_u1"),
             answer("msg_a1", "Step one."),
             user("msg_steer"),
         ]);
         assert_eq!(observer("msg_u1").observe(&open), TurnState::Waiting);
-        let closed = index(vec![
+        let closed = index(&[
             user("msg_u1"),
             answer("msg_a1", "Step one."),
             user("msg_steer"),
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn failure_and_interruption_are_reported_not_printed() {
-        let failed = index(vec![
+        let failed = index(&[
             user("msg_u1"),
             answer("msg_a1", "Partial"),
             idle("msg_i1", "failed"),
@@ -190,7 +190,7 @@ mod tests {
             observer("msg_u1").observe(&failed),
             TurnState::Failed(_)
         ));
-        let interrupted = index(vec![user("msg_u1"), idle("msg_i1", "interrupted")]);
+        let interrupted = index(&[user("msg_u1"), idle("msg_i1", "interrupted")]);
         assert!(matches!(
             observer("msg_u1").observe(&interrupted),
             TurnState::Failed(_)
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn copy_last_never_offers_a_running_or_failed_answer_as_the_last() {
-        let running = index(vec![
+        let running = index(&[
             user("msg_u1"),
             answer("msg_a1", "Done one."),
             idle("msg_i1", "succeeded"),
@@ -212,7 +212,7 @@ mod tests {
                 previous: Some("Done one.".into())
             }
         );
-        let failed = index(vec![
+        let failed = index(&[
             user("msg_u1"),
             answer("msg_a1", "Done one."),
             idle("msg_i1", "succeeded"),
@@ -225,7 +225,7 @@ mod tests {
                 previous: Some("Done one.".into())
             }
         );
-        let complete = index(vec![
+        let complete = index(&[
             user("msg_u1"),
             answer("msg_a1", "Whole."),
             idle("msg_i1", "succeeded"),
@@ -235,7 +235,7 @@ mod tests {
             CopyLastResponse::Ready("Whole.".into())
         );
         assert_eq!(
-            last_response_for_copy(&index(vec![]), &SessionActivity::Idle),
+            last_response_for_copy(&index(&[]), &SessionActivity::Idle),
             CopyLastResponse::NoResponse
         );
     }

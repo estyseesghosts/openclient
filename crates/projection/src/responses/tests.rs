@@ -44,7 +44,7 @@ fn user(id: &str, text: &str) -> Value {
     json!({"id": id, "type": "user", "time": {"created": 1.0}, "text": text})
 }
 
-fn assistant(id: &str, parts: Vec<Value>) -> Value {
+fn assistant(id: &str, parts: &[Value]) -> Value {
     json!({"id": id, "type": "assistant", "time": {"created": 2.0}, "content": parts})
 }
 
@@ -78,15 +78,15 @@ fn a_multi_step_response_joins_every_assistant_message_byte_for_byte() {
         user("msg_u1", "explain"),
         assistant(
             "msg_a1",
-            vec![
+            &[
                 reasoning("thinking"),
                 text("First, the *plan*:\n"),
                 tool("call_1"),
             ],
         ),
-        assistant("msg_a2", vec![text("- step one  \n- step two")]),
-        assistant("msg_a3", vec![text("```rust\nfn main() {}\n```\n\n")]),
-        assistant("msg_a4", vec![text("Done.")]),
+        assistant("msg_a2", &[text("- step one  \n- step two")]),
+        assistant("msg_a3", &[text("```rust\nfn main() {}\n```\n\n")]),
+        assistant("msg_a4", &[text("Done.")]),
         idle("msg_i1", "succeeded"),
     ]);
     let index = ResponseIndex::build(&history, false);
@@ -104,14 +104,14 @@ fn a_multi_step_response_joins_every_assistant_message_byte_for_byte() {
 fn a_steered_prompt_stays_in_its_execution_and_a_queued_one_starts_the_next() {
     let history = messages(vec![
         user("msg_u1", "build it"),
-        assistant("msg_a1", vec![text("Working.")]),
+        assistant("msg_a1", &[text("Working.")]),
         // Steered in while the execution ran: same turn.
         user("msg_steer", "also add tests"),
-        assistant("msg_a2", vec![text("Added tests.")]),
+        assistant("msg_a2", &[text("Added tests.")]),
         idle("msg_i1", "succeeded"),
         // Queued behind it; delivered after the idle record.
         user("msg_queued", "now docs"),
-        assistant("msg_a3", vec![text("Writing docs")]),
+        assistant("msg_a3", &[text("Writing docs")]),
     ]);
     let index = ResponseIndex::build(&history, false);
     assert_eq!(index.executions().len(), 2);
@@ -142,9 +142,9 @@ fn a_steered_prompt_stays_in_its_execution_and_a_queued_one_starts_the_next() {
 fn compaction_inside_an_execution_does_not_split_its_response() {
     let history = messages(vec![
         user("msg_u1", "long task"),
-        assistant("msg_a1", vec![text("Part one.")]),
+        assistant("msg_a1", &[text("Part one.")]),
         compaction("msg_c1"),
-        assistant("msg_a2", vec![text("Part two.")]),
+        assistant("msg_a2", &[text("Part two.")]),
         idle("msg_i1", "succeeded"),
     ]);
     let index = ResponseIndex::build(&history, false);
@@ -162,13 +162,13 @@ fn compaction_inside_an_execution_does_not_split_its_response() {
 fn failed_and_interrupted_executions_are_never_complete_answers() {
     let history = messages(vec![
         user("msg_u1", "first"),
-        assistant("msg_a1", vec![text("Good answer.")]),
+        assistant("msg_a1", &[text("Good answer.")]),
         idle("msg_i1", "succeeded"),
         user("msg_u2", "second"),
-        assistant("msg_a2", vec![text("Partial")]),
+        assistant("msg_a2", &[text("Partial")]),
         idle("msg_i2", "failed"),
         user("msg_u3", "third"),
-        assistant("msg_a3", vec![text("Cut")]),
+        assistant("msg_a3", &[text("Cut")]),
         idle("msg_i3", "interrupted"),
     ]);
     let index = ResponseIndex::build(&history, false);
@@ -190,10 +190,10 @@ fn failed_and_interrupted_executions_are_never_complete_answers() {
 fn a_partially_loaded_history_cannot_prove_its_first_execution() {
     // The window starts mid-execution: the opening prompt is older.
     let history = messages(vec![
-        assistant("msg_a1", vec![text("tail of an older turn")]),
+        assistant("msg_a1", &[text("tail of an older turn")]),
         idle("msg_i1", "succeeded"),
         user("msg_u2", "next"),
-        assistant("msg_a2", vec![text("Next answer.")]),
+        assistant("msg_a2", &[text("Next answer.")]),
         idle("msg_i2", "succeeded"),
     ]);
     let index = ResponseIndex::build(&history, true);
@@ -214,7 +214,7 @@ fn a_partially_loaded_history_cannot_prove_its_first_execution() {
     // A window whose only loaded prompt precedes any boundary is unproven.
     let partial = messages(vec![
         user("msg_u9", "maybe a steer"),
-        assistant("msg_a9", vec![text("Answer")]),
+        assistant("msg_a9", &[text("Answer")]),
         idle("msg_i9", "succeeded"),
     ]);
     let index = ResponseIndex::build(&partial, true);
@@ -239,10 +239,7 @@ fn idle_without_bounded_history_and_empty_text_are_not_answers() {
 
     let tools_only = messages(vec![
         user("msg_u1", "run it"),
-        assistant(
-            "msg_a1",
-            vec![reasoning("hmm"), tool("call_1"), text("   ")],
-        ),
+        assistant("msg_a1", &[reasoning("hmm"), tool("call_1"), text("   ")]),
         idle("msg_i1", "succeeded"),
     ]);
     let index = ResponseIndex::build(&tools_only, false);
@@ -257,7 +254,7 @@ fn idle_without_bounded_history_and_empty_text_are_not_answers() {
 fn a_later_prompt_before_final_idle_does_not_close_the_turn() {
     let history = messages(vec![
         user("msg_u1", "go"),
-        assistant("msg_a1", vec![text("Step one.")]),
+        assistant("msg_a1", &[text("Step one.")]),
         user("msg_u2", "steer"),
     ]);
     let index = ResponseIndex::build(&history, false);

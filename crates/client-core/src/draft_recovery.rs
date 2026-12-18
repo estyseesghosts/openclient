@@ -130,6 +130,10 @@ impl DraftScope {
 
     /// Recalls an undispatched local queue entry into this reader's durable
     /// draft. The captured scope is independent of subsequent navigation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`runtime::RuntimeError`] if the runtime fails to recall the entry. A scope mismatch is reported as [`runtime::QueueRecallOutcome::Unavailable`] instead.
     pub async fn recall_local_queue_entry(
         &self,
         handle: &runtime::ServerHandle,

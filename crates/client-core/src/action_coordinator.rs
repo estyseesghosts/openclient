@@ -30,6 +30,7 @@ use crate::draft_coordinator::DraftCoordinator;
 use crate::operation::OperationId;
 use crate::operation::OperationKind;
 use crate::operation::OperationOutcome;
+use std::fmt;
 
 /// Issues monotonic operation identities.
 #[derive(Debug, Default)]
@@ -77,6 +78,12 @@ pub struct PreparedPrompt<'client, D> {
     handle: ServerHandle,
     draft: D,
     drafts: &'client mut DraftCoordinator<D>,
+}
+
+impl<'client, D> fmt::Debug for PreparedPrompt<'client, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedPrompt").finish_non_exhaustive()
+    }
 }
 
 impl<'client, D> PreparedPrompt<'client, D> {
@@ -131,6 +138,10 @@ impl<'client, D> PreparedPrompt<'client, D> {
     /// coordinator. The future owns the request and can run on another task.
     /// Dropping it early leaves the draft for
     /// [`crate::ClientCoordinator::retire_dropped`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the operation identity is reused, which the coordinator counter prevents.
     pub fn dispatch(
         self,
     ) -> impl Future<Output = OperationOutcome<SubmissionOutcome>> + Send + use<D> {
@@ -168,6 +179,12 @@ pub struct PreparedInterrupt {
     session: SessionKey,
     target: OperationTarget,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedInterrupt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedInterrupt").finish_non_exhaustive()
+    }
 }
 
 impl PreparedInterrupt {
@@ -222,6 +239,13 @@ pub struct PreparedSideQuestion {
     target: OperationTarget,
     question: String,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedSideQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedSideQuestion")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedSideQuestion {
@@ -312,6 +336,13 @@ pub struct PreparedPermissionReply {
     handle: ServerHandle,
 }
 
+impl fmt::Debug for PreparedPermissionReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedPermissionReply")
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedPermissionReply {
     pub(crate) fn new(
         operation: OperationId,
@@ -367,6 +398,12 @@ pub struct PreparedFormReply {
     target: OperationTarget,
     answer: FormAnswer,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedFormReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedFormReply").finish_non_exhaustive()
+    }
 }
 
 impl PreparedFormReply {
@@ -425,6 +462,13 @@ pub struct PreparedLocationFormReply {
     handle: ServerHandle,
 }
 
+impl fmt::Debug for PreparedLocationFormReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedLocationFormReply")
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedLocationFormReply {
     pub(crate) fn new(
         operation: OperationId,
@@ -470,6 +514,13 @@ pub struct PreparedLocationFormCancel {
     key: interactions::LocationFormKey,
     target: identity::LocationTarget,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedLocationFormCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedLocationFormCancel")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedLocationFormCancel {
@@ -518,6 +569,12 @@ pub struct PreparedFormCancel {
     handle: ServerHandle,
 }
 
+impl fmt::Debug for PreparedFormCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedFormCancel").finish_non_exhaustive()
+    }
+}
+
 impl PreparedFormCancel {
     pub(crate) fn new(
         operation: OperationId,
@@ -561,6 +618,13 @@ pub struct PreparedModelSwitch {
     target: OperationTarget,
     model: ModelRef,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedModelSwitch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedModelSwitch")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedModelSwitch {
@@ -612,6 +676,13 @@ pub struct PreparedAgentSwitch {
     target: OperationTarget,
     agent: String,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedAgentSwitch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedAgentSwitch")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedAgentSwitch {

@@ -437,6 +437,14 @@ impl InteractionStore {
     /// existing instance generation and in-flight marker. Different content, or
     /// a new epoch/binding, is a replacement: it receives a fresh generation so
     /// a late reply to the old instance cannot settle the new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::WrongSession`] if the request's session id differs from `session`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the entry that the `is_some_and` check just confirmed is missing on the next lookup, which the code between them rules out.
     pub fn upsert_permission(
         &mut self,
         session: SessionKey,
@@ -484,6 +492,14 @@ impl InteractionStore {
     /// Records or refreshes a form.
     ///
     /// See [`Self::upsert_permission`] for the instance-generation rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::WrongSession`] if the form's session id differs from `session`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the entry that the `is_some_and` check just confirmed is missing on the next lookup, which the code between them rules out.
     pub fn upsert_form(
         &mut self,
         session: SessionKey,
@@ -621,6 +637,10 @@ impl InteractionStore {
     }
 
     /// Records or refreshes a location-owned form.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the entry that the `is_some_and` check just confirmed is missing on the next lookup, which the code between them rules out.
     pub fn upsert_location_form(
         &mut self,
         server: ServerId,
@@ -696,6 +716,10 @@ impl InteractionStore {
 
     /// Revalidates a location target, validates the answer and reserves
     /// dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] if no form is recorded under `key`, [`InteractionError::WrongSession`] if `target` names another server or directory, [`InteractionError::StaleTarget`] if the target's epoch no longer matches, [`InteractionError::Stale`] if the form is not current, [`InteractionError::AlreadyAnswering`] if an answer is in flight, or the validation error for an answer that does not fit the form.
     pub fn begin_location_form_answer(
         &mut self,
         key: &LocationFormKey,
@@ -726,6 +750,10 @@ impl InteractionStore {
     }
 
     /// Reserves cancellation of a current location form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] if no form is recorded under `key`, [`InteractionError::WrongSession`] if `target` names another server or directory, [`InteractionError::StaleTarget`] if the target's epoch no longer matches, [`InteractionError::Stale`] if the form is not current, or [`InteractionError::AlreadyAnswering`] if an answer is in flight.
     pub fn begin_location_form_cancel(
         &mut self,
         key: &LocationFormKey,
@@ -798,6 +826,10 @@ impl InteractionStore {
     }
 
     /// Revalidates and reserves cancellation of a session-owned form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] if no form is recorded under `key`, [`InteractionError::Stale`] if the form is not current, or [`InteractionError::AlreadyAnswering`] if an answer is in flight.
     pub fn begin_form_cancel(
         &mut self,
         key: &FormKey,
@@ -916,6 +948,10 @@ impl InteractionStore {
     ///
     /// This is the only path that produces a dispatchable answer. It refuses
     /// stale records, a different epoch, a moved binding and duplicate taps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] if no permission is recorded under `key`, [`InteractionError::WrongSession`] or [`InteractionError::StaleTarget`] if `target` does not match the permission's session, epoch, or binding, [`InteractionError::Stale`] if the permission is not current, [`InteractionError::AlreadyAnswering`] if an answer is in flight, or [`InteractionError::UnsupportedReply`] if the request does not offer `reply`.
     pub fn begin_permission_answer(
         &mut self,
         key: &PermissionKey,
@@ -971,6 +1007,10 @@ impl InteractionStore {
     }
 
     /// Revalidates a target, validates the form answer and reserves dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractionError::NotFound`] if no form is recorded under `key`, [`InteractionError::WrongSession`] or [`InteractionError::StaleTarget`] if `target` does not match the form's session, epoch, or binding, [`InteractionError::Stale`] if the form is not current, [`InteractionError::AlreadyAnswering`] if an answer is in flight, or the validation error for an answer that does not fit the form.
     pub fn begin_form_answer(
         &mut self,
         key: &FormKey,

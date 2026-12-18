@@ -20,6 +20,7 @@ use crate::action_origin::DraftActionOrigin;
 use crate::operation::OperationId;
 use crate::operation::OperationKind;
 use crate::operation::OperationOutcome;
+use std::fmt;
 
 /// A named command and the draft whose successful execution may clear it.
 #[must_use]
@@ -30,6 +31,13 @@ pub struct PreparedNamedCommand {
     name: String,
     draft: PromptDraft,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedNamedCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedNamedCommand")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedNamedCommand {
@@ -90,6 +98,12 @@ pub struct PreparedCompaction {
     handle: ServerHandle,
 }
 
+impl fmt::Debug for PreparedCompaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedCompaction").finish_non_exhaustive()
+    }
+}
+
 impl PreparedCompaction {
     pub(crate) fn new(
         operation: OperationId,
@@ -126,6 +140,12 @@ pub struct PreparedRevert {
     target: OperationTarget,
     action: RevertAction,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedRevert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedRevert").finish_non_exhaustive()
+    }
 }
 
 impl PreparedRevert {
@@ -204,6 +224,13 @@ pub struct PreparedHistoryRevert {
     handle: ServerHandle,
 }
 
+impl fmt::Debug for PreparedHistoryRevert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedHistoryRevert")
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedHistoryRevert {
     pub(crate) fn new(
         operation: OperationId,
@@ -243,6 +270,7 @@ impl PreparedHistoryRevert {
 /// history-revert harness drops the later turns directly. `None` is not
 /// a variant: a harness reporting no rewind model prepares nothing.
 #[must_use]
+#[derive(Debug)]
 pub enum PreparedRewind {
     /// A backend stage step (staged-files or fork-checkpoint), to be
     /// followed by its commit under the same reported model.
@@ -253,6 +281,7 @@ pub enum PreparedRewind {
 
 /// What a dispatched [`PreparedRewind`] settled as, by the path it took.
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum PreparedRewindOutcome {
     /// The backend stage step settled.
     Staged(OperationOutcome<RevertOutcome>),
@@ -280,6 +309,12 @@ pub struct PreparedShell {
     target: OperationTarget,
     command: String,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedShell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedShell").finish_non_exhaustive()
+    }
 }
 
 impl PreparedShell {
@@ -338,6 +373,12 @@ pub struct PreparedJobCancel {
     handle: ServerHandle,
 }
 
+impl fmt::Debug for PreparedJobCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedJobCancel").finish_non_exhaustive()
+    }
+}
+
 impl PreparedJobCancel {
     pub(crate) fn new(
         operation: OperationId,
@@ -376,6 +417,13 @@ pub struct PreparedQueueMutation {
     target: OperationTarget,
     mutation: QueueMutation,
     handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedQueueMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedQueueMutation")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedQueueMutation {

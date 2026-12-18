@@ -29,6 +29,10 @@ use harness_api::FormField;
 /// this client cannot perform the external action. A hidden or inactive
 /// external field carries no answer and must not block the rest of the
 /// form, matching how prepare_form_answer drops inactive values.
+///
+/// # Errors
+///
+/// Returns the first failing rule: a missing or empty required field, a value of the wrong type or outside a field's declared options, an answer key that names no field, an invalid visibility condition, or an active external field this client cannot complete.
 pub fn validate_form_answer(
     fields: &[FormField],
     answer: &FormAnswer,

@@ -151,7 +151,7 @@ pub fn background_status(outcome: &harness_api::BackgroundOutcome) -> ItemStatus
 /// Records the MCP server a call's prefix names, but only when the
 /// location's catalog reported that server. An unknown prefix stays
 /// unattributed.
-pub fn attribute_mcp_server(
+pub(crate) fn attribute_mcp_server(
     child: &mut ToolChild,
     known_servers: &std::collections::BTreeSet<String>,
 ) {
@@ -193,7 +193,7 @@ impl From<ToolKind> for ToolCategory {
 
 /// Builds one child row from a tool part.
 #[must_use]
-pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
+pub(crate) fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
     let (status, mut body, has_full_content, mut truncated) = presentation(tool);
     let diffs = edit_diffs(tool);
     let path = tool_path(tool);
@@ -344,7 +344,7 @@ fn word(count: usize, singular: &'static str) -> &'static str {
 #[must_use]
 /// `totals` is the summed `(additions, deletions)` over every file the call
 /// changed, so a multi-file label reports the whole call.
-pub fn label(tool: &ToolCall, path: Option<&str>, totals: Option<(usize, usize)>) -> String {
+pub(crate) fn label(tool: &ToolCall, path: Option<&str>, totals: Option<(usize, usize)>) -> String {
     let category = ToolCategory::from(tool.kind);
     let target = &tool.input_target;
     let subject = match category {
@@ -485,6 +485,7 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
 /// The inspector retains the original available text; this display copy only
 /// drops escape sequences that could move the cursor or change colours outside
 /// the row. Newlines and tabs are preserved.
+#[must_use]
 pub fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -544,7 +545,7 @@ fn append_content_bounded(output: &mut crate::preview::BoundedPreview, part: &To
 
 /// File path an edit-like call claims to touch.
 #[must_use]
-pub fn tool_path(tool: &ToolCall) -> Option<String> {
+pub(crate) fn tool_path(tool: &ToolCall) -> Option<String> {
     let target = &tool.input_target;
     first_text(&[
         target.file_path.as_deref(),
@@ -574,7 +575,7 @@ pub fn tool_path(tool: &ToolCall) -> Option<String> {
 /// path and hunks, so a call that touches three files yields three previews.
 /// A file with no patch text has nothing to show and is skipped.
 #[must_use]
-pub fn edit_diffs(tool: &ToolCall) -> Vec<DiffPreview> {
+pub(crate) fn edit_diffs(tool: &ToolCall) -> Vec<DiffPreview> {
     tool.changes
         .iter()
         .filter(|change| !change.patch.trim().is_empty())
@@ -716,7 +717,7 @@ fn parse_hunk_header(raw: &str) -> Option<(u32, u32)> {
 
 /// Language name inferred from a file extension.
 #[must_use]
-pub fn language_for(path: &str) -> Option<&'static str> {
+pub(crate) fn language_for(path: &str) -> Option<&'static str> {
     let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match extension.as_str() {
         "rs" => "rust",
