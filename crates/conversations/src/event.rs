@@ -12,6 +12,7 @@ use harness_api::PartTarget;
 use harness_api::TextKind;
 use harness_api::ToolCall;
 use harness_api::ToolKind;
+use harness_api::ToolOutput;
 use harness_api::ToolState;
 use harness_api::ToolTarget;
 
@@ -79,36 +80,45 @@ enum PartSlot {
     Gap,
 }
 
-fn append_running_output(metadata: &mut DataValue, delta: &str) -> bool {
+/// Appends streamed output to a running tool, bounded by
+/// [`RUNNING_OUTPUT_LIMIT`]. Returns false when nothing changed.
+fn append_tool_output(output: &mut Option<ToolOutput>, delta: &str) -> bool {
     if delta.is_empty() {
         return false;
     }
-    if !matches!(metadata, DataValue::Object(_)) {
-        *metadata = DataValue::Object(Default::default());
-    }
-    let DataValue::Object(fields) = metadata else {
-        unreachable!("initialized output metadata");
-    };
-    if fields.contains_key("outputTruncated") {
+    let output = output.get_or_insert_with(|| ToolOutput {
+        text: String::new(),
+        truncated: false,
+        streaming: true,
+    });
+    if output.truncated {
         return false;
     }
-    let output = fields
-        .entry("output".to_owned())
-        .or_insert_with(|| DataValue::Text(String::new()));
-    let DataValue::Text(output) = output else {
-        return false;
-    };
     let mut end = delta
         .len()
-        .min(RUNNING_OUTPUT_LIMIT.saturating_sub(output.len()));
+        .min(RUNNING_OUTPUT_LIMIT.saturating_sub(output.text.len()));
     while !delta.is_char_boundary(end) {
         end -= 1;
     }
-    output.push_str(&delta[..end]);
+    output.text.push_str(&delta[..end]);
     if end < delta.len() {
-        fields.insert("outputTruncated".to_owned(), DataValue::Boolean(true));
+        output.truncated = true;
     }
     true
+}
+
+/// The output a settled tool keeps: what it accumulated while running,
+/// no longer streaming.
+fn settled_output(state: &ToolState) -> Option<ToolOutput> {
+    match state {
+        ToolState::Running { output, .. }
+        | ToolState::Completed { output, .. }
+        | ToolState::Error { output, .. } => output.as_ref().map(|output| ToolOutput {
+            streaming: false,
+            ..output.clone()
+        }),
+        _ => None,
+    }
 }
 
 impl ConversationStore {
@@ -307,9 +317,7 @@ impl ConversationStore {
                         // event lands can still apply the preview.
                         let tool = self.tool_mut(target)?;
                         match &mut tool.state {
-                            ToolState::Running { metadata, .. } => {
-                                append_running_output(metadata, delta)
-                            }
+                            ToolState::Running { output, .. } => append_tool_output(output, delta),
                             _ => false,
                         }
                     }
@@ -331,13 +339,14 @@ impl ConversationStore {
                             } => (input.clone(), metadata.clone()),
                             _ => (DataValue::Null, DataValue::Null),
                         };
+                        let output = settled_output(&tool.state);
                         tool.executed = *executed;
                         // A settle with no metadata slot of its own must not
                         // erase the running metadata: live adapters emit the
                         // final metadata as a progress update just before
                         // settling, and history carries it on the part.
                         tool.state = ToolState::Completed {
-                            output: None,
+                            output,
                             input,
                             content: content.clone(),
                             metadata,
@@ -363,9 +372,10 @@ impl ConversationStore {
                             } => (input.clone(), metadata.clone()),
                             _ => (DataValue::Null, DataValue::Null),
                         };
+                        let output = settled_output(&tool.state);
                         tool.executed = *executed;
                         tool.state = ToolState::Error {
-                            output: None,
+                            output,
                             input,
                             error: error.clone(),
                             content: content.clone(),
@@ -896,20 +906,57 @@ impl ConversationStore {
 mod tests {
     use harness_api::DataValue;
 
-    use super::append_running_output;
+    use harness_api::ToolOutput;
+    use harness_api::ToolState;
+
+    use super::append_tool_output;
+    use super::settled_output;
     use super::RUNNING_OUTPUT_LIMIT;
 
     #[test]
-    fn running_output_keeps_a_bounded_utf8_prefix() {
-        let mut metadata = DataValue::Null;
-        let prefix = "x".repeat(RUNNING_OUTPUT_LIMIT - 1);
-        assert!(append_running_output(&mut metadata, &prefix));
-        assert!(append_running_output(&mut metadata, "é"));
-        assert!(!append_running_output(&mut metadata, "later"));
-        let DataValue::Object(fields) = metadata else {
-            panic!("expected running output metadata");
+    fn deltas_accumulate_and_a_settle_keeps_the_text_without_streaming() {
+        let mut output = None;
+        assert!(append_tool_output(&mut output, "running "));
+        assert!(append_tool_output(&mut output, "tests"));
+        assert!(!append_tool_output(&mut output, ""));
+        assert_eq!(
+            output.clone(),
+            Some(ToolOutput {
+                text: "running tests".into(),
+                truncated: false,
+                streaming: true,
+            })
+        );
+        let settled = ToolState::Completed {
+            input: DataValue::Null,
+            content: Vec::new(),
+            metadata: DataValue::Null,
+            output,
         };
-        assert_eq!(fields["output"], DataValue::Text(prefix));
-        assert_eq!(fields["outputTruncated"], DataValue::Boolean(true));
+        assert_eq!(
+            settled_output(&settled),
+            Some(ToolOutput {
+                text: "running tests".into(),
+                truncated: false,
+                streaming: false,
+            })
+        );
+    }
+
+    #[test]
+    fn running_output_keeps_a_bounded_utf8_prefix() {
+        let mut output = None;
+        let prefix = "x".repeat(RUNNING_OUTPUT_LIMIT - 1);
+        assert!(append_tool_output(&mut output, &prefix));
+        assert!(append_tool_output(&mut output, "é"));
+        assert!(!append_tool_output(&mut output, "later"));
+        assert_eq!(
+            output,
+            Some(ToolOutput {
+                text: prefix,
+                truncated: true,
+                streaming: true,
+            })
+        );
     }
 }

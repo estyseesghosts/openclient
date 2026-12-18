@@ -424,6 +424,19 @@ fn tool_lifecycle_is_applied_in_order() {
         &tool.state,
         ToolState::Completed { content, .. } if content == &[ToolContent::Text("file".into())]
     ));
+    // The settle keeps what streamed while running and stops streaming; the
+    // late delta after the settle is ignored.
+    let ToolState::Completed { output, .. } = &tool.state else {
+        panic!("completed")
+    };
+    assert_eq!(
+        output.as_ref(),
+        Some(&harness_api::ToolOutput {
+            text: "running preview".into(),
+            truncated: false,
+            streaming: false,
+        })
+    );
 }
 #[test]
 fn tool_children_replace_the_parent_and_stale_targets_error() {

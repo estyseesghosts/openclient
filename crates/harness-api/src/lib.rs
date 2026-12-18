@@ -35,7 +35,7 @@ pub use conversation::{
     ContentPart, ConversationChange, ConversationEntry, ConversationEvent, ConversationTime,
     DataValue, Diagnostic, DiagnosticTooLarge, EntryContent, FinishReason, ForeignEvent,
     ForeignMessage, ObservedModel, PartTarget, ShellOutput, ShellStatus, TextKind, ToolCall,
-    ToolContent, ToolKind, ToolState, ToolTarget, ToolTargetError, TurnOutcome, Usage,
+    ToolContent, ToolKind, ToolOutput, ToolState, ToolTarget, ToolTargetError, TurnOutcome, Usage,
     BACKGROUND_RESULT_DESCRIPTION,
 };
 
