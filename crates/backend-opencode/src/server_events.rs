@@ -478,7 +478,19 @@ fn change(event: DecodedEvent) -> ServerChange {
         },
         DecodedEvent::LocationShutdown | DecodedEvent::FilesystemChanged => ServerChange::Reload,
         DecodedEvent::Unknown { kind } => ServerChange::Unknown(kind),
-        _ => ServerChange::Other,
+        // Stream-only events: the transcript translator owns their content, and
+        // session-level state does not change.
+        DecodedEvent::ReasoningDelta { .. }
+        | DecodedEvent::ReasoningEnded { .. }
+        | DecodedEvent::ReasoningStarted { .. }
+        | DecodedEvent::TextDelta { .. }
+        | DecodedEvent::TextEnded { .. }
+        | DecodedEvent::TextStarted { .. }
+        | DecodedEvent::ToolInputDelta { .. }
+        | DecodedEvent::ToolInputEnded { .. }
+        | DecodedEvent::ToolInputStarted { .. }
+        | DecodedEvent::ToolProgress { .. }
+        | DecodedEvent::ServerConnected => ServerChange::Other,
     }
 }
 

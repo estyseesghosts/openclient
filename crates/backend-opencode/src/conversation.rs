@@ -1286,7 +1286,49 @@ pub(crate) fn translate_decoded_event(
                 .map(|event| vec![event])
                 .map_err(|error| TranslationError::Identity(error.to_string()));
         }
-        _ => return Ok(Vec::new()),
+        // Deliberately ignored here: these families are applied by their own
+        // capability (session, permission, inbox, compaction, shell, revert, form,
+        // usage and step lifecycle), so the transcript translator yields nothing.
+        DecodedEvent::AgentSelected { .. }
+        | DecodedEvent::CompactionDelta { .. }
+        | DecodedEvent::CompactionEnded { .. }
+        | DecodedEvent::CompactionFailed { .. }
+        | DecodedEvent::CompactionStarted { .. }
+        | DecodedEvent::FilesystemChanged
+        | DecodedEvent::FormCancelled { .. }
+        | DecodedEvent::FormCreated { .. }
+        | DecodedEvent::FormReplied { .. }
+        | DecodedEvent::GoalChanged { .. }
+        | DecodedEvent::InboxCancelled { .. }
+        | DecodedEvent::InboxDelivered { .. }
+        | DecodedEvent::InboxDeliveryChanged { .. }
+        | DecodedEvent::InboxEnqueued { .. }
+        | DecodedEvent::LocationShutdown
+        | DecodedEvent::MessageContentUpdated { .. }
+        | DecodedEvent::ModelSelected { .. }
+        | DecodedEvent::PermissionAsked { .. }
+        | DecodedEvent::PermissionReplied { .. }
+        | DecodedEvent::RetryScheduled { .. }
+        | DecodedEvent::RevertCleared { .. }
+        | DecodedEvent::RevertCommitted { .. }
+        | DecodedEvent::RevertStaged { .. }
+        | DecodedEvent::SessionArchived { .. }
+        | DecodedEvent::SessionChanged { .. }
+        | DecodedEvent::SessionCreated { .. }
+        | DecodedEvent::SessionDeleted { .. }
+        | DecodedEvent::SessionExecution { .. }
+        | DecodedEvent::SessionMoved { .. }
+        | DecodedEvent::SessionRenamed { .. }
+        | DecodedEvent::SessionUnarchived { .. }
+        | DecodedEvent::ShellEnded { .. }
+        | DecodedEvent::ShellStarted { .. }
+        | DecodedEvent::StepEnded { .. }
+        | DecodedEvent::StepFailed { .. }
+        | DecodedEvent::StepFirstToken { .. }
+        | DecodedEvent::StepStarted { .. }
+        | DecodedEvent::StepStreamed { .. }
+        | DecodedEvent::UsageUpdated { .. }
+        | DecodedEvent::ServerConnected => return Ok(Vec::new()),
     };
     let id = domain::NativeEventId::try_new(SessionKey::new(server, session.clone()), &envelope.id)
         .map_err(|error| TranslationError::Identity(error.to_string()))?;
