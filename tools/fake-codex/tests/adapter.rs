@@ -42,7 +42,7 @@ fn connect(environment: &[(&str, &str)]) -> (ServerId, Arc<dyn Connection>) {
     let server = ServerId::new();
     let connection = CodexConnector(settings)
         .connect(server, ConnectionEpoch::new(1))
-        .unwrap();
+        .expect("the fake codex connection is accepted");
     (server, connection)
 }
 
@@ -59,15 +59,21 @@ async fn session() -> Fixture {
 
 async fn session_with_environment(environment: &[(&str, &str)]) -> Fixture {
     let (server, connection) = connect(environment);
-    connection.info().await.unwrap();
-    let events = connection.events().await.unwrap();
+    connection
+        .info()
+        .await
+        .expect("info is available from a live connection");
+    let events = connection.events().await.expect("the event stream opens");
     let new = NewSession {
-        directory: LocationKey::try_new("/work").unwrap(),
+        directory: LocationKey::try_new("/work").expect("/work is a valid location key"),
         model: None,
         agent: None,
         title: Some("title".into()),
     };
-    let record = connection.create_session(&new).await.unwrap();
+    let record = connection
+        .create_session(&new)
+        .await
+        .expect("the session is created");
     let key = SessionKey::new(server, record.id);
     let target = OperationTarget::new(
         key.clone(),
@@ -97,7 +103,7 @@ impl Fixture {
         self.connection
             .send_prompt(&self.target, &draft(text))
             .await
-            .unwrap();
+            .expect("the prompt is accepted");
     }
 
     async fn until(&mut self, done: impl Fn(&ServerChange) -> bool) -> Vec<ServerEvent> {
@@ -127,7 +133,7 @@ impl Fixture {
             .connection
             .history(&self.key, &HistoryQuery::default())
             .await
-            .unwrap();
+            .expect("history is readable");
         let mut entries: Vec<_> = page
             .records
             .into_iter()
@@ -470,10 +476,12 @@ async fn codex_native_goal_actions_return_authoritative_token_progress() {
 #[tokio::test]
 async fn a_dead_process_ends_the_stream() {
     let mut fixture = session().await;
-    let _ = fixture
-        .connection
-        .send_prompt(&fixture.target, &draft("CRASH"))
-        .await;
+    drop(
+        fixture
+            .connection
+            .send_prompt(&fixture.target, &draft("CRASH"))
+            .await,
+    );
     let ended = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = fixture.events.next().await {
             if let Err(error) = event {

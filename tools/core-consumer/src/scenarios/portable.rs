@@ -50,7 +50,7 @@ pub(crate) fn a_plan_persists_and_conflicts_are_reported() {
         .expect("read")
         .is_none());
     drop(store);
-    let _ = std::fs::remove_file(path);
+    drop(std::fs::remove_file(path));
 }
 
 /// History is per server and project, survives reopening and gives the draft
@@ -78,7 +78,7 @@ pub(crate) fn prompt_history_never_crosses_hosts() {
     assert_eq!(history.forward().as_deref(), Some("newer"));
     assert_eq!(history.forward().as_deref(), Some("draft"));
     drop(store);
-    let _ = std::fs::remove_file(path);
+    drop(std::fs::remove_file(path));
 }
 
 /// A saved effort the server lacks is skipped and named, never reduced.
@@ -236,7 +236,7 @@ pub(crate) fn a_headless_reader_recovers_drafts_like_the_desktop() {
     );
     assert!(matches!(decide(&desktop), Recovery::Restore(draft) if draft.text == "desktop typing"));
     drop(store);
-    let _ = std::fs::remove_file(&path);
+    drop(std::fs::remove_file(&path));
 }
 
 /// `/btw` is parsed locally and never becomes an ordinary prompt or a queue

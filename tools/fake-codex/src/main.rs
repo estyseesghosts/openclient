@@ -65,7 +65,7 @@ struct Server {
     pending_review: Vec<String>,
 }
 
-fn send(message: Value) {
+fn send(message: &Value) {
     let mut output = std::io::stdout().lock();
     // A closed pipe means the client is gone.
     if writeln!(output, "{message}")
@@ -76,8 +76,8 @@ fn send(message: Value) {
     }
 }
 
-fn notify(method: &str, params: Value) {
-    send(json!({ "method": method, "params": params }));
+fn notify(method: &str, params: &Value) {
+    send(&json!({ "method": method, "params": params }));
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -87,7 +87,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 fn item_event(method: &str, thread: &str, turn: &str, item: &Value) {
     notify(
         method,
-        json!({ "threadId": thread, "turnId": turn, "item": item }),
+        &json!({ "threadId": thread, "turnId": turn, "item": item }),
     );
 }
 
@@ -125,7 +125,7 @@ impl Server {
         for word in words.split_inclusive(' ') {
             notify(
                 "item/agentMessage/delta",
-                json!({ "threadId": thread, "turnId": turn, "itemId": id, "delta": word }),
+                &json!({ "threadId": thread, "turnId": turn, "itemId": id, "delta": word }),
             );
         }
         let done = json!({ "type": "agentMessage", "id": id, "text": words,
@@ -144,12 +144,12 @@ impl Server {
         turn.status = status;
         notify(
             "turn/completed",
-            json!({ "threadId": thread,
+            &json!({ "threadId": thread,
                 "turn": { "id": turn.id, "status": status, "completedAt": 1_700_000_001 } }),
         );
         notify(
             "thread/status/changed",
-            json!({ "threadId": thread, "status": { "type": "idle" } }),
+            &json!({ "threadId": thread, "status": { "type": "idle" } }),
         );
     }
 
@@ -186,38 +186,38 @@ impl Server {
             items: Vec::new(),
         });
         let turn = json!({ "id": turn_id, "status": "inProgress" });
-        send(json!({ "id": params.get("requestId"), "result": { "turn": turn } }));
-        notify("turn/started", json!({ "threadId": thread, "turn": turn }));
+        send(&json!({ "id": params.get("requestId"), "result": { "turn": turn } }));
+        notify("turn/started", &json!({ "threadId": thread, "turn": turn }));
         self.add(thread, user);
         if words.contains("CRASH") {
             std::process::exit(3);
         } else if words.contains("ASK") {
             let id = json!(self.id("approval"));
             send(
-                json!({ "id": id, "method": "item/commandExecution/requestApproval",
+                &json!({ "id": id, "method": "item/commandExecution/requestApproval",
                 "params": { "threadId": thread, "turnId": turn_id, "itemId": "cmd",
                     "command": "rm -r build", "startedAtMs": 0,
                     "availableDecisions": ["accept", "cancel"] } }),
             );
             self.waiting.push((id, thread.to_owned(), "approval"));
         } else if words.contains("ACCOUNT") {
-            notify("account/updated", json!({ "authMode": "apikey" }));
+            notify("account/updated", &json!({ "authMode": "apikey" }));
             self.finish(thread, "completed");
         } else if words.contains("STRANGE") {
             let id = json!("strange-1");
-            send(json!({ "id": id, "method": "item/tool/call",
+            send(&json!({ "id": id, "method": "item/tool/call",
                 "params": { "threadId": thread } }));
             self.waiting.push((id, thread.to_owned(), "strange"));
         } else if !words.contains("SLOW") {
             if words.contains("PLAN") {
                 notify(
                     "turn/plan/updated",
-                    json!({ "threadId": thread, "turnId": turn_id, "explanation": null,
+                    &json!({ "threadId": thread, "turnId": turn_id, "explanation": null,
                         "plan": [{ "step": "look", "status": "inProgress" }] }),
                 );
                 notify(
                     "turn/diff/updated",
-                    json!({ "threadId": thread, "turnId": turn_id, "diff": "+one" }),
+                    &json!({ "threadId": thread, "turnId": turn_id, "diff": "+one" }),
                 );
             }
             self.say(thread, &format!("echo: {words}"));
@@ -238,13 +238,13 @@ impl Server {
         if std::env::var_os("FAKE_CODEX_DROP_AFTER_REPLY").is_some() {
             notify(
                 "serverRequest/resolved",
-                json!({ "threadId": "another-thread", "requestId": id }),
+                &json!({ "threadId": "another-thread", "requestId": id }),
             );
             std::process::exit(0);
         }
         notify(
             "serverRequest/resolved",
-            json!({ "threadId": thread, "requestId": id }),
+            &json!({ "threadId": thread, "requestId": id }),
         );
         if purpose == "approval" {
             let decision = message
@@ -310,7 +310,7 @@ impl Server {
                 };
                 let value = thread.value();
                 self.threads.push(thread);
-                notify("thread/started", json!({ "thread": value }));
+                notify("thread/started", &json!({ "thread": value }));
                 json!({ "thread": value })
             }
             "thread/list" => {
@@ -354,7 +354,7 @@ impl Server {
                 if method == "thread/goal/clear" {
                     let cleared = self.goals.remove(&thread_id).is_some();
                     if cleared {
-                        notify("thread/goal/cleared", json!({ "threadId": thread_id }));
+                        notify("thread/goal/cleared", &json!({ "threadId": thread_id }));
                     }
                     json!({ "cleared": cleared })
                 } else {
@@ -377,7 +377,7 @@ impl Server {
                     }
                     notify(
                         "thread/goal/updated",
-                        json!({ "threadId": thread_id, "goal": goal }),
+                        &json!({ "threadId": thread_id, "goal": goal }),
                     );
                     json!({ "goal": goal })
                 }
@@ -387,7 +387,7 @@ impl Server {
                 self.thread(&thread_id).ok_or_else(missing)?.name = Some(name.clone());
                 notify(
                     "thread/name/updated",
-                    json!({ "threadId": thread_id, "threadName": name }),
+                    &json!({ "threadId": thread_id, "threadName": name }),
                 );
                 json!({})
             }
@@ -502,11 +502,11 @@ impl Server {
                 // sleeping here would block the stdin loop and delay an
                 // interrupt queued in that window; deferring lets the next
                 // queued message land before completion.
-                send(json!({ "id": id, "result":
+                send(&json!({ "id": id, "result":
                     { "reviewThreadId": thread_id, "turn": started } }));
                 notify(
                     "turn/started",
-                    json!({ "threadId": thread_id, "turn": started }),
+                    &json!({ "threadId": thread_id, "turn": started }),
                 );
                 if !self.pending_review.contains(&thread_id) {
                     self.pending_review.push(thread_id.clone());
@@ -607,8 +607,8 @@ fn main() {
                 let params = message.get("params").cloned().unwrap_or(Value::Null);
                 match server.handle(method, params, &id) {
                     Ok(Value::Null) => {}
-                    Ok(result) => send(json!({ "id": id, "result": result })),
-                    Err(error) => send(json!({ "id": id, "error": error })),
+                    Ok(result) => send(&json!({ "id": id, "result": result })),
+                    Err(error) => send(&json!({ "id": id, "error": error })),
                 }
             }
             (None, Some(id)) => server.answered(&id, &message),

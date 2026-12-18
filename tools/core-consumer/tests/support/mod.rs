@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 /// The binary named by an opt-in environment variable, if it is a file.
-pub fn binary_from_env(variable: &str) -> Option<PathBuf> {
+pub(crate) fn binary_from_env(variable: &str) -> Option<PathBuf> {
     let value = std::env::var_os(variable)?;
     let path = PathBuf::from(value);
     path.is_file().then_some(path)
@@ -22,7 +22,7 @@ pub fn binary_from_env(variable: &str) -> Option<PathBuf> {
 
 /// A currently free loopback port (bind, read, release; the usual race is
 /// acceptable for a disposable test service).
-pub fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .map(|address| address.port())
@@ -31,7 +31,7 @@ pub fn free_port() -> u16 {
 
 /// A command against the disposable binary with every root redirected
 /// under the test's temporary directory.
-pub fn command(binary: &Path, root: &Path, args: &[&str]) -> Command {
+pub(crate) fn command(binary: &Path, root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(binary);
     command.args(args).current_dir(root);
     for (key, path) in [
@@ -48,7 +48,7 @@ pub fn command(binary: &Path, root: &Path, args: &[&str]) -> Command {
 
 /// Runs a command and returns (success, combined output). A detached
 /// daemon can inherit stdio, so output goes through a file handle.
-pub fn output(binary: &Path, root: &Path, args: &[&str]) -> (bool, String) {
+pub(crate) fn output(binary: &Path, root: &Path, args: &[&str]) -> (bool, String) {
     let file = tempfile::NamedTempFile::new_in(root).expect("command output file");
     let mut command = command(binary, root, args);
     command
@@ -61,32 +61,12 @@ pub fn output(binary: &Path, root: &Path, args: &[&str]) -> (bool, String) {
 }
 
 /// Runs a command without inspecting its output.
-pub fn quiet(binary: &Path, root: &Path, args: &[&str]) -> bool {
+pub(crate) fn quiet(binary: &Path, root: &Path, args: &[&str]) -> bool {
     output(binary, root, args).0
 }
 
-/// True when some whitespace-separated token in the output is exactly the
-/// expected version, so "2.4.3" never matches "2.4.30".
-#[allow(dead_code)]
-pub fn version_token_matches(output: &str, expected: &str) -> bool {
-    output.split_whitespace().any(|token| {
-        let token = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-        token == expected
-    })
-}
-
-/// True when some version token in the output starts with the prefix,
-/// for suites that accept any patch release (2.3.x).
-#[allow(dead_code)]
-pub fn version_token_starts_with(output: &str, prefix: &str) -> bool {
-    output.split_whitespace().any(|token| {
-        let token = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-        token.starts_with(prefix)
-    })
-}
-
 /// Stops exactly the disposable service this test started.
-pub struct Service {
+pub(crate) struct Service {
     binary: PathBuf,
     root: PathBuf,
     pid: Option<u32>,
@@ -111,7 +91,7 @@ impl Drop for Service {
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             if pid_looks_like_service(pid, &self.binary) {
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+                drop(Command::new("kill").args(["-9", &pid.to_string()]).output());
             }
         }
         #[cfg(not(unix))]
@@ -137,7 +117,7 @@ fn pid_looks_like_service(pid: u32, binary: &Path) -> bool {
 }
 
 /// Starts the disposable service and records its pid, url and password.
-pub fn start_service(binary: &Path, root: &Path, port: u16) -> Service {
+pub(crate) fn start_service(binary: &Path, root: &Path, port: u16) -> Service {
     let (ok, text) = output(binary, root, &["service", "set", "port", &port.to_string()]);
     assert!(ok, "service set port failed: {text}");
     let (ok, started) = output(binary, root, &["service", "start"]);

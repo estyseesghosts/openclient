@@ -280,7 +280,7 @@ async fn attach_reply_carries_snapshot_in_seq_order() {
 async fn input_round_trip_replies_then_streams_the_turn() {
     let session = SessionScenario::new(session_meta("s-1"));
     let (daemon, mut client) = daemon_with(session).await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.attach("s-1", 0).await);
 
     client
         .send(Envelope::request(
@@ -343,10 +343,10 @@ async fn input_round_trip_replies_then_streams_the_turn() {
 async fn first_respond_wins_across_two_clients() {
     let session = SessionScenario::new(session_meta("s-1")).prompt(approval_prompt());
     let (daemon, mut first) = daemon_with(session).await;
-    let _ = first.attach("s-1", 0).await;
+    drop(first.attach("s-1", 0).await);
     let mut second = TestClient::connect(daemon.socket_path()).await;
-    let _ = second.hello().await;
-    let _ = second.attach("s-1", 0).await;
+    drop(second.hello().await);
+    drop(second.attach("s-1", 0).await);
 
     let respond_body = |choice: &str| {
         serde_json::to_value(SessionRespondReq {
@@ -404,7 +404,7 @@ async fn first_respond_wins_across_two_clients() {
 async fn scripted_notifications_arrive_in_order() {
     let session = SessionScenario::new(session_meta("s-1"));
     let (daemon, mut client) = daemon_with(session).await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.attach("s-1", 0).await);
 
     daemon.broadcast_notice("s-1", NoticeLevel::Info, "first");
     daemon.broadcast_status("s-1", test_status());
@@ -439,8 +439,8 @@ async fn silent_input_stays_open_until_interrupt() {
         .with_input_reply(fake_amaretto::InputReply::Silent);
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
     let mut client = TestClient::connect(daemon.socket_path()).await;
-    let _ = client.hello().await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.hello().await);
+    drop(client.attach("s-1", 0).await);
 
     let reply = client
         .request(
@@ -502,7 +502,7 @@ async fn create_list_fork_and_status() {
         });
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
     let mut client = TestClient::connect(daemon.socket_path()).await;
-    let _ = client.hello().await;
+    drop(client.hello().await);
 
     let created = client
         .request(
@@ -591,7 +591,7 @@ fn b64(bytes: &[u8]) -> String {
 async fn blob_upload_round_trip_sniffs_and_reports_image() {
     let daemon = FakeDaemon::start_default().await.expect("bind fake");
     let mut client = TestClient::connect(daemon.socket_path()).await;
-    let _ = client.hello().await;
+    drop(client.hello().await);
 
     // Oversize declarations are refused with too_large.
     let too_big = client
@@ -718,8 +718,8 @@ async fn compact_command_commits_a_compaction_event() {
     let scenario = Scenario::default().with_session(SessionScenario::new(session_meta("s-1")));
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
     let mut client = TestClient::connect(daemon.socket_path()).await;
-    let _ = client.hello().await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.hello().await);
+    drop(client.attach("s-1", 0).await);
 
     let reply = client
         .request(
@@ -751,7 +751,7 @@ async fn list_filters_children_by_parent_and_kind() {
         .with_session(SessionScenario::new(child));
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
     let mut client = TestClient::connect(daemon.socket_path()).await;
-    let _ = client.hello().await;
+    drop(client.hello().await);
 
     let roots = client
         .request(
@@ -803,9 +803,9 @@ async fn multi_session_attach_over_one_socket_receives_both_sessions() {
         .with_session(SessionScenario::new(session_meta("s-2")));
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
     let mut client = TestClient::connect(daemon.socket_path()).await;
-    let _ = client.hello().await;
-    let _ = client.attach("s-1", 0).await;
-    let _ = client.attach("s-2", 0).await;
+    drop(client.hello().await);
+    drop(client.attach("s-1", 0).await);
+    drop(client.attach("s-2", 0).await);
 
     let _first = daemon
         .append_event(
@@ -836,7 +836,7 @@ async fn multi_session_attach_over_one_socket_receives_both_sessions() {
 async fn attach_mid_stream_then_stream_reset_replaces_the_snapshot() {
     let session = SessionScenario::new(session_meta("s-1"));
     let (daemon, mut client) = daemon_with(session).await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.attach("s-1", 0).await);
     daemon.broadcast_live(
         "s-1",
         &LiveFrame::StreamDelta {
@@ -849,7 +849,7 @@ async fn attach_mid_stream_then_stream_reset_replaces_the_snapshot() {
     );
 
     let mut second_client = TestClient::connect(daemon.socket_path()).await;
-    let _ = second_client.hello().await;
+    drop(second_client.hello().await);
     let mid = second_client.attach("s-1", 0).await;
     assert_eq!(mid.live.blocks.len(), 1);
     assert_eq!(mid.live.blocks[0].text, "first attempt");
@@ -920,7 +920,7 @@ async fn duplicate_and_out_of_order_script_results_replay_in_seq_order() {
 async fn unknown_event_oversized_live_and_error_frame() {
     let session = SessionScenario::new(session_meta("s-1"));
     let (daemon, mut client) = daemon_with(session).await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.attach("s-1", 0).await);
 
     daemon.append_event("s-1", "future.kind", serde_json::json!({"x": 1}));
     let frame = client.next("unknown event").await;
@@ -1016,7 +1016,7 @@ async fn replay_plus_live_interleaving_then_disconnect_reconnect_replay_window()
     );
 
     let mut reconnected = TestClient::connect(daemon.socket_path()).await;
-    let _ = reconnected.hello().await;
+    drop(reconnected.hello().await);
     let reply = reconnected
         .request(
             10,
@@ -1145,7 +1145,7 @@ async fn older_history_byte_budget_keeps_page_adjacent_to_cursor() {
 async fn wait_shutdown_resolves_after_request_and_stops_established_clients() {
     let session = SessionScenario::new(session_meta("s-1"));
     let (daemon, mut client) = daemon_with(session).await;
-    let _ = client.attach("s-1", 0).await;
+    drop(client.attach("s-1", 0).await);
     daemon.request_shutdown();
     tokio::time::timeout(Duration::from_secs(5), daemon.wait_shutdown())
         .await

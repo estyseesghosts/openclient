@@ -67,7 +67,11 @@ async fn start(kind: Kind) -> Server {
         }),
         Kind::OpenCode => {
             let config = fake_opencode::server::FakeConfig::default();
-            return opencode(fake_opencode::FakeServer::start(config).await.unwrap());
+            return opencode(
+                fake_opencode::FakeServer::start(config)
+                    .await
+                    .expect("the fake opencode server starts"),
+            );
         }
     };
     spawn(connector, None)
@@ -78,7 +82,7 @@ fn opencode(service: fake_opencode::FakeServer) -> Server {
         &service.base_url(),
         transport::TransportSecurity::AllowPlaintext,
     )
-    .unwrap();
+    .expect("the test endpoint parses");
     let connector = backend_opencode::OpenCodeConnector::shared(
         endpoint,
         None,
@@ -120,12 +124,12 @@ async fn open(kind: Kind, server: &Server) -> SessionKey {
             .key
             .clone()
     } else {
-        let location = LocationKey::try_new("/work").unwrap();
+        let location = LocationKey::try_new("/work").expect("/work is a valid location key");
         let created = server
             .handle
             .create_session(location, None, None)
             .await
-            .unwrap();
+            .expect("the session is created");
         let CreateSessionOutcome::Created { session } = created else {
             panic!("{kind:?}: {created:?}");
         };
@@ -135,7 +139,7 @@ async fn open(kind: Kind, server: &Server) -> SessionKey {
         .handle
         .send(ServerCommand::OpenSession(session.clone()))
         .await
-        .unwrap();
+        .expect("the open-session command is accepted");
     until(server, |s| {
         s.active.as_ref().is_some_and(|a| a.key == session)
     })

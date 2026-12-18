@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -811,6 +812,12 @@ pub struct FakeServerState {
     inner: Arc<Mutex<StateData>>,
 }
 
+impl fmt::Debug for FakeServerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeServerState").finish_non_exhaustive()
+    }
+}
+
 const DISCONNECT_EVENT_STREAMS: &str = "\0fake-server-disconnect-streams";
 
 impl FakeServerState {
@@ -835,10 +842,15 @@ impl FakeServerState {
             let state = self.inner.lock().await;
             state.event_bus.clone()
         };
-        let _ = sender.send(frame);
+        // No live subscriber is not an error: the frame is simply not delivered.
+        drop(sender.send(frame));
     }
 
     /// Broadcasts one JSON event using the v2 envelope shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the event cannot be serialized to JSON.
     pub async fn emit(&self, event: Value) -> Result<(), Box<serde_json::Error>> {
         let frame = Self::frame_for(&event)?;
         self.send_frame(frame).await;
@@ -846,6 +858,10 @@ impl FakeServerState {
     }
 
     /// Broadcasts the same event several times to exercise idempotence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the event cannot be serialized to JSON.
     pub async fn emit_duplicated(
         &self,
         event: Value,
@@ -909,8 +925,21 @@ pub struct FakeServer {
     task: JoinHandle<()>,
 }
 
+impl fmt::Debug for FakeServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeServer")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FakeServer {
     /// Binds a loopback listener and serves until dropped or aborted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the loopback port cannot be bound or its
+    /// local address cannot be read.
     pub async fn start(config: FakeConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
@@ -958,7 +987,7 @@ impl FakeServer {
         };
         let app = router(state.clone(), address);
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            drop(axum::serve(listener, app).await);
         });
         Ok(Self {
             address,
@@ -1860,7 +1889,7 @@ async fn prompt(
         "id: evt_inbox_{}\nevent: session.inbox.enqueued\ndata: {data}\n\n",
         state.admitted_prompts.len()
     );
-    let _ = state.event_bus.send(frame);
+    drop(state.event_bus.send(frame));
     state.running = true;
     if !state.running_sessions.contains(&session_id) {
         state.running_sessions.push(session_id.clone());
@@ -2062,7 +2091,7 @@ async fn find_files(
     Json(json!({ "data": [{"path": "src/main.rs", "type": "file"}] })).into_response()
 }
 
-fn location_envelope(directory: &str, data: Value) -> Response {
+fn location_envelope(directory: &str, data: &Value) -> Response {
     Json(json!({
         "location": {"directory": directory},
         "data": data
@@ -2097,7 +2126,7 @@ async fn list_files_route(
     }
     location_envelope(
         requested_directory(&query),
-        json!([
+        &json!([
             {"path": "src/main.rs", "type": "file"},
             {"path": "src", "type": "directory"}
         ]),
@@ -2135,7 +2164,7 @@ async fn list_references_route(
     }
     location_envelope(
         requested_directory(&query),
-        json!([{
+        &json!([{
             "name": "main.rs", "path": "D:/repo/src/main.rs",
             "source": {"_tag": "Local", "uri": "file:///D:/repo/src/main.rs"}
         }]),
@@ -2227,7 +2256,7 @@ async fn list_location_permissions(
     }
     location_envelope(
         requested_directory(&query),
-        json!([{
+        &json!([{
             "id": "per_1", "sessionID": "ses_shared",
             "action": "bash", "resources": ["echo disposable"]
         }]),
@@ -2377,7 +2406,7 @@ async fn list_shells_route(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    location_envelope(requested_directory(&query), json!([fake_shell("sh_1")]))
+    location_envelope(requested_directory(&query), &json!([fake_shell("sh_1")]))
 }
 
 async fn get_shell_route(
@@ -2390,7 +2419,7 @@ async fn get_shell_route(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    location_envelope(requested_directory(&query), fake_shell(&shell_id))
+    location_envelope(requested_directory(&query), &fake_shell(&shell_id))
 }
 
 async fn cancel_job_route(
@@ -2427,7 +2456,7 @@ async fn get_provider(
     }
     location_envelope(
         requested_directory(&query),
-        json!({
+        &json!({
             "id": provider_id, "name": "Disposable provider",
             "activation": "enabled", "package": "@opencode/mock"
         }),
@@ -2445,7 +2474,7 @@ async fn list_integrations(
     }
     location_envelope(
         requested_directory(&query),
-        json!([{"id": "int_1", "name": "Disposable integration",
+        &json!([{"id": "int_1", "name": "Disposable integration",
                 "methods": [], "connections": []}]),
     )
 }
@@ -2462,7 +2491,7 @@ async fn get_integration(
     }
     location_envelope(
         requested_directory(&query),
-        json!({"id": integration_id, "name": "Disposable integration"}),
+        &json!({"id": integration_id, "name": "Disposable integration"}),
     )
 }
 
@@ -2476,11 +2505,11 @@ async fn usage_limits(
         return *response;
     }
     if state.usage_limits_null {
-        return location_envelope(requested_directory(&query), Value::Null);
+        return location_envelope(requested_directory(&query), &Value::Null);
     }
     location_envelope(
         requested_directory(&query),
-        json!({
+        &json!({
             "workspace": {"id": "ws_1", "usageURL": "https://example.test/usage"},
             "go": {
                 "rolling": {"percent": 10, "limited": false, "resetsAt": 0},
@@ -2503,7 +2532,7 @@ async fn mcp_resource_catalog(
     }
     location_envelope(
         requested_directory(&query),
-        json!({
+        &json!({
             "resources": [{"server": "s", "name": "r", "uri": "file:///r"}],
             "templates": [{"server": "s", "name": "t", "uriTemplate": "file:///{id}"}]
         }),
@@ -2521,7 +2550,7 @@ async fn list_skills(
     }
     location_envelope(
         requested_directory(&query),
-        json!([{"id": "sk_1", "name": "review", "path": "/fake/SKILL.md", "content": ""}]),
+        &json!([{"id": "sk_1", "name": "review", "path": "/fake/SKILL.md", "content": ""}]),
     )
 }
 
@@ -2542,7 +2571,7 @@ async fn get_agent(
         .find(|agent| agent["id"] == json!(agent_id))
         .cloned()
         .unwrap_or_else(|| json!({"id": agent_id, "name": agent_id, "mode": "primary"}));
-    location_envelope(requested_directory(&query), agent)
+    location_envelope(requested_directory(&query), &agent)
 }
 
 async fn list_jobs(
@@ -2771,7 +2800,7 @@ async fn reply_permission(
             &session_id,
         );
     }
-    let _ = body.message;
+    drop(body.message);
     // A real server answers 404 once a request is no longer pending:
     // unknown and already-answered requests alike.
     let pending = state
@@ -3037,11 +3066,6 @@ async fn shell_output(
 /// Trims each hunk to `context` unchanged lines around its changes,
 /// recomputing the hunk header counts, as the real diff endpoint does.
 fn apply_diff_context(patch: &str, context: usize) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut header: Option<(u64, u64, String)> = None;
-    let mut body: Vec<String> = Vec::new();
-    let mut old_count = 0u64;
-    let mut new_count = 0u64;
     fn flush(
         out: &mut Vec<String>,
         header: &mut Option<(u64, u64, String)>,
@@ -3056,6 +3080,11 @@ fn apply_diff_context(patch: &str, context: usize) -> String {
             out.append(body);
         }
     }
+    let mut out: Vec<String> = Vec::new();
+    let mut header: Option<(u64, u64, String)> = None;
+    let mut body: Vec<String> = Vec::new();
+    let mut old_count = 0u64;
+    let mut new_count = 0u64;
     let (mut pending, mut seen_change) = (Vec::<String>::new(), false);
     for line in patch.lines() {
         if let Some((old_start, new_start, rest)) = parse_hunk_header(line) {
@@ -3741,7 +3770,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let _ = body_text(response).await;
+        drop(body_text(response).await);
         let locked = state.lock().await;
         let copied = locked
             .config
@@ -3778,7 +3807,7 @@ mod tests {
         )
         .await;
         assert_eq!(prompted.status(), axum::http::StatusCode::OK);
-        let _ = body_text(prompted).await;
+        drop(body_text(prompted).await);
         let wrong = super::interrupt(
             axum::extract::State((state.clone(), server.address())),
             axum::http::HeaderMap::new(),
@@ -3867,7 +3896,7 @@ mod tests {
         )
         .await;
         assert_eq!(known.status(), axum::http::StatusCode::OK);
-        let _ = body_text(known).await;
+        drop(body_text(known).await);
         assert_eq!(state.lock().await.config.revert_steps, ["stage"]);
     }
 
@@ -3924,7 +3953,7 @@ mod tests {
         )
         .await;
         assert_eq!(known.status(), axum::http::StatusCode::OK);
-        let _ = body_text(known).await;
+        drop(body_text(known).await);
         assert_eq!(state.lock().await.inbox_reads, ["ses_a"]);
     }
 }

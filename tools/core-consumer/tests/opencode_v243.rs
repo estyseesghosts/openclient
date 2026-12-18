@@ -180,8 +180,8 @@ async fn mock_model() -> (String, tokio::task::JoinHandle<()>) {
                         body.len()
                     )
                 };
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.shutdown().await;
+                drop(socket.write_all(response.as_bytes()).await);
+                drop(socket.shutdown().await);
             });
         }
     });
@@ -406,7 +406,7 @@ async fn mutating_routes_work_on_a_disposable_v243_server() {
     let (ok, version) = output(&binary, &std::env::temp_dir(), &["--version"]);
     assert!(ok, "could not read the OpenCode version: {version}");
     assert!(
-        support::version_token_matches(&version, "2.4.3"),
+        version_token_matches(&version, "2.4.3"),
         "this suite requires exactly OpenCode v2.4.3, got {version:?}"
     );
     let hash = verify_binary(&binary);
@@ -677,7 +677,16 @@ async fn mutating_routes_work_on_a_disposable_v243_server() {
     ));
 
     let _ = handle.send(ServerCommand::Shutdown).await;
-    let _ = worker.shutdown().await;
+    drop(worker.shutdown().await);
     mock.abort();
     drop(service);
+}
+
+/// True when some whitespace-separated token in the output is exactly the
+/// expected version, so "2.4.3" never matches "2.4.30".
+pub(crate) fn version_token_matches(output: &str, expected: &str) -> bool {
+    output.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        token == expected
+    })
 }

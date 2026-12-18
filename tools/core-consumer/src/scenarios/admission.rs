@@ -173,7 +173,7 @@ pub(crate) async fn dropped_dispatches_are_retired() {
     drop(unpolled);
     // One poll: the request is on its way but has not answered.
     std::future::poll_fn(|context| {
-        let _ = Pin::new(&mut polled).poll(context);
+        drop(Pin::new(&mut polled).poll(context));
         Poll::Ready(())
     })
     .await;

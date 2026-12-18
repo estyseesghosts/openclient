@@ -32,7 +32,8 @@ use storage_redb::StorageConfig;
 use storage_redb::StorageWorker;
 
 fn start(server: ServerId, database: &Path) -> (ServerHandle, StorageWorker) {
-    let storage = StorageWorker::spawn(database, StorageConfig::default()).unwrap();
+    let storage =
+        StorageWorker::spawn(database, StorageConfig::default()).expect("the storage worker opens");
     let settings = CodexSettings::new(PathBuf::from(env!("CARGO_BIN_EXE_fake-codex")));
     let handle = runtime::spawn(SupervisorConfig {
         server,
@@ -57,21 +58,31 @@ async fn until(handle: &ServerHandle, done: impl Fn(&ServerSnapshot) -> bool) {
 async fn open(handle: &ServerHandle) -> OperationTarget {
     until(handle, |s| s.status == ConnectionStatus::Ready).await;
     let created = handle
-        .create_session(LocationKey::try_new("/work").unwrap(), None, None)
+        .create_session(
+            LocationKey::try_new("/work").expect("the session is created"),
+            None,
+            None,
+        )
         .await
-        .unwrap();
+        .expect("/work is a valid location key");
     let CreateSessionOutcome::Created { session } = created else {
         panic!("a session: {created:?}");
     };
     handle
         .send(ServerCommand::OpenSession(session.clone()))
         .await
-        .unwrap();
+        .expect("the open-session command is accepted");
     until(handle, |s| {
         s.active.as_ref().is_some_and(|a| a.key == session)
     })
     .await;
-    handle.snapshot().active.as_ref().unwrap().target.clone()
+    handle
+        .snapshot()
+        .active
+        .as_ref()
+        .expect("an active target exists")
+        .target
+        .clone()
 }
 
 async fn queue(
@@ -82,8 +93,8 @@ async fn queue(
     handle
         .queue(target.clone(), request)
         .await
-        .unwrap()
-        .unwrap()
+        .expect("the queue request is answered")
+        .expect("the queue command succeeds")
 }
 
 fn prompt(text: &str) -> QueueRequest {

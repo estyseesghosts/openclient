@@ -183,7 +183,7 @@ pub const UPLOAD_CHUNK_MAX: usize = 4 * 1024 * 1024;
 
 /// Serialized-size cap on one history page and one attach
 /// reply, matching the real daemon (6 MiB).
-pub const MAX_REPLY_BYTES: usize = 6 * 1024 * 1024;
+pub(crate) const MAX_REPLY_BYTES: usize = 6 * 1024 * 1024;
 
 /// Received frames retained for test inspection. Past this, the
 /// oldest frame is dropped: a long-lived fake must not grow
@@ -339,6 +339,13 @@ impl FakeDaemon {
     ///
     /// Parent directories are created and a stale socket file at
     /// the path is removed first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FakeError::NoParent`] if `socket_path` has no parent
+    /// component, and [`FakeError::Bind`] if the parent directories cannot
+    /// be created, a live daemon already owns the path, or the socket
+    /// cannot be bound.
     pub async fn bind(
         socket_path: impl AsRef<Path>,
         scenario: Scenario,
@@ -375,7 +382,7 @@ impl FakeDaemon {
                     ),
                 });
             }
-            let _ = tokio::fs::remove_file(&socket_path).await;
+            drop(tokio::fs::remove_file(&socket_path).await);
         }
         let listener = UnixListener::bind(&socket_path).map_err(|source| FakeError::Bind {
             path: socket_path.clone(),
@@ -409,6 +416,10 @@ impl FakeDaemon {
     }
 
     /// Binds a fresh socket under the system temp directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`FakeDaemon::bind`].
     pub async fn start(scenario: Scenario) -> Result<Self, FakeError> {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
         let path =
@@ -417,6 +428,10 @@ impl FakeDaemon {
     }
 
     /// Binds a fresh socket with the default (empty) scenario.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`FakeDaemon::bind`].
     pub async fn start_default() -> Result<Self, FakeError> {
         Self::start(Scenario::default()).await
     }
@@ -473,6 +488,10 @@ impl FakeDaemon {
 
     /// Stops accepting, drops every client sender, and removes
     /// the socket file.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the accept task lock is poisoned.
     pub async fn shutdown(&self) {
         self.request_shutdown();
         if let Some(task) = self
@@ -487,7 +506,7 @@ impl FakeDaemon {
     }
 
     /// Sends one envelope to every connected client.
-    pub fn broadcast(&self, frame: Envelope) {
+    pub fn broadcast(&self, frame: &Envelope) {
         let senders = {
             let state = self.lock();
             state
@@ -506,7 +525,7 @@ impl FakeDaemon {
     /// Clients that have not attached (or attached elsewhere)
     /// receive nothing, so tests asserting delivery should attach
     /// first.
-    pub fn notify_session(&self, sid: &str, frame: Envelope) {
+    pub fn notify_session(&self, sid: &str, frame: &Envelope) {
         let senders = {
             let state = self.lock();
             state
@@ -533,7 +552,7 @@ impl FakeDaemon {
         }
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::EVENT,
                 Some(sid.to_owned()),
                 body_value(EventNotif {
@@ -553,7 +572,7 @@ impl FakeDaemon {
         }
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::LIVE,
                 Some(sid.to_owned()),
                 body_value(LiveNotif { live: live.clone() }),
@@ -576,7 +595,7 @@ impl FakeDaemon {
     pub fn broadcast_prompt(&self, sid: &str, prompt: &amaretto_proto::client::Prompt) {
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::PROMPT,
                 Some(sid.to_owned()),
                 body_value(PromptNotif {
@@ -593,7 +612,7 @@ impl FakeDaemon {
     pub fn broadcast_prompt_resolved(&self, sid: &str, prompt_id: &str, choice: &str) {
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::PROMPT_RESOLVED,
                 Some(sid.to_owned()),
                 body_value(PromptResolvedNotif {
@@ -615,7 +634,7 @@ impl FakeDaemon {
         }
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::STATE,
                 Some(sid.to_owned()),
                 body_value(StateNotif { state }),
@@ -634,7 +653,7 @@ impl FakeDaemon {
         }
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::STATUS,
                 Some(sid.to_owned()),
                 body_value(StatusNotif { status }),
@@ -653,7 +672,7 @@ impl FakeDaemon {
         }
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::COMMANDS,
                 Some(sid.to_owned()),
                 body_value(CommandsNotif { commands }),
@@ -665,7 +684,7 @@ impl FakeDaemon {
     pub fn broadcast_notice(&self, sid: &str, level: NoticeLevel, text: &str) {
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::NOTICE,
                 Some(sid.to_owned()),
                 body_value(NoticeNotif {
@@ -680,7 +699,7 @@ impl FakeDaemon {
     pub fn broadcast_view(&self, sid: &str, view: &ViewFrame) {
         self.notify_session(
             sid,
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::VIEW,
                 Some(sid.to_owned()),
                 body_value(view.clone()),
@@ -693,7 +712,7 @@ impl FakeDaemon {
     pub fn broadcast_session_switch(&self, frame: &SessionSwitchFrame) {
         self.notify_session(
             &frame.from_sid.clone(),
-            Envelope::notify(
+            &Envelope::notify(
                 amaretto_proto::client::SESSION_SWITCH,
                 Some(frame.from_sid.clone()),
                 body_value(frame.clone()),
@@ -720,7 +739,7 @@ impl FakeDaemon {
     /// Sends one daemon error reply frame with `request_id` to
     /// clients attached to `sid`, as if their request was refused.
     pub fn send_error_reply(&self, sid: &str, request_id: u64, code: ErrorCode, message: &str) {
-        self.notify_session(sid, err_reply(request_id, code, message));
+        self.notify_session(sid, &err_reply(request_id, code, message));
     }
     /// Commits one event to a session log (assigning the next seq
     /// and a deterministic timestamp, folding it into live state)
@@ -745,7 +764,7 @@ impl FakeDaemon {
 
     /// Sets the pending prompt of a session and broadcasts it.
     /// `session.respond` accepts only the first valid answer.
-    pub fn set_prompt(&self, sid: &str, prompt: amaretto_proto::client::Prompt) {
+    pub fn set_prompt(&self, sid: &str, prompt: &amaretto_proto::client::Prompt) {
         {
             let mut guard = self.lock();
             if let Some(record) = find_session(&mut guard, sid) {
@@ -756,7 +775,7 @@ impl FakeDaemon {
                 record.prompt = Some(prompt.clone());
             }
         }
-        self.broadcast_prompt(sid, &prompt);
+        self.broadcast_prompt(sid, prompt);
     }
 
     fn remove_owned_socket(&self) {
@@ -765,7 +784,7 @@ impl FakeDaemon {
             std::fs::metadata(&self.socket_path).is_ok_and(|m| m.ino() == inode)
         });
         if owned {
-            let _ = std::fs::remove_file(&self.socket_path);
+            drop(std::fs::remove_file(&self.socket_path));
         }
     }
 
@@ -832,8 +851,8 @@ fn err_reply(id: u64, code: ErrorCode, message: &str) -> Envelope {
     Envelope::reply_err(id, code.as_str(), message)
 }
 
-fn bad_request(id: u64, message: String) -> Envelope {
-    err_reply(id, ErrorCode::BadRequest, &message)
+fn bad_request(id: u64, message: &str) -> Envelope {
+    err_reply(id, ErrorCode::BadRequest, message)
 }
 
 fn not_found(id: u64, sid: &str) -> Envelope {
@@ -897,13 +916,10 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
 
     // Handshake: the first frame must be hello with protocol 1,
     // mirroring the real daemon.
-    let first = match read_frame(&mut reader).await {
-        Ok(Some(frame)) => frame,
-        _ => {
-            cleanup(&inner);
-            writer_task.abort();
-            return;
-        }
+    let Ok(Some(first)) = read_frame(&mut reader).await else {
+        cleanup(&inner);
+        writer_task.abort();
+        return;
     };
     {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -911,10 +927,7 @@ async fn handle_connection(stream: UnixStream, inner: std::sync::Arc<Inner>) {
     }
     let hello_id = first.id.unwrap_or(0);
     if first.t != amaretto_proto::client::HELLO {
-        enqueue(
-            &tx,
-            bad_request(hello_id, "first frame must be hello".to_owned()),
-        );
+        enqueue(&tx, bad_request(hello_id, "first frame must be hello"));
         tokio::time::sleep(Duration::from_millis(10)).await;
         cleanup(&inner);
         writer_task.abort();
@@ -1123,7 +1136,7 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
         BLOB_BEGIN => {
             let req: BlobBeginReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
-                Err(err) => return bad_request(req_id, format!("bad blob.begin body: {err}")),
+                Err(err) => return bad_request(req_id, &format!("bad blob.begin body: {err}")),
             };
             if req.size > UPLOAD_MAX_BYTES {
                 return err_reply(
@@ -1148,12 +1161,12 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
         BLOB_APPEND => {
             let req: BlobAppendReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
-                Err(err) => return bad_request(req_id, format!("bad blob.append body: {err}")),
+                Err(err) => return bad_request(req_id, &format!("bad blob.append body: {err}")),
             };
             let chunk = match base64::prelude::BASE64_STANDARD.decode(&req.data) {
                 Ok(chunk) => chunk,
                 Err(err) => {
-                    return bad_request(req_id, format!("invalid base64 chunk: {err}"));
+                    return bad_request(req_id, &format!("invalid base64 chunk: {err}"));
                 }
             };
             if chunk.len() > UPLOAD_CHUNK_MAX {
@@ -1180,7 +1193,7 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
             if req.offset != upload.received.len() as u64 {
                 return bad_request(
                     req_id,
-                    format!(
+                    &format!(
                         "out-of-order chunk: offset {}, expected {}",
                         req.offset,
                         upload.received.len()
@@ -1201,7 +1214,7 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
         BLOB_COMMIT => {
             let req: BlobCommitReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
-                Err(err) => return bad_request(req_id, format!("bad blob.commit body: {err}")),
+                Err(err) => return bad_request(req_id, &format!("bad blob.commit body: {err}")),
             };
             let Some(upload) = state.uploads.get(&req.upload_id) else {
                 return err_reply(
@@ -1220,7 +1233,7 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
             if upload.received.len() as u64 != upload.size {
                 return bad_request(
                     req_id,
-                    format!(
+                    &format!(
                         "upload incomplete: {} of {} bytes",
                         upload.received.len(),
                         upload.size
@@ -1251,7 +1264,7 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
         _ => {
             let req: BlobAbortReq = match serde_json::from_value(frame.body.clone()) {
                 Ok(req) => req,
-                Err(err) => return bad_request(req_id, format!("bad blob.abort body: {err}")),
+                Err(err) => return bad_request(req_id, &format!("bad blob.abort body: {err}")),
             };
             let owned = state
                 .uploads
@@ -1274,7 +1287,7 @@ fn handle_blob(inner: &Inner, client_id: u64, req_id: u64, frame: &Envelope) -> 
 fn handle_list(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
     let req: SessionListReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
-        Err(err) => return bad_request(req_id, format!("bad session.list body: {err}")),
+        Err(err) => return bad_request(req_id, &format!("bad session.list body: {err}")),
     };
     let limit = usize::try_from(req.limit.clamp(1, 1000)).unwrap_or(100);
     let state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -1313,10 +1326,10 @@ fn fresh_meta(state: &mut State, cwd: String, model: String, profile: String) ->
 fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
     let req: SessionCreateReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
-        Err(err) => return bad_request(req_id, format!("bad session.create body: {err}")),
+        Err(err) => return bad_request(req_id, &format!("bad session.create body: {err}")),
     };
     if req.cwd.trim().is_empty() {
-        return bad_request(req_id, "cwd is empty".to_owned());
+        return bad_request(req_id, "cwd is empty");
     }
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let meta = fresh_meta(
@@ -1368,7 +1381,7 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
 fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
     let req: SessionForkReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
-        Err(err) => return bad_request(req_id, format!("bad session.fork body: {err}")),
+        Err(err) => return bad_request(req_id, &format!("bad session.fork body: {err}")),
     };
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(src_index) = state.sessions.iter().position(|s| s.meta.id == req.sid) else {
@@ -1388,7 +1401,7 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         Some(seq) => {
             return bad_request(
                 req_id,
-                format!("fork point must be a turn boundary (seq {seq})"),
+                &format!("fork point must be a turn boundary (seq {seq})"),
             );
         }
         None => boundaries.last().copied().unwrap_or(0),
@@ -1570,7 +1583,7 @@ async fn handle_session_frame(
     frame: &Envelope,
 ) {
     let Some(sid) = frame.sid.clone() else {
-        enqueue(tx, bad_request(req_id, "missing sid".to_owned()));
+        enqueue(tx, bad_request(req_id, "missing sid"));
         return;
     };
     match frame.t.as_str() {
@@ -1595,12 +1608,12 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.input body: {err}")),
+                        bad_request(req_id, &format!("bad session.input body: {err}")),
                     );
                     return;
                 }
             };
-            handle_input(inner, tx, req_id, &sid, req.text, false);
+            handle_input(inner, tx, req_id, &sid, &req.text, false);
         }
         amaretto_proto::client::SESSION_STEER => {
             let req: SessionSteerReq = match serde_json::from_value(frame.body.clone()) {
@@ -1608,12 +1621,12 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.steer body: {err}")),
+                        bad_request(req_id, &format!("bad session.steer body: {err}")),
                     );
                     return;
                 }
             };
-            handle_input(inner, tx, req_id, &sid, req.text, true);
+            handle_input(inner, tx, req_id, &sid, &req.text, true);
         }
         amaretto_proto::client::SESSION_COMMAND => {
             let req: SessionCommandReq = match serde_json::from_value(frame.body.clone()) {
@@ -1621,7 +1634,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.command body: {err}")),
+                        bad_request(req_id, &format!("bad session.command body: {err}")),
                     );
                     return;
                 }
@@ -1634,7 +1647,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.respond body: {err}")),
+                        bad_request(req_id, &format!("bad session.respond body: {err}")),
                     );
                     return;
                 }
@@ -1655,7 +1668,7 @@ async fn handle_session_frame(
                     Err(err) => {
                         enqueue(
                             tx,
-                            bad_request(req_id, format!("bad session.model.set body: {err}")),
+                            bad_request(req_id, &format!("bad session.model.set body: {err}")),
                         );
                         return;
                     }
@@ -1668,7 +1681,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.agent.set body: {err}")),
+                        bad_request(req_id, &format!("bad session.agent.set body: {err}")),
                     );
                     return;
                 }
@@ -1690,7 +1703,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.goal.set body: {err}")),
+                        bad_request(req_id, &format!("bad session.goal.set body: {err}")),
                     );
                     return;
                 }
@@ -1706,7 +1719,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.queue.cancel body: {err}")),
+                        bad_request(req_id, &format!("bad session.queue.cancel body: {err}")),
                     );
                     return;
                 }
@@ -1719,7 +1732,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.queue.update body: {err}")),
+                        bad_request(req_id, &format!("bad session.queue.update body: {err}")),
                     );
                     return;
                 }
@@ -1732,7 +1745,7 @@ async fn handle_session_frame(
                 Err(err) => {
                     enqueue(
                         tx,
-                        bad_request(req_id, format!("bad session.files.search body: {err}")),
+                        bad_request(req_id, &format!("bad session.files.search body: {err}")),
                     );
                     return;
                 }
@@ -1801,7 +1814,7 @@ fn handle_history(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body
     {
         Ok(req) => req,
         Err(err) => {
-            enqueue(tx, bad_request(req_id, format!("bad history body: {err}")));
+            enqueue(tx, bad_request(req_id, &format!("bad history body: {err}")));
             return;
         }
     };
@@ -1867,7 +1880,7 @@ fn handle_attach(
     let req: SessionAttachReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            enqueue(tx, bad_request(req_id, format!("bad attach body: {err}")));
+            enqueue(tx, bad_request(req_id, &format!("bad attach body: {err}")));
             return;
         }
     };
@@ -1947,16 +1960,9 @@ fn handle_attach(
     }
 }
 
-fn handle_input(
-    inner: &Inner,
-    tx: &ClientWriter,
-    req_id: u64,
-    sid: &str,
-    text: String,
-    steer: bool,
-) {
+fn handle_input(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text: &str, steer: bool) {
     if text.trim().is_empty() {
-        enqueue(tx, bad_request(req_id, "input text is empty".to_owned()));
+        enqueue(tx, bad_request(req_id, "input text is empty"));
         return;
     }
     let (events, senders, running_turn) = {
@@ -1979,7 +1985,9 @@ fn handle_input(
             record,
             amaretto_proto::events::USER_MESSAGE.to_owned(),
             body_value(UserMessagePayload {
-                content: vec![IrBlock::Text { text: text.clone() }],
+                content: vec![IrBlock::Text {
+                    text: text.to_owned(),
+                }],
                 steer,
             }),
         ));
@@ -2071,10 +2079,7 @@ fn handle_input(
 
 fn handle_command(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text: &str) {
     if !text.starts_with('/') {
-        enqueue(
-            tx,
-            bad_request(req_id, "command must start with '/'".to_owned()),
-        );
+        enqueue(tx, bad_request(req_id, "command must start with '/'"));
         return;
     }
     // The reply goes first, then (for /compact) the compaction
@@ -2285,12 +2290,12 @@ fn handle_agent_set(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, na
     if name.trim().is_empty() {
         enqueue(
             tx,
-            bad_request(req_id, "agent name must be a non-empty string".to_owned()),
+            bad_request(req_id, "agent name must be a non-empty string"),
         );
         return;
     }
     let Some(definition) = record.agents.iter().find(|agent| agent.name == name) else {
-        enqueue(tx, bad_request(req_id, format!("unknown agent {name:?}")));
+        enqueue(tx, bad_request(req_id, &format!("unknown agent {name:?}")));
         return;
     };
     if record.meta.kind == "main" && definition.kind != AgentKind::Primary {
@@ -2298,7 +2303,7 @@ fn handle_agent_set(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, na
             tx,
             bad_request(
                 req_id,
-                format!("agent {name:?} is subagent-only and cannot be the primary agent"),
+                &format!("agent {name:?} is subagent-only and cannot be the primary agent"),
             ),
         );
         return;
@@ -2323,10 +2328,7 @@ fn handle_model_set(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, mo
         return;
     };
     if model.trim().is_empty() {
-        enqueue(
-            tx,
-            bad_request(req_id, "model must not be empty".to_owned()),
-        );
+        enqueue(tx, bad_request(req_id, "model must not be empty"));
         return;
     }
     let active = record.meta.model.clone();
@@ -2359,7 +2361,7 @@ fn apply_pending_selections(record: &mut SessionRecord) {
 fn handle_catalog(inner: &Inner, req_id: u64, frame_type: &str, body: &Value) -> Envelope {
     let req: CatalogDirectoryReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
-        Err(err) => return bad_request(req_id, format!("bad catalog body: {err}")),
+        Err(err) => return bad_request(req_id, &format!("bad catalog body: {err}")),
     };
     let state = inner.state.lock().expect("fake daemon state lock poisoned");
     let Some(record) = state
@@ -2443,7 +2445,7 @@ fn handle_goal(
         amaretto_proto::client::SESSION_GOAL_SET => {
             let text = set_text.unwrap_or_default();
             if text.trim().is_empty() {
-                enqueue(tx, bad_request(req_id, "goal text is empty".to_owned()));
+                enqueue(tx, bad_request(req_id, "goal text is empty"));
                 return;
             }
             goal.text = Some(text);
@@ -2617,10 +2619,7 @@ fn handle_files_search(
     if query.chars().count() > 512 {
         enqueue(
             tx,
-            bad_request(
-                req_id,
-                "session.files.search query is over 512 characters".to_owned(),
-            ),
+            bad_request(req_id, "session.files.search query is over 512 characters"),
         );
         return;
     }
@@ -2676,7 +2675,7 @@ fn handle_diff(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.diff body: {err}")),
+                bad_request(req_id, &format!("bad session.diff body: {err}")),
             );
             return;
         }
@@ -2686,7 +2685,7 @@ fn handle_diff(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &
             tx,
             bad_request(
                 req_id,
-                "a turn and a seq range cannot both name the diff range".to_owned(),
+                "a turn and a seq range cannot both name the diff range",
             ),
         );
         return;
@@ -2719,7 +2718,7 @@ fn handle_checkpoints_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.checkpoints.list body: {err}")),
+                bad_request(req_id, &format!("bad session.checkpoints.list body: {err}")),
             );
             return;
         }
@@ -2752,7 +2751,10 @@ fn handle_checkpoint_rewind(
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.checkpoint.rewind body: {err}")),
+                bad_request(
+                    req_id,
+                    &format!("bad session.checkpoint.rewind body: {err}"),
+                ),
             );
             return;
         }
@@ -2799,7 +2801,7 @@ fn handle_checkpoint_rewind(
                 tx,
                 bad_request(
                     req_id,
-                    format!("fork point must be a turn boundary (seq {fork_seq})"),
+                    &format!("fork point must be a turn boundary (seq {fork_seq})"),
                 ),
             );
             return;
@@ -2942,7 +2944,7 @@ fn handle_jobs_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, bo
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.jobs.list body: {err}")),
+                bad_request(req_id, &format!("bad session.jobs.list body: {err}")),
             );
             return;
         }
@@ -2979,12 +2981,16 @@ fn finished_job(job: &mut JobInfo) {
 }
 
 fn handle_jobs_output(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body: &Value) {
+    // Mirror the real daemon: an omitted offset returns a bounded
+    // tail (64 KiB default, 1 MiB cap); reads cap at 1 MiB.
+    const READ_CAP: u64 = 1024 * 1024;
+    const TAIL_DEFAULT: u64 = 64 * 1024;
     let req: SessionJobsOutputReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.jobs.output body: {err}")),
+                bad_request(req_id, &format!("bad session.jobs.output body: {err}")),
             );
             return;
         }
@@ -3006,10 +3012,6 @@ fn handle_jobs_output(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, 
         return;
     };
     let all = record.job_outputs.get(&req.id).cloned().unwrap_or_default();
-    // Mirror the real daemon: an omitted offset returns a bounded
-    // tail (64 KiB default, 1 MiB cap); reads cap at 1 MiB.
-    const READ_CAP: u64 = 1024 * 1024;
-    const TAIL_DEFAULT: u64 = 64 * 1024;
     let (requested_start, _tail_dropped) = match req.offset {
         Some(offset) => (usize::try_from(offset).unwrap_or(usize::MAX), 0_u64),
         None => {
@@ -3067,7 +3069,7 @@ fn handle_jobs_kill(
     let req: SessionJobsKillReq = match serde_json::from_value(body.clone()) {
         Ok(req) => req,
         Err(err) => {
-            enqueue(tx, bad_request(req_id, format!("bad kill body: {err}")));
+            enqueue(tx, bad_request(req_id, &format!("bad kill body: {err}")));
             return;
         }
     };
@@ -3126,7 +3128,7 @@ fn handle_jobs_detach(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, 
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.jobs.detach body: {err}")),
+                bad_request(req_id, &format!("bad session.jobs.detach body: {err}")),
             );
             return;
         }
@@ -3156,7 +3158,7 @@ fn handle_jobs_detach(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, 
         return;
     };
     if job.state == JobState::Finished {
-        enqueue(tx, bad_request(req_id, "job already finished".to_owned()));
+        enqueue(tx, bad_request(req_id, "job already finished"));
         return;
     }
     if req.name.is_some() {
@@ -3190,13 +3192,13 @@ fn handle_shell_run(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, bo
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.shell.run body: {err}")),
+                bad_request(req_id, &format!("bad session.shell.run body: {err}")),
             );
             return;
         }
     };
     if req.command.trim().is_empty() {
-        enqueue(tx, bad_request(req_id, "command is empty".to_owned()));
+        enqueue(tx, bad_request(req_id, "command is empty"));
         return;
     }
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -3239,17 +3241,14 @@ fn handle_rename(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, body:
         Err(err) => {
             enqueue(
                 tx,
-                bad_request(req_id, format!("bad session.rename body: {err}")),
+                bad_request(req_id, &format!("bad session.rename body: {err}")),
             );
             return;
         }
     };
     let title = req.title.trim();
     if title.is_empty() || title.chars().count() > 200 {
-        enqueue(
-            tx,
-            bad_request(req_id, "title is empty or too long".to_owned()),
-        );
+        enqueue(tx, bad_request(req_id, "title is empty or too long"));
         return;
     }
     let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
@@ -3320,10 +3319,7 @@ fn handle_delete(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
         .iter()
         .any(|s| s.meta.parent_id.as_deref() == Some(sid))
     {
-        enqueue(
-            tx,
-            bad_request(req_id, "session still has children".to_owned()),
-        );
+        enqueue(tx, bad_request(req_id, "session still has children"));
         return;
     }
     state.sessions.remove(index);
@@ -3390,6 +3386,7 @@ mod tests {
 
     #[tokio::test]
     async fn enqueue_preserves_order_across_a_blocked_writer() {
+        const TOTAL: usize = 1_200;
         use super::ClientWriter;
         use super::WRITER_CAPACITY;
         use std::sync::Arc;
@@ -3408,7 +3405,8 @@ mod tests {
                 let first = writer.recv().await.expect("first frame");
                 started.notify_one();
                 gate.notified().await;
-                let _ = sink_tx.send(first);
+                // A closed sink only ends the drain early; nothing depends on this send.
+                drop(sink_tx.send(first));
                 while let Some(frame) = writer.recv().await {
                     if sink_tx.send(frame).is_err() {
                         break;
@@ -3421,7 +3419,6 @@ mod tests {
         // its own task, so a later try_send could win a freed slot and
         // overtake earlier spawned frames; only a queue that fills
         // past capacity (1024 pending) while blocked exercises that.
-        const TOTAL: usize = 1_200;
         enqueue(
             &writer,
             Envelope::notify("probe", None, serde_json::json!({"n": 0})),

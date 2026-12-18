@@ -34,7 +34,7 @@ use amaretto_proto::live::LiveState;
 use serde_json::Value;
 
 /// Fixed timestamp used for events the daemon invents.
-pub const FAKE_TS: &str = "2026-01-01T00:00:00.000Z";
+pub(crate) const FAKE_TS: &str = "2026-01-01T00:00:00.000Z";
 
 /// What the daemon says back after a `session.input`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -538,6 +538,11 @@ pub fn turn_ended_event(seq: i64, turn_id: &str, reason: &str) -> Event {
 }
 
 /// A bare event at `seq` from a typed payload.
+///
+/// # Panics
+///
+/// Panics if the payload cannot be serialized to JSON. Scripted payloads
+/// are plain data, so this does not happen for them.
 #[must_use]
 pub fn event<T: serde::Serialize>(seq: i64, kind: &str, payload: T) -> Event {
     Event {

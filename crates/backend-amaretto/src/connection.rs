@@ -4101,7 +4101,7 @@ mod tests {
 
         // The first prompt stays open on the daemon. Pushing enough
         // newer prompts makes the cache drop it.
-        daemon.set_prompt(SID, approval("p-target"));
+        daemon.set_prompt(SID, &approval("p-target"));
         daemon.broadcast_prompt(SID, &approval("p-target"));
         for n in 0..16 {
             daemon.broadcast_prompt(SID, &approval(&format!("p-fill-{n}")));

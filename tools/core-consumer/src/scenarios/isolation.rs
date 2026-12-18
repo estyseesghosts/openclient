@@ -305,7 +305,7 @@ pub(crate) async fn independent_session_readers() {
     let a_before = wait_for_detail(&mut a_reader, "first answer").await;
     let b_before = wait_for_detail(&mut b_reader, "second answer").await;
     let mut slow_b_reader = b_reader.clone();
-    let _ = slow_b_reader.borrow_and_update();
+    drop(slow_b_reader.borrow_and_update());
 
     for delta in [" streamed", " twice"] {
         harness

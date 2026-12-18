@@ -262,13 +262,13 @@ fn normalize(value: &str) -> String {
 mod tests {
     use super::{assert_no_webhooks, collect_operations, parse_args, read_existing_inventory};
 
-    fn paths(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    fn paths(value: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().expect("paths object").clone()
     }
 
     #[test]
     fn an_operation_without_an_id_fails_loudly() {
-        let result = collect_operations(&paths(serde_json::json!({
+        let result = collect_operations(&paths(&serde_json::json!({
             "/thing": { "get": { "responses": {} } }
         })));
         assert!(
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_blank_operation_id_fails_loudly() {
-        let result = collect_operations(&paths(serde_json::json!({
+        let result = collect_operations(&paths(&serde_json::json!({
             "/thing": { "post": { "operationId": "  " } }
         })));
         assert!(matches!(
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn duplicate_operation_ids_fail_loudly() {
-        let result = collect_operations(&paths(serde_json::json!({
+        let result = collect_operations(&paths(&serde_json::json!({
             "/a": { "get": { "operationId": "thing.get" } },
             "/b": { "post": { "operationId": "thing.get" } }
         })));
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn path_level_keys_are_not_operations() {
-        let operations = collect_operations(&paths(serde_json::json!({
+        let operations = collect_operations(&paths(&serde_json::json!({
             "/thing": {
                 "parameters": [],
                 "get": { "operationId": "thing.get" }
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_ref_only_path_item_fails_loudly() {
-        let result = collect_operations(&paths(serde_json::json!({
+        let result = collect_operations(&paths(&serde_json::json!({
             "/thing": { "$ref": "#/components/pathItems/Thing" }
         })));
         assert!(
@@ -407,7 +407,7 @@ mod tests {
             ),
             "a $ref-only path item must not undercount: {result:?}"
         );
-        let operations = collect_operations(&paths(serde_json::json!({
+        let operations = collect_operations(&paths(&serde_json::json!({
             "/thing": {
                 "$ref": "#/components/pathItems/Thing",
                 "get": { "operationId": "thing.get" }
@@ -432,6 +432,6 @@ mod tests {
             matches!(error, super::InventoryError::Io { .. }),
             "{error:?}"
         );
-        let _ = std::fs::remove_dir_all(&directory);
+        drop(std::fs::remove_dir_all(&directory));
     }
 }

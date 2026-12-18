@@ -122,7 +122,7 @@ async fn finish(mut child: Child) -> Output {
             return child.wait_with_output().expect("output");
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            drop(child.kill());
             let output = child.wait_with_output().expect("output");
             let (stdout, stderr) = text(&output);
             panic!("the CLI did not exit\nstdout: {stdout}\nstderr: {stderr}");

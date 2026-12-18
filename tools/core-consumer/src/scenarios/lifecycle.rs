@@ -560,8 +560,7 @@ pub(crate) async fn deleted_session_rejects_a_late_result() {
             "after delete".to_owned(),
             draft("must not send"),
         )
-        .err()
-        .expect("a deleted session must refuse a new action");
+        .expect_err("a deleted session must refuse a new action");
     assert!(
         matches!(blocked, ActionBlocked::UnknownSession(ref session) if session == &second),
         "unexpected blocker: {blocked:?}"
