@@ -1478,3 +1478,220 @@ fn tool_output_delta_before_its_tool_stays_unseen_for_redelivery() {
         Ok(EventOutcome::Changed { .. })
     ));
 }
+
+fn tool_target(session: &SessionKey, native: &str) -> ToolTarget {
+    ToolTarget::new(
+        item(session, "msg_1"),
+        message(session, "msg_1"),
+        native.into(),
+    )
+    .unwrap()
+}
+fn tool_call<'a>(store: &'a ConversationStore, target: &ToolTarget) -> &'a harness_api::ToolCall {
+    let EntryContent::Assistant(assistant) = &store.message(target.item()).unwrap().content else {
+        panic!("assistant")
+    };
+    assistant
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            ContentPart::Tool(tool) if tool.id == target.native() => Some(tool.as_ref()),
+            _ => None,
+        })
+        .expect("tool part")
+}
+fn settle_streamed_input(
+    store: &mut ConversationStore,
+    s: &SessionKey,
+    target: &ToolTarget,
+    text: &str,
+) {
+    store
+        .apply_event(&event(
+            s,
+            "start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "edit".into(),
+                kind: harness_api::ToolKind::Edit,
+            },
+        ))
+        .unwrap();
+    store
+        .apply_event(&event(
+            s,
+            "input",
+            ConversationChange::ToolInputDelta {
+                target: target.clone(),
+                delta: text.into(),
+            },
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "A6/C2: settle after streaming must keep the parsed input"]
+fn settle_after_streaming_keeps_parsed_input() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = tool_target(&s, "call_1");
+    settle_streamed_input(&mut store, &s, &target, r#"{"path":"src/lib.rs"}"#);
+    store
+        .apply_event(&event(
+            &s,
+            "done",
+            ConversationChange::ToolSucceeded {
+                target: target.clone(),
+                content: vec![ToolContent::Text("ok".into())],
+                executed: true,
+            },
+        ))
+        .unwrap();
+    let ToolState::Completed { input, .. } = &tool_call(&store, &target).state else {
+        panic!("completed")
+    };
+    assert_eq!(
+        input,
+        &DataValue::Object(std::collections::BTreeMap::from([(
+            "path".to_owned(),
+            DataValue::Text("src/lib.rs".into()),
+        )]))
+    );
+}
+
+#[test]
+#[ignore = "A6/C2: settle after streaming keeps unparseable input as raw text"]
+fn settle_after_streaming_keeps_unparseable_input_as_text() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = tool_target(&s, "call_1");
+    settle_streamed_input(&mut store, &s, &target, "not json {");
+    store
+        .apply_event(&event(
+            &s,
+            "done",
+            ConversationChange::ToolSucceeded {
+                target: target.clone(),
+                content: Vec::new(),
+                executed: true,
+            },
+        ))
+        .unwrap();
+    let ToolState::Completed { input, .. } = &tool_call(&store, &target).state else {
+        panic!("completed")
+    };
+    assert_eq!(input, &DataValue::Text("not json {".into()));
+}
+
+#[test]
+#[ignore = "A6/C2: completed -> running is dropped with a diagnostic"]
+fn completed_to_running_is_dropped_with_a_diagnostic() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = tool_target(&s, "call_1");
+    settle_streamed_input(&mut store, &s, &target, "{}");
+    store
+        .apply_event(&event(
+            &s,
+            "done",
+            ConversationChange::ToolSucceeded {
+                target: target.clone(),
+                content: Vec::new(),
+                executed: true,
+            },
+        ))
+        .unwrap();
+    let before = store.diagnostics().count();
+    let outcome = store.apply_event(&event(
+        &s,
+        "late-call",
+        ConversationChange::ToolCalled {
+            target: target.clone(),
+            input: DataValue::Text("late".into()),
+            executed: true,
+        },
+    ));
+    assert!(matches!(outcome, Ok(EventOutcome::Ignored(_))));
+    assert!(matches!(
+        tool_call(&store, &target).state,
+        ToolState::Completed { .. }
+    ));
+    assert_eq!(store.diagnostics().count(), before + 1);
+}
+
+#[test]
+#[ignore = "A6/C2: input delta after completed is dropped with a diagnostic"]
+fn input_delta_after_completed_is_dropped_with_a_diagnostic() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = tool_target(&s, "call_1");
+    settle_streamed_input(&mut store, &s, &target, "{}");
+    store
+        .apply_event(&event(
+            &s,
+            "done",
+            ConversationChange::ToolSucceeded {
+                target: target.clone(),
+                content: Vec::new(),
+                executed: true,
+            },
+        ))
+        .unwrap();
+    let before = store.diagnostics().count();
+    let outcome = store.apply_event(&event(
+        &s,
+        "late-input",
+        ConversationChange::ToolInputDelta {
+            target: target.clone(),
+            delta: "late".into(),
+        },
+    ));
+    assert!(matches!(outcome, Ok(EventOutcome::Ignored(_))));
+    let ToolState::Completed { input, .. } = &tool_call(&store, &target).state else {
+        panic!("completed")
+    };
+    assert_eq!(input, &DataValue::Object(Default::default()));
+    assert_eq!(store.diagnostics().count(), before + 1);
+}
+
+#[test]
+#[ignore = "A6/C2: output delta after error is dropped with a diagnostic"]
+fn output_delta_after_error_is_dropped_with_a_diagnostic() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = tool_target(&s, "call_1");
+    settle_streamed_input(&mut store, &s, &target, "{}");
+    store
+        .apply_event(&event(
+            &s,
+            "failed",
+            ConversationChange::ToolFailed {
+                target: target.clone(),
+                error: harness_api::ContentError {
+                    kind: "tool".into(),
+                    message: "boom".into(),
+                    status: None,
+                    response_body: None,
+                    retry_after_ms: None,
+                },
+                content: Vec::new(),
+                executed: true,
+            },
+        ))
+        .unwrap();
+    let before = store.diagnostics().count();
+    let outcome = store.apply_event(&event(
+        &s,
+        "late-output",
+        ConversationChange::ToolOutputDelta {
+            target: target.clone(),
+            delta: "late".into(),
+        },
+    ));
+    assert!(matches!(outcome, Ok(EventOutcome::Ignored(_))));
+    let ToolState::Error { output, .. } = &tool_call(&store, &target).state else {
+        panic!("error")
+    };
+    assert_eq!(output, &None);
+    assert_eq!(store.diagnostics().count(), before + 1);
+}
