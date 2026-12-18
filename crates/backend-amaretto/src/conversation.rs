@@ -902,8 +902,10 @@ fn suppressed_seqs(events: &[Event]) -> HashSet<i64> {
 struct Projector<'a> {
     session: &'a SessionKey,
     records: Vec<DecodedRecord>,
-    /// Native tool id to record index of its assistant entry.
-    tools: HashMap<String, usize>,
+    /// Record index of the assistant entry that holds each tool, keyed by
+    /// (message native id, tool call id). Call ids are unique only within a
+    /// message, so the same call id in two messages keeps two tools.
+    tools: HashMap<(String, String), usize>,
     /// Synthetic script id to (record index, parent native tool id).
     /// The child hangs off the parent's `ToolCall` in that record, so
     /// the parent id travels with the index rather than being parsed
@@ -919,6 +921,44 @@ struct Projector<'a> {
 }
 
 impl<'a> Projector<'a> {
+    /// Record index of the tool with this call id in the most recently
+    /// registered message that holds it. Tool events carry only the call id,
+    /// so they resolve through the latest registrant.
+    fn tool_index(&self, call_id: &str) -> Option<usize> {
+        self.tools
+            .iter()
+            .filter(|((_, call), _)| call == call_id)
+            .max_by_key(|(_, index)| **index)
+            .map(|(_, index)| *index)
+    }
+
+    /// The (message native id, call id) pairs of the tool parts of the
+    /// assistant entry at record `index`.
+    fn committed_tool_ids(&self, index: usize) -> Vec<(String, String)> {
+        let Some(DecodedRecord {
+            seq,
+            record: HistoryRecord::Entry(entry),
+        }) = self.records.get(index)
+        else {
+            return Vec::new();
+        };
+        let EntryContent::Assistant(assistant) = &entry.content else {
+            return Vec::new();
+        };
+        let message = entry.message().map_or_else(
+            || format!("event-{seq}"),
+            |message| message.native().to_owned(),
+        );
+        assistant
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Tool(tool) => Some((message.clone(), tool.id.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn push(&mut self, seq: i64, record: HistoryRecord) -> usize {
         self.records.push(DecodedRecord { seq, record });
         self.records.len() - 1
@@ -1065,7 +1105,7 @@ impl<'a> Projector<'a> {
         // Result without a started call: synthesise the row from the
         // result alone, in the parent's entry when it is known.
         self.script_settled.insert(synthetic.clone());
-        let Some(parent_index) = self.tools.get(&payload.parent_call_id).copied() else {
+        let Some(parent_index) = self.tool_index(&payload.parent_call_id) else {
             self.diagnostic(event, "script-call-result-without-parent", &synthetic);
             return;
         };
@@ -1187,17 +1227,14 @@ impl<'a> Projector<'a> {
                 }
                 let entry = assistant_entry(self.session, event, &payload);
                 let index = self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
-                if let Some(DecodedRecord {
-                    record: HistoryRecord::Entry(entry),
-                    ..
-                }) = self.records.get(index)
-                {
-                    if let EntryContent::Assistant(assistant) = &entry.content {
-                        for part in &assistant.parts {
-                            if let ContentPart::Tool(tool) = part {
-                                self.tools.insert(tool.id.clone(), index);
-                            }
-                        }
+                for (message, call_id) in self.committed_tool_ids(index) {
+                    let shadows = self
+                        .tools
+                        .keys()
+                        .any(|(owner, call)| call == &call_id && owner != &message);
+                    self.tools.insert((message, call_id.clone()), index);
+                    if shadows {
+                        self.diagnostic(event, "duplicate-tool-call-id", &call_id);
                     }
                 }
             }
@@ -1206,7 +1243,7 @@ impl<'a> Projector<'a> {
                     self.diagnostic(event, "tool-started", "");
                     return;
                 };
-                let Some(index) = self.tools.get(&payload.tool_call_id).copied() else {
+                let Some(index) = self.tool_index(&payload.tool_call_id) else {
                     self.diagnostic(event, "tool-started", &payload.tool_call_id);
                     return;
                 };
@@ -1231,7 +1268,7 @@ impl<'a> Projector<'a> {
                     return;
                 };
                 self.settle_open_scripts(&payload.tool_call_id);
-                let Some(index) = self.tools.get(&payload.tool_call_id).copied() else {
+                let Some(index) = self.tool_index(&payload.tool_call_id) else {
                     self.diagnostic(event, "tool-result", &payload.tool_call_id);
                     return;
                 };
@@ -1258,7 +1295,7 @@ impl<'a> Projector<'a> {
                     self.diagnostic(event, "duplicate-script-call-started", &synthetic);
                     return;
                 }
-                let Some(parent_index) = self.tools.get(&payload.parent_call_id).copied() else {
+                let Some(parent_index) = self.tool_index(&payload.parent_call_id) else {
                     self.diagnostic(event, "script-call-started", &synthetic);
                     return;
                 };
@@ -1715,6 +1752,11 @@ pub(crate) struct LiveTranslator {
     /// ids are only unique inside one session, so a bare id would
     /// let one session's call overwrite another's.
     tools: HashMap<(String, String), ToolLoc>,
+    /// The authoritative tool registry, keyed by (session native id,
+    /// message native id, tool call id). Call ids are unique only within
+    /// a message, so two messages can register the same call id here
+    /// side by side. `tools` is the call-id view over this registry.
+    tools_by_message: HashMap<(String, String, String), ToolLoc>,
     /// Session native id to the turn currently running there,
     /// learned from turn-started events. A diff body is only
     /// attributed to a turn when this knows one; otherwise the
@@ -2030,6 +2072,7 @@ impl LiveTranslator {
                 if let Some(call_id) = tool_call_id.as_deref() {
                     Self::register_streamed_tool(
                         &mut self.tools,
+                        &mut self.tools_by_message,
                         session,
                         call_id,
                         &item,
@@ -2178,6 +2221,7 @@ impl LiveTranslator {
                     if let Some(call_id) = block.tool_call_id.as_deref() {
                         Self::register_streamed_tool(
                             &mut self.tools,
+                            &mut self.tools_by_message,
                             session,
                             call_id,
                             &item,
@@ -2361,44 +2405,89 @@ impl LiveTranslator {
     /// committed `assistant-message` overwrites this location.
     fn register_streamed_tool(
         tools: &mut HashMap<(String, String), ToolLoc>,
+        by_message: &mut HashMap<(String, String, String), ToolLoc>,
         session: &SessionKey,
         call_id: &str,
         item: &ItemId,
         message: &MessageId,
     ) {
-        tools.insert(
-            (session.session().as_str().to_owned(), call_id.to_owned()),
-            ToolLoc {
-                item: item.clone(),
-                message: message.clone(),
-                input: DataValue::Null,
-            },
+        // A stream frame has no event to report a shadowed call id on; the
+        // committed entry reports it at commit time instead.
+        let _shadowed = Self::register_tool(
+            tools,
+            by_message,
+            session,
+            call_id,
+            item,
+            message,
+            DataValue::Null,
         );
     }
 
-    fn register_assistant(&mut self, session: &SessionKey, entry: &ConversationEntry) {
+    /// Registers one tool under its message. The call-id view points at the
+    /// latest registrant; when an earlier message held the same call id, its
+    /// message native id is returned so the caller can report the shadowing.
+    fn register_tool(
+        tools: &mut HashMap<(String, String), ToolLoc>,
+        by_message: &mut HashMap<(String, String, String), ToolLoc>,
+        session: &SessionKey,
+        call_id: &str,
+        item: &ItemId,
+        message: &MessageId,
+        input: DataValue,
+    ) -> Option<String> {
+        let sid = session.session().as_str().to_owned();
+        let shadowed = tools
+            .get(&(sid.clone(), call_id.to_owned()))
+            .map(|loc| loc.message.native().to_owned())
+            .filter(|native| native != message.native());
+        let loc = ToolLoc {
+            item: item.clone(),
+            message: message.clone(),
+            input,
+        };
+        by_message.insert(
+            (sid.clone(), message.native().to_owned(), call_id.to_owned()),
+            loc.clone(),
+        );
+        tools.insert((sid, call_id.to_owned()), loc);
+        shadowed
+    }
+
+    /// Registers the assistant entry's tools. Returns `(call id, earlier
+    /// message)` for each call id that an earlier message already held.
+    fn register_assistant(
+        &mut self,
+        session: &SessionKey,
+        entry: &ConversationEntry,
+    ) -> Vec<(String, String)> {
         let (Some(item), Some(message)) = (Some(entry.item().clone()), entry.message().cloned())
         else {
-            return;
+            return Vec::new();
         };
         let key = session.session().as_str().to_owned();
         self.committed_messages
             .insert((key.clone(), message.native().to_owned()));
         self.committed_since_open.insert(key);
+        let mut shadowed = Vec::new();
         if let EntryContent::Assistant(assistant) = &entry.content {
             for part in &assistant.parts {
                 if let ContentPart::Tool(tool) = part {
-                    self.tools.insert(
-                        (session.session().as_str().to_owned(), tool.id.clone()),
-                        ToolLoc {
-                            item: item.clone(),
-                            message: message.clone(),
-                            input: tool_input_of(tool),
-                        },
-                    );
+                    if let Some(earlier) = Self::register_tool(
+                        &mut self.tools,
+                        &mut self.tools_by_message,
+                        session,
+                        &tool.id,
+                        &item,
+                        &message,
+                        tool_input_of(tool),
+                    ) {
+                        shadowed.push((tool.id.clone(), earlier));
+                    }
                 }
             }
         }
+        shadowed
     }
 
     /// The `ToolChildrenReplaced` change carrying the parent's whole
@@ -2460,7 +2549,18 @@ impl LiveTranslator {
                     );
                 }
                 let entry = assistant_entry(session, event, &payload);
-                self.register_assistant(session, &entry);
+                for (call_id, earlier) in self.register_assistant(session, &entry) {
+                    let change = ConversationChange::Diagnostic(diagnostic(
+                        "duplicate-tool-call-id",
+                        &format!("{call_id} also in message {earlier}"),
+                    ));
+                    let report = checked_server_event(
+                        created,
+                        ServerChange::Other,
+                        Some(Self::event_slot_update(session, event, change)),
+                    );
+                    self.pending.push_back(report);
+                }
                 let superseded = self.close_stream_at_commit(session, entry.item());
                 let update = self.entry_update_with(
                     session,
@@ -2678,6 +2778,8 @@ impl LiveTranslator {
                 // Script children above already consumed what they
                 // needed from this map.
                 self.tools.retain(|(owner, _), _| owner != &ended_sid);
+                self.tools_by_message
+                    .retain(|(owner, _, _), _| owner != &ended_sid);
                 self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
@@ -2948,6 +3050,11 @@ impl LiveTranslator {
             &payload.tool_call_id,
         );
         self.tools.remove(&tool_key);
+        self.tools_by_message.remove(&(
+            tool_key.0.clone(),
+            loc.message.native().to_owned(),
+            tool_key.1.clone(),
+        ));
         let text = payload.content.text();
         let content = if text.is_empty() {
             Vec::new()
@@ -3614,6 +3721,101 @@ mod tests {
             "{:?}",
             other.change
         );
+    }
+
+    #[test]
+    fn history_same_call_id_in_two_messages_keeps_two_tools_and_settles_the_latest() {
+        let key = session();
+        let mut projector = Projector {
+            session: &key,
+            records: Vec::new(),
+            tools: HashMap::new(),
+            scripts: HashMap::new(),
+            script_settled: HashSet::new(),
+            script_open_by_parent: HashMap::new(),
+        };
+        projector.project(&assistant_call(
+            3,
+            "msg_a",
+            "tools.read_file({path: 'a.rs'})",
+        ));
+        projector.project(&assistant_call(
+            4,
+            "msg_b",
+            "tools.read_file({path: 'b.rs'})",
+        ));
+        projector.project(&tool_result(5, false, "done"));
+        let records = projector.records;
+        let tools = assistant_parts(&records);
+        assert_eq!(tools.len(), 2, "one tool per message");
+        assert!(
+            !matches!(tools[0].state, ToolState::Completed { .. }),
+            "the earlier message's tool is not settled by the result"
+        );
+        assert!(
+            matches!(&tools[1].state, ToolState::Completed { content, .. }
+                if content.iter().any(|part| matches!(part, ToolContent::Text(text) if text == "done"))),
+            "the latest message's tool settles"
+        );
+        let shadowed = records.iter().any(|record| {
+            matches!(&record.record, HistoryRecord::Diagnostic(diag)
+                if diag.kind() == "duplicate-tool-call-id")
+        });
+        assert!(shadowed, "the shared call id is reported");
+    }
+
+    #[test]
+    fn same_call_id_in_two_messages_keeps_two_tools_and_settles_the_latest() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(
+            &key,
+            &assistant_call(3, "msg_a", "tools.read_file({path: 'a.rs'})"),
+        );
+        translator.translate(
+            &key,
+            &assistant_call(4, "msg_b", "tools.read_file({path: 'b.rs'})"),
+        );
+        assert_eq!(
+            translator.tools_by_message.len(),
+            2,
+            "both messages keep their own tool"
+        );
+        let latest = translator
+            .tools
+            .get(&("ses_test".to_owned(), "call_1".to_owned()))
+            .map(|loc| loc.message.native().to_owned());
+        assert_eq!(
+            latest.as_deref(),
+            Some("msg_b"),
+            "call id view is the latest"
+        );
+        let reported: Vec<String> = translator
+            .pending
+            .iter()
+            .map(|event| format!("{:?}", event.content))
+            .collect();
+        assert_eq!(reported.len(), 1, "one shadowing diagnostic");
+        assert!(
+            reported[0].contains("duplicate-tool-call-id"),
+            "{}",
+            reported[0]
+        );
+
+        let settled = translator.translate(&key, &tool_result(5, false, "done"));
+        let settled_text = format!("{:?}", settled.content);
+        assert!(settled_text.contains("msg_b"), "{settled_text}");
+        assert!(!settled_text.contains("msg_a"), "{settled_text}");
+        assert_eq!(
+            translator.tools_by_message.len(),
+            1,
+            "the earlier message keeps its tool"
+        );
+        assert!(translator.tools_by_message.contains_key(&(
+            "ses_test".to_owned(),
+            "msg_a".to_owned(),
+            "call_1".to_owned()
+        )));
     }
 
     #[test]
