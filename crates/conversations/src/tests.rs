@@ -703,7 +703,10 @@ fn tool_completion_before_input_finalization_does_not_lose_output() {
         .expect("a late input finalization is dropped, not an error");
     assert_eq!(store.diagnostics().count(), before + 1);
     assert_eq!(
-        store.diagnostics().last().map(|diagnostic| diagnostic.kind()),
+        store
+            .diagnostics()
+            .last()
+            .map(|diagnostic| diagnostic.kind()),
         Some("tool-transition-dropped")
     );
     let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
@@ -712,6 +715,48 @@ fn tool_completion_before_input_finalization_does_not_lose_output() {
     };
     assert!(
         matches!(&assistant.parts[0],ContentPart::Tool(tool) if matches!(&tool.state,ToolState::Completed { content, .. } if content == &vec![ToolContent::Text("done".into())]))
+    );
+}
+
+#[test]
+fn streamed_tool_settled_without_input_stores_absent_input() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let target = ToolTarget::new(item(&s, "msg_1"), message(&s, "msg_1"), "call".into()).unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "start",
+            ConversationChange::ToolInputStarted {
+                target: target.clone(),
+                name: "tool".into(),
+                kind: harness_api::ToolKind::Other,
+            },
+        ))
+        .unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "done",
+            ConversationChange::ToolSucceeded {
+                target,
+                content: vec![ToolContent::Text("done".into())],
+                executed: true,
+                summary: None,
+            },
+        ))
+        .unwrap();
+    let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
+    else {
+        panic!("assistant")
+    };
+    let ContentPart::Tool(tool) = &assistant.parts[0] else {
+        panic!("tool part")
+    };
+    assert!(
+        matches!(&tool.state, ToolState::Completed { input, .. } if *input == DataValue::Null),
+        "a settle with no streamed input stores absent input, got {:?}",
+        tool.state
     );
 }
 

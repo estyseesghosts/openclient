@@ -333,6 +333,10 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
 /// Streamed input settles as JSON when it parses, and as raw text when it does
 /// not, so a settle never discards what the stream carried.
 fn parse_streamed_input(raw: String) -> DataValue {
+    // A stream that never sent input has absent input, not an empty string.
+    if raw.is_empty() {
+        return DataValue::Null;
+    }
     match serde_json::from_str::<serde_json::Value>(&raw) {
         Ok(value) => data_from_json(value),
         Err(_) => DataValue::Text(raw),
