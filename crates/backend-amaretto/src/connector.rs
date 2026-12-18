@@ -27,6 +27,64 @@ pub fn default_socket_path() -> Result<PathBuf, SocketPathError> {
     amaretto_proto::paths::socket_path()
 }
 
+/// What a running daemon said about itself in one hello exchange.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaemonProbe {
+    socket: PathBuf,
+    daemon: String,
+}
+
+impl DaemonProbe {
+    /// The socket that answered.
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// The daemon description, `amaretto-daemon/<version>`.
+    #[must_use]
+    pub fn daemon(&self) -> &str {
+        &self.daemon
+    }
+}
+
+/// Asks whether a daemon is listening on `socket` and what it is, with one
+/// hello exchange. Starts nothing and keeps no connection.
+///
+/// A missing socket is a transport error naming the path. A daemon that
+/// answers with another protocol is an incompatible error. Blocks for at most
+/// the handshake timeout, so call it off the UI thread.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::Transport`] when no daemon accepts on the socket, and
+/// [`ErrorKind::Incompatible`] when the answer is not the pinned protocol.
+#[cfg(unix)]
+pub fn probe_daemon(socket: &Path) -> Result<DaemonProbe, BackendError> {
+    if !socket.exists() {
+        return Err(BackendError::new(
+            ErrorKind::Transport,
+            format!("no daemon socket at {}", socket.display()),
+        ));
+    }
+    match hello_exchange_blocking(socket) {
+        Ok((daemon, _stream)) => Ok(DaemonProbe {
+            socket: socket.to_path_buf(),
+            daemon,
+        }),
+        Err(error) => Err(error_at_socket(error.into_backend(), socket)),
+    }
+}
+
+/// Probing needs a Unix socket; other platforms cannot reach a daemon.
+#[cfg(not(unix))]
+pub fn probe_daemon(socket: &Path) -> Result<DaemonProbe, BackendError> {
+    drop(socket);
+    Err(BackendError::new(
+        ErrorKind::Incompatible,
+        "amaretto sockets are only available on Unix platforms",
+    ))
+}
 /// The state directory part of [`default_socket_path_from`].
 #[cfg(test)]
 pub(crate) fn state_dir_from(get: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> PathBuf {
@@ -344,6 +402,22 @@ pub(crate) async fn handshake_async(
 /// whole exchange). The reply validation itself is shared.
 #[cfg(unix)]
 pub(crate) fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
+    let (daemon, stream) = hello_exchange_blocking(socket)?;
+    stream
+        .set_nonblocking(true)
+        .map_err(|error| HandshakeError::Transport(error.to_string()))?;
+    let stream = tokio::net::UnixStream::from_std(stream)
+        .map_err(|error| HandshakeError::Transport(error.to_string()))?;
+    Ok(Hello { daemon, stream })
+}
+
+/// The blocking hello exchange without any tokio stream, so it runs with no
+/// runtime at all. Returns the daemon description and the still-blocking
+/// stream. Shared by [`handshake`] and [`probe_daemon`].
+#[cfg(unix)]
+fn hello_exchange_blocking(
+    socket: &Path,
+) -> Result<(String, std::os::unix::net::UnixStream), HandshakeError> {
     use amaretto_proto::client::HelloReq;
     use amaretto_proto::codec::Envelope;
 
@@ -384,10 +458,5 @@ pub(crate) fn handshake(socket: &Path) -> Result<Hello, HandshakeError> {
             HandshakeError::Transport(error.message)
         }
     })?;
-    stream
-        .set_nonblocking(true)
-        .map_err(|error| HandshakeError::Transport(error.to_string()))?;
-    let stream = tokio::net::UnixStream::from_std(stream)
-        .map_err(|error| HandshakeError::Transport(error.to_string()))?;
-    Ok(Hello { daemon, stream })
+    Ok((daemon, stream))
 }

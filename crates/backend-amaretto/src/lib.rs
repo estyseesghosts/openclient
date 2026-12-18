@@ -30,5 +30,7 @@ pub use operations::RewindOutcome;
 pub use connector::default_socket_path;
 #[cfg(test)]
 pub(crate) use connector::default_socket_path_from;
+pub use connector::probe_daemon;
 pub use connector::AmarettoConnector;
+pub use connector::DaemonProbe;
 pub use connector::SocketPathError;

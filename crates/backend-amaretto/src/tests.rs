@@ -224,3 +224,42 @@ async fn a_protocol_mismatch_is_incompatible_and_names_the_socket() {
     drop(connection);
     server.join().expect("server thread");
 }
+
+#[test]
+fn probe_reports_the_running_daemon_and_refuses_a_missing_socket() {
+    use amaretto_proto::codec::Envelope;
+
+    let socket = temp_socket("probe");
+    drop(std::fs::remove_file(&socket));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let hello = amaretto_proto::codec::read_frame_blocking(&mut stream)
+            .expect("read hello")
+            .expect("one frame");
+        assert_eq!(hello.t, amaretto_proto::client::HELLO);
+        let reply = Envelope::reply_ok(
+            1,
+            serde_json::json!({
+                "protocol": amaretto_proto::PROTOCOL_VERSION,
+                "daemon": "amaretto-daemon/9.9.9",
+            }),
+        );
+        amaretto_proto::codec::write_frame_blocking(&mut stream, &reply).expect("reply");
+    });
+    let probe = probe_daemon(&socket).expect("a live daemon answers the probe");
+    assert_eq!(probe.daemon(), "amaretto-daemon/9.9.9");
+    assert_eq!(probe.socket(), socket.as_path());
+    server.join().expect("server thread");
+    drop(std::fs::remove_file(&socket));
+
+    let missing = temp_socket("probe-missing");
+    drop(std::fs::remove_file(&missing));
+    let error = probe_daemon(&missing).expect_err("no socket, no daemon");
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert!(
+        error.message.contains("no daemon socket at"),
+        "{}",
+        error.message
+    );
+}
