@@ -51,13 +51,16 @@ impl PromptBlock {
 /// a prompt may be sent to B while A remains selected.
 pub(super) fn prompt_block(
     server: ServerId,
-    known: bool,
+    known: Knowledge,
     target: &OperationTarget,
     epoch: ConnectionEpoch,
     binding: BindingRevision,
-    requires_reconciliation: bool,
-    online: bool,
+    requires_reconciliation: Reconciliation,
+    online: Connectivity,
 ) -> Option<PromptBlock> {
+    let online = online == Connectivity::Online;
+    let requires_reconciliation = requires_reconciliation == Reconciliation::Required;
+    let known = known == Knowledge::Known;
     if target.session().server() != server {
         return Some(PromptBlock::ForeignServer);
     }
@@ -84,27 +87,31 @@ impl Actor {
         completion: oneshot::Sender<CommandOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::NativeReview) {
-            let _ = completion.send(CommandOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         if self.requires_reconciliation_for(target.session()) {
-            let _ = completion.send(CommandOutcome::NotAdmitted {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::NotAdmitted {
                 reason: "the session needs reconciliation before review can begin".into(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CommandOutcome::NotAdmitted {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::NotAdmitted {
                 reason: "offline; the review was not started".into(),
-            });
+            }));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CommandOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::LocalOverload {
                 reason: "the local control queue is full".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
@@ -165,7 +172,10 @@ impl Actor {
         self.shell.transitions.arm(running);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the command carries its full routing context; a parameter struct would only rename the same fields"
+    )]
     pub(super) fn run_command(
         &mut self,
         target: OperationTarget,
@@ -177,29 +187,33 @@ impl Actor {
         completion: oneshot::Sender<CommandOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Commands) {
-            let _ = completion.send(CommandOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         if name.trim().is_empty() {
-            let _ = completion.send(CommandOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Rejected {
                 reason: "the command name is empty".into(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CommandOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Rejected {
                 reason: "offline; the command was not run".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CommandOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::LocalOverload {
                 reason: "the local control queue is full; the command was not dispatched".into(),
-            });
+            }));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -301,10 +315,11 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ = completion.send(SubmissionOutcome::Unknown {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(SubmissionOutcome::Unknown {
                         submission,
                         reason: "connection changed before admission was known".into(),
-                    });
+                    }));
                     return;
                 }
                 let outcome = match result {
@@ -352,7 +367,8 @@ impl Actor {
                     }
                 };
                 self.publish();
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             _ => unreachable!("complete_submission received another completion"),
         }
@@ -398,21 +414,36 @@ impl Actor {
         self.conversation.next_submission = self.conversation.next_submission.saturating_add(1);
         let block = prompt_block(
             self.config.server,
-            self.sessions
+            if self
+                .sessions
                 .all
                 .iter()
-                .any(|summary| &summary.key == target.session()),
+                .any(|summary| &summary.key == target.session())
+            {
+                Knowledge::Known
+            } else {
+                Knowledge::Unknown
+            },
             &target,
             self.connection.epoch,
             self.binding_for(target.session()),
-            self.requires_reconciliation_for(target.session()),
-            self.connection.client.is_some(),
+            if self.requires_reconciliation_for(target.session()) {
+                Reconciliation::Required
+            } else {
+                Reconciliation::NotRequired
+            },
+            if self.connection.client.is_some() {
+                Connectivity::Online
+            } else {
+                Connectivity::Offline
+            },
         );
         if let Some(block) = block {
             let reason = block.message().to_owned();
             self.connection.last_error = Some(reason.clone());
             self.publish();
-            let _ = completion.send(SubmissionOutcome::NotAdmitted { submission, reason });
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SubmissionOutcome::NotAdmitted { submission, reason }));
             return;
         }
         let client = self
@@ -426,10 +457,11 @@ impl Actor {
             let reason = "the local control queue is full; the prompt was not dispatched";
             self.connection.last_error = Some(reason.into());
             self.publish();
-            let _ = completion.send(SubmissionOutcome::NotAdmitted {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SubmissionOutcome::NotAdmitted {
                 submission,
                 reason: reason.into(),
-            });
+            }));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -460,29 +492,35 @@ impl Actor {
 
     pub(super) fn interrupt_child(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         completion: oneshot::Sender<Result<(), String>>,
     ) {
         if target.session().server() != self.config.server {
-            let _ = completion.send(Err("child belongs to another server".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("child belongs to another server".into())));
             return;
         }
         if target.expected_connection() != self.connection.epoch
             || target.expected_binding() != self.binding_for(target.session())
         {
-            let _ = completion.send(Err("child target is stale; refresh the session list".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
+                "child target is stale; refresh the session list".into(),
+            )));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; the child was not interrupted".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the child was not interrupted".into())));
             return;
         };
         let session = target.session().clone();
         let id = self.next_request();
         let Some(slot) = self.admit_urgent() else {
-            let _ = completion.send(Err(
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
                 "the local urgent queue is full; the child was not interrupted".into(),
-            ));
+            )));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -498,13 +536,13 @@ impl Actor {
         });
     }
 
-    pub(super) fn interrupt(&mut self, target: OperationTarget) {
+    pub(super) fn interrupt(&mut self, target: &OperationTarget) {
         if target.session().server() != self.config.server {
             self.connection.last_error = Some("interrupt target belongs to another server".into());
             self.publish();
             return;
         }
-        if let Some(block) = self.action_block(&target) {
+        if let Some(block) = self.action_block(target) {
             self.connection.last_error = Some(block.message().to_owned());
             self.publish();
             return;
@@ -532,4 +570,25 @@ impl Actor {
             }
         });
     }
+}
+
+/// Whether the prompt's target is known to the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Knowledge {
+    Known,
+    Unknown,
+}
+
+/// Whether the prompt block needs reconciliation first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reconciliation {
+    Required,
+    NotRequired,
+}
+
+/// Whether the connection is online.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Connectivity {
+    Online,
+    Offline,
 }

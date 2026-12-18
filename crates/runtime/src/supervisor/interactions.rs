@@ -84,12 +84,13 @@ impl Actor {
                 completion,
             } => {
                 let outcome = self.settle_interaction_reply(
-                    ReplyTarget::Permission(key),
+                    &ReplyTarget::Permission(key),
                     epoch,
                     generation,
                     result,
                 );
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
                 self.publish();
             }
             Completion::FormReply {
@@ -100,12 +101,13 @@ impl Actor {
                 completion,
             } => {
                 let outcome = self.settle_interaction_reply(
-                    ReplyTarget::Form(key),
+                    &ReplyTarget::Form(key),
                     epoch,
                     generation,
                     result,
                 );
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
                 self.publish();
             }
             Completion::LocationFormReply {
@@ -116,12 +118,13 @@ impl Actor {
                 completion,
             } => {
                 let outcome = self.settle_interaction_reply(
-                    ReplyTarget::LocationForm(key),
+                    &ReplyTarget::LocationForm(key),
                     epoch,
                     generation,
                     result,
                 );
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
                 self.publish();
             }
             Completion::LocationFormCancel {
@@ -132,12 +135,13 @@ impl Actor {
                 completion,
             } => {
                 let outcome = self.settle_interaction_reply(
-                    ReplyTarget::LocationForm(key),
+                    &ReplyTarget::LocationForm(key),
                     epoch,
                     generation,
                     result,
                 );
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
                 self.publish();
             }
             Completion::FormCancel {
@@ -148,12 +152,13 @@ impl Actor {
                 completion,
             } => {
                 let outcome = self.settle_interaction_reply(
-                    ReplyTarget::Form(key),
+                    &ReplyTarget::Form(key),
                     epoch,
                     generation,
                     result,
                 );
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
                 self.publish();
             }
             _ => unreachable!("complete_interaction_reply received another completion"),
@@ -170,7 +175,7 @@ impl Actor {
     /// every reply kind, location forms included.
     fn settle_interaction_reply(
         &mut self,
-        target: ReplyTarget,
+        target: &ReplyTarget,
         epoch: ConnectionEpoch,
         generation: u64,
         result: Result<(), BackendError>,
@@ -270,15 +275,16 @@ impl Actor {
 
     pub(super) fn reply_permission(
         &mut self,
-        key: PermissionKey,
-        target: OperationTarget,
+        key: &PermissionKey,
+        target: &OperationTarget,
         reply: PermissionReply,
         completion: oneshot::Sender<InteractionReplyOutcome>,
     ) {
         if key.session().server() != self.config.server {
-            let _ = completion.send(InteractionReplyOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Stale {
                 reason: InteractionReplyStale::WrongSession,
-            });
+            }));
             self.connection.last_error = Some("permission belongs to another server".into());
             self.publish();
             return;
@@ -286,11 +292,12 @@ impl Actor {
         let ticket = match self
             .interactions
             .store
-            .begin_permission_answer(&key, &target, reply)
+            .begin_permission_answer(key, target, reply)
         {
             Ok(ticket) => ticket,
             Err(error) => {
-                let _ = completion.send(reply_outcome_from_interaction_error(&error));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(reply_outcome_from_interaction_error(&error)));
                 self.connection.last_error = Some(format!("permission not answered: {error}"));
                 self.publish();
                 return;
@@ -299,10 +306,11 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             self.interactions
                 .store
-                .permission_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::Unavailable {
+                .permission_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Unavailable {
                 reason: "server is offline".into(),
-            });
+            }));
             self.connection.last_error = Some("server is offline".into());
             self.publish();
             return;
@@ -314,10 +322,11 @@ impl Actor {
         let Some(slot) = self.admit_urgent() else {
             self.interactions
                 .store
-                .permission_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::LocalOverload {
+                .permission_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::LocalOverload {
                 reason: "the local urgent queue is full; the permission was not answered".into(),
-            });
+            }));
             self.publish();
             return;
         };
@@ -353,15 +362,16 @@ impl Actor {
 
     pub(super) fn reply_form(
         &mut self,
-        key: FormKey,
-        target: OperationTarget,
+        key: &FormKey,
+        target: &OperationTarget,
         answer: harness_api::FormAnswer,
         completion: oneshot::Sender<InteractionReplyOutcome>,
     ) {
         if key.session().server() != self.config.server {
-            let _ = completion.send(InteractionReplyOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Stale {
                 reason: InteractionReplyStale::WrongSession,
-            });
+            }));
             self.connection.last_error = Some("form belongs to another server".into());
             self.publish();
             return;
@@ -369,11 +379,12 @@ impl Actor {
         let ticket = match self
             .interactions
             .store
-            .begin_form_answer(&key, &target, answer)
+            .begin_form_answer(key, target, answer)
         {
             Ok(ticket) => ticket,
             Err(error) => {
-                let _ = completion.send(reply_outcome_from_interaction_error(&error));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(reply_outcome_from_interaction_error(&error)));
                 self.connection.last_error = Some(format!("form not submitted: {error}"));
                 self.publish();
                 return;
@@ -382,10 +393,11 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             self.interactions
                 .store
-                .form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::Unavailable {
+                .form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Unavailable {
                 reason: "server is offline".into(),
-            });
+            }));
             self.connection.last_error = Some("server is offline".into());
             self.publish();
             return;
@@ -397,10 +409,11 @@ impl Actor {
         let Some(slot) = self.admit_urgent() else {
             self.interactions
                 .store
-                .form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::LocalOverload {
+                .form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::LocalOverload {
                 reason: "the local urgent queue is full; the form was not submitted".into(),
-            });
+            }));
             self.publish();
             return;
         };
@@ -437,15 +450,16 @@ impl Actor {
     /// Answers a form owned by a project location.
     pub(super) fn reply_location_form(
         &mut self,
-        key: ::interactions::LocationFormKey,
-        target: identity::LocationTarget,
+        key: &::interactions::LocationFormKey,
+        target: &identity::LocationTarget,
         answer: harness_api::FormAnswer,
         completion: oneshot::Sender<InteractionReplyOutcome>,
     ) {
         if key.server() != self.config.server {
-            let _ = completion.send(InteractionReplyOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Stale {
                 reason: InteractionReplyStale::WrongSession,
-            });
+            }));
             self.connection.last_error = Some("form belongs to another server".into());
             self.publish();
             return;
@@ -453,11 +467,12 @@ impl Actor {
         let ticket = match self
             .interactions
             .store
-            .begin_location_form_answer(&key, &target, answer)
+            .begin_location_form_answer(key, target, answer)
         {
             Ok(ticket) => ticket,
             Err(error) => {
-                let _ = completion.send(reply_outcome_from_interaction_error(&error));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(reply_outcome_from_interaction_error(&error)));
                 self.connection.last_error = Some(format!("form not submitted: {error}"));
                 self.publish();
                 return;
@@ -466,10 +481,11 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             self.interactions
                 .store
-                .location_form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::Unavailable {
+                .location_form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Unavailable {
                 reason: "server is offline".into(),
-            });
+            }));
             self.connection.last_error = Some("server is offline".into());
             self.publish();
             return;
@@ -481,10 +497,11 @@ impl Actor {
         let Some(slot) = self.admit_urgent() else {
             self.interactions
                 .store
-                .location_form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::LocalOverload {
+                .location_form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::LocalOverload {
                 reason: "the local urgent queue is full; the form was not submitted".into(),
-            });
+            }));
             self.publish();
             return;
         };
@@ -525,25 +542,27 @@ impl Actor {
     /// Cancels a form owned by a project location.
     pub(super) fn cancel_location_form(
         &mut self,
-        key: ::interactions::LocationFormKey,
-        target: identity::LocationTarget,
+        key: &::interactions::LocationFormKey,
+        target: &identity::LocationTarget,
         completion: oneshot::Sender<InteractionReplyOutcome>,
     ) {
         if key.server() != self.config.server {
-            let _ = completion.send(InteractionReplyOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Stale {
                 reason: InteractionReplyStale::WrongSession,
-            });
+            }));
             self.publish();
             return;
         }
         let ticket = match self
             .interactions
             .store
-            .begin_location_form_cancel(&key, &target)
+            .begin_location_form_cancel(key, target)
         {
             Ok(ticket) => ticket,
             Err(error) => {
-                let _ = completion.send(reply_outcome_from_interaction_error(&error));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(reply_outcome_from_interaction_error(&error)));
                 self.publish();
                 return;
             }
@@ -551,10 +570,11 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             self.interactions
                 .store
-                .location_form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::Unavailable {
+                .location_form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Unavailable {
                 reason: "server is offline".into(),
-            });
+            }));
             self.publish();
             return;
         };
@@ -565,10 +585,11 @@ impl Actor {
         let Some(slot) = self.admit_urgent() else {
             self.interactions
                 .store
-                .location_form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::LocalOverload {
+                .location_form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::LocalOverload {
                 reason: "the local urgent queue is full; the form was not cancelled".into(),
-            });
+            }));
             self.publish();
             return;
         };
@@ -605,21 +626,23 @@ impl Actor {
     /// Cancels a session-owned form.
     pub(super) fn cancel_form(
         &mut self,
-        key: ::interactions::FormKey,
-        target: OperationTarget,
+        key: &::interactions::FormKey,
+        target: &OperationTarget,
         completion: oneshot::Sender<InteractionReplyOutcome>,
     ) {
         if key.session().server() != self.config.server {
-            let _ = completion.send(InteractionReplyOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Stale {
                 reason: InteractionReplyStale::WrongSession,
-            });
+            }));
             self.publish();
             return;
         }
-        let ticket = match self.interactions.store.begin_form_cancel(&key, &target) {
+        let ticket = match self.interactions.store.begin_form_cancel(key, target) {
             Ok(ticket) => ticket,
             Err(error) => {
-                let _ = completion.send(reply_outcome_from_interaction_error(&error));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(reply_outcome_from_interaction_error(&error)));
                 self.publish();
                 return;
             }
@@ -627,10 +650,11 @@ impl Actor {
         let Some(client) = self.connection.client.clone() else {
             self.interactions
                 .store
-                .form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::Unavailable {
+                .form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::Unavailable {
                 reason: "server is offline".into(),
-            });
+            }));
             self.publish();
             return;
         };
@@ -641,10 +665,11 @@ impl Actor {
         let Some(slot) = self.admit_urgent() else {
             self.interactions
                 .store
-                .form_answer_failed_if(&key, ticket.generation);
-            let _ = completion.send(InteractionReplyOutcome::LocalOverload {
+                .form_answer_failed_if(key, ticket.generation);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InteractionReplyOutcome::LocalOverload {
                 reason: "the local urgent queue is full; the form was not cancelled".into(),
-            });
+            }));
             self.publish();
             return;
         };

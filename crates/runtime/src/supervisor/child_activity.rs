@@ -25,6 +25,7 @@ use identity::SessionKey;
 use projection::ItemStatus;
 
 use super::session_view::CHILD_VIEW_READER;
+use super::shell::Readiness;
 use super::Actor;
 use crate::snapshot::ChildActivity;
 use crate::snapshot::JobsState;
@@ -122,7 +123,7 @@ impl Actor {
             // state from the child.
             let view = self
                 .conversation
-                .ensure_resident_fresh(key.clone(), epoch, binding);
+                .ensure_resident_fresh(&key.clone(), epoch, binding);
             let needs_tail = !view.history_loaded || view.history_error.is_some();
             self.conversation.lease(CHILD_VIEW_READER, key);
             self.children.watched.push(key.clone());
@@ -151,7 +152,11 @@ impl Actor {
     fn running_children(&self, parent: &SessionKey) -> Vec<SessionKey> {
         let JobsState::Confirmed(jobs) = self.jobs.state(
             parent,
-            self.connection.status == crate::ConnectionStatus::Ready,
+            if self.connection.status == crate::ConnectionStatus::Ready {
+                Readiness::Ready
+            } else {
+                Readiness::NotReady
+            },
         ) else {
             return Vec::new();
         };

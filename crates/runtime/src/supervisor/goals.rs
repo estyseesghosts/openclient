@@ -134,28 +134,32 @@ impl Actor {
         completion: oneshot::Sender<CommandOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Goals) {
-            let _ = completion.send(CommandOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CommandOutcome::NotAdmitted {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::NotAdmitted {
                 reason: "offline".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
         if self.goals.is_mutating(target.session(), epoch) {
-            let _ = completion.send(CommandOutcome::NotAdmitted {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::NotAdmitted {
                 reason: "a goal change is already in flight for this session".into(),
-            });
+            }));
             return;
         }
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CommandOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::LocalOverload {
                 reason: "the local control queue is full".into(),
-            });
+            }));
             return;
         };
         let entry = self.goals.entry(target.session().clone());
@@ -191,7 +195,7 @@ impl Actor {
 
     pub(super) fn complete_native_goal_mutation(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         ticket: u64,
         completion: oneshot::Sender<CommandOutcome>,
         result: Result<Option<NativeGoal>, BackendError>,
@@ -207,10 +211,11 @@ impl Actor {
             entry.mutation_epoch = None;
             entry.mutation_request = None;
         }
-        if self.action_block(&target).is_some() {
-            let _ = completion.send(CommandOutcome::Unknown {
+        if self.action_block(target).is_some() {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Unknown {
                 reason: "the goal target changed before confirmation".into(),
-            });
+            }));
             return;
         }
         let outcome = match result {
@@ -234,7 +239,8 @@ impl Actor {
             },
         };
         self.publish();
-        let _ = completion.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
     }
 
     /// Reads one session's goal at its own location.

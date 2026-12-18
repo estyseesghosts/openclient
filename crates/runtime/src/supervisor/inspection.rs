@@ -3,6 +3,8 @@
 use super::{Actor, CallerSettlement, Completion, SHELL_INSPECT_LIMIT};
 use crate::commands::DiffOutcome;
 use crate::commands::InspectionOutcome;
+use crate::export::ReasoningInclusion;
+use crate::snapshot::Proof;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::SessionKey;
@@ -11,7 +13,7 @@ use tokio::sync::oneshot;
 impl Actor {
     pub(super) fn session_diff(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         from: Option<MessageId>,
         to: Option<MessageId>,
         context: Option<u32>,
@@ -21,11 +23,13 @@ impl Actor {
             reason: reason.into(),
         };
         if target.session().server() != self.config.server {
-            let _ = completion.send(unavailable("diff belongs to another server"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("diff belongs to another server")));
             return;
         }
-        if !self.target_is_current(&target) {
-            let _ = completion.send(unavailable("diff target is stale; reselect the session"));
+        if !self.target_is_current(target) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("diff target is stale; reselect the session")));
             return;
         }
         if from.is_some() {
@@ -35,14 +39,16 @@ impl Actor {
                 .view_for(target.session())
                 .and_then(|view| view.diff_cache.get(&key))
             {
-                let _ = completion.send(DiffOutcome::Loaded {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(DiffOutcome::Loaded {
                     files: files.clone(),
-                });
+                }));
                 return;
             }
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(unavailable("offline; the diff cannot be read"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("offline; the diff cannot be read")));
             return;
         };
         let epoch = self.connection.epoch;
@@ -88,25 +94,29 @@ impl Actor {
 
     pub(super) fn export_session(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         destination: std::path::PathBuf,
         format: crate::export::ExportFormat,
-        include_reasoning: bool,
+        include_reasoning: crate::export::ReasoningInclusion,
         completion: oneshot::Sender<crate::export::ExportOutcome>,
     ) {
+        let include_reasoning = include_reasoning == crate::export::ReasoningInclusion::Include;
         let failed = |reason: &str| crate::export::ExportOutcome::Failed {
             reason: reason.into(),
         };
         if target.session().server() != self.config.server {
-            let _ = completion.send(failed("export target belongs to another server"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("export target belongs to another server")));
             return;
         }
-        if !self.target_is_current(&target) {
-            let _ = completion.send(failed("export target is stale; reselect the session"));
+        if !self.target_is_current(target) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("export target is stale; reselect the session")));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(failed("offline; the transcript cannot be exported"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the transcript cannot be exported")));
             return;
         };
         let session = target.session().clone();
@@ -127,7 +137,11 @@ impl Actor {
                 session,
                 destination,
                 format,
-                include_reasoning,
+                if include_reasoning {
+                    ReasoningInclusion::Include
+                } else {
+                    ReasoningInclusion::Omit
+                },
             )
             .await;
             let completion = settle.take_sender();
@@ -138,7 +152,7 @@ impl Actor {
     /// Reads the unbounded text for one tool or shell row.
     pub(super) fn inspect_item(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         item: &projection::TranscriptItemId,
         completion: oneshot::Sender<InspectionOutcome>,
     ) {
@@ -159,7 +173,8 @@ impl Actor {
             None
         };
         if let Some(reason) = invalid {
-            let _ = completion.send(unavailable(reason));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable(reason)));
             return;
         }
         let shell_id = self
@@ -168,7 +183,8 @@ impl Actor {
             .and_then(|view| projection::shell_id_for_item(&view.store, target.session(), item));
         if let Some(shell_id) = shell_id {
             let Some(client) = self.connection.client.clone() else {
-                let _ = completion.send(unavailable("server is offline"));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(unavailable("server is offline")));
                 return;
             };
             let key = (target.session().clone(), shell_id);
@@ -221,7 +237,8 @@ impl Actor {
         } else {
             unavailable("conversation is not loaded")
         };
-        let _ = completion.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
     }
 
     /// Applies a session diff and records a settled range in the shared cache.
@@ -237,16 +254,17 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ = completion.send(DiffOutcome::Unavailable {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(DiffOutcome::Unavailable {
                         reason: "diff target changed".into(),
-                    });
+                    }));
                     return;
                 }
                 let outcome = match result {
                     Ok(files) => {
                         self.catalogs
                             .capabilities
-                            .record(harness_api::Feature::Diff, true);
+                            .record(harness_api::Feature::Diff, Proof::Proven);
                         if from.is_some() {
                             if let Some(view) = self.conversation.view_for_mut(&session) {
                                 view.diff_cache
@@ -259,7 +277,8 @@ impl Actor {
                         reason: error.message,
                     },
                 };
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             _ => unreachable!("complete_session_diff received another completion"),
         }
@@ -275,9 +294,10 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ = completion.send(InspectionOutcome::Unavailable {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(InspectionOutcome::Unavailable {
                         reason: "shell output target changed".into(),
-                    });
+                    }));
                     return;
                 }
                 let outcome = match result {
@@ -303,7 +323,8 @@ impl Actor {
                         reason: error.message,
                     },
                 };
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             _ => unreachable!("complete_inspection received another completion"),
         }

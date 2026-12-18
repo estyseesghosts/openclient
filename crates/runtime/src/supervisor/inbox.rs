@@ -124,9 +124,10 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ = completion.send(InboxOutcome::Unavailable {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(InboxOutcome::Unavailable {
                         reason: "connection changed before the inbox was read".into(),
-                    });
+                    }));
                     return;
                 }
                 let binding = self.binding_for(&session);
@@ -150,7 +151,8 @@ impl Actor {
                 };
                 self.publish_inbox();
                 self.publish();
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             Completion::InboxMutation {
                 epoch,
@@ -164,9 +166,10 @@ impl Actor {
                     // The mutation was dispatched before the epoch changed,
                     // so it may have been applied; report Unknown, not
                     // Failed, so a caller does not blindly retry it.
-                    let _ = completion.send(InboxMutationOutcome::Unknown {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(InboxMutationOutcome::Unknown {
                         reason: "connection changed before the inbox mutation settled".into(),
-                    });
+                    }));
                     return;
                 }
                 let visible = self.sessions.active_key.as_ref() == Some(&session);
@@ -202,7 +205,8 @@ impl Actor {
                     }
                 };
                 self.publish();
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
                 if let Some(client) = self.connection.client.clone() {
                     self.request_inbox(client, session);
                 }
@@ -213,22 +217,25 @@ impl Actor {
 
     pub(super) fn load_inbox(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         completion: oneshot::Sender<InboxOutcome>,
     ) {
         let unavailable = |reason: &str| InboxOutcome::Unavailable {
             reason: reason.into(),
         };
         if target.session().server() != self.config.server {
-            let _ = completion.send(unavailable("inbox belongs to another server"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("inbox belongs to another server")));
             return;
         }
-        if let Some(block) = self.feature_block(&target, harness_api::Feature::Inbox) {
-            let _ = completion.send(unavailable(block.message()));
+        if let Some(block) = self.feature_block(target, harness_api::Feature::Inbox) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable(block.message())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(unavailable("offline; the inbox cannot be read"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("offline; the inbox cannot be read")));
             return;
         };
         let epoch = self.connection.epoch;
@@ -236,13 +243,15 @@ impl Actor {
         let session = target.session().clone();
         match self.interactions.inboxes.start(&session, epoch, binding) {
             InboxStart::Ready(items) => {
-                let _ = completion.send(InboxOutcome::Loaded {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(InboxOutcome::Loaded {
                     items: items.to_vec(),
-                });
+                }));
                 self.publish_inbox();
             }
             InboxStart::Pending => {
-                let _ = completion.send(InboxOutcome::Loading);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(InboxOutcome::Loading));
             }
             InboxStart::Dispatch { ticket } => {
                 let id = self.next_request();
@@ -283,24 +292,28 @@ impl Actor {
             reason: reason.into(),
         };
         if target.session().server() != self.config.server {
-            let _ = completion.send(failed("inbox belongs to another server"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("inbox belongs to another server")));
             return;
         }
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Inbox) {
-            let _ = completion.send(failed(block.message()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed(block.message())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(failed("offline; the inbox was not changed"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the inbox was not changed")));
             return;
         };
         let epoch = self.connection.epoch;
         let session = target.session().clone();
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(InboxMutationOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(InboxMutationOutcome::LocalOverload {
                 reason: "the local control queue is full; the inbox was not changed".into(),
-            });
+            }));
             return;
         };
         let mut settle = CallerSettlement::new(

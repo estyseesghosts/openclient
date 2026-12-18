@@ -148,12 +148,13 @@ impl Drop for WaitingGuard {
 pub(super) async fn queue_completion(
     sender: &tokio::sync::mpsc::Sender<TrackedCompletion>,
     tracked: TrackedCompletion,
-    advisory: bool,
+    advisory: CompletionKind,
     counters: &RequestCounters,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     use tokio::sync::mpsc::error::TrySendError;
 
+    let advisory = advisory == CompletionKind::Advisory;
     counters.completion_depth.fetch_add(1, Relaxed);
     match sender.try_send(tracked) {
         Ok(()) => {}
@@ -265,13 +266,15 @@ impl<T> Drop for CallerSettlement<T> {
             self.before.take()
         };
         if let (Some(outcome), Some(sender)) = (outcome, self.sender.take()) {
-            let _ = sender.send(outcome);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(sender.send(outcome));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::CompletionKind;
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::Arc;
     use std::time::Instant;
@@ -323,11 +326,18 @@ mod tests {
                 result: Ok(()),
             },
         };
-        queue_completion(&sender, tracked, false, &counters).await;
+        queue_completion(&sender, tracked, CompletionKind::Authoritative, &counters).await;
         assert_eq!(
             counters.completion_depth.load(Relaxed),
             0,
             "a completion nobody can receive must not stay counted"
         );
     }
+}
+
+/// Whether a queued completion is advisory or authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompletionKind {
+    Advisory,
+    Authoritative,
 }

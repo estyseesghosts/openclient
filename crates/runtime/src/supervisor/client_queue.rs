@@ -250,19 +250,23 @@ impl Actor {
     ) {
         let unavailable = |reason: &str| QueueRecallOutcome::Unavailable(reason.to_owned());
         if let Some(block) = self.action_block(target) {
-            let _ = reply.send(unavailable(block.message()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(unavailable(block.message())));
             return;
         }
         if !self.queues_locally() {
-            let _ = reply.send(unavailable("this server keeps its own queue"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(unavailable("this server keeps its own queue")));
             return;
         }
         let Some(storage) = self.storage.clone() else {
-            let _ = reply.send(unavailable("there is no local storage to recall into"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(unavailable("there is no local storage to recall into")));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = reply.send(unavailable("the local control queue is full"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(unavailable("the local control queue is full")));
             return;
         };
         let id = self.next_request();
@@ -280,21 +284,24 @@ impl Actor {
 
     pub(super) fn queue_request(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         request: QueueRequest,
         reply: oneshot::Sender<Result<ClientQueue, String>>,
     ) {
         let session = target.session().clone();
-        if let Some(block) = self.action_block(&target) {
-            let _ = reply.send(Err(block.message().to_owned()));
+        if let Some(block) = self.action_block(target) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(Err(block.message().to_owned())));
             return;
         }
         if !self.queues_locally() {
-            let _ = reply.send(Err("this server keeps its own queue".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(Err("this server keeps its own queue".into())));
             return;
         }
         let Some(storage) = self.storage.clone() else {
-            let _ = reply.send(Err("there is no local storage to queue in".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(Err("there is no local storage to queue in".into())));
             return;
         };
         let resumes = matches!(request, QueueRequest::Resume);
@@ -302,12 +309,14 @@ impl Actor {
         let change = match change_for(request) {
             Ok(change) => change,
             Err(reason) => {
-                let _ = reply.send(Err(reason));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(reply.send(Err(reason)));
                 return;
             }
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = reply.send(Err("the local control queue is full".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(Err("the local control queue is full".into())));
             return;
         };
         let epoch = self.connection.epoch;
@@ -418,7 +427,7 @@ impl Actor {
         });
     }
 
-    pub(super) fn complete_queue(&mut self, session: SessionKey, done: QueueDone) {
+    pub(super) fn complete_queue(&mut self, session: &SessionKey, done: QueueDone) {
         let mut recall = None;
         match done {
             QueueDone::Recall { reply, result } => {
@@ -441,25 +450,26 @@ impl Actor {
                 });
                 let answer = answer.and_then(|()| {
                     self.queues
-                        .view(&session, self.connection.epoch)
+                        .view(session, self.connection.epoch)
                         .ok_or_else(|| "the queue is unavailable".into())
                 });
-                let _ = reply.send(answer);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(reply.send(answer));
             }
             QueueDone::Dispatch {
                 sent,
                 turn_follows,
                 result,
             } => {
-                self.queues.sending.remove(&session);
+                self.queues.sending.remove(session);
                 if !sent || !turn_follows {
-                    self.queues.held.remove(&session);
+                    self.queues.held.remove(session);
                 }
                 match result {
                     Ok(record) => self.queues.cache(session.clone(), record),
                     Err(reason) => {
                         // The claim may be on disk; it is recovered as unknown.
-                        self.queues.armed.remove(&session);
+                        self.queues.armed.remove(session);
                         self.connection.last_error = Some(reason);
                     }
                 }
@@ -471,9 +481,10 @@ impl Actor {
         }
         self.publish();
         if let Some((reply, outcome)) = recall {
-            let _ = reply.send(outcome);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(reply.send(outcome));
         }
-        self.dispatch_queued(&session);
+        self.dispatch_queued(session);
     }
 
     /// A turn ended. Only success lets the queue continue.

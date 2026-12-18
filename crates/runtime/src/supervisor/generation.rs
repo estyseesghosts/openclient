@@ -17,32 +17,36 @@ impl Actor {
     pub(super) fn side_question(
         &mut self,
         target: OperationTarget,
-        question: String,
+        question: &str,
         completion: oneshot::Sender<SideQuestionOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::SideQuestions) {
-            let _ = completion.send(SideQuestionOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SideQuestionOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         let question = question.trim().to_owned();
         if question.is_empty() {
-            let _ = completion.send(SideQuestionOutcome::Refused {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SideQuestionOutcome::Refused {
                 reason: "question is empty".into(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(SideQuestionOutcome::Refused {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SideQuestionOutcome::Refused {
                 reason: "offline; the question was not sent".into(),
-            });
+            }));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(SideQuestionOutcome::Refused {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SideQuestionOutcome::Refused {
                 reason: "the local control queue is full; the question was not sent".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
@@ -96,6 +100,7 @@ impl Actor {
                 },
             }
         };
-        let _ = sender.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(sender.send(outcome));
     }
 }

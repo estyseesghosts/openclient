@@ -555,13 +555,13 @@ mod tests {
         for index in 0..RETAINED_INBOXES + 4 {
             let key = session(server, &format!("ses_loading_{index}"));
             // start() dispatches a read, leaving the entry Loading.
-            let _ = states.start(&key, ConnectionEpoch::INITIAL, BindingRevision::INITIAL);
+            drop(states.start(&key, ConnectionEpoch::INITIAL, BindingRevision::INITIAL));
         }
-        let _ = states.start(
+        drop(states.start(
             &protected,
             ConnectionEpoch::INITIAL,
             BindingRevision::INITIAL,
-        );
+        ));
         assert_eq!(states.len(), RETAINED_INBOXES);
     }
 }

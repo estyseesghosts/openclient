@@ -194,7 +194,7 @@ async fn an_undisplayed_session_can_be_diffed_inspected_and_exported() {
             b_target,
             destination.path().to_path_buf(),
             ExportFormat::CanonicalJson,
-            false,
+            runtime::export::ReasoningInclusion::Omit,
         )
         .await
         .expect("export");

@@ -28,10 +28,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 /// The prompts a minimal adapter was asked to send.
-pub type Sent = Arc<Mutex<Vec<String>>>;
+pub(crate) type Sent = Arc<Mutex<Vec<String>>>;
 
 #[derive(Debug)]
-pub struct Minimal {
+pub(crate) struct Minimal {
     pub sent: Sent,
     /// The prompt policy this fake reports to the supervisor.
     pub policy: PromptPolicy,

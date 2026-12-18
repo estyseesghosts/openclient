@@ -139,6 +139,15 @@ pub struct AncestryVerifier {
     permits: Arc<Semaphore>,
 }
 
+impl std::fmt::Debug for AncestryVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AncestryVerifier")
+            .field("handle", &self.handle)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
 fn remove_if_named(state: &mut State, session: &SessionKey, cell: &Arc<OnceCell<Lookup>>) {
     if state
         .in_flight

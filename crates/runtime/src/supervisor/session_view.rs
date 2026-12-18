@@ -351,11 +351,11 @@ impl ConversationState {
     /// Ensures a resident view exists without changing the compatibility route.
     pub(super) fn ensure_resident(
         &mut self,
-        key: SessionKey,
+        key: &SessionKey,
         epoch: ConnectionEpoch,
         binding: BindingRevision,
     ) -> &mut ConversationView {
-        if !self.views.contains_key(&key) {
+        if !self.views.contains_key(key) {
             self.next_generation = self
                 .next_generation
                 .checked_next()
@@ -363,9 +363,7 @@ impl ConversationState {
             let view = ConversationView::new(key.clone(), epoch, binding, self.next_generation);
             self.views.insert(key.clone(), view);
         }
-        self.views
-            .get_mut(&key)
-            .expect("resident view was inserted")
+        self.views.get_mut(key).expect("resident view was inserted")
     }
 
     /// Ensures a resident view for a background reader without selecting it.
@@ -376,7 +374,7 @@ impl ConversationState {
     /// session's view.
     pub(super) fn ensure_resident_fresh(
         &mut self,
-        key: SessionKey,
+        key: &SessionKey,
         epoch: ConnectionEpoch,
         binding: BindingRevision,
     ) -> &mut ConversationView {
@@ -701,7 +699,7 @@ mod tests {
         let parent_generation = state.view().expect("parent view").generation;
 
         let view = state.ensure_resident_fresh(
-            child.clone(),
+            &child.clone(),
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
         );

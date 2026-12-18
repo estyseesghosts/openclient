@@ -341,37 +341,43 @@ impl Actor {
     /// Loads one older page of the active conversation.
     pub(super) fn load_older(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         completion: oneshot::Sender<HistoryOutcome>,
     ) {
         let unavailable = |reason: &str| HistoryOutcome::Unavailable {
             reason: reason.into(),
         };
         if target.session().server() != self.config.server {
-            let _ = completion.send(unavailable("history target belongs to another server"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("history target belongs to another server")));
             return;
         }
         let Some(view) = self.conversation.view_for(target.session()) else {
-            let _ = completion.send(unavailable("history target is not materialized"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("history target is not materialized")));
             return;
         };
         if target.expected_connection() != self.connection.epoch
             || target.expected_binding() != self.binding_for(target.session())
             || view.binding != target.expected_binding()
         {
-            let _ = completion.send(unavailable("history target is stale; reselect the session"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("history target is stale; reselect the session")));
             return;
         }
         if view.history_complete {
-            let _ = completion.send(HistoryOutcome::Exhausted);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(HistoryOutcome::Exhausted));
             return;
         }
         let Some(cursor) = view.history_cursor.clone() else {
-            let _ = completion.send(unavailable("no older history cursor"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("no older history cursor")));
             return;
         };
         if !valid_history_cursor(&cursor) {
-            let _ = completion.send(unavailable("history cursor is malformed"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("history cursor is malformed")));
             return;
         }
         let generation = view.generation;
@@ -381,13 +387,14 @@ impl Actor {
             if flight.cursor == cursor {
                 flight.waiters.push(completion);
             } else {
-                let _ =
-                    completion.send(unavailable("a different history cursor is already loading"));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(unavailable("a different history cursor is already loading")));
             }
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(unavailable("server is offline"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("server is offline")));
             return;
         };
         let id = self.next_request();
@@ -665,10 +672,12 @@ impl Actor {
                         reason: "history target changed".into(),
                     };
                     if let Some(completion) = flight.completion {
-                        let _ = completion.send(outcome.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(outcome.clone()));
                     }
                     for waiter in flight.waiters {
-                        let _ = waiter.send(outcome.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(waiter.send(outcome.clone()));
                     }
                     return;
                 }
@@ -682,10 +691,12 @@ impl Actor {
                         reason: "server is offline".into(),
                     };
                     if let Some(completion) = flight.completion {
-                        let _ = completion.send(outcome.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(outcome.clone()));
                     }
                     for waiter in flight.waiters {
-                        let _ = waiter.send(outcome.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(waiter.send(outcome.clone()));
                     }
                     return;
                 };
@@ -748,19 +759,22 @@ impl Actor {
                         reason: "history target changed".into(),
                     };
                     if let Some(completion) = completion.or(flight.completion) {
-                        let _ = completion.send(outcome.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(outcome.clone()));
                     }
                     for waiter in flight.waiters {
-                        let _ = waiter.send(outcome.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(waiter.send(outcome.clone()));
                     }
                     return;
                 }
                 self.absorb_queued_events(inputs);
                 let Some(flight) = self.requests.history_older.remove(&session) else {
                     if let Some(completion) = completion {
-                        let _ = completion.send(HistoryOutcome::Unavailable {
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(HistoryOutcome::Unavailable {
                             reason: "history request was cancelled".into(),
-                        });
+                        }));
                     }
                     return;
                 };
@@ -876,10 +890,12 @@ impl Actor {
                 };
                 self.publish();
                 if let Some(completion) = completion {
-                    let _ = completion.send(outcome.clone());
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(outcome.clone()));
                 }
                 for waiter in waiters {
-                    let _ = waiter.send(outcome.clone());
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(waiter.send(outcome.clone()));
                 }
                 if !self.requests.history_tails.contains_key(&session)
                     && self.requests.history_dirty.remove(&session)

@@ -1,6 +1,9 @@
 //! A temp path removed on drop, so a failing assert cannot leak it.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared test support; each test crate uses a different subset of these helpers"
+)]
 
 use std::ops::Deref;
 use std::path::Path;
@@ -12,16 +15,16 @@ use std::path::PathBuf;
 /// hand the guard to the code under test; the removal happens on every
 /// exit path, including a panic from a failed assertion, instead of only
 /// after the final assert on the success path.
-pub struct TempFile {
+pub(crate) struct TempFile {
     path: PathBuf,
 }
 
 impl TempFile {
-    pub fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -42,6 +45,6 @@ impl Deref for TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        drop(std::fs::remove_file(&self.path));
     }
 }

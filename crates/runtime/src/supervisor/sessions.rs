@@ -7,6 +7,7 @@ use super::{
 use crate::commands::ChildrenOutcome;
 use crate::commands::CreateSessionOutcome;
 use crate::commands::SessionMutationOutcome;
+use crate::snapshot::Proof;
 use crate::snapshot::SessionSummary;
 use harness_api::BackendError;
 use harness_api::ModelRef;
@@ -95,43 +96,45 @@ impl Actor {
         completion: oneshot::Sender<CreateSessionOutcome>,
     ) {
         if expected_connection != self.connection.epoch {
-            let _ = completion.send(CreateSessionOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CreateSessionOutcome::Rejected {
                 reason: "the connection changed before session creation was dispatched".into(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CreateSessionOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CreateSessionOutcome::Rejected {
                 reason: "offline; a session cannot be created".into(),
-            });
+            }));
             return;
         };
         // A requested model must be offered by this location's catalog, with
         // its variant; the server would otherwise substitute or bill another.
         if let Some(model) = &model {
             let checked = self
-                .location_catalog(directory.as_str().to_owned(), "model", |entry| {
-                    &entry.models
-                })
+                .location_catalog(directory.as_str(), "model", |entry| &entry.models)
                 .and_then(|models| {
                     harness_api::check_model(model, Some(&models)).map_err(|why| why.to_string())
                 });
             if let Err(why) = checked {
-                let _ = completion.send(CreateSessionOutcome::Rejected {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(CreateSessionOutcome::Rejected {
                     reason: format!(
                         "{}/{} was not used: {why}; the session was not created",
                         model.provider_id, model.id
                     ),
-                });
+                }));
                 return;
             }
         }
         let epoch = self.connection.epoch;
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CreateSessionOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CreateSessionOutcome::LocalOverload {
                 reason: "the local control queue is full; the session was not created".into(),
-            });
+            }));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -172,18 +175,21 @@ impl Actor {
             reason: reason.into(),
         };
         if parent.server() != self.config.server {
-            let _ = completion.send(unavailable("children belong to another server"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("children belong to another server")));
             return;
         }
         if target.as_ref().is_some_and(|target| {
             target.expected_connection() != self.connection.epoch
                 || target.expected_binding() != self.binding_for(target.session())
         }) {
-            let _ = completion.send(unavailable("the parent session target is stale"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("the parent session target is stale")));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(unavailable("offline; children cannot be listed"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("offline; children cannot be listed")));
             return;
         };
         let server = self.config.server;
@@ -212,11 +218,13 @@ impl Actor {
     ) {
         use crate::commands::ParentLookup;
         if session.server() != self.config.server {
-            let _ = completion.send(ParentLookup::ForeignServer);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(ParentLookup::ForeignServer));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(ParentLookup::Offline);
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(ParentLookup::Offline));
             return;
         };
         let epoch = self.connection.epoch;
@@ -243,20 +251,23 @@ impl Actor {
             reason: reason.into(),
         };
         if let Some(block) = self.feature_block(&target, harness_api::Feature::SessionEditing) {
-            let _ = completion.send(failed(block.message()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed(block.message())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(failed("offline; the session was not changed"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the session was not changed")));
             return;
         };
         let epoch = self.connection.epoch;
         let session = target.session().clone();
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(SessionMutationOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SessionMutationOutcome::LocalOverload {
                 reason: "the local control queue is full; the session was not changed".into(),
-            });
+            }));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -306,11 +317,13 @@ impl Actor {
         completion: oneshot::Sender<Result<Vec<harness_api::UsageLimit>, String>>,
     ) {
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; limits are unavailable".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; limits are unavailable".into())));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(Err("the local control queue is full".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("the local control queue is full".into())));
             return;
         };
         let id = self.next_request();
@@ -328,7 +341,8 @@ impl Actor {
         completion: oneshot::Sender<Result<harness_api::PermissionPolicy, String>>,
     ) {
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; the policy is unavailable".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the policy is unavailable".into())));
             return;
         };
         let id = self.next_request();
@@ -348,17 +362,20 @@ impl Actor {
             reason: reason.into(),
         };
         if let Some(block) = self.feature_block(&target, harness_api::Feature::HistoryRevert) {
-            let _ = completion.send(failed(block.message()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed(block.message())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(failed("offline; nothing was reverted"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; nothing was reverted")));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(SessionMutationOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SessionMutationOutcome::LocalOverload {
                 reason: "the local control queue is full; nothing was reverted".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
@@ -417,20 +434,23 @@ impl Actor {
             reason: reason.into(),
         };
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Fork) {
-            let _ = completion.send(failed(block.message()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed(block.message())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(failed("offline; the session was not forked"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the session was not forked")));
             return;
         };
         let epoch = self.connection.epoch;
         let session = target.session().clone();
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(SessionMutationOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SessionMutationOutcome::LocalOverload {
                 reason: "the local control queue is full; the session was not forked".into(),
-            });
+            }));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -576,9 +596,10 @@ impl Actor {
     pub(super) fn reconcile_session_list(
         &mut self,
         fetched: Vec<SessionSummary>,
-        complete: bool,
+        complete: ListCompleteness,
         started_generation: u64,
     ) -> Vec<SessionSummary> {
+        let complete = complete == ListCompleteness::Complete;
         let mut merged = Vec::with_capacity(fetched.len());
         let mut returned = std::collections::HashSet::new();
         for mut incoming in fetched {
@@ -693,7 +714,11 @@ impl Actor {
                     Ok(listing) => {
                         self.sessions.all = self.reconcile_session_list(
                             listing.sessions,
-                            listing.complete,
+                            if listing.complete {
+                                ListCompleteness::Complete
+                            } else {
+                                ListCompleteness::Partial
+                            },
                             started_generation,
                         );
                         // The list was actually replaced, so settled revert
@@ -719,7 +744,7 @@ impl Actor {
                         // A location-owned form can only be queried once the
                         // catalog names its location.
                         if let Some(client) = self.connection.client.clone() {
-                            self.spawn_location_pending(client);
+                            self.spawn_location_pending(&client);
                         }
                         self.refresh_mcp();
                     }
@@ -756,7 +781,8 @@ impl Actor {
                             reason: error.message,
                         },
                     };
-                    let _ = completion.send(outcome);
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(outcome));
                     return;
                 }
 
@@ -799,7 +825,8 @@ impl Actor {
                     self.refresh_sessions();
                 }
                 self.publish();
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             _ => unreachable!("complete_sessions received another completion"),
         }
@@ -843,7 +870,8 @@ impl Actor {
                             reason: error.message,
                         },
                     };
-                    let _ = completion.send(outcome);
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(outcome));
                     return;
                 }
                 let outcome = match result {
@@ -867,9 +895,14 @@ impl Actor {
                                 SessionMutationOutcome::Succeeded
                             }
                             SessionMutationKind::Fork => {
-                                self.catalogs
-                                    .capabilities
-                                    .record(harness_api::Feature::Fork, info.is_some());
+                                self.catalogs.capabilities.record(
+                                    harness_api::Feature::Fork,
+                                    if info.is_some() {
+                                        Proof::Proven
+                                    } else {
+                                        Proof::Unproven
+                                    },
+                                );
                                 self.refresh_sessions();
                                 info.map_or_else(
                                     || SessionMutationOutcome::Failed {
@@ -911,7 +944,8 @@ impl Actor {
                     }
                 };
                 self.publish();
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             _ => unreachable!("complete_session_mutation received another completion"),
         }
@@ -921,11 +955,12 @@ impl Actor {
     pub(super) fn complete_child_request(&mut self, completion: Completion) {
         match completion {
             Completion::InterruptChild { completion, result } => {
-                let _ = completion.send(match result {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(match result {
                     Ok(interrupted) if interrupted => Ok(()),
                     Ok(_) => Err("the child had no active execution".into()),
                     Err(error) => Err(error.message),
-                });
+                }));
             }
             Completion::Children {
                 target,
@@ -940,12 +975,14 @@ impl Actor {
                         target.expected_binding() != self.binding_for(target.session())
                     })
                 {
-                    let _ = completion.send(ChildrenOutcome::Unavailable {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(ChildrenOutcome::Unavailable {
                         reason: "the parent session target changed while loading children".into(),
-                    });
+                    }));
                     return;
                 }
-                let _ = completion.send(match result {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(match result {
                     Ok(listing) => match self.admit_listed_children(&parent, listing, started_generation) {
                         Some(children) => ChildrenOutcome::Loaded { children },
                         None => ChildrenOutcome::Unavailable {
@@ -955,10 +992,11 @@ impl Actor {
                     Err(error) => ChildrenOutcome::Unavailable {
                         reason: error.message,
                     },
-                });
+                }));
             }
             Completion::Export { completion, result } => {
-                let _ = completion.send(result);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result));
             }
             Completion::ParentLookup {
                 epoch,
@@ -966,7 +1004,8 @@ impl Actor {
                 result,
             } => {
                 use crate::commands::ParentLookup;
-                let _ = completion.send(if epoch != self.connection.epoch {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(if epoch != self.connection.epoch {
                     ParentLookup::Replaced
                 } else {
                     match result {
@@ -979,7 +1018,7 @@ impl Actor {
                             reason: error.message,
                         },
                     }
-                });
+                }));
             }
             _ => unreachable!("complete_child_request received another completion"),
         }
@@ -1228,4 +1267,11 @@ mod tests {
         assert!(!catalog.refresh_pending);
         assert_eq!(catalog.refresh_request, None);
     }
+}
+
+/// Whether a session list is complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListCompleteness {
+    Complete,
+    Partial,
 }

@@ -257,28 +257,32 @@ impl Actor {
         completion: oneshot::Sender<CommandOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Compaction) {
-            let _ = completion.send(CommandOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         let session = target.session().clone();
         if self.compactions.outstanding(&session) {
-            let _ = completion.send(CommandOutcome::NotAdmitted {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::NotAdmitted {
                 reason: "A compaction is already pending or running.".into(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CommandOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Rejected {
                 reason: "offline; compaction was not requested".into(),
-            });
+            }));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CommandOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::LocalOverload {
                 reason: "the local control queue is full; compaction was not requested".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
@@ -399,7 +403,8 @@ impl Actor {
             self.refresh(inputs).await;
         }
         self.publish();
-        let _ = completion.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
     }
 
     /// Applies a `session.compaction.*` or inbox cancellation event.

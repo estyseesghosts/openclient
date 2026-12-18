@@ -5,6 +5,7 @@ use identity::LocationKey;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::SessionKey;
+use runtime::supervisor::ArchiveChange;
 use runtime::CreateSessionOutcome;
 use runtime::ServerHandle;
 use runtime::SessionMutationOutcome;
@@ -166,7 +167,12 @@ impl PreparedSessionMutation {
                 self.handle.rename_session(self.target, title).await
             }
             SessionMutation::Archive { archived } => {
-                self.handle.archive_session(self.target, archived).await
+                let change = if archived {
+                    ArchiveChange::Archive
+                } else {
+                    ArchiveChange::Restore
+                };
+                self.handle.archive_session(self.target, change).await
             }
             SessionMutation::Delete => self.handle.delete_session(self.target).await,
             SessionMutation::Fork { before } => self.handle.fork_session(self.target, before).await,

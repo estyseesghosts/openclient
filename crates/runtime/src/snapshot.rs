@@ -111,11 +111,13 @@ impl Capabilities {
         }
     }
 
-    pub(crate) fn declare(&mut self, feature: Feature, supported: bool) {
+    pub(crate) fn declare(&mut self, feature: Feature, supported: Support) {
+        let supported = supported == Support::Supported;
         set_bit(&mut self.supported, feature, supported);
     }
 
-    pub(crate) fn record(&mut self, feature: Feature, proven: bool) {
+    pub(crate) fn record(&mut self, feature: Feature, proven: Proof) {
+        let proven = proven == Proof::Proven;
         set_bit(&mut self.proven, feature, proven);
     }
 
@@ -1056,4 +1058,18 @@ impl JobsState {
             _ => TimedOutShell::Stopped,
         }
     }
+}
+
+/// Whether a feature is supported by the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Support {
+    Supported,
+    Unsupported,
+}
+
+/// Whether a feature has been proven to work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Proof {
+    Proven,
+    Unproven,
 }

@@ -100,6 +100,14 @@ pub struct ServerRegistry {
     updates: broadcast::Sender<Arc<ServerSnapshot>>,
 }
 
+impl std::fmt::Debug for ServerRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerRegistry")
+            .field("servers", &self.servers.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for ServerRegistry {
     /// Dropping the registry kicks off supervisor shutdown instead of
     /// detaching the actors. Each handle gets its joined shutdown on the
@@ -123,6 +131,10 @@ impl ServerRegistry {
     ///
     /// The registry never owns or drops the runtime, so shutting it down is
     /// safe inside an async task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::Storage`] if the storage worker cannot open the database at `database`.
     pub fn new(
         database: impl AsRef<Path>,
         storage: StorageConfig,
@@ -160,6 +172,10 @@ impl ServerRegistry {
     ///
     /// Registering does not select the server for any window; navigation is
     /// renderer state in `client-core`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::Duplicate`] if a server with the same identity is already registered.
     pub fn register(&mut self, mut config: SupervisorConfig) -> Result<ServerId, RegistryError> {
         let server = config.server;
         if self.servers.contains_key(&server) {
@@ -180,7 +196,8 @@ impl ServerRegistry {
                 // created. Forward the current snapshot first, so a supervisor
                 // that finished connecting before this task ran is still
                 // delivered, then follow later revisions.
-                let _ = updates.send(snapshots.borrow_and_update().clone());
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(updates.send(snapshots.borrow_and_update().clone()));
                 while snapshots.changed().await.is_ok() {
                     let snapshot = snapshots.borrow_and_update().clone();
                     if updates.send(snapshot).is_err() {
@@ -238,6 +255,10 @@ impl ServerRegistry {
     /// refused, so a late UI action cannot reach a replacement supervisor or
     /// act on a stale directory. If the command names a different server or
     /// session than the target, routing fails instead of guessing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::Unknown`] if no supervisor is registered for the target's server, [`RegistryError::TargetMismatch`] or [`RegistryError::SessionMismatch`] if the target names a different server or session than the command, and [`RegistryError::Runtime`] if the supervisor has stopped.
     pub async fn send(
         &self,
         target: &OperationTarget,
@@ -254,6 +275,10 @@ impl ServerRegistry {
     }
 
     /// Stops every supervisor, joins storage and releases the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::Storage`] if the storage worker fails to stop cleanly. Supervisors are stopped before storage, so their shutdown does not return an error.
     pub async fn shutdown(mut self) -> Result<(), RegistryError> {
         let servers: Vec<ServerId> = self.servers.keys().copied().collect();
         for server in servers {

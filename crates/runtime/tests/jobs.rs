@@ -14,6 +14,7 @@ use identity::OperationTarget;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
+use runtime::supervisor::ChildWatching;
 use runtime::JobsState;
 use runtime::ServerCommand;
 use runtime::ServerSnapshot;
@@ -605,10 +606,12 @@ async fn a_headless_consumer_navigates_and_interrupts_children_of_an_unfocused_p
 
     // Interrupt goes to the child's own key through the shared handle.
     let target = handle.action_target(&c1).expect("C1 target");
-    let _ = handle
-        .interrupt_child(target)
-        .await
-        .expect("interrupt reply");
+    drop(
+        handle
+            .interrupt_child(target)
+            .await
+            .expect("interrupt reply"),
+    );
     assert_eq!(
         fake.state().lock().await.interrupted_sessions,
         vec!["ses_c1".to_owned()]
@@ -833,7 +836,10 @@ async fn watching_a_parent_publishes_both_running_children_then_unsubscribes() {
         "nothing is watched before opting in"
     );
 
-    handle.watch_children(b.clone(), true).await.expect("watch");
+    handle
+        .watch_children(b.clone(), ChildWatching::Watch)
+        .await
+        .expect("watch");
 
     // Parent B is not displayed, so its jobs are read for the watch alone.
     // Entries appear as soon as the jobs confirm; labels arrive once each
@@ -907,7 +913,7 @@ async fn watching_a_parent_publishes_both_running_children_then_unsubscribes() {
 
     // Disabling the watch removes every entry.
     handle
-        .watch_children(b.clone(), false)
+        .watch_children(b.clone(), ChildWatching::Unwatch)
         .await
         .expect("unwatch");
     let snapshot = wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
@@ -930,7 +936,10 @@ async fn opening_a_watched_child_reuses_its_subscription() {
     ready(&handle).await;
     let mut updates = handle.subscribe();
 
-    handle.watch_children(b.clone(), true).await.expect("watch");
+    handle
+        .watch_children(b.clone(), ChildWatching::Watch)
+        .await
+        .expect("watch");
     wait_for(&mut updates, |snapshot| {
         snapshot
             .child_activity
@@ -974,7 +983,7 @@ async fn opening_a_watched_child_reuses_its_subscription() {
     // Disabling the watch while the child is open keeps the child's own
     // subscription: it stays the active session with loaded history.
     handle
-        .watch_children(b.clone(), false)
+        .watch_children(b.clone(), ChildWatching::Unwatch)
         .await
         .expect("unwatch");
     let snapshot = wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
@@ -1004,7 +1013,7 @@ async fn changing_the_watched_parent_replaces_the_subscription() {
     let mut updates = handle.subscribe();
 
     handle
-        .watch_children(b.clone(), true)
+        .watch_children(b.clone(), ChildWatching::Watch)
         .await
         .expect("watch B");
     wait_for(&mut updates, |snapshot| {
@@ -1014,7 +1023,7 @@ async fn changing_the_watched_parent_replaces_the_subscription() {
 
     // A has no running child jobs: switching parents empties the map.
     handle
-        .watch_children(a.clone(), true)
+        .watch_children(a.clone(), ChildWatching::Watch)
         .await
         .expect("watch A");
     let snapshot = wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
@@ -1045,7 +1054,10 @@ fn ten_child_job_cycles_leave_no_subscription_behind() {
         let handle = runtime::spawn(config(&fake, server, &a));
         ready(&handle).await;
         let mut updates = handle.subscribe();
-        handle.watch_children(b.clone(), true).await.expect("watch");
+        handle
+            .watch_children(b.clone(), ChildWatching::Watch)
+            .await
+            .expect("watch");
         for cycle in 0..10 {
             set_jobs(
                 &fake,
@@ -1073,7 +1085,10 @@ fn ten_child_job_cycles_leave_no_subscription_behind() {
             idle(&fake, &format!("evt_soak_end_{cycle}"), "ses_b").await;
             wait_for(&mut updates, |snapshot| snapshot.child_activity.is_empty()).await;
         }
-        handle.watch_children(b, false).await.expect("unwatch");
+        handle
+            .watch_children(b, ChildWatching::Unwatch)
+            .await
+            .expect("unwatch");
         handle
             .send(ServerCommand::Shutdown)
             .await

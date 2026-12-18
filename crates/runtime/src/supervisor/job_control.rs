@@ -20,21 +20,24 @@ impl Actor {
         completion: oneshot::Sender<JobCancelOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Jobs) {
-            let _ = completion.send(JobCancelOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(JobCancelOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(JobCancelOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(JobCancelOutcome::Rejected {
                 reason: "offline; the job was not cancelled".into(),
-            });
+            }));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(JobCancelOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(JobCancelOutcome::Rejected {
                 reason: "the local control queue is full; the job was not cancelled".into(),
-            });
+            }));
             return;
         };
         let epoch = self.connection.epoch;
@@ -83,6 +86,7 @@ impl Actor {
                 },
             }
         };
-        let _ = sender.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(sender.send(outcome));
     }
 }

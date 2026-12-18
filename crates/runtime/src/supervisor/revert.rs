@@ -160,28 +160,38 @@ impl Actor {
         completion: oneshot::Sender<RevertOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Rewind) {
-            let _ = completion.send(RevertOutcome::new(CommandOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(RevertOutcome::new(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            }));
+            })));
             return;
         }
         let session = target.session().clone();
         if let Some(reason) = self.revert_refusal(&session, &action) {
-            let _ = completion.send(RevertOutcome::new(CommandOutcome::NotAdmitted {
-                reason: reason.into(),
-            }));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(
+                completion.send(RevertOutcome::new(CommandOutcome::NotAdmitted {
+                    reason: reason.into(),
+                })),
+            );
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(RevertOutcome::new(CommandOutcome::Rejected {
-                reason: "offline; nothing was sent".into(),
-            }));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(
+                completion.send(RevertOutcome::new(CommandOutcome::Rejected {
+                    reason: "offline; nothing was sent".into(),
+                })),
+            );
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(RevertOutcome::new(CommandOutcome::LocalOverload {
-                reason: "the local control queue is full; nothing was sent".into(),
-            }));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(
+                completion.send(RevertOutcome::new(CommandOutcome::LocalOverload {
+                    reason: "the local control queue is full; nothing was sent".into(),
+                })),
+            );
             return;
         };
         let phase = match &action {
@@ -338,7 +348,8 @@ impl Actor {
             }
         };
         self.publish();
-        let _ = completion.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
     }
 
     async fn revert_failed(
@@ -392,9 +403,10 @@ impl Actor {
         &mut self,
         session: &identity::SessionId,
         staged: Option<RevertState>,
-        committed: bool,
+        committed: CommitState,
         inputs: &mut mpsc::Receiver<Input>,
     ) {
+        let committed = committed == CommitState::Committed;
         let key = SessionKey::new(self.config.server, session.clone());
         self.set_staged(&key, staged);
         if committed && self.conversation.view().is_some_and(|view| view.key == key) {
@@ -472,4 +484,11 @@ mod tests {
             RequestId(9)
         ));
     }
+}
+
+/// Whether a revert event is committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommitState {
+    Committed,
+    Pending,
 }

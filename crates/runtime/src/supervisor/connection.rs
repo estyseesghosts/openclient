@@ -2,6 +2,7 @@
 
 use super::{fetch_sessions, AbortScope, Actor, Input, ACTOR_CONNECT_TIMEOUT};
 use crate::snapshot::ConnectionStatus;
+use crate::snapshot::Support;
 use harness_api::BackendError;
 use harness_api::Connection;
 use harness_api::ErrorKind;
@@ -107,9 +108,14 @@ impl Actor {
             .with_rewind_model(client.rewind_model())
             .with_goal_model(client.goal_model());
         for feature in harness_api::FEATURES {
-            self.catalogs
-                .capabilities
-                .declare(feature, client.supports(feature));
+            self.catalogs.capabilities.declare(
+                feature,
+                if client.supports(feature) {
+                    Support::Supported
+                } else {
+                    Support::Unsupported
+                },
+            );
         }
 
         match fetch_sessions(client.as_ref(), self.config.server, deadline).await {
@@ -181,7 +187,7 @@ impl Actor {
         // The session list is already authoritative here; a location-owned
         // form cannot be requested before its location is known.
         if let Some(client) = self.connection.client.clone() {
-            self.spawn_location_pending(client);
+            self.spawn_location_pending(&client);
         }
         self.refresh_mcp();
         self.publish();
@@ -256,7 +262,8 @@ impl Actor {
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let _ = inputs.send(Input::Reconnect).await;
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(inputs.send(Input::Reconnect).await);
         });
     }
 
@@ -281,13 +288,15 @@ impl Actor {
                         }
                     }
                     Some(Err(error)) => {
-                        let _ = inputs.send(Input::PumpError { epoch, error }).await;
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(inputs.send(Input::PumpError { epoch, error }).await);
                         break;
                     }
                     None => break,
                 }
             }
-            let _ = inputs.send(Input::StreamEnded { epoch }).await;
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(inputs.send(Input::StreamEnded { epoch }).await);
         }));
     }
 

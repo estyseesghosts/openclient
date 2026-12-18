@@ -1,5 +1,6 @@
 //! Actor execution loop, command dispatch and completion routing.
 
+use super::requests::CompletionKind;
 use super::{
     AbortScope, ActionBlock, Actor, CatalogState, ChildWatch, Completion, ConnectionState,
     ConversationState, HistoryOutcome, InboxStates, Input, InteractionState, PublicationState,
@@ -9,9 +10,11 @@ use super::{
 };
 use crate::commands::CommandOutcome;
 use crate::commands::ServerCommand;
+use crate::export::ReasoningInclusion;
 use crate::snapshot::Capabilities;
 use crate::snapshot::ConnectionStatus;
 use crate::snapshot::PendingReadStatus;
+use crate::snapshot::Proof;
 use crate::snapshot::ServerSnapshot;
 use ::interactions::InteractionStore;
 use harness_api::BackendError;
@@ -471,7 +474,17 @@ impl Actor {
             };
             let advisory = tracked.completion.is_advisory();
             let sender = if advisory { &advisories } else { &completions };
-            super::requests::queue_completion(sender, tracked, advisory, &counters).await;
+            super::requests::queue_completion(
+                sender,
+                tracked,
+                if advisory {
+                    CompletionKind::Advisory
+                } else {
+                    CompletionKind::Authoritative
+                },
+                &counters,
+            )
+            .await;
         });
         self.requests.in_flight.insert(
             id,
@@ -548,14 +561,16 @@ impl Actor {
                 for session in failed_older {
                     if let Some(flight) = self.requests.history_older.remove(&session) {
                         if let Some(completion) = flight.completion {
-                            let _ = completion.send(HistoryOutcome::Unavailable {
+                            // The requester may have stopped waiting; a lost reply is not an error.
+                            drop(completion.send(HistoryOutcome::Unavailable {
                                 reason: "the older history request failed before completion".into(),
-                            });
+                            }));
                         }
                         for waiter in flight.waiters {
-                            let _ = waiter.send(HistoryOutcome::Unavailable {
+                            // The requester may have stopped waiting; a lost reply is not an error.
+                            drop(waiter.send(HistoryOutcome::Unavailable {
                                 reason: "the older history request failed before completion".into(),
-                            });
+                            }));
                         }
                     }
                 }
@@ -682,14 +697,16 @@ impl Actor {
         let older = std::mem::take(&mut self.requests.history_older);
         for flight in older.into_values() {
             if let Some(completion) = flight.completion {
-                let _ = completion.send(HistoryOutcome::Unavailable {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(HistoryOutcome::Unavailable {
                     reason: "connection changed while loading older history".into(),
-                });
+                }));
             }
             for waiter in flight.waiters {
-                let _ = waiter.send(HistoryOutcome::Unavailable {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(waiter.send(HistoryOutcome::Unavailable {
                     reason: "connection changed while loading older history".into(),
-                });
+                }));
             }
         }
         self.requests.history_dirty.clear();
@@ -716,14 +733,16 @@ impl Actor {
         if let Some(flight) = self.requests.history_older.remove(session) {
             request_ids.push(flight.request);
             if let Some(completion) = flight.completion {
-                let _ = completion.send(HistoryOutcome::Unavailable {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(HistoryOutcome::Unavailable {
                     reason: "session changed while loading older history".into(),
-                });
+                }));
             }
             for waiter in flight.waiters {
-                let _ = waiter.send(HistoryOutcome::Unavailable {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(waiter.send(HistoryOutcome::Unavailable {
                     reason: "session changed while loading older history".into(),
-                });
+                }));
             }
         }
         self.requests.history_dirty.remove(session);
@@ -769,7 +788,8 @@ impl Actor {
                 completion,
             } => {
                 let result = self.subscribe_session_view(session);
-                let _ = completion.send(result);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result));
             }
             ServerCommand::WatchChildren { parent, enabled } => {
                 self.set_child_watch(parent, enabled);
@@ -810,13 +830,13 @@ impl Actor {
                 target,
                 question,
                 completion,
-            } => self.side_question(target, question, completion),
-            ServerCommand::Interrupt { target } => self.interrupt(target),
+            } => self.side_question(target, &question, completion),
+            ServerCommand::Interrupt { target } => self.interrupt(&target),
             ServerCommand::Queue {
                 target,
                 request,
                 completion,
-            } => self.queue_request(target, request, completion),
+            } => self.queue_request(&target, request, completion),
             ServerCommand::RecallLocalQueue {
                 target,
                 draft_scope,
@@ -825,47 +845,49 @@ impl Actor {
                 completion,
             } => self.recall_local_queue(&target, draft_scope, id, revision, completion),
             ServerCommand::LoadOlderHistory { target, completion } => {
-                self.load_older(target, completion);
+                self.load_older(&target, completion);
             }
             ServerCommand::RefreshSessionHistory { target, completion } => {
                 let result = self.refresh_session_history(&target);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                // The requester may have stopped waiting; a lost reply is not an error.
                 let _ = completion.send(result);
             }
             ServerCommand::InspectItem {
                 target,
                 item,
                 completion,
-            } => self.inspect_item(target, &item, completion),
+            } => self.inspect_item(&target, &item, completion),
             ServerCommand::ReplyPermission {
                 key,
                 target,
                 reply,
                 completion,
-            } => self.reply_permission(key, target, reply, completion),
+            } => self.reply_permission(&key, &target, reply, completion),
             ServerCommand::ReplyForm {
                 key,
                 target,
                 answer,
                 completion,
-            } => self.reply_form(key, target, answer, completion),
+            } => self.reply_form(&key, &target, answer, completion),
             ServerCommand::ReplyLocationForm {
                 key,
                 target,
                 answer,
                 completion,
-            } => self.reply_location_form(key, target, answer, completion),
+            } => self.reply_location_form(&key, &target, answer, completion),
             ServerCommand::CancelLocationForm {
                 key,
                 target,
                 completion,
-            } => self.cancel_location_form(key, target, completion),
+            } => self.cancel_location_form(&key, &target, completion),
             ServerCommand::CancelForm {
                 key,
                 target,
                 completion,
-            } => self.cancel_form(key, target, completion),
+            } => self.cancel_form(&key, &target, completion),
             ServerCommand::LoadInbox { target, completion } => {
-                self.load_inbox(target, completion);
+                self.load_inbox(&target, completion);
             }
             ServerCommand::UpdateInboxDelivery {
                 target,
@@ -894,23 +916,33 @@ impl Actor {
                 to,
                 context,
                 completion,
-            } => self.session_diff(target, from, to, context, completion),
+            } => self.session_diff(&target, from, to, context, completion),
             ServerCommand::ReadShellOutput {
                 target,
                 shell_id,
                 cursor,
                 limit,
                 completion,
-            } => self.read_shell_output(target, shell_id, cursor, limit, completion),
+            } => self.read_shell_output(&target, shell_id, cursor, limit, completion),
             ServerCommand::ExportSession {
                 target,
                 destination,
                 format,
                 include_reasoning,
                 completion,
-            } => self.export_session(target, destination, format, include_reasoning, completion),
+            } => self.export_session(
+                &target,
+                destination,
+                format,
+                if include_reasoning {
+                    ReasoningInclusion::Include
+                } else {
+                    ReasoningInclusion::Omit
+                },
+                completion,
+            ),
             ServerCommand::LoadCatalogs { location } => {
-                self.load_location_catalogs(location.as_str().to_owned());
+                self.load_location_catalogs(location.as_str());
                 self.publish();
             }
             ServerCommand::SessionParent {
@@ -924,7 +956,7 @@ impl Actor {
                 self.list_children(target.session().clone(), Some(target), completion)
             }
             ServerCommand::InterruptChild { target, completion } => {
-                self.interrupt_child(target, completion)
+                self.interrupt_child(&target, completion)
             }
             ServerCommand::RenameSession {
                 target,
@@ -988,7 +1020,7 @@ impl Actor {
                 target,
                 shell_id,
                 completion,
-            } => self.remove_shell(target, shell_id, completion),
+            } => self.remove_shell(&target, shell_id, completion),
             ServerCommand::FindFiles {
                 directory,
                 query,
@@ -1100,7 +1132,7 @@ impl Actor {
 
     /// Requests the location-owned form list for every location in the
     /// catalog. A location already being queried is skipped.
-    pub(super) fn spawn_location_pending(&mut self, client: Arc<dyn Connection>) {
+    pub(super) fn spawn_location_pending(&mut self, client: &Arc<dyn Connection>) {
         if !client.supports(harness_api::Feature::LocationForms) {
             return;
         }
@@ -1147,7 +1179,7 @@ impl Actor {
     pub(super) fn apply_location_forms(
         &mut self,
         epoch: ConnectionEpoch,
-        directory: identity::LocationKey,
+        directory: &identity::LocationKey,
         observed_changes: u64,
         result: Result<Vec<harness_api::FormInfo>, BackendError>,
     ) {
@@ -1165,7 +1197,7 @@ impl Actor {
         if !known {
             self.interactions
                 .store
-                .retain_location_forms(self.config.server, &directory, &[]);
+                .retain_location_forms(self.config.server, directory, &[]);
             self.publish();
             return;
         }
@@ -1173,7 +1205,7 @@ impl Actor {
             Ok(forms) => {
                 self.catalogs
                     .capabilities
-                    .record(harness_api::Feature::LocationForms, true);
+                    .record(harness_api::Feature::LocationForms, Proof::Proven);
                 let keep: Vec<identity::FormId> =
                     forms.iter().map(|form| form.id.clone()).collect();
                 for form in forms {
@@ -1184,16 +1216,14 @@ impl Actor {
                         form,
                     );
                 }
-                self.interactions.store.retain_location_forms(
-                    self.config.server,
-                    &directory,
-                    &keep,
-                );
+                self.interactions
+                    .store
+                    .retain_location_forms(self.config.server, directory, &keep);
                 if observed_changes != self.interactions.live_changes {
                     // A form arrived or settled while the list was in flight.
                     // The list cannot describe that change; ask once more.
                     if let Some(client) = self.connection.client.clone() {
-                        self.spawn_location_pending(client);
+                        self.spawn_location_pending(&client);
                     }
                 }
             }
@@ -1232,7 +1262,7 @@ impl Actor {
             | Completion::HistoryOlderRetry { .. }) => {
                 self.complete_history(id, completion, inputs);
             }
-            Completion::Queue { session, done } => self.complete_queue(session, *done),
+            Completion::Queue { session, done } => self.complete_queue(&session, *done),
             completion @ (Completion::DeliveredMessage { .. } | Completion::Prompt { .. }) => {
                 self.complete_submission(completion);
             }
@@ -1259,26 +1289,31 @@ impl Actor {
                 self.complete_revert(completion, inputs).await;
             }
             Completion::RemoveShell { completion, result } => {
-                let _ = completion.send(result.map_err(|error| error.message));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
             }
             Completion::UsageLimits { completion, result } => {
-                let _ = completion.send(result.map_err(|error| error.message));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
             }
             Completion::PermissionPolicy { completion, result } => {
-                let _ = completion.send(result.map_err(|error| error.message));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
             }
             Completion::DefaultModel { completion, result } => {
-                let _ = completion.send(result.map_err(|error| error.message));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
             }
             Completion::Files { completion, result } => {
-                let _ = completion.send(result.map_err(|error| error.message));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
             }
             Completion::Jobs {
                 epoch,
                 session,
                 result,
             } => self.complete_jobs(epoch, session, result),
-            Completion::JobsProbe { epoch, session } => self.complete_jobs_probe(epoch, session),
+            Completion::JobsProbe { epoch, session } => self.complete_jobs_probe(epoch, &session),
             Completion::Shell {
                 epoch,
                 session,
@@ -1297,7 +1332,7 @@ impl Actor {
                 ticket,
                 completion,
                 result,
-            } => self.complete_native_goal_mutation(target, ticket, completion, result),
+            } => self.complete_native_goal_mutation(&target, ticket, completion, result),
             completion @ Completion::CompactionEvidence { .. } => {
                 self.complete_compaction_evidence(completion);
             }
@@ -1313,12 +1348,12 @@ impl Actor {
                 directory,
                 observed_changes,
                 result,
-            } => self.apply_location_forms(epoch, directory, observed_changes, result),
+            } => self.apply_location_forms(epoch, &directory, observed_changes, result),
             Completion::McpCatalog {
                 epoch,
                 location,
                 result,
-            } => self.complete_mcp_catalog(epoch, location, result),
+            } => self.complete_mcp_catalog(epoch, &location, result),
             completion @ (Completion::Sessions { .. } | Completion::CreateSession { .. }) => {
                 self.complete_sessions(completion).await;
             }
@@ -1367,23 +1402,27 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ =
-                        completion.send(Err("connection changed before the action settled".into()));
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(
+                        completion.send(Err("connection changed before the action settled".into())),
+                    );
                     return;
                 }
                 match result {
                     Ok(()) => {
                         self.catalogs
                             .capabilities
-                            .record(harness_api::Feature::BackgroundTools, true);
+                            .record(harness_api::Feature::BackgroundTools, Proof::Proven);
                         self.connection.last_error = None;
                         self.publish();
-                        let _ = completion.send(Ok(()));
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Ok(())));
                     }
                     Err(error) => {
                         self.connection.last_error = Some(error.message.clone());
                         self.publish();
-                        let _ = completion.send(Err(error.message));
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Err(error.message)));
                     }
                 }
             }
@@ -1407,7 +1446,7 @@ impl Actor {
                 } else {
                     match result {
                         Ok(()) => {
-                            self.catalogs.capabilities.record(feature, true);
+                            self.catalogs.capabilities.record(feature, Proof::Proven);
                             self.connection.last_error = None;
                             CommandOutcome::Succeeded
                         }
@@ -1432,7 +1471,8 @@ impl Actor {
                     self.request_goal(session);
                 }
                 self.publish();
-                let _ = completion.send(outcome);
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(outcome));
             }
             _ => unreachable!("complete_action received another completion"),
         }
@@ -1476,7 +1516,7 @@ impl Actor {
                     }
                     return;
                 }
-                self.apply_pending(session.clone(), permissions, forms);
+                self.apply_pending(&session.clone(), permissions, forms);
                 self.publish();
                 if owed {
                     // A request arrived while this read was in flight; the
@@ -1503,7 +1543,7 @@ impl Actor {
 
     pub(super) fn apply_pending(
         &mut self,
-        session: SessionKey,
+        session: &SessionKey,
         permissions: Result<Vec<PermissionRequest>, BackendError>,
         forms: Result<Vec<harness_api::FormInfo>, BackendError>,
     ) {
@@ -1524,7 +1564,7 @@ impl Actor {
             .or_default();
         reads.status.permissions = permission_status;
         reads.status.forms = form_status;
-        let binding = self.binding_for(&session);
+        let binding = self.binding_for(session);
         match permissions {
             Ok(permissions) => {
                 let keep: Vec<_> = permissions
@@ -1532,14 +1572,14 @@ impl Actor {
                     .map(|request| request.id.clone())
                     .collect();
                 for request in permissions {
-                    let _ = self.interactions.store.upsert_permission(
+                    drop(self.interactions.store.upsert_permission(
                         session.clone(),
                         self.connection.epoch,
                         binding,
                         request,
-                    );
+                    ));
                 }
-                self.interactions.store.retain_permissions(&session, &keep);
+                self.interactions.store.retain_permissions(session, &keep);
             }
             Err(error) if error.status == Some(404) => {}
             Err(error) => self.connection.last_error = Some(error.message),
@@ -1548,14 +1588,14 @@ impl Actor {
             Ok(forms) => {
                 let keep: Vec<_> = forms.iter().map(|form| form.id.clone()).collect();
                 for form in forms {
-                    let _ = self.interactions.store.upsert_form(
+                    drop(self.interactions.store.upsert_form(
                         session.clone(),
                         self.connection.epoch,
                         binding,
                         form,
-                    );
+                    ));
                 }
-                self.interactions.store.retain_forms(&session, &keep);
+                self.interactions.store.retain_forms(session, &keep);
             }
             Err(error) if error.status == Some(404) => {}
             Err(error) => self.connection.last_error = Some(error.message),

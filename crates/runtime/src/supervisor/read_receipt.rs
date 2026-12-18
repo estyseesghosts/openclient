@@ -24,10 +24,14 @@ impl Actor {
             .feature_block(&target, harness_api::Feature::ReadReceipts)
             .is_some()
         {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            // The requester may have stopped waiting; a lost reply is not an error.
             let _ = completion.send(MarkViewedOutcome::Stale);
             return;
         }
         let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            // The requester may have stopped waiting; a lost reply is not an error.
             let _ = completion.send(MarkViewedOutcome::Rejected);
             return;
         };
@@ -67,6 +71,8 @@ impl Actor {
                 Err(_) => MarkViewedOutcome::Rejected,
             }
         };
+        // The requester may have stopped waiting; a lost reply is not an error.
+        // The requester may have stopped waiting; a lost reply is not an error.
         let _ = sender.send(outcome);
     }
 }

@@ -124,6 +124,10 @@ impl std::error::Error for TranscriptError {}
 pub type LegacyDecoder = fn(&SessionKey, &serde_json::Value) -> Result<HistoryRecord, String>;
 
 /// Reads a canonical JSON export written by this or an earlier build.
+///
+/// # Errors
+///
+/// Returns [`TranscriptError::Malformed`] if the document is not JSON of the transcript shape or carries an invalid server or session identity, and [`TranscriptError::UnknownSchema`] if its schema is not one this build reads.
 pub fn read_transcript(
     document: &str,
     legacy: LegacyDecoder,
@@ -183,8 +187,9 @@ pub async fn export_session(
     key: SessionKey,
     destination: PathBuf,
     format: ExportFormat,
-    include_reasoning: bool,
+    include_reasoning: ReasoningInclusion,
 ) -> ExportOutcome {
+    let include_reasoning = include_reasoning == ReasoningInclusion::Include;
     match export_inner(
         client.as_ref(),
         &key,
@@ -225,7 +230,7 @@ impl PartialFileGuard {
 impl Drop for PartialFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            drop(std::fs::remove_file(&self.path));
         }
     }
 }
@@ -601,7 +606,7 @@ mod tests {
         guard.disarm();
         drop(guard);
         assert!(path.exists(), "a committed export is kept");
-        let _ = std::fs::remove_file(&path);
+        drop(std::fs::remove_file(&path));
     }
 
     #[test]
@@ -711,4 +716,11 @@ mod tests {
         assert!(rendered.contains("tool `bash`: failed"));
         assert!(rendered.chars().count() < 1_000);
     }
+}
+
+/// Whether an export includes model reasoning blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningInclusion {
+    Include,
+    Omit,
 }

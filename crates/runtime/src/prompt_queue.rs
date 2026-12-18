@@ -126,6 +126,10 @@ pub enum QueueActionOutcome {
 
 impl ServerHandle {
     /// Reads just the authority selected by the connected harness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn read_prompt_queue(
         &self,
         target: OperationTarget,
@@ -133,7 +137,7 @@ impl ServerHandle {
         if self.snapshot().capabilities.state(Feature::Inbox) == Capability::Unsupported {
             return Ok(
                 match self.queue(target.clone(), QueueRequest::Read).await? {
-                    Ok(queue) => local_queue(target, queue),
+                    Ok(queue) => local_queue(&target, &queue),
                     Err(reason) => PromptQueueRead::Unavailable(reason),
                 },
             );
@@ -184,6 +188,10 @@ impl ServerHandle {
     }
 
     /// Applies a captured operation to its own authority and session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn act_on_prompt_queue(
         &self,
         target: QueueEntryTarget,
@@ -233,7 +241,7 @@ impl ServerHandle {
     }
 }
 
-fn local_queue(target: OperationTarget, queue: ClientQueue) -> PromptQueueRead {
+fn local_queue(target: &OperationTarget, queue: &ClientQueue) -> PromptQueueRead {
     let queued_at = |index: usize| {
         queue
             .record

@@ -5,7 +5,10 @@
 //! supervisor that stays alive but stops publishing fails the test with the
 //! caller's diagnostic instead of hanging until an outer harness timeout.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared test support; each test crate uses a different subset of these helpers"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +20,7 @@ use tokio::sync::watch;
 ///
 /// The diagnostic renders the last observed value for the timeout
 /// message; it receives the same value the predicate just rejected.
-pub async fn wait_watch<T: Clone>(
+pub(crate) async fn wait_watch<T: Clone>(
     receiver: &mut watch::Receiver<T>,
     timeout: Duration,
     predicate: impl Fn(&T) -> bool,
@@ -43,7 +46,7 @@ pub async fn wait_watch<T: Clone>(
 ///
 /// Lagged deliveries are skipped: only the newest snapshots matter to
 /// the predicate, and a lag is the registry working as designed.
-pub async fn wait_broadcast(
+pub(crate) async fn wait_broadcast(
     receiver: &mut broadcast::Receiver<Arc<runtime::ServerSnapshot>>,
     timeout: Duration,
     mut predicate: impl FnMut(&runtime::ServerSnapshot) -> bool,
@@ -78,7 +81,7 @@ pub async fn wait_broadcast(
 /// retirement the actor can only enter afterwards. It is the observable
 /// that lets absence assertions run after the work they concern is known
 /// to be settled, instead of after a fixed sleep.
-pub async fn wait_settled(handle: &runtime::ServerHandle, timeout: Duration) {
+pub(crate) async fn wait_settled(handle: &runtime::ServerHandle, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let stats = handle.request_stats();
@@ -103,7 +106,7 @@ pub async fn wait_settled(handle: &runtime::ServerHandle, timeout: Duration) {
 /// after this wait can only appear once the dispatch has finished), or
 /// with a following request: the actor enters the next retirement only
 /// after finishing the current dispatch.
-pub async fn wait_retired(handle: &runtime::ServerHandle, after: u64, timeout: Duration) {
+pub(crate) async fn wait_retired(handle: &runtime::ServerHandle, after: u64, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let stats = handle.request_stats();

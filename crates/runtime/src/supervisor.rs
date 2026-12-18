@@ -34,6 +34,8 @@ mod actor;
 mod handle;
 
 pub use handle::spawn;
+pub use handle::ArchiveChange;
+pub use handle::ChildWatching;
 pub use handle::ServerHandle;
 pub use requests::RequestStats;
 

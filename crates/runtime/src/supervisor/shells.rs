@@ -228,19 +228,22 @@ impl Actor {
         completion: oneshot::Sender<Result<(), String>>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::BackgroundTools) {
-            let _ = completion.send(Err(block.message().to_owned()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(block.message().to_owned())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; tools were not backgrounded".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; tools were not backgrounded".into())));
             return;
         };
         let epoch = self.connection.epoch;
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(Err(
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
                 "the local control queue is full; tools were not backgrounded".into(),
-            ));
+            )));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -263,16 +266,18 @@ impl Actor {
     /// Kills and removes one background shell (`DELETE /api/shell/{id}`).
     pub(super) fn remove_shell(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         shell_id: String,
         completion: oneshot::Sender<Result<(), String>>,
     ) {
-        if let Some(block) = self.feature_block(&target, harness_api::Feature::Shell) {
-            let _ = completion.send(Err(block.message().into()));
+        if let Some(block) = self.feature_block(target, harness_api::Feature::Shell) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(block.message().into())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("server is offline".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("server is offline".into())));
             return;
         };
         let session = target.session().clone();
@@ -290,7 +295,7 @@ impl Actor {
     /// Reads one requested page directly for the Output inspector.
     pub(super) fn read_shell_output(
         &mut self,
-        target: OperationTarget,
+        target: &OperationTarget,
         shell_id: String,
         cursor: Option<u64>,
         limit: Option<u64>,
@@ -299,12 +304,14 @@ impl Actor {
         let unavailable = |reason: &str| ShellOutputOutcome::Unavailable {
             reason: reason.into(),
         };
-        if let Some(block) = self.feature_block(&target, harness_api::Feature::Shell) {
-            let _ = completion.send(unavailable(block.message()));
+        if let Some(block) = self.feature_block(target, harness_api::Feature::Shell) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable(block.message())));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(unavailable("server is offline"));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(unavailable("server is offline")));
             return;
         };
         let key = (target.session().clone(), shell_id);
@@ -586,9 +593,10 @@ impl Actor {
                 }
                 if epoch != self.connection.epoch {
                     if let Some(completion) = completion {
-                        let _ = completion.send(ShellOutputOutcome::Unavailable {
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(ShellOutputOutcome::Unavailable {
                             reason: "connection changed while reading shell output".into(),
-                        });
+                        }));
                     }
                     return;
                 }
@@ -599,7 +607,8 @@ impl Actor {
                             reason: error.message,
                         },
                     };
-                    let _ = completion.send(outcome);
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(outcome));
                     return;
                 }
                 let now = Instant::now();

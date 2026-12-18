@@ -2925,6 +2925,8 @@ async fn concurrent_same_cursor_history_requests_share_one_fetch_and_result() {
                 let result = read.as_mut().poll(context);
                 if result.is_pending() {
                     if let Some(started) = started.take() {
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        // The requester may have stopped waiting; a lost reply is not an error.
                         let _ = started.send(());
                     }
                 }
@@ -4167,7 +4169,7 @@ async fn transcript_export_is_complete_and_never_replaces_a_file_on_failure() {
             target.clone(),
             markdown_path.clone(),
             ExportFormat::Markdown,
-            false,
+            runtime::export::ReasoningInclusion::Omit,
         )
         .await
         .expect("export");
@@ -4189,7 +4191,7 @@ async fn transcript_export_is_complete_and_never_replaces_a_file_on_failure() {
             target.clone(),
             json_path.clone(),
             ExportFormat::CanonicalJson,
-            false,
+            runtime::export::ReasoningInclusion::Omit,
         )
         .await
         .expect("export json");
@@ -4214,7 +4216,12 @@ async fn transcript_export_is_complete_and_never_replaces_a_file_on_failure() {
     // must leave the existing destination untouched and remove its temp file.
     server.state().lock().await.config.messages_failure = Some(500);
     let outcome = handle
-        .export_session(target, preserved.clone(), ExportFormat::Markdown, false)
+        .export_session(
+            target,
+            preserved.clone(),
+            ExportFormat::Markdown,
+            runtime::export::ReasoningInclusion::Omit,
+        )
         .await
         .expect("export request");
     assert!(matches!(outcome, ExportOutcome::Failed { .. }));
@@ -4237,7 +4244,7 @@ async fn transcript_export_is_complete_and_never_replaces_a_file_on_failure() {
         .await
         .expect("shutdown");
     server.shutdown();
-    let _ = std::fs::remove_dir_all(&directory);
+    drop(std::fs::remove_dir_all(&directory));
 }
 
 #[tokio::test]
@@ -4380,7 +4387,7 @@ async fn session_lifecycle_mutations_reconcile_against_the_server() {
     .await;
 
     let outcome = handle
-        .archive_session(target.clone(), true)
+        .archive_session(target.clone(), runtime::supervisor::ArchiveChange::Archive)
         .await
         .expect("archive");
     assert_eq!(outcome, runtime::SessionMutationOutcome::Succeeded);
@@ -4688,7 +4695,7 @@ async fn an_unchanged_authoritative_refresh_does_not_wake_subscribers() {
     })
     .await;
     // Consume any coalesced updates from the initial load.
-    let _ = updates.borrow_and_update();
+    drop(updates.borrow_and_update());
 
     let lists_before = fake.state().lock().await.session_list_reads;
     for _ in 0..3 {
@@ -4705,7 +4712,7 @@ async fn an_unchanged_authoritative_refresh_does_not_wake_subscribers() {
     })
     .await;
     wait::wait_settled(&handle, Duration::from_secs(10)).await;
-    let _ = updates.borrow_and_update();
+    drop(updates.borrow_and_update());
 
     let changed = tokio::time::timeout(Duration::from_millis(400), updates.changed()).await;
     assert!(
@@ -4722,6 +4729,10 @@ async fn an_unchanged_authoritative_refresh_does_not_wake_subscribers() {
 
 #[tokio::test]
 async fn settled_requests_are_retired_in_one_connection_generation() {
+    // Several distinct request kinds, all settling through their own oneshot.
+    // Before centralized retirement, only history and delivered-message
+    // completions removed their handle, so this count grew with every request.
+    const ROUNDS: usize = 250;
     let fake = FakeServer::start(fake_config()).await.expect("fake server");
     let server = ServerId::new();
     let key = SessionKey::new(
@@ -4741,10 +4752,6 @@ async fn settled_requests_are_retired_in_one_connection_generation() {
         .target
         .clone();
 
-    // Several distinct request kinds, all settling through their own oneshot.
-    // Before centralized retirement, only history and delivered-message
-    // completions removed their handle, so this count grew with every request.
-    const ROUNDS: usize = 250;
     for round in 0..ROUNDS {
         match round % 5 {
             0 => {
@@ -6408,7 +6415,7 @@ async fn history_page_in_flight_during_a_switch_updates_its_own_resident_session
         .await
         .expect("switch to C while B's page is in flight");
     gate.release.add_permits(2);
-    let _ = page.await;
+    drop(page.await);
 
     let snapshot = wait_for(&mut updates, |snapshot| {
         snapshot.active.as_ref().is_some_and(|active| {
@@ -6918,7 +6925,7 @@ async fn scenario_capacity_is_independent_per_server() {
 
     gate.release.add_permits(runtime::SCENARIO_CONCURRENCY);
     for outcome in held {
-        let _ = outcome.await;
+        drop(outcome.await);
     }
     first_handle
         .send(ServerCommand::Shutdown)
@@ -7481,7 +7488,7 @@ async fn a_configured_residency_budget_keeps_released_sessions_hot() {
     // is settled work plus a short drain for one tick to fire. A reap
     // that wrongly evicted within budget would publish Released here.
     wait::wait_settled(&handle, Duration::from_secs(10)).await;
-    let _ = tokio::time::timeout(Duration::from_millis(600), updates.changed()).await;
+    drop(tokio::time::timeout(Duration::from_millis(600), updates.changed()).await);
     assert_eq!(
         transcript_of(&handle.snapshot(), "ses_second"),
         Some(runtime::TranscriptState::Resident),
@@ -8149,7 +8156,7 @@ async fn a_protocol_mismatch_is_terminal_and_never_redials() {
     // a regression that scheduled a redial for Incompatible would dial
     // again inside the window and trip the attempts assert below.
     wait::wait_settled(&handle, Duration::from_secs(10)).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), updates.changed()).await;
+    drop(tokio::time::timeout(Duration::from_secs(2), updates.changed()).await);
     assert_eq!(
         attempts.load(std::sync::atomic::Ordering::SeqCst),
         1,

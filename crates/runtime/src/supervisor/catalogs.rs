@@ -2,6 +2,7 @@
 
 use super::{Actor, CallerSettlement, Completion, Input};
 use crate::snapshot::CatalogStatus;
+use crate::snapshot::Proof;
 use harness_api::BackendError;
 use harness_api::ModelRef;
 use identity::OperationTarget;
@@ -33,7 +34,7 @@ impl Actor {
         // the open session. Query every location the catalog knows about; a
         // list for one location can never remove another location's forms.
         if let Some(client) = self.connection.client.clone() {
-            self.spawn_location_pending(client);
+            self.spawn_location_pending(&client);
         }
         self.refresh_mcp();
         self.publish();
@@ -79,22 +80,22 @@ impl Actor {
         if !models.is_empty() {
             self.catalogs
                 .capabilities
-                .record(harness_api::Feature::Models, true);
+                .record(harness_api::Feature::Models, Proof::Proven);
         }
         if !agents.is_empty() {
             self.catalogs
                 .capabilities
-                .record(harness_api::Feature::Agents, true);
+                .record(harness_api::Feature::Agents, Proof::Proven);
         }
         if !commands.is_empty() {
             self.catalogs
                 .capabilities
-                .record(harness_api::Feature::Commands, true);
+                .record(harness_api::Feature::Commands, Proof::Proven);
         }
         if mcp_loaded {
             self.catalogs
                 .capabilities
-                .record(harness_api::Feature::Mcp, true);
+                .record(harness_api::Feature::Mcp, Proof::Proven);
         }
         self.catalogs.models = models;
         self.catalogs.agents = agents;
@@ -130,14 +131,14 @@ impl Actor {
 
     /// Requests every catalog for one location. Cached, loaded and in-flight
     /// catalogs are not read again.
-    pub(super) fn load_location_catalogs(&mut self, location: String) {
+    pub(super) fn load_location_catalogs(&mut self, location: &str) {
         for kind in [
             CatalogKind::Models,
             CatalogKind::Agents,
             CatalogKind::Commands,
             CatalogKind::Mcp,
         ] {
-            self.refresh_catalog(kind, location.clone());
+            self.refresh_catalog(kind, location.to_owned());
         }
     }
 
@@ -218,17 +219,20 @@ impl Actor {
         completion: oneshot::Sender<Result<(), String>>,
     ) {
         if target.session().server() != self.config.server {
-            let _ = completion.send(Err("agent target belongs to another server".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("agent target belongs to another server".into())));
             return;
         }
         if let Some(block) = self.feature_block(&target, harness_api::Feature::AgentSelection) {
-            let _ = completion.send(Err(block.message().to_owned()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(block.message().to_owned())));
             return;
         }
         let agents = match self.target_catalog(&target, "agent", |entry| &entry.agents) {
             Ok(agents) => agents,
             Err(reason) => {
-                let _ = completion.send(Err(reason));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(Err(reason)));
                 return;
             }
         };
@@ -240,22 +244,25 @@ impl Actor {
                     harness_api::AgentMode::Primary | harness_api::AgentMode::All
                 )
         }) {
-            let _ = completion.send(Err(
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
                 "the agent is not selectable in this session's location catalog".into(),
-            ));
+            )));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; the agent was not changed".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the agent was not changed".into())));
             return;
         };
         let epoch = self.connection.epoch;
         let session = target.session().clone();
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(Err(
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
                 "the local control queue is full; the agent was not changed".into(),
-            ));
+            )));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -284,36 +291,42 @@ impl Actor {
         completion: oneshot::Sender<Result<(), String>>,
     ) {
         if target.session().server() != self.config.server {
-            let _ = completion.send(Err("model target belongs to another server".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("model target belongs to another server".into())));
             return;
         }
         if let Some(block) = self.feature_block(&target, harness_api::Feature::ModelSelection) {
-            let _ = completion.send(Err(block.message().to_owned()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(block.message().to_owned())));
             return;
         }
         let models = match self.target_catalog(&target, "model", |entry| &entry.models) {
             Ok(models) => models,
             Err(reason) => {
-                let _ = completion.send(Err(reason));
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(Err(reason)));
                 return;
             }
         };
         if harness_api::check_model(&model, Some(&models)).is_err() {
-            let _ = completion.send(Err(
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
                 "the model is not selectable in this session's location catalog".into(),
-            ));
+            )));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; the model was not changed".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the model was not changed".into())));
             return;
         };
         let epoch = self.connection.epoch;
         let id = self.next_request();
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(Err(
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
                 "the local control queue is full; the model was not changed".into(),
-            ));
+            )));
             return;
         };
         let mut settle = CallerSettlement::new(
@@ -392,7 +405,7 @@ impl Actor {
     pub(super) fn complete_mcp_catalog(
         &mut self,
         epoch: identity::ConnectionEpoch,
-        location: String,
+        location: &str,
         result: Result<Vec<harness_api::McpServerInfo>, BackendError>,
     ) {
         if epoch != self.connection.epoch {
@@ -400,7 +413,7 @@ impl Actor {
         }
         self.catalogs
             .locations
-            .entry(&location)
+            .entry(location)
             .mcp
             .finish(result.map_err(|error| error.message));
         self.sync_active_catalogs();
@@ -418,8 +431,8 @@ impl Actor {
                 result,
             } => {
                 if epoch != self.connection.epoch {
-                    let _ =
-                        completion.send(Err("connection changed before the agent switch".into()));
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(Err("connection changed before the agent switch".into())));
                     return;
                 }
                 match result {
@@ -436,12 +449,14 @@ impl Actor {
                         self.publication.sessions_revision =
                             self.publication.sessions_revision.wrapping_add(1);
                         self.connection.last_error = None;
-                        let _ = completion.send(Ok(()));
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Ok(())));
                         self.refresh_sessions();
                     }
                     Err(error) => {
                         self.connection.last_error = Some(error.message.clone());
-                        let _ = completion.send(Err(error.message));
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Err(error.message)));
                     }
                 }
                 self.publish();
@@ -453,8 +468,8 @@ impl Actor {
                 ..
             } => {
                 if epoch != self.connection.epoch {
-                    let _ =
-                        completion.send(Err("connection changed before the model switch".into()));
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(completion.send(Err("connection changed before the model switch".into())));
                     return;
                 }
                 match result {
@@ -463,12 +478,14 @@ impl Actor {
                         // in effect is what the next status frame reports, so
                         // the summary is re-read instead of being set here.
                         self.connection.last_error = None;
-                        let _ = completion.send(Ok(()));
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Ok(())));
                         self.refresh_sessions();
                     }
                     Err(error) => {
                         self.connection.last_error = Some(error.message.clone());
-                        let _ = completion.send(Err(error.message));
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Err(error.message)));
                     }
                 }
                 self.publish();
@@ -502,21 +519,21 @@ impl Actor {
         let Some(location) = self.location_of(target.session()) else {
             return Err("the session is not in the catalog".into());
         };
-        self.location_catalog(location, kind, slot)
+        self.location_catalog(&location, kind, slot)
     }
 
     /// One catalog of a location when it is loaded; otherwise starts its
     /// read and says it is not loaded yet.
     pub(super) fn location_catalog<T>(
         &mut self,
-        location: String,
+        location: &str,
         kind: &str,
         slot: impl Fn(&super::location_catalogs::Entry) -> &super::location_catalogs::Slot<T>,
     ) -> Result<Arc<[T]>, String> {
         let loaded = self
             .catalogs
             .locations
-            .get(&location)
+            .get(location)
             .map(&slot)
             .filter(|slot| slot.status == CatalogStatus::Loaded)
             .map(|slot| slot.items.clone());

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::session_view::DETAIL_VIEW_READER;
 use super::session_view::SHELL_VIEW_READER;
 
+use super::shell::Readiness;
 use super::{Actor, PublicationSignature};
 use crate::snapshot::ActiveConversation;
 use crate::snapshot::FormView;
@@ -41,7 +42,7 @@ impl Actor {
         let dirty = self.ledger.is_dirty(&key);
         let view = self
             .conversation
-            .ensure_resident(key.clone(), epoch, binding);
+            .ensure_resident(&key.clone(), epoch, binding);
         if dirty {
             view.history_error = Some("missed session events; history needs reconciliation".into());
         }
@@ -132,7 +133,11 @@ impl Actor {
             };
         let jobs = self.jobs.state(
             key,
-            self.connection.status == crate::ConnectionStatus::Ready,
+            if self.connection.status == crate::ConnectionStatus::Ready {
+                Readiness::Ready
+            } else {
+                Readiness::NotReady
+            },
         );
         let live = resource.as_ref().and_then(|_| self.live.get(key));
         let transcript_changed = previous.is_none_or(|previous| !previous.items.same(&items));
@@ -539,7 +544,11 @@ impl Actor {
             .map(|key| {
                 self.jobs.state(
                     key,
-                    self.connection.status == crate::ConnectionStatus::Ready,
+                    if self.connection.status == crate::ConnectionStatus::Ready {
+                        Readiness::Ready
+                    } else {
+                        Readiness::NotReady
+                    },
                 )
             })
             .unwrap_or_default();
@@ -672,7 +681,8 @@ impl Actor {
             connection_revision: self.publication.connection_revision,
             publication_revision,
         });
-        let _ = self.publication.updates.send(snapshot);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(self.publication.updates.send(snapshot));
     }
 
     /// Accounts for caches owned outside each conversation view, pins views

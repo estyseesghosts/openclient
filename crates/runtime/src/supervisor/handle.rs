@@ -39,7 +39,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 /// A cloneable handle to one server supervisor.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ServerHandle {
     server: ServerId,
     commands: mpsc::Sender<ServerCommand>,
@@ -141,6 +141,10 @@ impl ServerHandle {
     }
 
     /// Sends a command. Fails only when the supervisor has stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor has stopped and cannot accept the command.
     pub async fn send(&self, command: ServerCommand) -> Result<(), RuntimeError> {
         self.commands
             .send(command)
@@ -151,6 +155,10 @@ impl ServerHandle {
     /// Acquires a session-specific detail stream without changing the server's
     /// compatibility selection. Clones of the returned receiver share a lease;
     /// dropping the last receiver releases it on the supervisor's next tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionViewError::ForeignServer`] or [`crate::SessionViewError::UnknownSession`] when the server refuses the session, and [`crate::SessionViewError::SupervisorStopped`] if the supervisor stops before it replies.
     pub async fn subscribe_session(
         &self,
         session: SessionKey,
@@ -179,11 +187,16 @@ impl ServerHandle {
     /// `enabled` turns false, or when the parent changes. Opening a watched
     /// child as the active session reuses the same resident view and its
     /// existing subscription rather than creating a second one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor has stopped and cannot accept the command.
     pub async fn watch_children(
         &self,
         parent: SessionKey,
-        enabled: bool,
+        enabled: ChildWatching,
     ) -> Result<(), RuntimeError> {
+        let enabled = enabled == ChildWatching::Watch;
         self.send(ServerCommand::WatchChildren { parent, enabled })
             .await
     }
@@ -193,6 +206,10 @@ impl ServerHandle {
     /// The supervisor aborts the old event pump and in-flight reads, advances
     /// the connection epoch, reconnects and reconciles sessions. Cached state,
     /// drafts and the storage namespace stay under the same [`ServerId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor has stopped and cannot accept the command.
     pub async fn replace_connection(&self, spec: ConnectionSpec) -> Result<(), RuntimeError> {
         self.send(ServerCommand::ReplaceConnection { spec }).await
     }
@@ -202,6 +219,10 @@ impl ServerHandle {
     /// This never retries. A dropped completion means the supervisor stopped
     /// before it could classify the attempt; callers must treat that as
     /// unknown, not as a rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn submit_prompt(
         &self,
         target: OperationTarget,
@@ -218,6 +239,10 @@ impl ServerHandle {
     }
 
     /// Creates one session in an explicit project location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor has stopped and cannot accept the command.
     pub async fn create_session(
         &self,
         directory: identity::LocationKey,
@@ -229,6 +254,10 @@ impl ServerHandle {
     }
 
     /// Creates a session only if the actor still has the captured connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn create_session_at(
         &self,
         expected_connection: ConnectionEpoch,
@@ -250,6 +279,10 @@ impl ServerHandle {
     }
 
     /// Loads one older page of the active conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn load_older(
         &self,
         target: OperationTarget,
@@ -264,6 +297,10 @@ impl ServerHandle {
     /// The result acknowledges scheduling, not completion. Observe the session
     /// subscription for the resulting data or error. An in-flight read gets a
     /// coalesced follow-up so this request is not satisfied by an older page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn refresh_session(
         &self,
         target: OperationTarget,
@@ -275,6 +312,10 @@ impl ServerHandle {
     }
 
     /// Reads unbounded text for one tool or shell row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn inspect_item(
         &self,
         target: OperationTarget,
@@ -294,6 +335,10 @@ impl ServerHandle {
     ///
     /// A dropped completion means the supervisor stopped before classifying the
     /// reply; callers must treat that as unknown, not as rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn reply_permission(
         &self,
         key: PermissionKey,
@@ -315,6 +360,10 @@ impl ServerHandle {
     ///
     /// A dropped completion means the supervisor stopped before classifying the
     /// reply; callers must treat that as unknown, not as rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn reply_form(
         &self,
         key: FormKey,
@@ -333,6 +382,10 @@ impl ServerHandle {
     }
 
     /// Answers one location-owned form and waits for the typed reply outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn reply_location_form(
         &self,
         key: interactions::LocationFormKey,
@@ -351,6 +404,10 @@ impl ServerHandle {
     }
 
     /// Cancels one location-owned form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn cancel_location_form(
         &self,
         key: interactions::LocationFormKey,
@@ -367,6 +424,10 @@ impl ServerHandle {
     }
 
     /// Cancels one session-owned form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn cancel_form(
         &self,
         key: FormKey,
@@ -384,6 +445,10 @@ impl ServerHandle {
 
     /// Kills and removes one server-owned background shell. A running
     /// command ends as `killed`; the job list then reports it finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn remove_shell(
         &self,
         target: OperationTarget,
@@ -404,6 +469,10 @@ impl ServerHandle {
     /// The cursor is an absolute byte offset. Callers use it for the Output
     /// inspector; the transcript's live tail is maintained by the supervisor
     /// itself and does not require UI polling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn read_shell_output(
         &self,
         target: OperationTarget,
@@ -424,6 +493,10 @@ impl ServerHandle {
     }
 
     /// Reads the active session's durable inbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn load_inbox(&self, target: OperationTarget) -> Result<InboxOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::LoadInbox { target, completion })
@@ -432,6 +505,10 @@ impl ServerHandle {
     }
 
     /// Changes one inbox item's delivery mode and waits for the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn update_inbox_delivery(
         &self,
         target: OperationTarget,
@@ -450,6 +527,10 @@ impl ServerHandle {
     }
 
     /// Cancels one undelivered inbox item and waits for the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn cancel_inbox(
         &self,
         target: OperationTarget,
@@ -466,6 +547,10 @@ impl ServerHandle {
     }
 
     /// Selects the session's agent and waits for the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn switch_agent(
         &self,
         target: OperationTarget,
@@ -482,6 +567,10 @@ impl ServerHandle {
     }
 
     /// Selects the session's model and waits for the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn switch_model(
         &self,
         target: OperationTarget,
@@ -498,6 +587,10 @@ impl ServerHandle {
     }
 
     /// Reads the server-reported diff for the open session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn session_diff(
         &self,
         target: OperationTarget,
@@ -518,13 +611,18 @@ impl ServerHandle {
     }
 
     /// Exports the open session to a local file without reading rendered rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn export_session(
         &self,
         target: OperationTarget,
         destination: std::path::PathBuf,
         format: crate::export::ExportFormat,
-        include_reasoning: bool,
+        include_reasoning: crate::export::ReasoningInclusion,
     ) -> Result<crate::export::ExportOutcome, RuntimeError> {
+        let include_reasoning = include_reasoning == crate::export::ReasoningInclusion::Include;
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::ExportSession {
             target,
@@ -539,6 +637,10 @@ impl ServerHandle {
 
     /// Requests every catalog for one location, for example a background
     /// session's project. Loaded and in-flight catalogs are not read again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor has stopped and cannot accept the command.
     pub async fn load_catalogs(&self, location: identity::LocationKey) -> Result<(), RuntimeError> {
         self.send(ServerCommand::LoadCatalogs { location }).await
     }
@@ -548,6 +650,10 @@ impl ServerHandle {
     /// This is evidence for ancestry verification only; it never changes the
     /// session catalog. Callers cache [`crate::ParentLookup::Found`] and
     /// [`crate::ParentLookup::Missing`] per connection epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn session_parent(
         &self,
         session: SessionKey,
@@ -562,6 +668,10 @@ impl ServerHandle {
     }
 
     /// Lists one parent session's children from the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn list_children(&self, parent: SessionKey) -> Result<ChildrenOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::ListChildren { parent, completion })
@@ -570,6 +680,10 @@ impl ServerHandle {
     }
 
     /// Lists children against a captured parent binding and connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn list_children_at(
         &self,
         target: OperationTarget,
@@ -581,6 +695,10 @@ impl ServerHandle {
     }
 
     /// Interrupts a child session without opening its transcript.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn interrupt_child(
         &self,
         target: OperationTarget,
@@ -592,6 +710,10 @@ impl ServerHandle {
     }
 
     /// Reads or changes a client-owned queue and waits for the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn queue(
         &self,
         target: OperationTarget,
@@ -608,6 +730,10 @@ impl ServerHandle {
     }
 
     /// Recalls one local queue entry and publishes the committed queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn recall_local_queue(
         &self,
         target: OperationTarget,
@@ -628,6 +754,10 @@ impl ServerHandle {
     }
 
     /// Reads the account's usage limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn usage_limits(
         &self,
     ) -> Result<Result<Vec<harness_api::UsageLimit>, String>, RuntimeError> {
@@ -640,6 +770,10 @@ impl ServerHandle {
     ///
     /// This only asks the harness what it is configured to do; it never
     /// changes the policy or widens any approval scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn permission_policy(
         &self,
         directory: String,
@@ -655,6 +789,10 @@ impl ServerHandle {
 
     /// Drops the turn holding `before` and everything after it. Files are not
     /// changed. Callers confirm with the person first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn revert_history(
         &self,
         target: OperationTarget,
@@ -671,6 +809,10 @@ impl ServerHandle {
     }
 
     /// Renames one session and waits for the authoritative summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn rename_session(
         &self,
         target: OperationTarget,
@@ -687,11 +829,16 @@ impl ServerHandle {
     }
 
     /// Archives or restores one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn archive_session(
         &self,
         target: OperationTarget,
-        archived: bool,
+        archived: ArchiveChange,
     ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let archived = archived == ArchiveChange::Archive;
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::ArchiveSession {
             target,
@@ -703,6 +850,10 @@ impl ServerHandle {
     }
 
     /// Deletes one session and its server-cascaded descendants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn delete_session(
         &self,
         target: OperationTarget,
@@ -717,6 +868,10 @@ impl ServerHandle {
     ///
     /// The target carries the expected connection and binding; a fork from a
     /// moved or replaced session is refused instead of being redirected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn fork_session(
         &self,
         target: OperationTarget,
@@ -733,6 +888,10 @@ impl ServerHandle {
     }
 
     /// Moves blocking foreground tools into background observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn background_tools(
         &self,
         target: OperationTarget,
@@ -744,6 +903,10 @@ impl ServerHandle {
     }
 
     /// Executes one named OpenCode command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn run_command(
         &self,
         target: OperationTarget,
@@ -768,6 +931,10 @@ impl ServerHandle {
     }
 
     /// Applies an explicit goal action to the captured session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn change_native_goal(
         &self,
         target: OperationTarget,
@@ -784,6 +951,10 @@ impl ServerHandle {
     }
 
     /// Starts the confirmed native review. Success reports turn admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn start_confirmed_review(
         &self,
         target: OperationTarget,
@@ -800,6 +971,10 @@ impl ServerHandle {
     }
 
     /// Queues a compaction. `Succeeded` reports admission only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn compact(&self, target: OperationTarget) -> Result<CommandOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::Compact { target, completion })
@@ -811,6 +986,10 @@ impl ServerHandle {
     ///
     /// The inner result distinguishes a failed read (`Err`) from a
     /// server that reports no default (`Ok(None)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn default_model(
         &self,
         directory: String,
@@ -825,6 +1004,10 @@ impl ServerHandle {
     }
 
     /// Searches files and folders on the server, never on this machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn find_files(
         &self,
         directory: String,
@@ -841,6 +1024,10 @@ impl ServerHandle {
     }
 
     /// Sends one shell command. Never repeated automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn run_shell(
         &self,
         target: OperationTarget,
@@ -857,6 +1044,10 @@ impl ServerHandle {
     }
 
     /// Records that one observed idle transition was presented to a reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn mark_viewed(
         &self,
         target: OperationTarget,
@@ -874,6 +1065,10 @@ impl ServerHandle {
 
     /// Requests cancellation of one known background job. Never repeated
     /// automatically; an unknown acknowledgement is reported as unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn cancel_job(
         &self,
         target: OperationTarget,
@@ -890,6 +1085,10 @@ impl ServerHandle {
     }
 
     /// Performs one revert step. Never repeated automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
     pub async fn revert(
         &self,
         target: OperationTarget,
@@ -999,6 +1198,7 @@ impl ServerHandle {
 /// The task owns the client, canonical conversation, projection and pending
 /// interactions. UI code only receives immutable snapshots and sends typed
 /// commands through the returned handle.
+#[must_use]
 pub fn spawn(config: SupervisorConfig) -> ServerHandle {
     let server = config.server;
     let initial = Arc::new(ServerSnapshot {
@@ -1072,4 +1272,18 @@ pub fn spawn(config: SupervisorConfig) -> ServerHandle {
         requests,
         actor,
     }
+}
+
+/// Whether a parent session's child activity is watched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildWatching {
+    Watch,
+    Unwatch,
+}
+
+/// Whether a session is archived or restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveChange {
+    Archive,
+    Restore,
 }

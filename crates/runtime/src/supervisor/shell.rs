@@ -38,7 +38,8 @@ pub(super) struct Jobs {
 impl Jobs {
     /// What is published. Away from a ready connection, an earlier answer is
     /// only what was last seen.
-    pub(super) fn state(&self, session: &SessionKey, ready: bool) -> JobsState {
+    pub(super) fn state(&self, session: &SessionKey, ready: Readiness) -> JobsState {
+        let ready = ready == Readiness::Ready;
         match self.sessions.get(session) {
             Some(JobsState::Confirmed(jobs)) if !ready => JobsState::Stale(jobs.clone()),
             Some(state) => state.clone(),
@@ -105,11 +106,11 @@ impl Actor {
         });
     }
 
-    pub(super) fn complete_jobs_probe(&mut self, epoch: ConnectionEpoch, session: SessionKey) {
-        if epoch != self.connection.epoch || !self.jobs.probes.remove(&session) {
+    pub(super) fn complete_jobs_probe(&mut self, epoch: ConnectionEpoch, session: &SessionKey) {
+        if epoch != self.connection.epoch || !self.jobs.probes.remove(session) {
             return;
         }
-        self.note_job_event(&session);
+        self.note_job_event(session);
     }
 
     pub(super) fn request_jobs(&mut self, session: SessionKey) {
@@ -189,7 +190,8 @@ impl Actor {
         completion: oneshot::Sender<Result<Option<harness_api::ModelInfo>, String>>,
     ) {
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline; the default model is unavailable".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the default model is unavailable".into())));
             return;
         };
         let id = self.next_request();
@@ -207,7 +209,8 @@ impl Actor {
         completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
     ) {
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(Err("offline".into()));
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline".into())));
             return;
         };
         let id = self.next_request();
@@ -224,21 +227,24 @@ impl Actor {
         completion: oneshot::Sender<CommandOutcome>,
     ) {
         if let Some(block) = self.feature_block(&target, harness_api::Feature::Shell) {
-            let _ = completion.send(CommandOutcome::Stale {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            });
+            }));
             return;
         }
         let Some(client) = self.connection.client.clone() else {
-            let _ = completion.send(CommandOutcome::Rejected {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::Rejected {
                 reason: "offline; the command was not sent".into(),
-            });
+            }));
             return;
         };
         let Some(slot) = self.admit_scenario() else {
-            let _ = completion.send(CommandOutcome::LocalOverload {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(CommandOutcome::LocalOverload {
                 reason: "the local control queue is full; the command was not sent".into(),
-            });
+            }));
             return;
         };
         let session = target.session().clone();
@@ -293,6 +299,14 @@ impl Actor {
             }
         };
         self.publish();
-        let _ = completion.send(outcome);
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
     }
+}
+
+/// Whether the shell state is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Readiness {
+    Ready,
+    NotReady,
 }

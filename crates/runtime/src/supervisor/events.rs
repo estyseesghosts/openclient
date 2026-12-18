@@ -1,8 +1,10 @@
 //! Server event application: envelopes, queued drains and event identity.
 
+use super::revert::CommitState;
 use super::{Actor, CatalogField, Input};
 use crate::snapshot::DiagnosticKind;
 use crate::snapshot::ExecutionResult;
+use crate::snapshot::Proof;
 use crate::snapshot::SessionActivity;
 use ::interactions::FormKey;
 use ::interactions::PermissionKey;
@@ -274,12 +276,12 @@ impl Actor {
                 let key = SessionKey::new(self.config.server, request.session_id.clone());
                 let binding = self.binding_for(&key);
                 self.note_pending_change(&key);
-                let _ = self.interactions.store.upsert_permission(
+                drop(self.interactions.store.upsert_permission(
                     key,
                     self.connection.epoch,
                     binding,
                     request.clone(),
-                );
+                ));
                 self.publish();
             }
             ServerChange::PermissionReplied { session, request } => {
@@ -298,11 +300,11 @@ impl Actor {
                 if *created {
                     self.catalogs
                         .capabilities
-                        .record(harness_api::Feature::LocationFormEvents, true);
+                        .record(harness_api::Feature::LocationFormEvents, Proof::Proven);
                 }
                 self.interactions.live_changes += 1;
                 if let Some(client) = self.connection.client.clone() {
-                    self.spawn_location_pending(client);
+                    self.spawn_location_pending(&client);
                 }
                 self.publish();
             }
@@ -310,12 +312,12 @@ impl Actor {
                 let key = SessionKey::new(self.config.server, form.session_id.clone());
                 let binding = self.binding_for(&key);
                 self.note_pending_change(&key);
-                let _ = self.interactions.store.upsert_form(
+                drop(self.interactions.store.upsert_form(
                     key,
                     self.connection.epoch,
                     binding,
                     form.clone(),
-                );
+                ));
                 self.publish();
             }
             ServerChange::FormReplied { session, form }
@@ -382,19 +384,24 @@ impl Actor {
                 session: session_id,
                 revert,
             } => {
-                self.apply_revert_event(session_id, Some(revert.clone()), false, inputs)
-                    .await;
+                self.apply_revert_event(
+                    session_id,
+                    Some(revert.clone()),
+                    CommitState::Pending,
+                    inputs,
+                )
+                .await;
             }
             ServerChange::RevertCleared {
                 session: session_id,
             } => {
-                self.apply_revert_event(session_id, None, false, inputs)
+                self.apply_revert_event(session_id, None, CommitState::Pending, inputs)
                     .await;
             }
             ServerChange::RevertCommitted {
                 session: session_id,
             } => {
-                self.apply_revert_event(session_id, None, true, inputs)
+                self.apply_revert_event(session_id, None, CommitState::Committed, inputs)
                     .await;
             }
             ServerChange::ShellChanged {
@@ -854,6 +861,7 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::super::sessions::summary_from_info;
+    use super::super::sessions::ListCompleteness;
     use super::super::Actor;
     use super::observation_is_stale;
     use crate::snapshot::Capabilities;
@@ -1376,12 +1384,12 @@ mod tests {
     #[test]
     fn incomplete_root_listing_keeps_known_roots() {
         let (mut actor, key, _session) = actor_with_busy_session();
-        let kept = actor.reconcile_session_list(Vec::new(), false, 0);
+        let kept = actor.reconcile_session_list(Vec::new(), ListCompleteness::Partial, 0);
         assert!(
             kept.iter().any(|summary| summary.key == key),
             "an incomplete listing must not drop known roots past the page cap"
         );
-        let dropped = actor.reconcile_session_list(Vec::new(), true, 0);
+        let dropped = actor.reconcile_session_list(Vec::new(), ListCompleteness::Complete, 0);
         assert!(
             !dropped.iter().any(|summary| summary.key == key),
             "a complete listing that omits a root still drops it"

@@ -7,6 +7,7 @@ use identity::SessionKey;
 
 use super::prompts::prompt_block;
 use super::prompts::PromptBlock;
+use super::prompts::{Connectivity, Knowledge, Reconciliation};
 
 fn session(server: ServerId, name: &str) -> SessionKey {
     SessionKey::new(server, SessionId::try_new(name).expect("session id"))
@@ -107,12 +108,12 @@ fn foreign_targets_are_refused_before_other_checks() {
     assert_eq!(
         prompt_block(
             server,
-            true,
+            Knowledge::Known,
             &target,
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
-            false,
-            true
+            Reconciliation::NotRequired,
+            Connectivity::Online
         ),
         Some(PromptBlock::ForeignServer)
     );
@@ -129,12 +130,12 @@ fn a_deleted_session_is_refused_without_referring_to_the_open_conversation() {
     assert_eq!(
         prompt_block(
             server,
-            false,
+            Knowledge::Unknown,
             &target,
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
-            false,
-            true
+            Reconciliation::NotRequired,
+            Connectivity::Online
         ),
         Some(PromptBlock::UnknownSession)
     );
@@ -152,12 +153,12 @@ fn stale_targets_and_reconciliation_are_distinct() {
     assert_eq!(
         prompt_block(
             server,
-            true,
+            Knowledge::Known,
             &stale,
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
-            false,
-            true
+            Reconciliation::NotRequired,
+            Connectivity::Online
         ),
         Some(PromptBlock::StaleTarget)
     );
@@ -170,36 +171,36 @@ fn stale_targets_and_reconciliation_are_distinct() {
     assert_eq!(
         prompt_block(
             server,
-            true,
+            Knowledge::Known,
             &current,
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
-            true,
-            true
+            Reconciliation::Required,
+            Connectivity::Online
         ),
         Some(PromptBlock::NeedsReconciliation)
     );
     assert_eq!(
         prompt_block(
             server,
-            true,
+            Knowledge::Known,
             &current,
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
-            false,
-            false
+            Reconciliation::NotRequired,
+            Connectivity::Offline
         ),
         Some(PromptBlock::Offline)
     );
     assert_eq!(
         prompt_block(
             server,
-            true,
+            Knowledge::Known,
             &current,
             ConnectionEpoch::new(1),
             BindingRevision::new(1),
-            false,
-            true
+            Reconciliation::NotRequired,
+            Connectivity::Online
         ),
         None
     );
