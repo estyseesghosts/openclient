@@ -4503,6 +4503,45 @@ mod result_change_tests {
     }
 
     #[test]
+    fn a_two_file_ui_diff_becomes_two_changes_in_report_order() {
+        let changes = result_changes(&payload(json!({
+            "summary": "edited two files", "body_kind": "diff", "body": "",
+            "diff": [
+                {
+                    "path": "a.txt", "status": "modified", "old_path": null,
+                    "binary": false, "additions": 1, "deletions": 1,
+                    "hunks": [{
+                        "old_start": 1, "old_lines": 1, "new_start": 1, "new_lines": 1,
+                        "lines": [
+                            {"kind": "deleted", "text": "a", "old_lineno": 1, "new_lineno": null},
+                            {"kind": "added", "text": "A", "old_lineno": null, "new_lineno": 1}
+                        ]
+                    }]
+                },
+                {
+                    "path": "b.txt", "status": "added", "old_path": null,
+                    "binary": false, "additions": 1, "deletions": 0,
+                    "hunks": [{
+                        "old_start": 0, "old_lines": 0, "new_start": 1, "new_lines": 1,
+                        "lines": [
+                            {"kind": "added", "text": "B", "old_lineno": null, "new_lineno": 1}
+                        ]
+                    }]
+                }
+            ]
+        })));
+        let files: Vec<&str> = changes.iter().map(|change| change.file.as_str()).collect();
+        assert_eq!(files, ["a.txt", "b.txt"]);
+        assert!(changes[0].patch.contains("-a"), "{}", changes[0].patch);
+        assert!(changes[1].patch.contains("+B"), "{}", changes[1].patch);
+        assert!(
+            !changes[1].patch.contains("-a"),
+            "the second file keeps only its own hunks: {}",
+            changes[1].patch
+        );
+    }
+
+    #[test]
     fn a_structured_ui_diff_becomes_one_numbered_change() {
         let changes = result_changes(&payload(json!({
             "summary": "edited a.txt (+1 −1)", "body_kind": "diff", "body": "",
