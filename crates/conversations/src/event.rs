@@ -277,18 +277,25 @@ impl ConversationStore {
                         };
                         true
                     }
-                    ConversationChange::ToolProgress { target, metadata } => {
+                    ConversationChange::ToolProgress {
+                        target,
+                        metadata,
+                        changes,
+                    } => {
                         let tool = self.tool_mut(target)?;
+                        let changes_differ = tool.changes != *changes;
                         if let ToolState::Running {
                             metadata: current, ..
                         } = &mut tool.state
                         {
-                            if current == metadata {
-                                false
-                            } else {
+                            let metadata_differs = current != metadata;
+                            if metadata_differs {
                                 *current = metadata.clone();
-                                true
                             }
+                            if changes_differ {
+                                tool.changes = changes.clone();
+                            }
+                            metadata_differs || changes_differ
                         } else {
                             false
                         }

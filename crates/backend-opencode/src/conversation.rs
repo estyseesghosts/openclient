@@ -500,6 +500,17 @@ fn attach_patch(child: &mut domain::ToolCall, patch: &str) -> bool {
     }
 }
 
+/// The metadata a settled or running tool state carries, or `Null` when the
+/// state has none. Streaming and unknown states carry no metadata.
+fn state_metadata(state: &wire::ToolState) -> Value {
+    match state {
+        wire::ToolState::Running(state) => state.metadata.clone(),
+        wire::ToolState::Completed(state) => state.metadata.clone(),
+        wire::ToolState::Error(state) => state.metadata.clone(),
+        wire::ToolState::Streaming { .. } | wire::ToolState::Unknown => Value::Null,
+    }
+}
+
 fn tool(
     value: wire::ToolPart,
     raw: Option<&Value>,
@@ -512,6 +523,7 @@ fn tool(
         wire::ToolState::Error(state) => state.metadata.clone(),
         wire::ToolState::Streaming { .. } | wire::ToolState::Unknown => Value::Null,
     });
+    let changes = crate::session_values::tool_changes(&state_metadata(&value.state));
     let raw_state = raw.and_then(|raw| raw.get("state"));
     let state = match value.state {
         wire::ToolState::Streaming { input } => domain::ToolState::Streaming { input },
@@ -556,7 +568,7 @@ fn tool(
             state,
             time: time(value.time),
             children,
-            changes: Vec::new(),
+            changes,
         },
         children_diagnostics,
     ))
@@ -1183,6 +1195,7 @@ pub(crate) fn translate_decoded_event(
                 domain::ConversationChange::ToolProgress {
                     target: tool_target(server, session_id, message_id, tool_call_id)?,
                     metadata: data(metadata)?,
+                    changes: crate::session_values::tool_changes(metadata),
                 },
             )
         }
@@ -1222,6 +1235,7 @@ pub(crate) fn translate_decoded_event(
                     domain::ConversationChange::ToolProgress {
                         target: tool_target(server, session_id, message_id, tool_call_id)?,
                         metadata: data(metadata)?,
+                        changes: crate::session_values::tool_changes(metadata),
                     },
                 );
             }
@@ -1268,6 +1282,7 @@ pub(crate) fn translate_decoded_event(
                     domain::ConversationChange::ToolProgress {
                         target: tool_target(server, session_id, message_id, tool_call_id)?,
                         metadata: data(metadata)?,
+                        changes: crate::session_values::tool_changes(metadata),
                     },
                 );
             }

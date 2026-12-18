@@ -75,7 +75,10 @@ fn mcp_progress_qualifies_reused_items_by_turn() {
         let content = event.content.expect("transcript update");
         assert_eq!(content.message.as_str(), format!("{turn}:same-item"));
         let change = content.event.expect("valid update").expect("typed update");
-        let ConversationChange::ToolProgress { target, metadata } = change.change() else {
+        let ConversationChange::ToolProgress {
+            target, metadata, ..
+        } = change.change()
+        else {
             panic!("expected tool progress");
         };
         assert_eq!(target.native(), "same-item");

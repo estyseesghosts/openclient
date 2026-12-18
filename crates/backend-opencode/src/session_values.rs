@@ -2,6 +2,7 @@
 
 use harness_api as domain;
 use protocol_v2 as wire;
+use serde_json::Value;
 
 /// Translates a reported delivery mode.
 #[must_use]
@@ -39,6 +40,22 @@ pub fn file_diff(value: &wire::FileDiff) -> domain::FileDiff {
         },
         more: value.more,
     }
+}
+
+/// Typed file changes a tool reported in its metadata (`metadata.files`).
+///
+/// Only the server's own entries count. An entry that does not decode as a
+/// changed file is dropped rather than repaired, and missing `files` means
+/// the tool reported no changes. Nothing is derived from edit input.
+#[must_use]
+pub fn tool_changes(metadata: &Value) -> Vec<domain::FileDiff> {
+    metadata
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| serde_json::from_value::<domain::FileDiff>(entry.clone()).ok())
+        .collect()
 }
 
 /// Translates a goal state.
@@ -214,6 +231,64 @@ mod tests {
             revert_state(&wire()).files_mode,
             RewindFiles::ConversationOnly,
             "an unrecorded mode is never claimed as a restore"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_change_tests {
+    use serde_json::json;
+
+    use super::tool_changes;
+
+    #[test]
+    fn an_edit_payload_fills_one_typed_change_with_its_patch() {
+        let metadata = json!({"files": [{
+            "file": "src/lib.rs",
+            "patch": "@@ -1,1 +1,1 @@\n-old\n+new\n",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+        }]});
+        let changes = tool_changes(&metadata);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].file, "src/lib.rs");
+        assert_eq!(changes[0].patch, "@@ -1,1 +1,1 @@\n-old\n+new\n");
+        assert_eq!(changes[0].additions, 1);
+        assert_eq!(changes[0].deletions, 1);
+        assert_eq!(changes[0].status, harness_api::FileStatus::Modified);
+    }
+
+    #[test]
+    fn a_write_payload_fills_an_added_change() {
+        let metadata = json!({"files": [{
+            "file": "notes.md",
+            "patch": "@@ -0,0 +1 @@\n+hello\n",
+            "status": "added",
+            "additions": 1,
+            "deletions": 0
+        }]});
+        let changes = tool_changes(&metadata);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].file, "notes.md");
+        assert_eq!(changes[0].status, harness_api::FileStatus::Added);
+    }
+
+    #[test]
+    fn missing_files_and_malformed_entries_yield_no_guessed_change() {
+        assert!(tool_changes(&json!({"diff": "@@ -1 +1 @@"})).is_empty());
+        let metadata = json!({"files": [{"file": "a.rs", "patch": "x"}]});
+        assert!(tool_changes(&metadata).is_empty());
+    }
+
+    #[test]
+    fn a_missing_status_decodes_as_unknown_not_modified() {
+        let metadata = json!({"files": [{
+            "file": "a.rs", "patch": "", "additions": 0, "deletions": 0
+        }]});
+        assert_eq!(
+            tool_changes(&metadata)[0].status,
+            harness_api::FileStatus::Unknown
         );
     }
 }

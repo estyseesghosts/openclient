@@ -648,9 +648,13 @@ pub enum ConversationChange {
         input: DataValue,
         executed: bool,
     },
+    /// Running metadata for a tool, replacing the previous snapshot wholesale.
+    /// `changes` is the typed file-change report decoded from the same
+    /// metadata; a store applies it only while the tool is running.
     ToolProgress {
         target: ToolTarget,
         metadata: DataValue,
+        changes: Vec<FileDiff>,
     },
     /// Output from a running tool. Its terminal result supplies canonical output.
     ToolOutputDelta {

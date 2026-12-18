@@ -455,6 +455,7 @@ impl Shared {
                         metadata: DataValue::Object(
                             [("progress".to_owned(), DataValue::Text(message))].into(),
                         ),
+                        changes: Vec::new(),
                     })
                 }) {
                     inner.emit(event);
