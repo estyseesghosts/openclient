@@ -1,14 +1,22 @@
 # Test laboratory, fault injection and performance acceptance
 
-> **Current tree (0.1.8):** the harness status section below is dated
-> 2026-11-25; its test-name references still resolve, but counts have grown and
-> the test suite has since gained supervisor module tests. The opt-in live gate
+> **Current tree (0.2.3):** the harness status section below is dated
+> 2026-11-25; its references to openclient tests still resolve in this
+> workspace, but counts have grown and the test suite has since gained
+> supervisor module tests. The `apps/desktop` entries are not in this
+> repository: they name tests of the Sandcat desktop application, which lives
+> in the sandcat repository. The opt-in live gate
 > is `SANDCAT_LIVE=1` (`crates/runtime/tests/live_service.rs`). Current test and
 > build commands are in [user-guide.md](../../sandcat/docs/user-guide.md).
 
 **Extra document 2.** The application is correct only when (a) no action reaches the wrong server/session, (b) the transcript does not jump or corrupt output, (c) unsupported/offline state is honest, and (d) measured work remains bounded as history and servers scale. Sources: [Tokio testing](https://tokio.rs/tokio/topics/testing), [OpenCode v2 API](https://opencode.ai/docs/api), [Margarita performance harness](https://github.com/estyseesghosts/margarita/blob/main/docs/27-performance.md), [Makepad regression test example](https://github.com/makepad/makepad/tree/main/examples/portallist_hit), [Silvestris source-list tests](https://github.com/estyseesghosts/silvestris/blob/source-list-shell/docs/source-list.md).
 
 ## Harness status (2026-11-25)
+
+The `apps/desktop/...` bullets below describe the Sandcat desktop application's
+tests. That application lives in the sandcat repository; this openclient
+workspace contains only `apps/cli`, so those files are not present here and
+their tests run from the sandcat repository.
 
 `tools/fake-server` implements independent loopback instances, optional Basic
 auth, duplicate IDs across instances, sessions, message pages, prompt admission,
