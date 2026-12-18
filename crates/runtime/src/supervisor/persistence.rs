@@ -6,9 +6,24 @@ use harness_api::ItemId;
 use identity::SessionKey;
 use storage_redb::MessageRecord;
 use storage_redb::SessionRecord;
+use storage_redb::StorageError;
 
 /// Version of the cached neutral entry payload.
 const CACHED_ENTRY_FORMAT: &str = "sandcat.entry.v1";
+
+/// The connection diagnostic for a failed message-cache enqueue, or `None`
+/// when the failure is transient backpressure.
+///
+/// A full queue means the worker is busy, not broken. The write is retried on
+/// a later event, so showing it as an error would publish a backlog as a
+/// fault. A closed queue means no later write can succeed, so it stays
+/// reported.
+fn cache_enqueue_diagnostic(error: &StorageError) -> Option<String> {
+    match error {
+        StorageError::QueueFull => None,
+        error => Some(format!("could not queue message cache: {error}")),
+    }
+}
 
 impl Actor {
     pub(super) async fn persist_sessions(&mut self) {
@@ -140,10 +155,11 @@ impl Actor {
                 }
             }
             Err(error) => {
-                // A full or closed queue is not durability. Leave the content
-                // revision untracked so the next event tries again.
-                self.connection.last_error =
-                    Some(format!("could not queue message cache: {error}"));
+                // Either way the content revision stays untracked, so the next
+                // event retries it. Only a closed queue becomes a diagnostic.
+                if let Some(diagnostic) = cache_enqueue_diagnostic(&error) {
+                    self.connection.last_error = Some(diagnostic);
+                }
             }
         }
     }
@@ -184,5 +200,24 @@ impl Actor {
             }
         }
         self.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_enqueue_diagnostic;
+    use storage_redb::StorageError;
+
+    #[test]
+    fn a_full_cache_queue_is_not_published_as_an_error() {
+        assert_eq!(cache_enqueue_diagnostic(&StorageError::QueueFull), None);
+    }
+
+    #[test]
+    fn a_closed_cache_queue_is_still_reported() {
+        assert_eq!(
+            cache_enqueue_diagnostic(&StorageError::QueueClosed).as_deref(),
+            Some("could not queue message cache: storage worker is no longer running")
+        );
     }
 }
