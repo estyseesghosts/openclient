@@ -27,10 +27,26 @@ pub enum ProfileConnector {
     NeedsExternalSetup,
 }
 
+impl std::fmt::Debug for ProfileConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configured(_) => f.debug_tuple("Configured").finish_non_exhaustive(),
+            Self::Missing => f.write_str("Missing"),
+            Self::NeedsExternalSetup => f.write_str("NeedsExternalSetup"),
+        }
+    }
+}
+
 /// Resolves the current stored binding without starting or stopping a daemon.
 ///
 /// OpenCode uses its existing pairing credential and local trust checks.
 /// Codex is configured for attachment to the user's daemon.
+///
+/// # Errors
+///
+/// Returns [`StorageError::HarnessMismatch`] when the stored profile belongs to
+/// another harness, and the errors of [`crate::resolve_stored`] or the profile
+/// read otherwise.
 pub fn registered_connector(
     store: &Store,
     secrets: &dyn SecretStore,

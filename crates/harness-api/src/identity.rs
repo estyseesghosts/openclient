@@ -58,6 +58,12 @@ macro_rules! native_id {
 
         impl $name {
             /// Validates the native identifier without changing its spelling.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`IdentityError::Empty`] for an empty value,
+            /// [`IdentityError::TooLong`] above 512 bytes, and
+            /// [`IdentityError::ControlCharacter`] for a control character.
             pub fn try_new(
                 session: SessionKey,
                 native: impl $bound<$parameter>,
@@ -175,6 +181,12 @@ impl std::error::Error for ItemIdError {
 
 impl ItemId {
     /// Creates an item identity, rejecting a turn from another session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ItemIdError::ForeignTurn`] when `turn` belongs to another
+    /// session, and [`ItemIdError::InvalidNative`] when `native` is empty, longer
+    /// than 512 bytes, or contains a control character.
     pub fn try_new(
         session: SessionKey,
         turn: Option<TurnId>,

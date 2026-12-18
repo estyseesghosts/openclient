@@ -43,6 +43,13 @@ pub struct SecretRef(String);
 
 impl SecretRef {
     /// Validates a reference read from storage or typed by a person.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretRefError::Empty`] for an empty value,
+    /// [`SecretRefError::TooLong`] above the length limit, and
+    /// [`SecretRefError::InvalidCharacter`] for any character other than an ASCII
+    /// letter, digit, `.`, `-` or `_`.
     pub fn new(value: impl Into<String>) -> Result<Self, SecretRefError> {
         let value = value.into();
         if value.is_empty() {
@@ -177,12 +184,27 @@ pub enum SecretStoreError {
 /// never falls back to another profile or to an in-process cache.
 pub trait SecretStore {
     /// Writes or replaces one secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] when the platform store is unavailable or
+    /// refuses the write.
     fn put(&self, reference: &SecretRef, secret: &SecretString) -> Result<(), SecretStoreError>;
 
     /// Reads one secret, or `None` when it was never written or was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] when the platform store is unavailable or
+    /// cannot be read. A missing secret is `Ok(None)`, not an error.
     fn get(&self, reference: &SecretRef) -> Result<Option<SecretString>, SecretStoreError>;
 
     /// Deletes one secret and reports whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] when the platform store is unavailable or
+    /// refuses the deletion. A missing secret is `Ok(false)`, not an error.
     fn delete(&self, reference: &SecretRef) -> Result<bool, SecretStoreError>;
 }
 
@@ -193,6 +215,13 @@ pub trait SecretStore {
 #[derive(Default)]
 pub struct MemorySecretStore {
     entries: Mutex<BTreeMap<SecretRef, SecretString>>,
+}
+
+impl std::fmt::Debug for MemorySecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Secret values are never printed; only the type name is shown.
+        f.debug_struct("MemorySecretStore").finish_non_exhaustive()
+    }
 }
 
 impl MemorySecretStore {

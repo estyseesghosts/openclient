@@ -83,6 +83,12 @@ fn validate(request: &CodexRequest) -> Result<CodexLaunchRecord, CodexProfileErr
 
 /// Stores a new Codex profile under a fresh identity. Remove it with
 /// [`crate::unpair_server`].
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Codex`] when the request fails validation, and
+/// storage errors when the profile lock, the alias check, or the profile write
+/// fails.
 pub fn add_codex_profile(store: &Store, request: &CodexRequest) -> Result<ServerId, ProfileError> {
     let launch = validate(request)?;
     let _lock = store.lock_profile_operations()?;
@@ -96,7 +102,7 @@ pub fn add_codex_profile(store: &Store, request: &CodexRequest) -> Result<Server
         .to_owned();
     let profile = ServerProfile {
         harness: HarnessKind::Codex,
-        alias: Some(crate::pairing::unique_alias(store, server, alias)?),
+        alias: Some(crate::pairing::unique_alias(store, server, &alias)?),
         endpoint: String::new(),
         local: true,
         local_installation: None,
@@ -117,6 +123,10 @@ pub fn add_codex_profile(store: &Store, request: &CodexRequest) -> Result<Server
 }
 
 /// Every Codex profile, newest first.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the profile records cannot be read.
 pub fn codex_profiles(store: &Store) -> Result<Vec<StoredServer>, ProfileError> {
     crate::registry::profiles_of(store, HarnessKind::Codex)
 }
@@ -127,6 +137,10 @@ fn autoconnect_preference(server: ServerId) -> String {
 
 /// Records whether this profile starts with the application. A profile starts
 /// nothing until a person has connected it once.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the preference cannot be written.
 pub fn set_codex_autoconnect(
     store: &Store,
     server: ServerId,
@@ -138,6 +152,10 @@ pub fn set_codex_autoconnect(
 }
 
 /// Whether a person connected this profile and has not disconnected it.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the preference cannot be read.
 pub fn codex_autoconnect(store: &Store, server: ServerId) -> Result<bool, ProfileError> {
     Ok(store
         .preference(&autoconnect_preference(server))?
@@ -183,6 +201,10 @@ pub fn codex_daemon_running() -> bool {
 
 /// The connector for a stored Codex profile, or `None` when the identity names
 /// none. Building it starts nothing.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the stored profile cannot be read.
 pub fn codex_connector(
     store: &Store,
     server: ServerId,

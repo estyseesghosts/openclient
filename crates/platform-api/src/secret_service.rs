@@ -53,6 +53,10 @@ pub struct SecretServiceStore {
 
 impl SecretServiceStore {
     /// Opens the session's Secret Service through `secret-tool` on `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::open_with_program`].
     pub fn open() -> Result<Self, SecretStoreError> {
         Self::open_with_program("secret-tool")
     }
@@ -60,6 +64,12 @@ impl SecretServiceStore {
     /// Opens through a specific `secret-tool` binary. Tests use this to
     /// inject a failing or recording program; clients normally call
     /// [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError::Unavailable`] when the probe lookup reports a
+    /// backend failure, and any other probe error unchanged, such as a program
+    /// that cannot be run or a timeout.
     pub fn open_with_program(program: impl Into<PathBuf>) -> Result<Self, SecretStoreError> {
         let store = Self {
             program: program.into(),
@@ -80,6 +90,11 @@ impl SecretServiceStore {
         args: &[&OsStr],
         stdin: Option<&[u8]>,
     ) -> Result<Output, SecretStoreError> {
+        enum PipeOutcome {
+            Stdin(Result<(), String>),
+            Stdout(Result<Vec<u8>, String>),
+            Stderr(Result<Vec<u8>, String>),
+        }
         // The deadline is computed before any pipe work: writing stdin and
         // draining stdout/stderr run on threads governed by the same
         // deadline as the wait for exit, so a child that never reads, or a
@@ -99,11 +114,6 @@ impl SecretServiceStore {
             .map_err(|error| SecretStoreError::Unavailable {
                 reason: format!("could not run {}: {error}", self.program.display()),
             })?;
-        enum PipeOutcome {
-            Stdin(Result<(), String>),
-            Stdout(Result<Vec<u8>, String>),
-            Stderr(Result<Vec<u8>, String>),
-        }
         let (sender, receiver) = mpsc::channel();
         let mut stdin_outcome = Some(Ok(()));
         if let Some(bytes) = stdin {
@@ -115,7 +125,8 @@ impl SecretServiceStore {
                         .write_all(&bytes)
                         .and_then(|()| pipe.flush())
                         .map_err(|error| error.to_string());
-                    let _ = sender.send(PipeOutcome::Stdin(outcome));
+                    // The receiver may already be gone; a failed send is not an error here.
+                    drop(sender.send(PipeOutcome::Stdin(outcome)));
                 });
                 stdin_outcome = None;
             }
@@ -129,7 +140,7 @@ impl SecretServiceStore {
                     .read_to_end(&mut bytes)
                     .map(|_| bytes)
                     .map_err(|error| error.to_string());
-                let _ = sender.send(PipeOutcome::Stdout(outcome));
+                drop(sender.send(PipeOutcome::Stdout(outcome)));
             });
         } else {
             stdout_outcome = Some(Ok(Vec::new()));
@@ -143,7 +154,7 @@ impl SecretServiceStore {
                     .read_to_end(&mut bytes)
                     .map(|_| bytes)
                     .map_err(|error| error.to_string());
-                let _ = sender.send(PipeOutcome::Stderr(outcome));
+                drop(sender.send(PipeOutcome::Stderr(outcome)));
             });
         } else {
             stderr_outcome = Some(Ok(Vec::new()));
@@ -157,8 +168,8 @@ impl SecretServiceStore {
         {
             let now = Instant::now();
             if now >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 return Err(SecretStoreError::Unavailable {
                     reason: format!(
                         "{} did not answer within {:?}",

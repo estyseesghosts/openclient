@@ -28,6 +28,12 @@ use crate::ResolvedServer;
 pub const MANUAL_SERVER_PREFERENCE: &str = "profiles.manual.server";
 
 /// Reads the stored manual identity without creating one.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::InvalidServerId`] when the stored value is not a
+/// valid identity, and [`ProfileError::Storage`] when the preference cannot be
+/// read.
 pub fn manual_server_id(store: &Store) -> Result<Option<ServerId>, ProfileError> {
     let Some(value) = store.preference(MANUAL_SERVER_PREFERENCE)? else {
         return Ok(None);
@@ -41,6 +47,17 @@ pub fn manual_server_id(store: &Store) -> Result<Option<ServerId>, ProfileError>
 ///
 /// The endpoint and credential are deliberately absent from this function:
 /// changing either must not change the identity.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::InvalidServerId`] when the stored value is not a
+/// valid identity, and [`ProfileError::Storage`] when the preference cannot be
+/// read or written.
+///
+/// # Panics
+///
+/// Does not panic in practice: the update closure always returns a value, so
+/// the stored value is always present.
 pub fn ensure_manual_server_id(store: &Store) -> Result<ServerId, ProfileError> {
     // Audit #162: create-if-absent inside one write transaction. The old
     // read, mint, unconditional overwrite let two first launches bind
@@ -60,6 +77,10 @@ pub fn ensure_manual_server_id(store: &Store) -> Result<ServerId, ProfileError> 
 /// drafts, cache and view state remain in the database under the old identity
 /// and are no longer reachable through the normal lookup path; callers should
 /// confirm the action before invoking this.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the new identity cannot be written.
 pub fn reset_manual_server_identity(store: &Store) -> Result<ServerId, ProfileError> {
     let server = ServerId::new();
     store.put_preference(MANUAL_SERVER_PREFERENCE, &server.to_string())?;
@@ -72,6 +93,10 @@ pub fn reset_manual_server_identity(store: &Store) -> Result<ServerId, ProfileEr
 /// they use the same host, and rotating this endpoint later is an edit of the
 /// profile rather than a new identity. The password, when present, is written
 /// to the platform store; the profile holds only a reference.
+///
+/// # Errors
+///
+/// Returns the errors of [`pair_manual_at`] for a fresh identity.
 pub fn pair_manual(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -95,7 +120,13 @@ pub fn pair_manual(
 ///
 /// The environment path uses this so `SANDCAT_SERVER_URL` and its password stay
 /// attached to the same drafts and cache across URL or credential rotation.
-#[allow(clippy::too_many_arguments)]
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Unavailable`] for plain HTTP to a non-loopback host,
+/// the endpoint and alias validation errors for a malformed URL or name, and
+/// storage or secret-store errors when the profile or its password cannot be
+/// written.
 pub fn pair_manual_at(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -147,10 +178,12 @@ pub fn pair_manual_at(
             .map_err(ProfileError::from)
     })?;
     // Post-commit cleanup is best-effort (OC-13#4, see pairing.rs).
-    let _ = crate::delete_displaced_secret(secrets, server, previous, &profile);
-    let _ = crate::registry::settle_credentials_locked(store, secrets);
+    drop(crate::delete_displaced_secret(
+        secrets, server, previous, &profile,
+    ));
+    drop(crate::registry::settle_credentials_locked(store, secrets));
     drop(lock);
-    let _ = store.put_preference(crate::SELECTED_SERVER_PREFERENCE, &server.to_string());
+    drop(store.put_preference(crate::SELECTED_SERVER_PREFERENCE, &server.to_string()));
 
     let committed = store.profile_snapshot(server)?;
     let credential = stored_credential(&profile, server, secrets);
@@ -177,6 +210,13 @@ pub fn pair_manual_at(
 /// not be able to turn a remote endpoint into cleartext carrying the
 /// credential. A credential reference that no longer has a secret
 /// fails closed instead of connecting unauthenticated.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the profile cannot be read, and
+/// [`storage_redb::StorageError::ProfileChanged`] when it changes while it is resolved. An
+/// endpoint that fails validation, or a credential that cannot be read, is
+/// returned as its own error rather than connecting without authentication.
 pub fn resolve_manual(
     store: &Store,
     secrets: &dyn SecretStore,

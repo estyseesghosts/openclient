@@ -94,15 +94,15 @@ pub(crate) fn run_bounded(command: &Path, arguments: &[&str], timeout: Duration)
                 });
             }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 drop(collect_captured(stdout, stderr));
                 return BoundedOutcome::TimedOut;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 drop(collect_captured(stdout, stderr));
                 return BoundedOutcome::WaitFailed(error.kind());
             }

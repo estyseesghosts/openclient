@@ -96,6 +96,12 @@ impl fmt::Display for ModelUnavailable {
 /// used in. `None` means that catalog has not loaded, which never passes, so
 /// a billable request never goes out with a model nobody confirmed. A variant
 /// is checked against the model it is paired with, never dropped.
+///
+/// # Errors
+///
+/// Returns [`ModelUnavailable::Unknown`] for a blank id or a model the catalog
+/// does not list, [`ModelUnavailable::CatalogNotLoaded`] when there is no
+/// catalog, and [`ModelUnavailable::Disabled`] when the listed model is off.
 pub fn check_model(
     model: &ModelRef,
     catalog: Option<&[ModelInfo]>,

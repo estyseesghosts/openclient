@@ -1,12 +1,12 @@
 use identity::ServerId;
 
-use super::after_probe;
 use super::plan_attach;
 use super::AttachRefusal;
 use super::AttachRequest;
 use super::AttachStep;
 use super::LocalState;
 use super::StartPermission;
+use super::{after_probe, PriorStart};
 
 const ALL: [StartPermission; 2] = [StartPermission::Forbidden, StartPermission::Allowed];
 
@@ -51,9 +51,9 @@ fn no_start_server_never_starts_or_restarts_anything() {
             "{request:?}"
         );
         for state in every_state() {
-            for started in [false, true] {
+            for started in [PriorStart::NotAttempted, PriorStart::Attempted] {
                 let step = after_probe(&request, StartPermission::Forbidden, &state, started);
-                assert!(!starts(&step), "{request:?} {state:?} {started}");
+                assert!(!starts(&step), "{request:?} {state:?} {started:?}");
             }
         }
     }
@@ -73,7 +73,12 @@ fn a_remote_selection_never_reaches_local_start() {
             assert_eq!(plan_attach(&request, permission), AttachStep::ConnectRemote);
             // Even a caller that wrongly probes local first cannot start.
             for state in every_state() {
-                assert!(!starts(&after_probe(&request, permission, &state, false)));
+                assert!(!starts(&after_probe(
+                    &request,
+                    permission,
+                    &state,
+                    PriorStart::NotAttempted
+                )));
             }
         }
     }
@@ -84,7 +89,12 @@ fn an_already_registered_healthy_service_is_attached_not_started() {
     for request in every_request() {
         for permission in ALL {
             assert_eq!(
-                after_probe(&request, permission, &LocalState::Healthy, false),
+                after_probe(
+                    &request,
+                    permission,
+                    &LocalState::Healthy,
+                    PriorStart::NotAttempted
+                ),
                 AttachStep::AttachLocal
             );
         }
@@ -103,7 +113,7 @@ fn ensure_starts_once_and_reports_a_service_that_still_does_not_answer() {
             &ensure,
             StartPermission::Allowed,
             &LocalState::NotRunning,
-            false
+            PriorStart::NotAttempted
         ),
         AttachStep::StartLocal
     );
@@ -112,7 +122,7 @@ fn ensure_starts_once_and_reports_a_service_that_still_does_not_answer() {
             &ensure,
             StartPermission::Allowed,
             &LocalState::NotRunning,
-            true
+            PriorStart::Attempted
         ),
         AttachStep::Refuse(AttachRefusal::StillNotRunning)
     );
@@ -121,7 +131,7 @@ fn ensure_starts_once_and_reports_a_service_that_still_does_not_answer() {
             &ensure,
             StartPermission::Forbidden,
             &LocalState::NotRunning,
-            false
+            PriorStart::NotAttempted
         ),
         AttachStep::Refuse(AttachRefusal::NotRunningAndStartForbidden)
     );
@@ -145,7 +155,7 @@ fn plain_reconnect_of_a_saved_local_profile_never_starts_a_service() {
             &reconnect,
             StartPermission::Allowed,
             &LocalState::NotRunning,
-            false
+            PriorStart::NotAttempted
         ),
         AttachStep::Refuse(AttachRefusal::NotRunningAndStartForbidden)
     );
@@ -156,7 +166,7 @@ fn plain_reconnect_of_a_saved_local_profile_never_starts_a_service() {
             &reconnect,
             StartPermission::Allowed,
             &LocalState::Starting,
-            false
+            PriorStart::NotAttempted
         ),
         AttachStep::WaitAndProbe
     );
@@ -165,7 +175,7 @@ fn plain_reconnect_of_a_saved_local_profile_never_starts_a_service() {
             &reconnect,
             StartPermission::Allowed,
             &LocalState::Healthy,
-            false
+            PriorStart::NotAttempted
         ),
         AttachStep::AttachLocal
     );
@@ -178,7 +188,7 @@ fn discovery_alone_never_starts_even_when_allowed() {
             &AttachRequest::DiscoverLocal,
             StartPermission::Allowed,
             &state,
-            false
+            PriorStart::NotAttempted
         )));
     }
 }
@@ -190,7 +200,7 @@ fn another_frontend_starting_concurrently_is_waited_for_not_raced() {
             &AttachRequest::EnsureLocal,
             StartPermission::Allowed,
             &LocalState::Starting,
-            false
+            PriorStart::NotAttempted
         ),
         AttachStep::WaitAndProbe
     );
@@ -204,7 +214,7 @@ fn a_stale_or_foreign_registration_is_reported_not_started_over() {
     for request in every_request() {
         for permission in ALL {
             assert!(matches!(
-                after_probe(&request, permission, &untrusted, false),
+                after_probe(&request, permission, &untrusted, PriorStart::NotAttempted),
                 AttachStep::Refuse(AttachRefusal::Untrusted { .. })
             ));
         }

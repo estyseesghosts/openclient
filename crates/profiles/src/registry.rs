@@ -70,12 +70,20 @@ impl StoredServer {
 
 /// Every paired OpenCode server, newest pairing first. Codex profiles are
 /// listed by [`crate::codex_profiles`]: they have no address to resolve.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the profile records cannot be read.
 pub fn stored_servers(store: &Store) -> Result<Vec<StoredServer>, ProfileError> {
     profiles_of(store, storage_redb::HarnessKind::OpenCode)
 }
 
 /// Discovers stored profiles across both harnesses without probing a service
 /// or reading its credentials.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the profile records cannot be read.
 pub fn registered_profiles(store: &Store) -> Result<Vec<StoredServer>, ProfileError> {
     list_profiles(store, None)
 }
@@ -112,6 +120,11 @@ fn list_profiles(
 ///
 /// A profile may have been forgotten while the preference remained; callers
 /// must still verify that the returned identity is in [`stored_servers`].
+///
+/// # Errors
+///
+/// Returns [`ProfileError::InvalidServerId`] when the stored preference is not
+/// a valid identity, and [`ProfileError::Storage`] when it cannot be read.
 pub fn selected_server(store: &Store) -> Result<Option<ServerId>, ProfileError> {
     let Some(value) = store.preference(SELECTED_SERVER_PREFERENCE)? else {
         return Ok(None);
@@ -122,6 +135,10 @@ pub fn selected_server(store: &Store) -> Result<Option<ServerId>, ProfileError> 
 }
 
 /// Records the server a window is displaying.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the preference cannot be written.
 pub fn select_server(store: &Store, server: ServerId) -> Result<(), ProfileError> {
     store.put_preference(SELECTED_SERVER_PREFERENCE, &server.to_string())?;
     Ok(())
@@ -132,6 +149,12 @@ pub fn select_server(store: &Store, server: ServerId) -> Result<(), ProfileError
 /// Local profiles reconnect only through the stored installation binding; a
 /// changed installation is reported as [`ProfileError::TrustChanged`]. Remote
 /// profiles read their credential reference from the platform store.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::TrustChanged`] when a local binding no longer
+/// matches its installation, and the errors of [`resolve_stored_local`] or
+/// [`resolve_manual`] otherwise.
 pub fn resolve_stored(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -151,6 +174,11 @@ pub fn resolve_stored(
 /// Changes a paired server's name. A blank name returns to the address.
 ///
 /// The identity, credential reference and cached data are unaffected.
+///
+/// # Errors
+///
+/// Returns the alias validation error when a non-blank name is refused, and
+/// [`ProfileError::Storage`] when the profile cannot be read or written.
 pub fn rename_server(store: &Store, server: ServerId, alias: &str) -> Result<bool, ProfileError> {
     let snapshot = store.profile_snapshot(server)?;
     let Some(mut profile) = snapshot.profile.clone() else {
@@ -173,6 +201,12 @@ pub fn rename_server(store: &Store, server: ServerId, alias: &str) -> Result<boo
 /// This acquires the database-wide profile-operation lock. A precommit operation
 /// restores the original credential and profile; a detached operation finishes
 /// deleting its temporary backup. A failure leaves the journal for another try.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the lock or journal cannot be read or
+/// written, and the credential error when a restored secret cannot be settled.
+/// The journal is left in place so a later call can retry.
 pub fn recover_unpairs(store: &Store, secrets: &dyn SecretStore) -> Result<(), ProfileError> {
     let _lock = store.lock_profile_operations()?;
     recover_unpairs_locked(store, secrets)?;
@@ -307,6 +341,12 @@ fn recover_unpairs_locked(store: &Store, secrets: &dyn SecretStore) -> Result<()
 
 /// Removes a pairing with a restart-safe credential backup and journal.
 /// A failed credential deletion restores the profile and cached data.
+///
+/// # Errors
+///
+/// Returns the lock, recovery, and storage errors, and the credential error
+/// when the stored secret cannot be deleted. A failed deletion restores the
+/// profile and its cached data.
 pub fn unpair_server(
     store: &Store,
     secrets: &dyn SecretStore,

@@ -1,6 +1,9 @@
 //! Fixtures shared by the profile integration tests.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each integration test binary compiles this shared support module and uses only part of it"
+)]
 
 #[cfg(windows)]
 use std::path::Path;

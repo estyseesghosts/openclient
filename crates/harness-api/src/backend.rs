@@ -421,6 +421,11 @@ pub trait EventSource: Send {
 /// credential is a new connector.
 pub trait Connector: Send + Sync + std::fmt::Debug {
     /// Prepares a connection. This performs no network request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the backend cannot prepare a connection
+    /// for `server` at `epoch`.
     fn connect(
         &self,
         server: ServerId,
@@ -1488,6 +1493,19 @@ mod tests {
 
     #[test]
     fn cancel_at_fails_closed_by_default() {
+        struct UniqueFake;
+        impl JobBackend for UniqueFake {
+            fn cancel_at<'a>(
+                &'a self,
+                _target: &'a OperationTarget,
+                job: &'a str,
+            ) -> Pending<'a, ()> {
+                Box::pin(async move {
+                    assert_eq!(job, "job-1");
+                    Ok(())
+                })
+            }
+        }
         // Regression for OC-13#1: the default must not delegate to the
         // bare-id cancel, whose id may repeat in another session.
         let fake = JobFake {
@@ -1503,19 +1521,6 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Incompatible);
         assert!(fake.cancelled.lock().expect("lock").is_empty());
         // An adapter with globally unique ids opts in explicitly.
-        struct UniqueFake;
-        impl JobBackend for UniqueFake {
-            fn cancel_at<'a>(
-                &'a self,
-                _target: &'a OperationTarget,
-                job: &'a str,
-            ) -> Pending<'a, ()> {
-                Box::pin(async move {
-                    assert_eq!(job, "job-1");
-                    Ok(())
-                })
-            }
-        }
         poll_ready(UniqueFake.cancel_at(&target, "job-1")).expect("explicit override works");
     }
 
@@ -1603,17 +1608,6 @@ mod tests {
 
     #[test]
     fn supports_publication_must_agree_with_sub_backends() {
-        use super::Connection as _;
-        // Regression for OC-13#8: supports(Jobs) with the sentinel
-        // jobs() is a violation; backing jobs() coherently clears it.
-        let incoherent = IncoherentConnection {
-            jobs: JobFake {
-                cancelled: std::sync::Mutex::new(Vec::new()),
-            },
-        };
-        // jobs() here returns the fake, so Jobs is coherent; Shell is
-        // not reported, matching the fake backend present. The
-        // sentinel case is the bare default connection:
         struct BareConnection(IncoherentConnection);
         impl super::SessionBackend for BareConnection {
             fn info(&self) -> Pending<'_, super::BackendInfo> {
@@ -1670,26 +1664,6 @@ mod tests {
             }
             // jobs() deliberately left at the sentinel default.
         }
-        let bare = BareConnection(IncoherentConnection {
-            jobs: JobFake {
-                cancelled: std::sync::Mutex::new(Vec::new()),
-            },
-        });
-        assert_eq!(
-            bare.supports_coherence_violations(),
-            vec![Feature::Jobs, Feature::BackgroundTools, Feature::Shell],
-            "publishing Jobs over the sentinel must be flagged"
-        );
-        assert!(
-            incoherent.supports_coherence_violations().is_empty(),
-            "backing Jobs with a real sub-backend is coherent: {:?}",
-            incoherent.supports_coherence_violations()
-        );
-        // Real adapters return themselves from every getter while
-        // supports() publishes a subset (OpenCode: inspection is
-        // present but UsageLimits/PermissionPolicy are not; Codex:
-        // Goals tracks the live version). The reverse direction is
-        // not a violation, so both patterns must pass clean.
         struct FakeInspection;
         impl InspectionBackend for FakeInspection {}
         struct SubsetConnection {
@@ -1757,6 +1731,37 @@ mod tests {
                 &self.inspection
             }
         }
+        use super::Connection as _;
+        // Regression for OC-13#8: supports(Jobs) with the sentinel
+        // jobs() is a violation; backing jobs() coherently clears it.
+        let incoherent = IncoherentConnection {
+            jobs: JobFake {
+                cancelled: std::sync::Mutex::new(Vec::new()),
+            },
+        };
+        // jobs() here returns the fake, so Jobs is coherent; Shell is
+        // not reported, matching the fake backend present. The
+        // sentinel case is the bare default connection:
+        let bare = BareConnection(IncoherentConnection {
+            jobs: JobFake {
+                cancelled: std::sync::Mutex::new(Vec::new()),
+            },
+        });
+        assert_eq!(
+            bare.supports_coherence_violations(),
+            vec![Feature::Jobs, Feature::BackgroundTools, Feature::Shell],
+            "publishing Jobs over the sentinel must be flagged"
+        );
+        assert!(
+            incoherent.supports_coherence_violations().is_empty(),
+            "backing Jobs with a real sub-backend is coherent: {:?}",
+            incoherent.supports_coherence_violations()
+        );
+        // Real adapters return themselves from every getter while
+        // supports() publishes a subset (OpenCode: inspection is
+        // present but UsageLimits/PermissionPolicy are not; Codex:
+        // Goals tracks the live version). The reverse direction is
+        // not a violation, so both patterns must pass clean.
         for goals_by_version in [true, false] {
             let subset = SubsetConnection {
                 inspection: FakeInspection,

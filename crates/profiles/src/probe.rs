@@ -113,9 +113,9 @@ pub async fn probe(
     let credential = match (password, stored, policy) {
         (None, _, _) => None,
         (Some(_), Some(stored), _) => Some(stored.clone()),
-        (Some(_), None, CredentialPolicy::FromRegistration) => Some(Credential::Basic {
+        (Some(password), None, CredentialPolicy::FromRegistration) => Some(Credential::Basic {
             username: "opencode".to_owned(),
-            password: password.expect("checked present").clone(),
+            password: password.clone(),
         }),
         (Some(_), None, CredentialPolicy::RequireStored) => {
             return LocalProbe::CredentialUnavailable {
@@ -209,7 +209,7 @@ fn registration_reason(error: &RegistrationError) -> String {
 /// Compares one `/api/info` PID to a registration PID.
 #[cfg(test)]
 #[must_use]
-pub fn pids_match(registered_pid: u32, reported_pid: u64) -> bool {
+pub(crate) fn pids_match(registered_pid: u32, reported_pid: u64) -> bool {
     u64::from(registered_pid) == reported_pid
 }
 

@@ -100,6 +100,11 @@ pub enum LocalProfileError {
 ///
 /// Call this only from an explicit "use the local service" action. It replaces
 /// a credential left by an earlier binding for the same profile slot.
+///
+/// # Errors
+///
+/// Returns [`LocalProfileError`] when the service is not trusted for `server`,
+/// or when its credential cannot be written to the secret store.
 pub fn bind_local_service(
     server: ServerId,
     discovered: &DiscoveredLocalService,
@@ -126,6 +131,12 @@ pub fn bind_local_service(
 /// The current registration must still name the bound installation. A
 /// replacement service fails with [`LocalProfileError::TrustChanged`] instead
 /// of silently inheriting local capabilities.
+///
+/// # Errors
+///
+/// Returns [`LocalProfileError::TrustChanged`] when the current registration
+/// does not name the bound installation, and the credential error when the
+/// stored secret cannot be read.
 pub fn load_local_service(
     server: ServerId,
     discovered: &DiscoveredLocalService,

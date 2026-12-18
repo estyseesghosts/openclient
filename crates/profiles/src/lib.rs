@@ -20,7 +20,7 @@ pub use amaretto::{
 };
 pub use attach::{
     after_probe, local_state, plan_attach, probe_reason, AttachRefusal, AttachRequest, AttachStep,
-    LocalState, StartPermission,
+    LocalState, PriorStart, StartPermission,
 };
 pub use backend_amaretto::SocketPathError as AmarettoSocketPathError;
 pub use codex::add_codex_profile;
@@ -58,115 +58,14 @@ pub use transport::SecretString;
 pub use transport::ServerEndpoint;
 pub use transport::TransportSecurity;
 
-/// Validates a caller-supplied alias through identity::ServerAlias (audit
-/// #172). Callers trim first and treat an empty result as "no alias".
-pub(crate) fn validated_alias(value: &str) -> Result<String, ProfileError> {
-    identity::ServerAlias::try_new(value.trim().to_owned())
-        .map(|alias| alias.as_str().to_owned())
-        .map_err(|error| ProfileError::InvalidAlias {
-            reason: error.to_string(),
-        })
-}
+mod alias;
+mod committed_successor;
+mod credentials;
+mod require_opencode;
+mod secret_name;
 
-/// Whether an environment variable name marks a secret value (audit #177).
-///
-/// Matching is per underscore segment, plus the concatenated endings the
-/// old substring list already caught, so widened names like MY_AUTH and
-/// SESSION_COOKIE are refused while legitimate names that merely contain
-/// a marker as part of a longer word (AUTHOR_NAME, KEYSTONE) are not.
-pub(crate) fn is_secret_variable_name(name: &str) -> bool {
-    const SECRET_SEGMENTS: [&str; 12] = [
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "PASSPHRASE",
-        "CREDENTIAL",
-        "CREDENTIALS",
-        "AUTH",
-        "COOKIE",
-        "BEARER",
-        "SESSIONID",
-    ];
-    const SECRET_ENDINGS: [&str; 6] =
-        ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "COOKIE"];
-    let upper = name.to_ascii_uppercase();
-    if upper == "SESSIONID" || upper.contains("SESSION_ID") {
-        return true;
-    }
-    upper
-        .split('_')
-        .filter(|segment| !segment.is_empty())
-        .any(|segment| {
-            SECRET_SEGMENTS.contains(&segment)
-                || SECRET_ENDINGS
-                    .iter()
-                    .any(|ending| segment.len() > ending.len() && segment.ends_with(ending))
-        })
-}
-
-fn require_opencode(
-    store: &storage_redb::Store,
-    server: identity::ServerId,
-) -> Result<(), ProfileError> {
-    if store
-        .profile(server)?
-        .is_some_and(|profile| profile.harness != storage_redb::HarnessKind::OpenCode)
-    {
-        return Err(storage_redb::StorageError::HarnessMismatch.into());
-    }
-    Ok(())
-}
-
-fn is_committed_successor(
-    before: &storage_redb::ProfileSnapshot,
-    after: &storage_redb::ProfileSnapshot,
-    profile: &storage_redb::ServerProfile,
-) -> bool {
-    let previous_generation = before
-        .identity
-        .as_ref()
-        .map_or(0, |identity| identity.generation);
-    after.profile.as_ref() == Some(profile)
-        && after.identity.as_ref().is_some_and(|identity| {
-            identity.harness == profile.harness
-                && previous_generation.checked_add(1) == Some(identity.generation)
-        })
-}
-
-/// Journals the secret a profile write stages and the one it may displace. The
-/// caller holds the profile-operation lock until the write is settled.
-fn journal_credentials(
-    store: &storage_redb::Store,
-    staged: &platform_api::SecretRef,
-    previous: Option<&storage_redb::ServerProfile>,
-) -> Result<(), ProfileError> {
-    let mut references = vec![staged.as_str()];
-    references.extend(previous.and_then(|profile| profile.auth_ref.as_deref()));
-    store.journal_credentials(&references)?;
-    Ok(())
-}
-
-// Only call after a successful profile CAS. A failed delete is surfaced; the
-// profile change has already committed and the journal retries the delete at
-// the next recovery.
-fn delete_displaced_secret(
-    secrets: &dyn platform_api::SecretStore,
-    server: identity::ServerId,
-    previous: Option<&storage_redb::ServerProfile>,
-    current: &storage_redb::ServerProfile,
-) -> Result<(), ProfileError> {
-    if let Some(value) = previous.and_then(|profile| profile.auth_ref.as_ref()) {
-        if current.auth_ref.as_ref() != Some(value) {
-            let reference: platform_api::SecretRef = value
-                .parse()
-                .map_err(|_| ProfileError::InvalidCredentialRef { server })?;
-            if !reference.names_server(server) {
-                return Err(ProfileError::InvalidCredentialRef { server });
-            }
-            secrets.delete(&reference)?;
-        }
-    }
-    Ok(())
-}
+pub(crate) use alias::validated_alias;
+pub(crate) use committed_successor::is_committed_successor;
+pub(crate) use credentials::{delete_displaced_secret, journal_credentials};
+pub(crate) use require_opencode::require_opencode;
+pub(crate) use secret_name::is_secret_variable_name;

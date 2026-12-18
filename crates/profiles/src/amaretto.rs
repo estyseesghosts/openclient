@@ -109,7 +109,7 @@ fn store_amaretto_profile(
         .to_owned();
     let profile = ServerProfile {
         harness: HarnessKind::Amaretto,
-        alias: Some(crate::pairing::unique_alias(store, server, alias)?),
+        alias: Some(crate::pairing::unique_alias(store, server, &alias)?),
         endpoint: String::new(),
         local: true,
         local_installation: None,
@@ -131,6 +131,10 @@ fn store_amaretto_profile(
 
 /// Stores a new Amaretto profile under a fresh identity. Remove it with
 /// crate::unpair_server.
+///
+/// # Errors
+///
+/// Returns the errors of [`add_amaretto_request`] for an empty request.
 pub fn add_amaretto_profile(
     store: &Store,
     socket: &Path,
@@ -149,6 +153,12 @@ pub fn add_amaretto_profile(
 
 /// Stores a new Amaretto profile described by request. Secret-looking
 /// environment variables are refused instead of being persisted.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Amaretto`] when the request is refused, including
+/// when an environment variable looks like a secret, and
+/// [`ProfileError::Storage`] when the profile cannot be written.
 pub fn add_amaretto_request(
     store: &Store,
     request: &AmarettoRequest,
@@ -157,6 +167,10 @@ pub fn add_amaretto_request(
 }
 
 /// Every Amaretto profile, newest first.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the profile records cannot be read.
 pub fn amaretto_profiles(store: &Store) -> Result<Vec<StoredServer>, ProfileError> {
     crate::registry::profiles_of(store, HarnessKind::Amaretto)
 }
@@ -166,6 +180,11 @@ pub fn amaretto_profiles(store: &Store) -> Result<Vec<StoredServer>, ProfileErro
 /// This is the path the daemon itself resolves, so a client that has no saved
 /// profile can find a daemon that is already running. Resolving it starts
 /// nothing, and a path of 100 bytes or longer is an error, never truncated.
+///
+/// # Errors
+///
+/// Returns [`backend_amaretto::SocketPathError`] when the default path is 100
+/// bytes or longer.
 pub fn amaretto_default_socket() -> Result<PathBuf, backend_amaretto::SocketPathError> {
     backend_amaretto::default_socket_path()
 }
@@ -178,6 +197,10 @@ pub fn amaretto_socket_connector(socket: &Path) -> Arc<dyn Connector> {
 
 /// The connector for a stored Amaretto profile, or None when the identity
 /// names none. Building it starts nothing.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the stored profile cannot be read.
 pub fn amaretto_connector(
     store: &Store,
     server: ServerId,

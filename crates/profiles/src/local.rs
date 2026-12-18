@@ -101,6 +101,11 @@ pub struct LocalSourceOption {
 }
 
 /// Discovers the first valid local service registration from either channel.
+///
+/// # Errors
+///
+/// Returns the error of [`discover_all_local_candidates`] when either channel's
+/// registration is malformed, unsafe, or cannot be read.
 pub fn discover_local_candidate() -> Result<Option<LocalCandidate>, ProfileError> {
     let mut candidates = discover_all_local_candidates()?;
     Ok(if candidates.is_empty() {
@@ -114,6 +119,11 @@ pub fn discover_local_candidate() -> Result<Option<LocalCandidate>, ProfileError
 ///
 /// A malformed or unsafe record is reported, not skipped: silently preferring
 /// the other channel could hide a tampered or broken installation.
+///
+/// # Errors
+///
+/// Returns an error when a registration on either channel is malformed or
+/// unsafe, or when its state root cannot be determined or read.
 pub fn discover_all_local_candidates() -> Result<Vec<LocalCandidate>, ProfileError> {
     discover_all_local_candidates_at(None)
 }
@@ -122,6 +132,11 @@ pub fn discover_all_local_candidates() -> Result<Vec<LocalCandidate>, ProfileErr
 ///
 /// Tests use this so a developer machine's real service cannot leak into a
 /// fixture. Production passes `None` and reads the process environment.
+///
+/// # Errors
+///
+/// Returns an error when a registration under `state_root` on either channel
+/// is malformed or unsafe, or when it cannot be read.
 pub fn discover_all_local_candidates_at(
     state_root: Option<&std::path::Path>,
 ) -> Result<Vec<LocalCandidate>, ProfileError> {
@@ -143,6 +158,11 @@ pub fn discover_all_local_candidates_at(
 }
 
 /// Discovers the candidate whose registration source matches `source`.
+///
+/// # Errors
+///
+/// Returns an error when the registration behind `source` is malformed,
+/// unsafe, or cannot be read.
 pub fn discover_local_candidate_for_source(
     source: &LocalRegistrationSource,
 ) -> Result<Option<LocalCandidate>, ProfileError> {
@@ -161,6 +181,11 @@ pub fn discover_local_candidate_for_source(
 ///
 /// Used only to identify the channel of a legacy version 1 profile. A match is
 /// evidence, not trust: the source still has to validate and probe healthy.
+///
+/// # Errors
+///
+/// Returns the error of [`discover_all_local_candidates`] when a registration
+/// is malformed, unsafe, or cannot be read.
 pub fn discover_local_candidate_for_generation(
     service_id: &str,
 ) -> Result<Option<LocalCandidate>, ProfileError> {
@@ -168,6 +193,11 @@ pub fn discover_local_candidate_for_generation(
 }
 
 /// Generation match under an explicit state root.
+///
+/// # Errors
+///
+/// Returns the error of [`discover_all_local_candidates_at`] when a
+/// registration under `state_root` is malformed, unsafe, or cannot be read.
 pub fn discover_local_candidate_for_generation_at(
     service_id: &str,
     state_root: Option<&std::path::Path>,
@@ -320,6 +350,17 @@ pub enum ProfileError {
 }
 
 /// Returns the local profile's `ServerId`, creating and persisting one on first use.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Storage`] when the preference cannot be read or
+/// written, and [`ProfileError::InvalidServerId`] when the stored value is not
+/// a valid identity.
+///
+/// # Panics
+///
+/// Does not panic in practice: the update closure always returns a value, so
+/// the stored value is always present.
 pub fn ensure_local_server_id(store: &Store) -> Result<ServerId, ProfileError> {
     // Audit #162: create-if-absent inside one write transaction, so
     // simultaneous first launches adopt one winner instead of each
@@ -333,6 +374,12 @@ pub fn ensure_local_server_id(store: &Store) -> Result<ServerId, ProfileError> {
 }
 
 /// Discovers the registered local service and resolves `server` against it.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::TrustChanged`] when the stored source no longer
+/// matches the discovered registration, and storage, credential, or binding
+/// errors when the profile or its secret cannot be read or persisted.
 pub fn resolve_local(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -397,6 +444,12 @@ pub fn resolve_local(
 ///
 /// A version 1 profile migrates silently when exactly one healthy source is
 /// plausible; two plausible channels surface [`ProfileError::AmbiguousLegacyLocalSource`].
+///
+/// # Errors
+///
+/// Returns [`ProfileError::AmbiguousLegacyLocalSource`] when two healthy
+/// channels are plausible for a version 1 profile, and the errors of
+/// [`resolve_stored_local_at`] otherwise.
 pub fn resolve_stored_local(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -408,6 +461,13 @@ pub fn resolve_stored_local(
 /// Resolves a local profile under an explicit state root. The root also
 /// rebuilds a migrated profile's stored source path (audit #180); its
 /// channel is preserved.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::TrustChanged`] when the stored source record cannot
+/// be read back, and [`ProfileError::AmbiguousLegacyLocalSource`] when a
+/// legacy record matches more than one channel. Storage, registration, and
+/// credential failures are returned as their own variants.
 pub fn resolve_stored_local_at(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -505,6 +565,13 @@ pub fn resolve_stored_local_at(
 ///
 /// This is the explicit Repair action. It never changes the profile identity
 /// and never runs for an unsafe registration.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::NotBound`] for a manual remote profile,
+/// [`ProfileError::AmbiguousLegacyLocalSource`] when a legacy record cannot be
+/// matched to exactly one healthy channel, and storage, registration, or
+/// credential failures from the rebind.
 pub fn repair_local(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -562,6 +629,12 @@ pub fn repair_local(
 
 /// Explicitly rebinds a local profile to a chosen validated source, preserving
 /// the profile identity and all cached data.
+///
+/// # Errors
+///
+/// Returns storage, registration, or credential failures from discovering the
+/// source, staging its secret, or persisting the new binding. Nothing is
+/// persisted when the rebind fails before the profile write.
 pub fn rebind_local_source(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -590,6 +663,10 @@ pub fn rebind_local_source(
 }
 
 /// Migrates a legacy profile to an explicitly chosen validated source.
+///
+/// # Errors
+///
+/// Returns the errors of [`resolve_local`] for the discovered source.
 pub fn adopt_local_source(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -726,7 +803,7 @@ impl SecretStore for StagedLocalSecret<'_> {
 impl Drop for StagedLocalSecret<'_> {
     fn drop(&mut self) {
         if !self.retained {
-            let _ = self.store.delete(&self.staged);
+            drop(self.store.delete(&self.staged));
         }
     }
 }

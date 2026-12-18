@@ -16,6 +16,13 @@ use crate::registration::{
 use crate::secret::{SecretRef, SecretStore, SecretStoreError, SecretString};
 
 /// Human-readable status for diagnostics, logs and release notes.
+#[cfg_attr(
+    any(windows, target_os = "linux"),
+    expect(
+        unreachable_pub,
+        reason = "re-exported from lib.rs only on targets without a native credential store"
+    )
+)]
 pub const PLATFORM_STATUS: &str =
     "unverified build stub: native credential storage is not implemented or tested on this platform";
 /// A fail-closed stand-in for the Windows Credential Manager adapter.
@@ -30,8 +37,19 @@ pub struct UnverifiedSecretStore {
     _sealed: (),
 }
 
+impl std::fmt::Debug for UnverifiedSecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnverifiedSecretStore")
+            .finish_non_exhaustive()
+    }
+}
+
 impl UnverifiedSecretStore {
     /// Refuses to open because this platform has no tested adapter.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`SecretStoreError`]: this platform has no tested adapter.
     pub fn open() -> Result<Self, SecretStoreError> {
         Err(unsupported())
     }
@@ -58,11 +76,19 @@ impl SecretStore for UnverifiedSecretStore {
 /// store, which this stub refuses, so callers on unverified platforms must
 /// use manual pairing. Keeping the read here stops this helper from
 /// silently diverging from profiles discovery, which works on Unix.
+///
+/// # Errors
+///
+/// Returns the errors of [`state_home`] and of reading the registration file.
 pub fn discover_local_service() -> Result<Option<DiscoveredLocalService>, RegistrationError> {
     discover_first_registered(&state_home()?)
 }
 
 /// Refuses to open external URLs on unverified platforms.
+///
+/// # Errors
+///
+/// Always returns the platform status message, because no URL is opened here.
 pub fn open_external_url(_url: &str) -> Result<(), String> {
     Err(PLATFORM_STATUS.to_owned())
 }

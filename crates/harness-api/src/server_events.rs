@@ -134,6 +134,11 @@ impl ContentUpdate {
     /// to another session (OC-13#13). The message id is the upstream
     /// native id and carries no session, so the session field is
     /// checked against the translated change when there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventMismatch::ChangeSession`] when the translated change
+    /// belongs to another session than `session`.
     pub fn new(
         session: SessionId,
         message: MessageId,
@@ -151,6 +156,11 @@ impl ContentUpdate {
     }
 
     /// Re-checks a literal-built update for session agreement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventMismatch::ChangeSession`] when the translated change
+    /// belongs to another session.
     pub fn validate(&self) -> Result<(), EventMismatch> {
         if let Ok(Some(event)) = &self.event {
             if let Some(key) = event.change().session() {
@@ -688,6 +698,11 @@ pub struct ServerEvent {
 impl ServerEvent {
     /// Builds an event, rejecting content that disagrees with the
     /// change about which session it belongs to (OC-13#13).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventMismatch`] when the content or its change belongs to
+    /// another session.
     pub fn new(
         created: Option<f64>,
         change: ServerChange,
@@ -703,6 +718,11 @@ impl ServerEvent {
     }
 
     /// Re-checks a literal-built event for session agreement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventMismatch`] when the content fails its own check or
+    /// belongs to another session than the change.
     pub fn validate(&self) -> Result<(), EventMismatch> {
         if let Some(content) = &self.content {
             content.validate()?;

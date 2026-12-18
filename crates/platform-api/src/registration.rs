@@ -68,6 +68,11 @@ impl ServiceChannel {
 ///
 /// OpenCode follows the XDG state convention on every platform:
 /// `$XDG_STATE_HOME/opencode`, or `~/.local/state/opencode`.
+///
+/// # Errors
+///
+/// Returns [`RegistrationError::StateDirectoryUnavailable`] when neither
+/// `XDG_STATE_HOME` nor the home directory is set to an absolute path.
 pub fn state_home() -> Result<PathBuf, RegistrationError> {
     // OC-13#5: relative XDG_STATE_HOME or HOME values are invalid
     // (the XDG convention says to ignore them) and must never anchor
@@ -125,6 +130,11 @@ impl ServiceRegistrationFile {
     }
 
     /// Builds the candidate path from the process environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`state_home`] when no absolute state directory is
+    /// available.
     pub fn from_environment(channel: ServiceChannel) -> Result<Self, RegistrationError> {
         Ok(Self::new(state_home()?, channel))
     }
@@ -161,6 +171,14 @@ impl ServiceRegistrationFile {
     /// The OpenCode client treats a missing and a corrupt registration the
     /// same way, but this client keeps them distinct: a corrupt record is a
     /// visible error rather than a silent absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistrationError::UnsafeLocation`] when the directory or the
+    /// record is a link or is not the expected kind of entry, and
+    /// [`RegistrationError::StateDirectoryUnavailable`] when the record path has
+    /// no parent directory. A record that cannot be read or fails validation is
+    /// returned as its own variant.
     pub fn read(&self) -> Result<Option<ServiceRegistration>, RegistrationError> {
         let directory = self
             .path
@@ -267,6 +285,10 @@ impl ServiceRegistrationFile {
     /// it backs (OC-13#2). This is the only public way to obtain a
     /// VerifiedLocalService: provenance is carried by the type, so no
     /// downstream crate can fabricate one from a string literal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::read`].
     pub fn read_verified(
         &self,
     ) -> Result<Option<(ServiceRegistration, VerifiedLocalService)>, RegistrationError> {
@@ -281,6 +303,11 @@ impl ServiceRegistrationFile {
     /// An absent `id` is valid: OpenCode declares the registration identifier
     /// optional and regenerates it on every daemon start. Trust is keyed by the
     /// validated source, not by that transient identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::read`] when the record cannot be read or
+    /// fails validation.
     pub fn discover(&self) -> Result<Option<DiscoveredLocalService>, RegistrationError> {
         let Some(registration) = self.read()? else {
             return Ok(None);

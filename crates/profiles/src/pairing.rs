@@ -150,6 +150,13 @@ impl From<TransportError> for PairError {
 }
 
 /// Pairs, re-pairs or reconnects one server. See the module documentation.
+///
+/// # Errors
+///
+/// Returns [`PairError::InsecureTransport`] for plaintext to a non-loopback
+/// host without permission, the parse error for a malformed link or URL, the
+/// error of a failed pairing-code redemption or server verification, and a
+/// storage or secret error when the profile cannot be stored.
 pub async fn pair(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -193,18 +200,15 @@ pub async fn pair(
     if snapshot.profile != previous {
         return Err(ProfileError::from(storage_redb::StorageError::ProfileChanged).into());
     }
-    let alias = unique_alias(
-        store,
-        server,
-        options
-            .alias
-            .as_deref()
-            .map(str::trim)
-            .filter(|alias| !alias.is_empty())
-            .map(str::to_owned)
-            .or_else(|| previous.as_ref().and_then(|p| p.alias.clone()))
-            .unwrap_or_else(|| default_alias(&endpoint)),
-    )?;
+    let wanted = options
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(str::to_owned)
+        .or_else(|| previous.as_ref().and_then(|p| p.alias.clone()))
+        .unwrap_or_else(|| default_alias(&endpoint));
+    let alias = unique_alias(store, server, &wanted)?;
     let reference = SecretRef::for_binding(server, CredentialSlot::AuthToken);
     let profile = ServerProfile {
         codex: None,
@@ -229,14 +233,19 @@ pub async fn pair(
     // verified, and the credential journal settles on the next
     // recovery. Reporting failure here would claim nothing was
     // stored when it was (OC-13#4).
-    let _ = crate::delete_displaced_secret(secrets, server, previous.as_ref(), &profile);
-    let _ = crate::registry::settle_credentials_locked(store, secrets);
+    drop(crate::delete_displaced_secret(
+        secrets,
+        server,
+        previous.as_ref(),
+        &profile,
+    ));
+    drop(crate::registry::settle_credentials_locked(store, secrets));
     drop(lock);
     let committed = store.profile_snapshot(server).map_err(ProfileError::from)?;
     if !crate::is_committed_successor(&snapshot, &committed, &profile) {
         return Err(ProfileError::from(storage_redb::StorageError::ProfileChanged).into());
     }
-    let _ = crate::select_server(store, server);
+    drop(crate::select_server(store, server));
     Ok(PairOutcome {
         resolved: ResolvedServer::new(
             server,
@@ -293,10 +302,10 @@ pub(crate) fn commit(
     }
     if let Err(error) = write_profile() {
         // Best effort: the original error is the one to report.
-        let _ = match &previous {
+        drop(match &previous {
             Some(previous) => secrets.put(reference, previous),
             None => secrets.delete(reference).map(|_| ()),
-        };
+        });
         return Err(error);
     }
     Ok(())
@@ -370,11 +379,11 @@ fn is_loopback(endpoint: &ServerEndpoint) -> bool {
 pub(crate) fn unique_alias(
     store: &Store,
     server: ServerId,
-    wanted: String,
+    wanted: &str,
 ) -> Result<String, ProfileError> {
     // Audit #172: every alias stored through here is validated, so a
     // newline or oversized label cannot reach the database raw.
-    let wanted = crate::validated_alias(&wanted)?;
+    let wanted = crate::validated_alias(wanted)?;
     let taken: Vec<String> = store
         .profiles()?
         .into_iter()

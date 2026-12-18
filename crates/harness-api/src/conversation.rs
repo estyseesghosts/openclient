@@ -75,6 +75,12 @@ impl Diagnostic {
     pub const MAX_FIELD_BYTES: usize = 4096;
 
     /// Rejects oversized input; callers choose and mark a truncated excerpt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticTooLarge`] when `kind` or `excerpt` exceeds
+    /// [`Self::MAX_FIELD_BYTES`].
+    // xtask-allow(bool-parameter): `truncated` is the serialized `truncated` field of this diagnostic (derive Serialize)
     pub fn new(kind: String, excerpt: String, truncated: bool) -> Result<Self, DiagnosticTooLarge> {
         if kind.len() > Self::MAX_FIELD_BYTES || excerpt.len() > Self::MAX_FIELD_BYTES {
             return Err(DiagnosticTooLarge);
@@ -646,6 +652,11 @@ pub struct ConversationEntry {
 
 impl ConversationEntry {
     /// Reject a message from a different session than the item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForeignMessage`] when `message` belongs to another session
+    /// than `item`.
     pub fn new(
         item: ItemId,
         message: Option<MessageId>,
@@ -715,6 +726,12 @@ pub struct PartId(String);
 
 impl PartId {
     /// Validates a backend-minted part identity without changing its spelling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`identity::IdentityError::Empty`] for an empty value,
+    /// [`identity::IdentityError::TooLong`] above 512 bytes, and
+    /// [`identity::IdentityError::ControlCharacter`] for a control character.
     pub fn try_new(native: impl Into<String>) -> Result<Self, identity::IdentityError> {
         let native = native.into();
         if native.is_empty() {
@@ -756,6 +773,12 @@ pub struct PartTarget {
 }
 
 impl PartTarget {
+    /// Builds a part target, rejecting a message from another session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForeignMessage`] when `message` belongs to another session
+    /// than `item`.
     pub fn new(
         item: ItemId,
         message: Option<MessageId>,
@@ -853,6 +876,12 @@ impl ToolTarget {
     /// Validates the session match and the native tool id (non-empty,
     /// at most 512 bytes, no control characters), the same rules the
     /// other native ids enforce (OC-13#11).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolTargetError::ForeignMessage`] when `message` belongs to
+    /// another session, and [`ToolTargetError::InvalidNative`] when `native`
+    /// breaks the identity rules.
     pub fn new(item: ItemId, message: MessageId, native: String) -> Result<Self, ToolTargetError> {
         if message.session() != item.session() {
             return Err(ToolTargetError::ForeignMessage);
@@ -1042,6 +1071,11 @@ impl ConversationChange {
 
 impl ConversationEvent {
     /// Reject mismatched deduplication and target identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForeignEvent`] when the native event belongs to a different
+    /// session than the change.
     pub fn new(
         native_event: Option<NativeEventId>,
         change: ConversationChange,

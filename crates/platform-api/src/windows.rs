@@ -23,8 +23,19 @@ pub struct WindowsSecretStore {
     store: Arc<CredentialStore>,
 }
 
+impl std::fmt::Debug for WindowsSecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsSecretStore").finish_non_exhaustive()
+    }
+}
+
 impl WindowsSecretStore {
     /// Opens the current user's credential store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError::Unavailable`] when the Windows Credential
+    /// Manager cannot be opened.
     pub fn open() -> Result<Self, SecretStoreError> {
         let store: Arc<CredentialStore> =
             Store::new().map_err(|error| SecretStoreError::Unavailable {
@@ -82,6 +93,10 @@ impl SecretStore for WindowsSecretStore {
 ///
 /// This reads the same records the OpenCode client reads; it never starts,
 /// stops or reconfigures the service.
+///
+/// # Errors
+///
+/// Returns the errors of [`state_home`] and of reading the registration file.
 pub fn discover_local_service() -> Result<Option<DiscoveredLocalService>, RegistrationError> {
     discover_first_registered(&state_home()?)
 }
@@ -90,6 +105,11 @@ pub fn discover_local_service() -> Result<Option<DiscoveredLocalService>, Regist
 ///
 /// This is deliberately the only external-URL capability: callers pass a
 /// constant, never server data or user input. The URL must be HTTP(S).
+///
+/// # Errors
+///
+/// Returns an error for a non-HTTP(S) or overlong URL, and when the browser
+/// process cannot be started.
 pub fn open_external_url(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 {
         return Err("refusing to open a non-HTTP documentation URL".into());
@@ -113,7 +133,7 @@ mod tests {
 
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
-            let _ = self.store.delete(&self.reference);
+            drop(self.store.delete(&self.reference));
         }
     }
 

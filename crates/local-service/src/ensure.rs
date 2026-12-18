@@ -156,6 +156,12 @@ pub struct EnsureCoordinator {
     state: Arc<Mutex<Vec<RunningAttempt>>>,
 }
 
+impl std::fmt::Debug for EnsureCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnsureCoordinator").finish_non_exhaustive()
+    }
+}
+
 impl Default for EnsureCoordinator {
     fn default() -> Self {
         Self::new()
@@ -281,7 +287,8 @@ impl EnsureCoordinator {
         outcome: AttemptOutcome,
     ) {
         let mut running = state.lock().await;
-        let _ = sender.send(Some(outcome));
+        // A waiter may have dropped its receiver; a failed send is not an error here.
+        drop(sender.send(Some(outcome)));
         running.retain(|entry| !Arc::ptr_eq(&entry.sender, sender));
     }
 
@@ -479,8 +486,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(coordinator.is_running().await);
         release.send(()).expect("release");
-        let _ = first.await.expect("first");
-        let _ = second.await.expect("second");
+        drop(first.await.expect("first"));
+        drop(second.await.expect("second"));
         assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
     }
 
@@ -543,7 +550,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(coordinator.is_running().await);
         leader.abort();
-        let _ = leader.await;
+        drop(leader.await);
 
         // A later caller joins the still-running detached attempt instead of
         // waiting on a slot nobody will settle.
@@ -652,7 +659,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         release.send(()).expect("release");
         for task in tasks {
-            let _ = task.await.expect("restart task");
+            drop(task.await.expect("restart task"));
         }
         assert_eq!(runner.restarts.load(Ordering::SeqCst), 1);
         assert_eq!(runner.starts.load(Ordering::SeqCst), 0);
@@ -699,8 +706,8 @@ mod tests {
             "restart must wait"
         );
         release.send(()).expect("release");
-        let _ = start.await.expect("start task");
-        let _ = restart.await.expect("restart task");
+        drop(start.await.expect("start task"));
+        drop(restart.await.expect("restart task"));
         assert_eq!(runner.starts.load(Ordering::SeqCst), 1);
         assert_eq!(runner.restarts.load(Ordering::SeqCst), 1);
     }
@@ -803,8 +810,8 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         release.send(()).expect("release");
-        let _ = leader.await.expect("leader task");
-        let _ = joiner.await.expect("joiner task");
+        drop(leader.await.expect("leader task"));
+        drop(joiner.await.expect("joiner task"));
         assert_eq!(
             runner.starts.load(Ordering::SeqCst),
             2,
@@ -886,6 +893,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_successful_service_command_with_a_pipe_holding_grandchild_returns() {
+        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::TempDir::new().expect("temp dir");
         let script = directory.path().join("opencode");
         // The parent backgrounds a sleeper inheriting both pipes and
@@ -895,7 +903,6 @@ mod tests {
         // assert sits just above that bound, so the pre-fix unbounded
         // join fails this test by waiting out the sleeper.
         std::fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n").expect("script");
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("executable script");
 
@@ -913,6 +920,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_chatty_service_command_is_drained_past_the_capture_cap() {
+        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::TempDir::new().expect("temp dir");
         let script = directory.path().join("opencode");
         std::fs::write(
@@ -920,7 +928,6 @@ mod tests {
             "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'x'\nexit 0\n",
         )
         .expect("script");
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("executable script");
 

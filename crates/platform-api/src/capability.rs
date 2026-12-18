@@ -88,6 +88,10 @@ impl Grant {
     }
 
     /// Refuses an action that the grant does not cover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityDenied`] when the grant does not allow `capability`.
     pub fn require(&self, capability: Capability) -> Result<(), CapabilityDenied> {
         if self.allows(capability) {
             Ok(())

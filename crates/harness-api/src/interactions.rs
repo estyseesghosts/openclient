@@ -67,7 +67,15 @@ impl std::error::Error for PermissionRequestError {}
 impl PermissionRequest {
     /// Builds a request, rejecting empty or duplicated decision lists
     /// and an Always reply with no remember scope (OC-13#13).
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionRequestError`] for an empty or duplicated decision
+    /// list, or an Always reply with no remember scope; see [`Self::validate`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the permission request wire shape"
+    )]
     pub fn new(
         id: PermissionId,
         session_id: SessionId,
@@ -93,6 +101,13 @@ impl PermissionRequest {
     }
 
     /// Rejects a request no valid reply can satisfy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermissionRequestError::NoDecisions`] when no reply is offered,
+    /// [`PermissionRequestError::DuplicateDecision`] when a reply is repeated,
+    /// and [`PermissionRequestError::AlwaysWithoutScope`] when Always has no
+    /// remember scope.
     pub fn validate(&self) -> Result<(), PermissionRequestError> {
         if self.decisions.is_empty() {
             return Err(PermissionRequestError::NoDecisions);

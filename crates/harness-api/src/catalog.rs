@@ -13,6 +13,12 @@ macro_rules! catalog_id {
 
         impl $name {
             /// Validates an identifier without changing its spelling.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`IdentityError::Empty`] for an empty value,
+            /// [`IdentityError::TooLong`] above 512 bytes, and
+            /// [`IdentityError::ControlCharacter`] for a control character.
             pub fn try_new(value: impl Into<String>) -> Result<Self, IdentityError> {
                 let value = value.into();
                 if value.is_empty() {

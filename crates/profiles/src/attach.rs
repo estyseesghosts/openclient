@@ -129,16 +129,25 @@ pub fn plan_attach(request: &AttachRequest, permission: StartPermission) -> Atta
     }
 }
 
+/// Whether this attempt has already run a start or restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PriorStart {
+    /// No start or restart has run in this attempt.
+    NotAttempted,
+    /// A start or restart already ran in this attempt.
+    Attempted,
+}
+
 /// The step after a probe.
 ///
-/// `started` is whether this attempt already ran a start or restart; a
+/// `started` records whether this attempt already ran a start or restart; a
 /// second start is never planned, so a broken service cannot loop.
 #[must_use]
 pub fn after_probe(
     request: &AttachRequest,
     permission: StartPermission,
     state: &LocalState,
-    started: bool,
+    started: PriorStart,
 ) -> AttachStep {
     // Only an explicit ensure or repair may start a process. A plain
     // reconnect of a saved local profile attaches to what is running and
@@ -154,8 +163,8 @@ pub fn after_probe(
         LocalState::Untrusted { reason } => AttachStep::Refuse(AttachRefusal::Untrusted {
             reason: reason.clone(),
         }),
-        LocalState::Starting if !started => AttachStep::WaitAndProbe,
-        LocalState::Starting | LocalState::NotRunning if started => {
+        LocalState::Starting if started == PriorStart::NotAttempted => AttachStep::WaitAndProbe,
+        LocalState::Starting | LocalState::NotRunning if started == PriorStart::Attempted => {
             AttachStep::Refuse(AttachRefusal::StillNotRunning)
         }
         LocalState::NotRunning | LocalState::Starting if may_start => AttachStep::StartLocal,
