@@ -516,10 +516,17 @@ fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview
         if raw.starts_with('\\') {
             continue;
         }
-        // File headers only precede the first hunk. Inside a hunk a line
-        // starting "--" or "++" is removed/added content, not a header.
-        let is_file_header = !seen_hunk && (raw.starts_with("+++") || raw.starts_with("---"));
-        let kind = if is_file_header || raw.starts_with("@@") {
+        // A patch ending in "\n" splits into a trailing "" that is not a row.
+        // A real blank context line is a single space, so it is kept.
+        if raw.is_empty() {
+            continue;
+        }
+        // Before the first hunk, the git preamble is not diff content. Inside
+        // a hunk a line starting "--" or "++" is removed/added content.
+        if !seen_hunk && is_preamble(raw) {
+            continue;
+        }
+        let kind = if raw.starts_with("@@") {
             DiffLineKind::Header
         } else if raw.starts_with('+') {
             additions += 1;
@@ -589,6 +596,15 @@ fn parse_patch(path: Option<String>, patch: &str, numbered: bool) -> DiffPreview
         hidden,
         numbered,
     }
+}
+
+/// Whether a line before the first hunk is patch preamble rather than
+/// content: the `Index:` line, the `=====` separator, and `---`/`+++`.
+fn is_preamble(raw: &str) -> bool {
+    raw.starts_with("Index:")
+        || raw.starts_with("=====")
+        || raw.starts_with("---")
+        || raw.starts_with("+++")
 }
 
 /// Parses `@@ -a[,b] +c[,d] @@`, returning the hunk starts. Both starts and
@@ -793,15 +809,12 @@ mod tests {
             numbered,
             vec![
                 (DiffLineKind::Header, None, None),
-                (DiffLineKind::Header, None, None),
-                (DiffLineKind::Header, None, None),
                 (DiffLineKind::Context, Some(10), Some(20)),
                 (DiffLineKind::Remove, Some(11), None),
                 (DiffLineKind::Add, None, Some(21)),
                 (DiffLineKind::Header, None, None),
                 (DiffLineKind::Context, Some(100), Some(200)),
                 (DiffLineKind::Add, None, Some(201)),
-                (DiffLineKind::Context, Some(101), Some(202)),
             ]
         );
     }
@@ -899,14 +912,43 @@ mod tests {
             numbered,
             vec![
                 (DiffLineKind::Header, None, None),
-                (DiffLineKind::Header, None, None),
-                (DiffLineKind::Header, None, None),
                 (DiffLineKind::Context, Some(10), Some(20)),
                 (DiffLineKind::Remove, Some(11), None),
                 (DiffLineKind::Add, None, Some(21)),
-                (DiffLineKind::Context, Some(12), Some(22)),
             ]
         );
+    }
+
+    #[test]
+    fn patch_preamble_is_dropped_leaving_only_hunk_rows() {
+        let patch = "Index: src/lib.rs\n===================================================================\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,2 +10,2 @@\n-old\n+new\n ctx\n";
+        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let kinds: Vec<(DiffLineKind, &str)> = diff
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (DiffLineKind::Header, "@@ -10,2 +10,2 @@"),
+                (DiffLineKind::Remove, "-old"),
+                (DiffLineKind::Add, "+new"),
+                (DiffLineKind::Context, " ctx"),
+            ]
+        );
+        assert_eq!((diff.additions, diff.deletions), (1, 1));
+    }
+
+    #[test]
+    fn trailing_newline_adds_no_empty_row_and_blank_context_is_kept() {
+        // " " is a real empty context line; the final "\n" is not a row.
+        let patch = "@@ -1,3 +1,3 @@\n a\n \n-b\n+c\n";
+        let diff = edit_diff(&server_patch_tool(patch)).expect("diff");
+        let texts: Vec<&str> = diff.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, vec!["@@ -1,3 +1,3 @@", " a", " ", "-b", "+c"]);
+        assert!(diff.lines.iter().all(|line| !line.text.is_empty()));
+        assert_eq!(diff.hidden, 0);
     }
 
     #[test]
