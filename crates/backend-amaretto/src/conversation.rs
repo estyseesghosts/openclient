@@ -495,6 +495,7 @@ fn tool_part(
     metadata: DataValue,
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
+        delegate: None,
         title: None,
         summary: None,
         kind: tool_kind(original_name),
@@ -557,6 +558,7 @@ fn assistant_entry(
                     },
                 };
                 ContentPart::Tool(Box::new(ToolCall {
+                    delegate: None,
                     title: None,
                     summary: None,
                     kind: tool_kind(name),
@@ -692,6 +694,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         ],
     );
     ToolCall {
+        delegate: None,
         title: Some(payload.ui.title.clone()).filter(|value| !value.is_empty()),
         summary: None,
         kind: tool_kind(&payload.name),
@@ -739,6 +742,7 @@ fn settle_script_child(
             .collect::<Vec<_>>(),
     );
     let mut child = ToolCall {
+        delegate: None,
         title: None,
         summary: None,
         kind: tool_kind(&payload.name),
@@ -1150,6 +1154,7 @@ impl<'a> Projector<'a> {
                 .collect::<Vec<_>>(),
         );
         let mut tool = ToolCall {
+            delegate: None,
             title: None,
             summary: None,
             kind: tool_kind(&payload.name),

@@ -33,10 +33,10 @@ pub use catalog::{
 pub use conversation::{
     AssistantContent, BackgroundOutcome, BackgroundResult, CompactionContent, CompactionReason,
     CompactionStatus, ContentError, ContentPart, ConversationChange, ConversationEntry,
-    ConversationEvent, ConversationTime, DataValue, Diagnostic, DiagnosticTooLarge, EntryContent,
-    FinishReason, ForeignEvent, ForeignMessage, ObservedModel, PartId, PartTarget, ShellOutput,
-    ShellStatus, SystemMarker, TextKind, ToolCall, ToolContent, ToolKind, ToolOutput, ToolState,
-    ToolTarget, ToolTargetError, TurnOutcome, Usage, BACKGROUND_RESULT_DESCRIPTION,
+    ConversationEvent, ConversationTime, DataValue, DelegateLaunch, Diagnostic, DiagnosticTooLarge,
+    EntryContent, FinishReason, ForeignEvent, ForeignMessage, ObservedModel, PartId, PartTarget,
+    ShellOutput, ShellStatus, SystemMarker, TextKind, ToolCall, ToolContent, ToolKind, ToolOutput,
+    ToolState, ToolTarget, ToolTargetError, TurnOutcome, Usage, BACKGROUND_RESULT_DESCRIPTION,
 };
 
 pub use backend::AttachmentKind;

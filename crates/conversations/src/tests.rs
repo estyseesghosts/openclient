@@ -565,6 +565,7 @@ fn tool_children_replace_the_parent_and_stale_targets_error() {
         ))
         .unwrap();
     let child = harness_api::ToolCall {
+        delegate: None,
         title: None,
         summary: None,
         kind: harness_api::ToolKind::Read,

@@ -293,6 +293,20 @@ pub enum ToolKind {
     Other,
 }
 
+/// How a delegate launch ran, as the adapter read it from the harness. A
+/// background launch returns as soon as the child starts, so the launch's own
+/// state says nothing about the child's work; the child session is what a
+/// later background result is keyed by.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DelegateLaunch {
+    /// The child session the launch started, when the harness reports one
+    /// on the launch itself.
+    pub child_session: Option<String>,
+    /// Whether the launch returned while the child keeps running. A blocking
+    /// launch is `false` and its tool state is the whole story.
+    pub background: bool,
+}
+
 /// The tool id is scoped to its containing message, not globally unique.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolCall {
@@ -325,6 +339,10 @@ pub struct ToolCall {
     /// settles; `None` when the harness sends none.
     #[serde(default)]
     pub summary: Option<String>,
+    /// How a delegate launch ran. `None` for every other call, and for
+    /// delegate calls from older persisted data.
+    #[serde(default)]
+    pub delegate: Option<DelegateLaunch>,
 }
 
 /// Vector order is native part order; no sorting by content kind is permitted.
@@ -1091,6 +1109,7 @@ mod tests {
 
     fn tool_call(id: &str, children: Vec<ToolCall>) -> ToolCall {
         ToolCall {
+            delegate: None,
             title: None,
             summary: None,
             kind: ToolKind::Code,

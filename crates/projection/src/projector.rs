@@ -1838,6 +1838,7 @@ mod tests {
         children: Vec<harness_api::ToolCall>,
     ) -> harness_api::ToolCall {
         harness_api::ToolCall {
+            delegate: None,
             title: None,
             summary: None,
             kind,

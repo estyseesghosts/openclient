@@ -752,6 +752,7 @@ impl ConversationStore {
             return Err(ConversationError::OrdinalTooLarge);
         }
         assistant.parts.push(ContentPart::Tool(Box::new(ToolCall {
+            delegate: None,
             title: None,
             summary: None,
             kind,

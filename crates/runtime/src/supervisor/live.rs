@@ -790,6 +790,7 @@ mod tests {
             &live_tool_output("toolu_1", "half the output"),
         );
         let tool = harness_api::ToolCall {
+            delegate: None,
             title: None,
             summary: None,
             kind: harness_api::ToolKind::Shell,

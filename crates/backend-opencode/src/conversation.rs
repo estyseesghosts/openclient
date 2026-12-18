@@ -290,6 +290,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 break;
             }
             children.push(domain::ToolCall {
+                delegate: None,
                 title: None,
                 summary: None,
                 kind: tool_kind(tool_name),
@@ -332,6 +333,24 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
     }
 }
 
+/// A delegate launch's typed launch facts. OpenCode reports a background
+/// child through the launch's metadata: `status` stays `running` until the
+/// child finishes, and `sessionID` names the child session. Other tool kinds
+/// have no launch facts.
+fn delegate_launch(kind: domain::ToolKind, metadata: &Value) -> Option<domain::DelegateLaunch> {
+    if kind != domain::ToolKind::Delegate {
+        return None;
+    }
+    let status = metadata.get("status").and_then(Value::as_str);
+    Some(domain::DelegateLaunch {
+        child_session: metadata
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        background: status.is_some_and(|status| status != "completed"),
+    })
+}
+
 /// The metadata a settled or running tool state carries, or `Null` when the
 /// state has none. Streaming and unknown states carry no metadata.
 fn state_metadata(state: &wire::ToolState) -> Value {
@@ -355,7 +374,9 @@ fn tool(
         wire::ToolState::Error(state) => state.metadata.clone(),
         wire::ToolState::Streaming { .. } | wire::ToolState::Unknown => Value::Null,
     });
-    let changes = crate::session_values::tool_changes(&state_metadata(&value.state));
+    let metadata = state_metadata(&value.state);
+    let delegate = delegate_launch(tool_kind(&value.name), &metadata);
+    let changes = crate::session_values::tool_changes(&metadata);
     let raw_state = raw.and_then(|raw| raw.get("state"));
     let state = match value.state {
         wire::ToolState::Streaming { input } => domain::ToolState::Streaming { input },
@@ -396,6 +417,7 @@ fn tool(
     };
     Ok((
         domain::ToolCall {
+            delegate,
             title: None,
             summary: None,
             kind: tool_kind(&value.name),
@@ -2297,6 +2319,31 @@ mod audit_regressions {
             events[1].change(),
             domain::ConversationChange::ToolSucceeded { .. }
         ));
+    }
+
+    #[test]
+    fn delegate_launch_reads_the_child_session_and_background_status() {
+        let running = json!({"status": "running", "sessionID": "ses_child"});
+        assert_eq!(
+            delegate_launch(domain::ToolKind::Delegate, &running),
+            Some(domain::DelegateLaunch {
+                child_session: Some("ses_child".to_owned()),
+                background: true,
+            })
+        );
+        let finished = json!({"status": "completed", "sessionID": "ses_child"});
+        assert_eq!(
+            delegate_launch(domain::ToolKind::Delegate, &finished),
+            Some(domain::DelegateLaunch {
+                child_session: Some("ses_child".to_owned()),
+                background: false,
+            })
+        );
+        assert_eq!(
+            delegate_launch(domain::ToolKind::Read, &running),
+            None,
+            "only delegate calls carry launch facts"
+        );
     }
 
     #[test]
