@@ -265,6 +265,12 @@ impl Projection {
                 if self.items.get(index).is_none() {
                     return self.rebuild_items();
                 }
+                // A background result or a launch group depends on other
+                // items, so an update to either is joined by a full rebuild.
+                // Every other update stays incremental.
+                if needs_background_join(&item) {
+                    return self.rebuild_items();
+                }
                 if item.content_rev != self.items[index].content_rev {
                     published.updated.push(item.id.clone());
                     self.items[index] = item;
@@ -300,7 +306,7 @@ impl Projection {
             flat.extend(entry.rows.iter().cloned());
         }
         let merged = flat;
-        let next_items: Vec<Arc<TranscriptItem>> = merged
+        let mut next_items: Vec<Arc<TranscriptItem>> = merged
             .into_iter()
             .map(|item| {
                 match self
@@ -313,6 +319,7 @@ impl Projection {
                 }
             })
             .collect();
+        join_background(&mut next_items);
 
         let mut changes = ChangeSet::default();
         let same_shape = next_items.len() == self.items.len()
@@ -805,16 +812,7 @@ fn tool_group(
         .rev()
         .find(|child| child.status == ItemStatus::Running)
         .map_or_else(String::new, |child| child.label.clone());
-    let status = if children
-        .iter()
-        .any(|child| child.status == ItemStatus::Running)
-    {
-        ItemStatus::Running
-    } else if children.iter().any(ToolChild::failed) {
-        ItemStatus::Failed
-    } else {
-        ItemStatus::Completed
-    };
+    let status = group_status(&children);
     let mut material = vec![
         heading.clone(),
         body.clone(),
@@ -871,6 +869,104 @@ fn tool_group(
         exit_code: None,
         shell_end: None,
         marker: None,
+    }
+}
+
+/// The status a tool group reads as from its children: running while any child
+/// runs, failed when one failed, completed otherwise.
+fn group_status(children: &[ToolChild]) -> ItemStatus {
+    if children
+        .iter()
+        .any(|child| child.status == ItemStatus::Running)
+    {
+        ItemStatus::Running
+    } else if children.iter().any(ToolChild::failed) {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Completed
+    }
+}
+
+/// Whether an item takes part in the background join: a background result, or a
+/// tool group holding a background launch.
+fn needs_background_join(item: &TranscriptItem) -> bool {
+    item.background.is_some()
+        || (item.kind == ItemKind::ToolGroup
+            && item
+                .children
+                .iter()
+                .any(|child| background_launch_session(child).is_some()))
+}
+
+/// The child session of a background launch whose call settled but whose child
+/// may still run. `None` for any other child, including a blocking launch and a
+/// launch that names no child session.
+fn background_launch_session(child: &ToolChild) -> Option<String> {
+    let launch = child.delegate.as_ref()?;
+    if !launch.background || child.status != ItemStatus::Completed {
+        return None;
+    }
+    launch.child_session.clone()
+}
+
+/// The status each child session's latest background result reports. Items are
+/// in transcript order, so a later result replaces an earlier one.
+fn background_outcomes(
+    items: &[Arc<TranscriptItem>],
+) -> std::collections::HashMap<String, ItemStatus> {
+    let mut outcomes = std::collections::HashMap::new();
+    for item in items {
+        let Some(result) = &item.background else {
+            continue;
+        };
+        let Some(session) = &result.session else {
+            continue;
+        };
+        outcomes.insert(
+            session.clone(),
+            crate::tools::background_status(&result.outcome),
+        );
+    }
+    outcomes
+}
+
+/// Settles each background launch in a tool group by the latest background
+/// result for its child session, then recomputes the group's status and content
+/// revision, so the group item agrees with the rows that show its children. A
+/// launch with no result yet stays running.
+fn join_background(items: &mut [Arc<TranscriptItem>]) {
+    let outcomes = background_outcomes(items);
+    for item in items.iter_mut() {
+        if item.kind != ItemKind::ToolGroup
+            || !item
+                .children
+                .iter()
+                .any(|child| background_launch_session(child).is_some())
+        {
+            continue;
+        }
+        let group = Arc::make_mut(item);
+        let mut changed = false;
+        for child in &mut group.children {
+            let Some(session) = background_launch_session(child) else {
+                continue;
+            };
+            let status = outcomes
+                .get(&session)
+                .copied()
+                .unwrap_or(ItemStatus::Running);
+            if child.status != status {
+                child.status = status;
+                changed = true;
+            }
+        }
+        if changed {
+            group.status = group_status(&group.children);
+            group.content_rev = fingerprint(&[
+                &group.content_rev.to_string(),
+                &format!("{:?}", group.status),
+            ]);
+        }
     }
 }
 
@@ -2255,6 +2351,80 @@ mod tests {
             marker: None,
         });
         assert_eq!(system_entry[0].marker, None);
+    }
+
+    /// A settled background launch, projected as its tool group item.
+    fn settled_background_launch(child_session: &str) -> Vec<TranscriptItem> {
+        let mut launch = domain_tool(
+            harness_api::ToolKind::Delegate,
+            "launch",
+            "agent",
+            completed_state(),
+            Vec::new(),
+        );
+        launch.delegate = Some(harness_api::DelegateLaunch {
+            child_session: Some(child_session.to_owned()),
+            background: true,
+        });
+        project_single_tool(launch)
+    }
+
+    /// A background result notice for `child_session`, as the adapter types it.
+    fn background_notice(
+        child_session: &str,
+        outcome: harness_api::BackgroundOutcome,
+    ) -> Arc<TranscriptItem> {
+        let mut notice = settled_background_launch(child_session).remove(0);
+        notice.kind = ItemKind::System;
+        notice.children = Vec::new();
+        notice.background = Some(harness_api::BackgroundResult {
+            agent: "scout".into(),
+            session: Some(child_session.into()),
+            outcome,
+            summary: None,
+        });
+        Arc::new(notice)
+    }
+
+    /// The group status and its child's status after joining the given notices.
+    fn joined_launch(outcomes: Vec<harness_api::BackgroundOutcome>) -> (ItemStatus, ItemStatus) {
+        let mut items: Vec<Arc<TranscriptItem>> = settled_background_launch("ses_child")
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        for outcome in outcomes {
+            items.push(background_notice("ses_child", outcome));
+        }
+        join_background(&mut items);
+        let group = items
+            .iter()
+            .find(|item| item.kind == ItemKind::ToolGroup)
+            .expect("the launch projects as a tool group");
+        (group.status, group.children[0].status)
+    }
+
+    #[test]
+    fn a_background_group_reads_as_its_child_does() {
+        use harness_api::BackgroundOutcome;
+        let busy = joined_launch(Vec::new());
+        assert_eq!(
+            busy,
+            (ItemStatus::Running, ItemStatus::Running),
+            "a busy child keeps the group item and its row running"
+        );
+        let finished = joined_launch(vec![BackgroundOutcome::Succeeded]);
+        assert_eq!(finished, (ItemStatus::Completed, ItemStatus::Completed));
+        let failed = joined_launch(vec![BackgroundOutcome::Failed]);
+        assert_eq!(failed, (ItemStatus::Failed, ItemStatus::Failed));
+        let reported_later = joined_launch(vec![
+            BackgroundOutcome::Failed,
+            BackgroundOutcome::Succeeded,
+        ]);
+        assert_eq!(
+            reported_later,
+            (ItemStatus::Completed, ItemStatus::Completed),
+            "the latest result for the child wins"
+        );
     }
 
     #[test]
