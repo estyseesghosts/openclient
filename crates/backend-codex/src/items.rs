@@ -162,7 +162,7 @@ fn tool(
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
         delegate: None,
-        input_target: Default::default(),
+        input_target: harness_api::ToolInputTarget::from_state(&state),
         title: None,
         summary: None,
         kind,

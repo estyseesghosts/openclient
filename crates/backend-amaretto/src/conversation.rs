@@ -496,7 +496,7 @@ fn tool_part(
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
         delegate: None,
-        input_target: Default::default(),
+        input_target: harness_api::ToolInputTarget::from_input(&input),
         title: None,
         summary: None,
         kind: tool_kind(original_name),
@@ -560,7 +560,7 @@ fn assistant_entry(
                 };
                 ContentPart::Tool(Box::new(ToolCall {
                     delegate: None,
-                    input_target: Default::default(),
+                    input_target: harness_api::ToolInputTarget::from_state(&state),
                     title: None,
                     summary: None,
                     kind: tool_kind(name),
@@ -708,7 +708,10 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
     );
     ToolCall {
         delegate: None,
-        input_target: Default::default(),
+        input_target: harness_api::ToolInputTarget::from_input(&synthesized_input(
+            &canonical_name(&payload.name),
+            &payload.ui.summary,
+        )),
         title: Some(payload.ui.title.clone()).filter(|value| !value.is_empty()),
         summary: None,
         kind: tool_kind(&payload.name),
@@ -757,7 +760,7 @@ fn settle_script_child(
     );
     let mut child = ToolCall {
         delegate: None,
-        input_target: Default::default(),
+        input_target: harness_api::ToolInputTarget::from_input(&synthesized),
         title: None,
         summary: None,
         kind: tool_kind(&payload.name),
@@ -1188,7 +1191,7 @@ impl<'a> Projector<'a> {
         );
         let mut tool = ToolCall {
             delegate: None,
-            input_target: Default::default(),
+            input_target: harness_api::ToolInputTarget::from_input(&input),
             title: None,
             summary: None,
             kind: tool_kind(&payload.name),
