@@ -233,6 +233,10 @@ impl ExecutionResult {
 pub enum DiagnosticKind {
     /// The server sent an event kind this build does not recognize.
     UnknownEvent,
+    /// An adapter reported a session-scoped diagnostic while that session had
+    /// no loaded view, so it is kept on the connection rather than the
+    /// transcript.
+    SessionDiagnostic,
     /// The server sent an info or warning notice. Errors are never filed
     /// here; they become the connection's last error instead.
     DaemonNotice,

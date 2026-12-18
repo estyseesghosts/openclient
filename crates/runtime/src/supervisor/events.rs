@@ -217,7 +217,7 @@ impl Actor {
                 self.publish();
             } else {
                 let text = format!("session diagnostic: {}", diagnostic.kind());
-                self.push_diagnostic(DiagnosticKind::UnknownEvent, text, created_ms);
+                self.push_diagnostic(DiagnosticKind::SessionDiagnostic, text, created_ms);
             }
             return;
         }
