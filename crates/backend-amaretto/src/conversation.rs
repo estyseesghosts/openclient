@@ -454,6 +454,7 @@ fn tool_part(
     metadata: DataValue,
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
+        kind: Default::default(),
         id: native_id,
         name: canonical_name(original_name),
         executed: false,
@@ -492,6 +493,7 @@ fn assistant_entry(
                     },
                 };
                 ContentPart::Tool(Box::new(ToolCall {
+                    kind: Default::default(),
                     id: id.clone(),
                     name: canonical_name(name),
                     executed: false,
@@ -620,6 +622,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         ],
     );
     ToolCall {
+        kind: Default::default(),
         id: synthetic.to_owned(),
         name: canonical_name(&payload.name),
         executed: true,
@@ -666,6 +669,7 @@ fn settle_script_child(
             .collect::<Vec<_>>(),
     );
     let mut child = ToolCall {
+        kind: Default::default(),
         id: synthetic.to_owned(),
         name: canonical_name(&payload.name),
         executed: false,
@@ -1014,6 +1018,7 @@ impl<'a> Projector<'a> {
                 .collect::<Vec<_>>(),
         );
         let mut tool = ToolCall {
+            kind: Default::default(),
             id: synthetic.clone(),
             name: canonical_name(&payload.name),
             executed: true,

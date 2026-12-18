@@ -245,11 +245,44 @@ pub enum ToolState {
     Unknown(Option<Diagnostic>),
 }
 
+/// Harness-independent category of a tool call. Each backend adapter sets it
+/// from its own tool vocabulary; consumers read it and never inspect `name`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ToolKind {
+    /// Reads file or resource contents (for example `read`, `view`).
+    Read,
+    /// Searches or lists files or content (for example `grep`, `glob`, `ls`).
+    Search,
+    /// Modifies existing content in place (for example `edit`, `patch`).
+    Edit,
+    /// Writes a whole file, creating or overwriting it (for example `write`).
+    Write,
+    /// Runs a shell command (for example `bash`, `shell`).
+    Shell,
+    /// Fetches or searches the web (for example `webfetch`, `websearch`).
+    Web,
+    /// Starts or drives a sub-agent or delegated task (for example `task`).
+    Delegate,
+    /// Runs a script or code-mode program (for example `execute`).
+    Code,
+    /// Reads or updates the agent's todo or plan list.
+    Todo,
+    /// Any tool the adapter cannot place in another variant. Also the default
+    /// for persisted data written before tool kinds existed.
+    #[default]
+    Other,
+}
+
 /// The tool id is scoped to its containing message, not globally unique.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolCall {
     pub id: String,
+    /// Upstream tool name, kept for display and provenance. Do not classify
+    /// behaviour from it; use `kind`.
     pub name: String,
+    /// Typed category set by the backend adapter.
+    #[serde(default)]
+    pub kind: ToolKind,
     pub executed: bool,
     pub state: ToolState,
     pub time: ConversationTime,
@@ -838,6 +871,7 @@ mod tests {
 
     fn tool_call(id: &str, children: Vec<ToolCall>) -> ToolCall {
         ToolCall {
+            kind: Default::default(),
             id: id.into(),
             name: "execute".into(),
             executed: true,

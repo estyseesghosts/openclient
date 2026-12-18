@@ -510,6 +510,7 @@ mod tests {
 
         fn tool(name: &str, children: Vec<ToolCall>) -> ToolCall {
             ToolCall {
+                kind: Default::default(),
                 id: format!("call-{name}"),
                 name: name.into(),
                 executed: true,

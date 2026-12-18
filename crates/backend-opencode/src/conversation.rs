@@ -286,6 +286,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 break;
             }
             children.push(domain::ToolCall {
+                kind: Default::default(),
                 id: format!("{parent_id}/call-{index}"),
                 name: tool_name.to_owned(),
                 executed,
@@ -353,6 +354,7 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
             // `children.len()`-based `call-` id could collide with a
             // surviving derived row.
             children.push(domain::ToolCall {
+                kind: Default::default(),
                 id: format!("{parent_id}/file-{synthetic_index}"),
                 name: "edit".to_owned(),
                 executed: true,
@@ -545,6 +547,7 @@ fn tool(
     };
     Ok((
         domain::ToolCall {
+            kind: Default::default(),
             id: value.id,
             name: value.name,
             executed: value.executed,

@@ -779,6 +779,7 @@ mod tests {
 
     fn edit(name: &str, input: Value) -> ToolCall {
         ToolCall {
+            kind: Default::default(),
             id: "tool_1".into(),
             name: name.into(),
             executed: true,
@@ -992,6 +993,7 @@ mod tests {
     #[test]
     fn a_failed_edit_keeps_its_error_text_instead_of_the_diff_summary() {
         let tool = ToolCall {
+            kind: Default::default(),
             id: "tool_2".into(),
             name: "edit".into(),
             executed: true,

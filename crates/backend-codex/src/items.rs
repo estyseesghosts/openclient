@@ -147,6 +147,7 @@ fn tool_state(
 
 fn tool(id: String, name: String, state: ToolState, time: ConversationTime) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
+        kind: Default::default(),
         id,
         name,
         executed: false,

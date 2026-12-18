@@ -1953,6 +1953,7 @@ mod tests {
         children: Vec<harness_api::ToolCall>,
     ) -> harness_api::ToolCall {
         harness_api::ToolCall {
+            kind: Default::default(),
             id: id.into(),
             name: name.into(),
             executed: true,
@@ -2869,6 +2870,7 @@ mod tests {
 
     fn mcp_tool(name: &str) -> ContentPart {
         ContentPart::Tool(Box::new(harness_api::ToolCall {
+            kind: Default::default(),
             id: format!("call-{name}"),
             name: name.into(),
             executed: true,

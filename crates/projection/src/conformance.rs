@@ -76,6 +76,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
     };
     let tool = |id: &str, name: &str, key: &str, value: &str, output: &str, created, completed| {
         ContentPart::Tool(Box::new(ToolCall {
+            kind: Default::default(),
             id: id.into(),
             name: name.into(),
             executed: true,

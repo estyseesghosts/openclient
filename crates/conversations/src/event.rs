@@ -764,6 +764,7 @@ impl ConversationStore {
             return Err(ConversationError::OrdinalTooLarge);
         }
         assistant.parts.push(ContentPart::Tool(Box::new(ToolCall {
+            kind: Default::default(),
             id: target.native().into(),
             name: name.into(),
             executed: false,
