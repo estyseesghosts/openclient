@@ -91,6 +91,8 @@ pub struct FakeConfig {
     pub forms: HashMap<String, Vec<Value>>,
     /// Location-owned forms keyed by directory.
     pub location_forms: HashMap<String, Vec<Value>>,
+    /// Directories whose location-owned form list answers 404, as OpenCode does for a stale project.
+    pub dead_locations: Vec<String>,
     /// MCP servers reported by `GET /api/mcp`.
     pub mcp_servers: Vec<Value>,
     /// Whether `GET /api/experimental/usage/limits` reports a null allowance.
@@ -234,6 +236,7 @@ impl Default for FakeConfig {
             permissions: HashMap::new(),
             forms: HashMap::new(),
             location_forms: HashMap::new(),
+            dead_locations: Vec::new(),
             mcp_servers: Vec::new(),
             usage_limits_null: false,
             inbox: HashMap::new(),
@@ -758,6 +761,8 @@ pub struct StateData {
     pub message_reads: Vec<String>,
     /// Session IDs of job-list reads, in arrival order.
     pub job_reads: Vec<String>,
+    /// Directories of location-owned form-list reads, in arrival order.
+    pub location_form_reads: Vec<String>,
     /// Session IDs of interrupt calls, in arrival order.
     pub interrupted_sessions: Vec<String>,
     /// Single-session reads received, by upstream session ID.
@@ -961,6 +966,7 @@ impl FakeServer {
                 inbox_reads: Vec::new(),
                 message_reads: Vec::new(),
                 job_reads: Vec::new(),
+                location_form_reads: Vec::new(),
                 interrupted_sessions: Vec::new(),
                 session_reads: Vec::new(),
                 session_list_reads: 0,
@@ -2892,12 +2898,17 @@ async fn list_location_forms(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    let state = delay_and_relock(&shared, state).await;
+    let mut state = delay_and_relock(&shared, state).await;
     let directory = query
         .get("location[directory]")
         .or_else(|| query.get("location%5Bdirectory%5D"))
         .cloned()
         .unwrap_or_default();
+    state.location_form_reads.push(directory.clone());
+    if state.config.dead_locations.contains(&directory) {
+        drop(state);
+        return not_found("LocationNotFoundError", "directory", &directory, &directory);
+    }
     let items = state
         .config
         .location_forms

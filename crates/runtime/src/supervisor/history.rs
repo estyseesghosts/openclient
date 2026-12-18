@@ -222,12 +222,26 @@ impl Actor {
 
         self.request_inbox(client.clone(), key.clone());
         self.request_goal(key.clone());
-        self.request_jobs(key.clone());
+        // The detail subscription that precedes a selection has already asked
+        // for this session's job list; a second request would only queue a
+        // repeat of it behind the in-flight read.
+        if !self.jobs.in_flight.contains_key(&key) {
+            self.request_jobs(key.clone());
+        }
         self.request_history_tail(key);
     }
 
     pub(super) fn request_history_tail(&mut self, session: SessionKey) {
-        if self.requests.history_tails.contains_key(&session) {
+        if let Some(view) = self.conversation.view_for(&session) {
+            if self.requests.history_tails.contains_key(&session) {
+                // A read for a view that never loaded is already the first
+                // page this open needs; only a loaded view wants a refresh.
+                if view.history_loaded {
+                    self.requests.history_dirty.insert(session);
+                }
+                return;
+            }
+        } else if self.requests.history_tails.contains_key(&session) {
             self.requests.history_dirty.insert(session);
             return;
         }
@@ -244,7 +258,7 @@ impl Actor {
         let id = self.next_request();
         self.requests.history_tails.insert(session.clone(), id);
         let request_session = session;
-        self.spawn_bulk_request(id, async move {
+        let read = async move {
             let result = list_message_page_bounded(client, request_session.clone(), None).await;
             Completion::HistoryTail {
                 epoch,
@@ -254,7 +268,14 @@ impl Actor {
                 ticket,
                 result,
             }
-        });
+        };
+        // The transcript's own page must not queue behind catalog, location
+        // and pending-input sweeps that share the bulk pool. Fall back to the
+        // bulk pool only when the urgent pool has no free slot.
+        match self.admit_urgent() {
+            Some(slot) => self.spawn_urgent_request(id, slot, read),
+            None => self.spawn_bulk_request(id, read),
+        }
     }
 
     /// Refresh one already resident view without changing the selected route.
@@ -465,7 +486,14 @@ impl Actor {
                     || !materialized
                 {
                     self.requests.history_tails.remove(&session);
-                    if self.requests.history_dirty.remove(&session) {
+                    // A discarded read leaves an unloaded view without its
+                    // first page, so it must be read again even when nothing
+                    // marked it dirty.
+                    let unloaded = self
+                        .conversation
+                        .view_for(&session)
+                        .is_some_and(|view| !view.history_loaded);
+                    if self.requests.history_dirty.remove(&session) || unloaded {
                         self.request_history_tail(session);
                     }
                     return;

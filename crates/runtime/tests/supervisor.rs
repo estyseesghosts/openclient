@@ -8208,3 +8208,105 @@ async fn a_decode_failure_redials_instead_of_parking() {
         .await
         .expect("shutdown");
 }
+
+/// Opening a session reads its first history page once and applies it. The
+/// detail subscription that precedes the selection must not be discarded by
+/// the selection, and the open must not repeat the job list it already asked for.
+#[tokio::test]
+async fn opening_a_thread_reads_its_first_page_and_job_list_once() {
+    let fake = FakeServer::start(fake_config()).await.expect("fake server");
+    let server = ServerId::new();
+    let key = SessionKey::new(
+        server,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let handle = runtime::spawn(config(&fake, server, None));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 1
+    })
+    .await;
+
+    let _view = handle
+        .subscribe_session(key.clone())
+        .await
+        .expect("subscribe to the session");
+    handle
+        .send(ServerCommand::OpenSession(key.clone()))
+        .await
+        .expect("open the session");
+    wait_for(&mut updates, |snapshot| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| active.key == key && !active.items.is_empty())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.request_stats().in_flight != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("open settles");
+
+    let state = fake.state();
+    let state = state.lock().await;
+    assert_eq!(
+        read_count(&state.message_reads, "ses_shared"),
+        1,
+        "opening a thread must read its first page exactly once"
+    );
+    assert_eq!(
+        read_count(&state.job_reads, "ses_shared"),
+        1,
+        "opening a thread must read its job list exactly once"
+    );
+}
+
+/// A location the server answers 404 is queried once per connection, however
+/// many session-list refreshes run. Re-asking it on every refresh made each
+/// refresh pay the slow miss again.
+#[tokio::test]
+async fn a_dead_location_is_queried_once_per_connection() {
+    let mut config_fake = fake_config();
+    let mut dead = config_fake.sessions[0].clone();
+    dead["id"] = json!("ses_dead");
+    dead["location"] = json!({"directory": "/srv/gone"});
+    config_fake.sessions.push(dead);
+    config_fake.dead_locations.push("/srv/gone".into());
+    let fake = FakeServer::start(config_fake).await.expect("fake server");
+    let server = ServerId::new();
+    let handle = runtime::spawn(config(&fake, server, None));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 2
+    })
+    .await;
+
+    for _ in 0..3 {
+        handle
+            .send(ServerCommand::Refresh)
+            .await
+            .expect("refresh the catalog");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while handle.request_stats().in_flight != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refresh settles");
+    }
+
+    let state = fake.state();
+    let state = state.lock().await;
+    assert_eq!(
+        read_count(&state.location_form_reads, "/srv/gone"),
+        1,
+        "a 404 location must not be re-queried on every refresh"
+    );
+    assert!(
+        read_count(&state.location_form_reads, "/srv/repo") >= 1,
+        "live locations are still swept"
+    );
+}

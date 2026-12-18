@@ -337,6 +337,10 @@ pub(super) struct InteractionState {
     /// Locations whose form list is currently in flight, by request id, so
     /// one refresh does not queue duplicates and a dead read can be reaped.
     pub(super) location_forms_requested: std::collections::BTreeMap<String, RequestId>,
+    /// Locations the server answered as not found. They are not queried again
+    /// until the connection changes, so one stale project is not re-read on
+    /// every session-list refresh.
+    pub(super) location_forms_missing: std::collections::BTreeSet<String>,
     /// Interaction replies in flight, by request id, so a dead task's
     /// `answering` reservation in the store can be released by identity.
     pub(super) answering: HashMap<RequestId, AnsweringRequest>,

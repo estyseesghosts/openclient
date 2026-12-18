@@ -331,11 +331,22 @@ impl ConversationState {
         epoch: ConnectionEpoch,
         binding: BindingRevision,
     ) -> &mut ConversationView {
-        self.next_generation = self
-            .next_generation
-            .checked_next()
-            .expect("conversation view generation exhausted");
-        let generation = self.next_generation;
+        // Re-selecting a resident view under the same connection and binding
+        // keeps its generation. A history read started for it (by the detail
+        // subscription that precedes the selection) is still valid, and a new
+        // generation here would discard that page and force a second read.
+        let kept = self
+            .views
+            .get(&key)
+            .filter(|view| view.epoch == epoch && view.binding == binding)
+            .map(|view| view.generation);
+        let generation = kept.unwrap_or_else(|| {
+            self.next_generation = self
+                .next_generation
+                .checked_next()
+                .expect("conversation view generation exhausted");
+            self.next_generation
+        });
         if let Some(previous) = self.active.replace(key.clone()) {
             if previous != key {
                 self.queue_if_unleased(&previous);

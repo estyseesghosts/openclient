@@ -122,6 +122,7 @@ impl Actor {
                 forms: Arc::from(Vec::new()),
                 location_forms: Arc::from(Vec::new()),
                 location_forms_requested: std::collections::BTreeMap::new(),
+                location_forms_missing: std::collections::BTreeSet::new(),
                 answering: HashMap::new(),
             },
             conversation: ConversationState::new(),
@@ -718,6 +719,7 @@ impl Actor {
         self.reverts
             .abort_in_flight("connection changed before the revert step was known");
         self.interactions.location_forms_requested.clear();
+        self.interactions.location_forms_missing.clear();
         for reads in self.interactions.pending_reads.values_mut() {
             reads.in_flight = None;
             reads.again = false;
@@ -1156,6 +1158,10 @@ impl Actor {
                 .interactions
                 .location_forms_requested
                 .contains_key(directory.as_str())
+                || self
+                    .interactions
+                    .location_forms_missing
+                    .contains(directory.as_str())
             {
                 continue;
             }
@@ -1232,9 +1238,16 @@ impl Actor {
                     }
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 // Keep whatever was already observed. A failed optional route
-                // is not evidence that the forms disappeared.
+                // is not evidence that the forms disappeared. A location the
+                // server does not know has no forms to observe, so it is not
+                // queried again on this connection.
+                if error.kind == harness_api::ErrorKind::NotFound {
+                    self.interactions
+                        .location_forms_missing
+                        .insert(directory.as_str().to_owned());
+                }
             }
         }
         self.publish();
