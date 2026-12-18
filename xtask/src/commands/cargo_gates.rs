@@ -4,13 +4,15 @@ use crate::cargo::CargoInvocation;
 use crate::error::TaskError;
 use crate::project::Project;
 
-/// Checks formatting with rustfmt.
+/// Checks formatting of the workspace members with rustfmt. `--all` is
+/// deliberately absent: it would also format path dependencies that live
+/// in other repositories.
 ///
 /// # Errors
 ///
 /// Returns an error if any file is not rustfmt-clean.
 pub(crate) fn fmt(project: &Project) -> Result<(), TaskError> {
-    CargoInvocation::new(&["fmt", "--all", "--", "--check"]).run_in(project)
+    CargoInvocation::new(&["fmt", "--", "--check"]).run_in(project)
 }
 
 /// Runs clippy over every target with warnings denied.

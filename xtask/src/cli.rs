@@ -11,7 +11,7 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [--project <name>]
 
 commands:
-  fmt      rustfmt --check
+  fmt      rustfmt --check on workspace members
   clippy   clippy on all targets, warnings denied
   test     the test suite
   doc      rustdoc with private items, warnings denied
