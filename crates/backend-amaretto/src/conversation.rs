@@ -99,6 +99,26 @@ fn checked_server_event(
     }
 }
 
+/// The message slot of one event whose native message id cannot be used.
+/// It is derived from the event seq, so two such events never share a slot.
+fn event_message_id(event: &Event) -> identity::MessageId {
+    identity::MessageId::try_new(format!("event-{}", event.seq))
+        .expect("an event-seq message id is valid")
+}
+
+/// The native message id of an assistant message when it is present but
+/// names no valid message. An absent id is not invalid; it keeps the
+/// event-derived identity it has always had.
+fn invalid_message_id<'a>(
+    session: &SessionKey,
+    payload: &'a AssistantMessagePayload,
+) -> Option<&'a str> {
+    payload
+        .message_id
+        .as_deref()
+        .filter(|native| assistant_ids(session, native).is_none())
+}
+
 /// Builds a ContentUpdate through its validating constructor; a
 /// session mismatch degrades the event to a translation error, which
 /// the supervisor answers with a history re-read (OC-13#13).
@@ -1161,6 +1181,10 @@ impl<'a> Projector<'a> {
                     self.diagnostic(event, "assistant-message", "");
                     return;
                 };
+                if let Some(native) = invalid_message_id(self.session, &payload) {
+                    self.diagnostic(event, "invalid-native-id", native);
+                    return;
+                }
                 let entry = assistant_entry(self.session, event, &payload);
                 let index = self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
                 if let Some(DecodedRecord {
@@ -2038,9 +2062,15 @@ impl LiveTranslator {
         message: &MessageId,
         change: ConversationChange,
     ) -> ServerEvent {
-        let message = identity::MessageId::try_new(message.native()).unwrap_or_else(|_| {
-            identity::MessageId::try_new("event").expect("fallback id is valid")
-        });
+        // Live frames carry no event seq, so there is no per-event slot to
+        // address an invalid id with. Ask for a re-read instead of inventing one.
+        let Ok(message) = identity::MessageId::try_new(message.native()) else {
+            return checked_server_event(
+                None,
+                ServerChange::Undecodable("invalid-native-id".to_owned()),
+                None,
+            );
+        };
         let outcome = ConversationEvent::new(None, change)
             .map(Some)
             .map_err(|error| ContentUpdateError::new(error.to_string()));
@@ -2238,9 +2268,31 @@ impl LiveTranslator {
         message: MessageId,
         change: ConversationChange,
     ) -> ContentUpdate {
-        let message = identity::MessageId::try_new(message.native()).unwrap_or_else(|_| {
-            identity::MessageId::try_new("event").expect("fallback id is valid")
-        });
+        let Ok(message) = identity::MessageId::try_new(message.native()) else {
+            let diagnostic_change =
+                ConversationChange::Diagnostic(diagnostic("invalid-native-id", message.native()));
+            return Self::event_slot_update(session, event, diagnostic_change);
+        };
+        Self::addressed_update(session, event, message, change)
+    }
+
+    /// An update addressed to this event's own slot. Used when an event's
+    /// native message id cannot name a message: the slot is unique to the
+    /// event, so no other event can settle into it.
+    fn event_slot_update(
+        session: &SessionKey,
+        event: &Event,
+        change: ConversationChange,
+    ) -> ContentUpdate {
+        Self::addressed_update(session, event, event_message_id(event), change)
+    }
+
+    fn addressed_update(
+        session: &SessionKey,
+        event: &Event,
+        message: identity::MessageId,
+        change: ConversationChange,
+    ) -> ContentUpdate {
         let outcome = NativeEventId::try_new(session.clone(), format!("event-{}", event.seq))
             .map_err(|error| ContentUpdateError::new(error.to_string()))
             .and_then(|native| {
@@ -2378,6 +2430,15 @@ impl LiveTranslator {
                 let Some(payload) = payload_of::<AssistantMessagePayload>(event) else {
                     return plain(ServerChange::Undecodable(event.kind.clone()));
                 };
+                if let Some(native) = invalid_message_id(session, &payload) {
+                    let change =
+                        ConversationChange::Diagnostic(diagnostic("invalid-native-id", native));
+                    return checked_server_event(
+                        created,
+                        ServerChange::Other,
+                        Some(Self::event_slot_update(session, event, change)),
+                    );
+                }
                 let entry = assistant_entry(session, event, &payload);
                 self.register_assistant(session, &entry);
                 let superseded = self.close_stream_at_commit(session, entry.item());
@@ -2412,11 +2473,7 @@ impl LiveTranslator {
                         ServerChange::Other,
                         Some(checked_content_update(
                             sid,
-                            identity::MessageId::try_new(format!("event-{}", event.seq))
-                                .unwrap_or_else(|_| {
-                                    identity::MessageId::try_new("event")
-                                        .expect("fallback id is valid")
-                                }),
+                            event_message_id(event),
                             false,
                             Err(ContentUpdateError::new(
                                 "tool-started without assistant context",
@@ -2844,9 +2901,7 @@ impl LiveTranslator {
                 ServerChange::Other,
                 Some(checked_content_update(
                     sid,
-                    identity::MessageId::try_new(format!("event-{}", event.seq)).unwrap_or_else(
-                        |_| identity::MessageId::try_new("event").expect("fallback id is valid"),
-                    ),
+                    event_message_id(event),
                     false,
                     Err(ContentUpdateError::new(
                         "tool-result without assistant context",
@@ -3488,6 +3543,33 @@ mod tests {
                 request_blob: None,
             },
         )
+    }
+
+    #[test]
+    fn invalid_native_message_ids_become_one_diagnostic_each() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let first = translator.translate(
+            &key,
+            &assistant_call(3, "", "tools.read_file({path: 'a.rs'})"),
+        );
+        let second = translator.translate(
+            &key,
+            &assistant_call(4, "", "tools.read_file({path: 'b.rs'})"),
+        );
+        let first_content = format!("{:?}", first.content.as_ref().expect("diagnostic content"));
+        let second_content = format!("{:?}", second.content.as_ref().expect("diagnostic content"));
+        for content in [&first_content, &second_content] {
+            assert!(content.contains("invalid-native-id"), "{content}");
+            assert!(!content.contains("EntryReplaced"), "{content}");
+            assert!(!content.contains("EntryStarted"), "{content}");
+        }
+        assert!(first_content.contains("event-3"), "{first_content}");
+        assert!(second_content.contains("event-4"), "{second_content}");
+        assert!(
+            !first_content.contains("\"event\""),
+            "no shared placeholder id: {first_content}"
+        );
     }
 
     #[test]
