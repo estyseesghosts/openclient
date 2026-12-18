@@ -1193,6 +1193,9 @@ fn build_rows_from(
     start: usize,
 ) -> Vec<std::sync::Arc<PresentationRow>> {
     let mut rows: Vec<PresentationRow> = Vec::new();
+    // Child session -> the status its background result reports. Built once
+    // per pass: a background launch row reads its child's state from here.
+    let outcomes = background_outcomes(&active.items);
     // Child -> owning canonical item. Built once per pass so flushing a burst
     // never rescans every canonical item to discover a child's group.
     let mut owners: HashMap<TranscriptItemId, TranscriptItemId> = HashMap::new();
@@ -1278,10 +1281,10 @@ fn build_rows_from(
                 if ToolCategory::from(child.kind) == ToolCategory::Delegate {
                     // Delegation is its own long-lived work stream.
                     match delegates.as_mut() {
-                        Some((_, children)) => children.push(child.clone()),
+                        Some((_, children)) => children.push(delegate_row(child, &outcomes)),
                         None => {
                             flush_burst(&mut rows, &mut burst, &owners, detailed);
-                            delegates = Some((item, vec![child.clone()]));
+                            delegates = Some((item, vec![delegate_row(child, &outcomes)]));
                         }
                     }
                 } else {
@@ -1325,6 +1328,44 @@ fn build_rows_from(
     close_delegates(&mut rows, &mut delegates, &mut held);
     flush_burst(&mut rows, &mut burst, &owners, detailed);
     rows.into_iter().map(std::sync::Arc::new).collect()
+}
+
+/// The status each child session's latest background result reports. A later
+/// notice replaces an earlier one, since the items are in transcript order.
+fn background_outcomes(items: &projection::TranscriptRows) -> HashMap<String, ItemStatus> {
+    let mut outcomes = HashMap::new();
+    for item in items {
+        let Some(result) = &item.background else {
+            continue;
+        };
+        let Some(session) = &result.session else {
+            continue;
+        };
+        outcomes.insert(
+            session.clone(),
+            projection::background_status(&result.outcome),
+        );
+    }
+    outcomes
+}
+
+/// A delegate call as its tree row shows it. The launch call finishes as soon
+/// as a background child starts, so a settled background launch takes its
+/// status from the child's background result instead: running until one
+/// arrives. A blocking launch, a failed launch, or a launch whose child the
+/// harness did not name keeps the call's own status.
+fn delegate_row(child: &ToolChild, outcomes: &HashMap<String, ItemStatus>) -> ToolChild {
+    let mut row = child.clone();
+    let background = child.delegate.as_ref().filter(|launch| launch.background);
+    if let (Some(launch), ItemStatus::Completed) = (background, child.status) {
+        if let Some(session) = &launch.child_session {
+            row.status = outcomes
+                .get(session)
+                .copied()
+                .unwrap_or(ItemStatus::Running);
+        }
+    }
+    row
 }
 
 fn content_row(item: &TranscriptItem) -> PresentationRow {
@@ -1796,6 +1837,7 @@ mod tests {
 
     fn child(id: &str, kind: harness_api::ToolKind, name: &str, status: ItemStatus) -> ToolChild {
         ToolChild {
+            delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
             kind,
@@ -1811,6 +1853,7 @@ mod tests {
 
     fn edit(id: &str, path: &str, additions: usize) -> ToolChild {
         ToolChild {
+            delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
             name: "edit".into(),
@@ -1936,6 +1979,7 @@ mod tests {
                         let (kind, name, status) =
                             variants[(code / variants.len().pow(position as u32)) % variants.len()];
                         ToolChild {
+                            delegate: None,
                             mcp_server: None,
                             id: TranscriptItemId::from_encoded(format!("call-{position}")),
                             name: name.into(),
@@ -1960,6 +2004,106 @@ mod tests {
             }
         }
         assert_eq!(checked, 2 * (1 + 8 + 64 + 512 + 4096 + 32768));
+    }
+
+    /// A delegate launch that settled, as a background or blocking child.
+    fn settled_launch(
+        id: &str,
+        child_session: Option<&str>,
+        background: bool,
+    ) -> Arc<TranscriptItem> {
+        let mut call = child(
+            id,
+            harness_api::ToolKind::Delegate,
+            "task",
+            ItemStatus::Completed,
+        );
+        call.delegate = Some(harness_api::DelegateLaunch {
+            child_session: child_session.map(str::to_owned),
+            background,
+        });
+        group(&format!("g-{id}"), vec![call])
+    }
+
+    /// A background result for one child session, as the adapter types it.
+    fn background_notice(
+        session: &str,
+        outcome: harness_api::BackgroundOutcome,
+    ) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item("notice", 1)).expect("single owner");
+        value.kind = ItemKind::System;
+        value.status = ItemStatus::None;
+        value.marker = Some(projection::MarkerKind::BackgroundResult);
+        value.background = Some(harness_api::BackgroundResult {
+            agent: "scout".into(),
+            session: Some(session.into()),
+            outcome,
+            summary: None,
+        });
+        Arc::new(value)
+    }
+
+    fn launch_status(items: Vec<Arc<TranscriptItem>>) -> ItemStatus {
+        let rows = super::build_rows(&conversation(session("ses_a"), items), true, &[]);
+        rows[0].children[0].status
+    }
+
+    #[test]
+    fn a_background_launch_reads_running_while_its_child_is_busy() {
+        let launch = settled_launch("a", Some("ses_child"), true);
+        assert_eq!(launch_status(vec![launch]), ItemStatus::Running);
+    }
+
+    #[test]
+    fn a_background_result_settles_the_launch_row_with_its_outcome() {
+        use harness_api::BackgroundOutcome;
+        let finished = launch_status(vec![
+            settled_launch("a", Some("ses_child"), true),
+            background_notice("ses_child", BackgroundOutcome::Succeeded),
+        ]);
+        assert_eq!(finished, ItemStatus::Completed);
+        let failed = launch_status(vec![
+            settled_launch("a", Some("ses_child"), true),
+            background_notice("ses_child", BackgroundOutcome::Failed),
+        ]);
+        assert_eq!(failed, ItemStatus::Failed);
+        let progress = launch_status(vec![
+            settled_launch("a", Some("ses_child"), true),
+            background_notice("ses_child", BackgroundOutcome::Running),
+            background_notice("ses_child", BackgroundOutcome::Succeeded),
+        ]);
+        assert_eq!(
+            progress,
+            ItemStatus::Completed,
+            "the latest notice for the child wins"
+        );
+    }
+
+    #[test]
+    fn a_result_for_another_child_does_not_settle_this_launch() {
+        let status = launch_status(vec![
+            settled_launch("a", Some("ses_child"), true),
+            background_notice("ses_other", harness_api::BackgroundOutcome::Succeeded),
+        ]);
+        assert_eq!(status, ItemStatus::Running);
+    }
+
+    #[test]
+    fn blocking_and_unnamed_launches_keep_the_call_status() {
+        let blocking = settled_launch("a", Some("ses_child"), false);
+        assert_eq!(
+            launch_status(vec![
+                blocking,
+                background_notice("ses_child", harness_api::BackgroundOutcome::Running),
+            ]),
+            ItemStatus::Completed,
+            "a blocking launch is finished when its call settles"
+        );
+        assert_eq!(
+            launch_status(vec![settled_launch("a", None, true)]),
+            ItemStatus::Completed,
+            "without a child session nothing can be joined"
+        );
     }
 
     #[test]
@@ -2109,6 +2253,7 @@ mod tests {
     #[test]
     fn each_file_of_one_call_resolves_to_its_own_change() {
         let child = ToolChild {
+            delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded("call"),
             name: "edit".into(),

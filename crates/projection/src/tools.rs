@@ -128,6 +128,24 @@ pub struct ToolChild {
     /// The MCP server named by this call's prefix, set only when the
     /// location's catalog reported that server.
     pub mcp_server: Option<String>,
+    /// How a delegate launch ran, copied from the call. `None` for any
+    /// other call.
+    pub delegate: Option<harness_api::DelegateLaunch>,
+}
+
+/// The row status a background agent's reported outcome reads as. A cancelled
+/// child has no status of its own in this client, so it reads as unknown
+/// rather than as a failure it did not report.
+#[must_use]
+pub fn background_status(outcome: &harness_api::BackgroundOutcome) -> ItemStatus {
+    match outcome {
+        harness_api::BackgroundOutcome::Succeeded => ItemStatus::Completed,
+        harness_api::BackgroundOutcome::Failed => ItemStatus::Failed,
+        harness_api::BackgroundOutcome::Running => ItemStatus::Running,
+        harness_api::BackgroundOutcome::Cancelled | harness_api::BackgroundOutcome::Unknown(_) => {
+            ItemStatus::Unknown
+        }
+    }
 }
 
 /// Records the MCP server a call's prefix names, but only when the
@@ -208,6 +226,7 @@ pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
     }
     ToolChild {
         mcp_server: None,
+        delegate: tool.delegate.clone(),
         kind: tool.kind,
         id,
         name: tool.name.clone(),

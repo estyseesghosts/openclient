@@ -177,6 +177,7 @@ mod tests {
     fn a_child_label_navigates_to_its_group_row() {
         let mut items = transcript();
         items[2].children.push(ToolChild {
+            delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded("child-1"),
             name: "read".into(),

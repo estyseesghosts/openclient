@@ -2265,6 +2265,7 @@ mod tests {
             MessageId::try_new("msg_flags").expect("message id"),
         );
         let child = |truncated: bool, has_full_content: bool| ToolChild {
+            delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded("msg_flags/tool/call_1"),
             name: "read".into(),
@@ -2309,6 +2310,7 @@ mod tests {
                 &session,
                 Some(message.clone()),
                 vec![ToolChild {
+                    delegate: None,
                     mcp_server: None,
                     id: TranscriptItemId::from_encoded("msg_diff/tool/call_1"),
                     name: "edit".into(),
