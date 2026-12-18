@@ -4,7 +4,6 @@ use harness_api::ConversationChange;
 use harness_api::ConversationEntry;
 use harness_api::ConversationEvent;
 use harness_api::ConversationTime;
-use harness_api::DataValue;
 use harness_api::EntryContent;
 use harness_api::ItemId;
 use harness_api::MessageId;
@@ -19,6 +18,9 @@ use harness_api::ToolTarget;
 use crate::error::ConversationError;
 use crate::store::ConversationStore;
 use crate::store::MessageEntry;
+use crate::tool;
+use crate::tool::ToolEvent;
+use crate::tool::ToolTransition;
 use crate::types::EventOutcome;
 use crate::types::IgnoreReason;
 use crate::types::MAX_PARTS_PER_MESSAGE;
@@ -47,7 +49,7 @@ fn streamed_entry_bytes(parts: &[ContentPart]) -> usize {
     total
 }
 
-fn check_streamed_growth(
+pub(crate) fn check_streamed_growth(
     entry_total: usize,
     old_part_len: usize,
     new_part_len: usize,
@@ -82,7 +84,7 @@ enum PartSlot {
 
 /// Appends streamed output to a running tool, bounded by
 /// [`RUNNING_OUTPUT_LIMIT`]. Returns false when nothing changed.
-fn append_tool_output(output: &mut Option<ToolOutput>, delta: &str) -> bool {
+pub(crate) fn append_tool_output(output: &mut Option<ToolOutput>, delta: &str) -> bool {
     if delta.is_empty() {
         return false;
     }
@@ -105,20 +107,6 @@ fn append_tool_output(output: &mut Option<ToolOutput>, delta: &str) -> bool {
         output.truncated = true;
     }
     true
-}
-
-/// The output a settled tool keeps: what it accumulated while running,
-/// no longer streaming.
-fn settled_output(state: &ToolState) -> Option<ToolOutput> {
-    match state {
-        ToolState::Running { output, .. }
-        | ToolState::Completed { output, .. }
-        | ToolState::Error { output, .. } => output.as_ref().map(|output| ToolOutput {
-            streaming: false,
-            ..output.clone()
-        }),
-        _ => None,
-    }
 }
 
 impl ConversationStore {
@@ -269,89 +257,74 @@ impl ConversationStore {
                         self.ensure_tool(target, name, *kind)?
                     }
                     ConversationChange::ToolInputDelta { target, delta } => {
-                        self.update_tool_input(target, delta, false)?
+                        let transition = self.apply_tool(
+                            target,
+                            ToolEvent::Input {
+                                text: delta,
+                                replace: false,
+                            },
+                        )?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolInputFinalized { target, text } => {
-                        self.update_tool_input(target, text, true)?
+                        // A finalized input that the tool cannot accept is
+                        // reported to the caller, not only recorded.
+                        match self.apply_tool(
+                            target,
+                            ToolEvent::Input {
+                                text,
+                                replace: true,
+                            },
+                        )? {
+                            ToolTransition::Dropped(diagnostic) => {
+                                self.record_diagnostics([diagnostic]);
+                                return Err(ConversationError::ToolStateOutOfOrder {
+                                    id: target.native().into(),
+                                });
+                            }
+                            transition => self.resolve_tool_transition(transition),
+                        }
                     }
                     ConversationChange::ToolCalled {
                         target,
                         input,
                         executed,
                     } => {
-                        let tool = self.tool_mut(target)?;
-                        tool.executed = *executed;
-                        tool.state = ToolState::Running {
-                            output: None,
-                            input: input.clone(),
-                            metadata: DataValue::Null,
+                        let event = ToolEvent::Called {
+                            input,
+                            executed: *executed,
                         };
-                        true
+                        let transition = self.apply_tool(target, event)?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolProgress {
                         target,
                         metadata,
                         changes,
                     } => {
-                        let tool = self.tool_mut(target)?;
-                        let changes_differ = tool.changes != *changes;
-                        if let ToolState::Running {
-                            metadata: current, ..
-                        } = &mut tool.state
-                        {
-                            let metadata_differs = current != metadata;
-                            if metadata_differs {
-                                *current = metadata.clone();
-                            }
-                            if changes_differ {
-                                tool.changes = changes.clone();
-                            }
-                            metadata_differs || changes_differ
-                        } else {
-                            false
-                        }
+                        let event = ToolEvent::Progress { metadata, changes };
+                        let transition = self.apply_tool(target, event)?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolOutputDelta { target, delta } => {
                         // Like every sibling tool event, an unknown target
                         // stays unseen so redelivery after the tool-intro
                         // event lands can still apply the preview.
-                        let tool = self.tool_mut(target)?;
-                        match &mut tool.state {
-                            ToolState::Running { output, .. } => append_tool_output(output, delta),
-                            _ => false,
-                        }
+                        let event = ToolEvent::Output { delta };
+                        let transition = self.apply_tool(target, event)?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolSucceeded {
                         target,
                         content,
                         executed,
                     } => {
-                        let tool = self.tool_mut(target)?;
-                        let (input, metadata) = match &tool.state {
-                            ToolState::Running {
-                                input, metadata, ..
-                            } => (input.clone(), metadata.clone()),
-                            ToolState::Completed {
-                                input, metadata, ..
-                            } => (input.clone(), metadata.clone()),
-                            ToolState::Error {
-                                input, metadata, ..
-                            } => (input.clone(), metadata.clone()),
-                            _ => (DataValue::Null, DataValue::Null),
+                        let event = ToolEvent::Succeeded {
+                            content,
+                            executed: *executed,
                         };
-                        let output = settled_output(&tool.state);
-                        tool.executed = *executed;
-                        // A settle with no metadata slot of its own must not
-                        // erase the running metadata: live adapters emit the
-                        // final metadata as a progress update just before
-                        // settling, and history carries it on the part.
-                        tool.state = ToolState::Completed {
-                            output,
-                            input,
-                            content: content.clone(),
-                            metadata,
-                        };
-                        true
+                        let transition = self.apply_tool(target, event)?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolFailed {
                         target,
@@ -359,29 +332,13 @@ impl ConversationStore {
                         content,
                         executed,
                     } => {
-                        let tool = self.tool_mut(target)?;
-                        let (input, metadata) = match &tool.state {
-                            ToolState::Running {
-                                input, metadata, ..
-                            } => (input.clone(), metadata.clone()),
-                            ToolState::Completed {
-                                input, metadata, ..
-                            } => (input.clone(), metadata.clone()),
-                            ToolState::Error {
-                                input, metadata, ..
-                            } => (input.clone(), metadata.clone()),
-                            _ => (DataValue::Null, DataValue::Null),
+                        let event = ToolEvent::Failed {
+                            error,
+                            content,
+                            executed: *executed,
                         };
-                        let output = settled_output(&tool.state);
-                        tool.executed = *executed;
-                        tool.state = ToolState::Error {
-                            output,
-                            input,
-                            error: error.clone(),
-                            content: content.clone(),
-                            metadata,
-                        };
-                        true
+                        let transition = self.apply_tool(target, event)?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolReplaced { target, tool } => {
                         self.replace_tool(target, tool)?
@@ -779,12 +736,15 @@ impl ConversationStore {
     ) -> Result<bool, ConversationError> {
         self.ensure_assistant(target.item(), Some(target.message()))?;
         let assistant = self.assistant_mut(target.item())?;
-        if assistant
-            .parts
-            .iter()
-            .any(|part| matches!(part, ContentPart::Tool(tool) if tool.id == target.native()))
-        {
-            return Ok(false);
+        let existing = assistant.parts.iter_mut().find_map(|part| match part {
+            ContentPart::Tool(tool) if tool.id == target.native() => Some(tool.as_mut()),
+            _ => None,
+        });
+        if let Some(tool) = existing {
+            // Re-announcing a known tool is only a no-op while it is still
+            // streaming; the state machine decides for every other state.
+            let transition = tool::apply(tool, ToolEvent::Started, 0)?;
+            return Ok(self.resolve_tool_transition(transition));
         }
         if assistant.parts.len() >= MAX_PARTS_PER_MESSAGE {
             return Err(ConversationError::OrdinalTooLarge);
@@ -822,39 +782,35 @@ impl ConversationStore {
             })
             .ok_or_else(|| ConversationError::UnknownToolCall(target.native().into()))
     }
-    fn update_tool_input(
+    /// Applies one tool event to the tool `target` names. The streamed byte
+    /// total is measured only for input, the one event that can grow a
+    /// streamed entry.
+    fn apply_tool(
         &mut self,
         target: &ToolTarget,
-        value: &str,
-        replace: bool,
-    ) -> Result<bool, ConversationError> {
-        let entry_total = {
-            let assistant = self.assistant_mut(target.item())?;
-            streamed_entry_bytes(&assistant.parts)
+        event: ToolEvent<'_>,
+    ) -> Result<ToolTransition, ConversationError> {
+        let entry_total = match &event {
+            ToolEvent::Input { .. } => {
+                let assistant = self.assistant_mut(target.item())?;
+                streamed_entry_bytes(&assistant.parts)
+            }
+            _ => 0,
         };
         let tool = self.tool_mut(target)?;
-        match &mut tool.state {
-            ToolState::Streaming { input } => {
-                if replace {
-                    if input == value {
-                        Ok(false)
-                    } else {
-                        check_streamed_growth(entry_total, input.len(), value.len())?;
-                        input.clear();
-                        input.push_str(value);
-                        Ok(true)
-                    }
-                } else if value.is_empty() {
-                    Ok(false)
-                } else {
-                    check_streamed_growth(entry_total, input.len(), input.len() + value.len())?;
-                    input.push_str(value);
-                    Ok(true)
-                }
+        tool::apply(tool, event, entry_total)
+    }
+
+    /// Records a dropped transition's diagnostic and reports whether the tool
+    /// changed.
+    fn resolve_tool_transition(&mut self, transition: ToolTransition) -> bool {
+        match transition {
+            ToolTransition::Changed => true,
+            ToolTransition::Unchanged => false,
+            ToolTransition::Dropped(diagnostic) => {
+                self.record_diagnostics([diagnostic]);
+                false
             }
-            _ => Err(ConversationError::ToolStateOutOfOrder {
-                id: target.native().into(),
-            }),
         }
     }
     fn replace_tool(
@@ -904,17 +860,13 @@ impl ConversationStore {
 
 #[cfg(test)]
 mod tests {
-    use harness_api::DataValue;
-
     use harness_api::ToolOutput;
-    use harness_api::ToolState;
 
     use super::append_tool_output;
-    use super::settled_output;
     use super::RUNNING_OUTPUT_LIMIT;
 
     #[test]
-    fn deltas_accumulate_and_a_settle_keeps_the_text_without_streaming() {
+    fn deltas_accumulate_while_running() {
         let mut output = None;
         assert!(append_tool_output(&mut output, "running "));
         assert!(append_tool_output(&mut output, "tests"));
@@ -925,20 +877,6 @@ mod tests {
                 text: "running tests".into(),
                 truncated: false,
                 streaming: true,
-            })
-        );
-        let settled = ToolState::Completed {
-            input: DataValue::Null,
-            content: Vec::new(),
-            metadata: DataValue::Null,
-            output,
-        };
-        assert_eq!(
-            settled_output(&settled),
-            Some(ToolOutput {
-                text: "running tests".into(),
-                truncated: false,
-                streaming: false,
             })
         );
     }

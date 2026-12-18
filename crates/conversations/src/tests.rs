@@ -1530,7 +1530,6 @@ fn settle_streamed_input(
 }
 
 #[test]
-#[ignore = "A6/C2: settle after streaming must keep the parsed input"]
 fn settle_after_streaming_keeps_parsed_input() {
     let s = session();
     let mut store = ConversationStore::new(s.clone());
@@ -1560,7 +1559,6 @@ fn settle_after_streaming_keeps_parsed_input() {
 }
 
 #[test]
-#[ignore = "A6/C2: settle after streaming keeps unparseable input as raw text"]
 fn settle_after_streaming_keeps_unparseable_input_as_text() {
     let s = session();
     let mut store = ConversationStore::new(s.clone());
@@ -1584,7 +1582,6 @@ fn settle_after_streaming_keeps_unparseable_input_as_text() {
 }
 
 #[test]
-#[ignore = "A6/C2: completed -> running is dropped with a diagnostic"]
 fn completed_to_running_is_dropped_with_a_diagnostic() {
     let s = session();
     let mut store = ConversationStore::new(s.clone());
@@ -1620,7 +1617,6 @@ fn completed_to_running_is_dropped_with_a_diagnostic() {
 }
 
 #[test]
-#[ignore = "A6/C2: input delta after completed is dropped with a diagnostic"]
 fn input_delta_after_completed_is_dropped_with_a_diagnostic() {
     let s = session();
     let mut store = ConversationStore::new(s.clone());
@@ -1655,7 +1651,6 @@ fn input_delta_after_completed_is_dropped_with_a_diagnostic() {
 }
 
 #[test]
-#[ignore = "A6/C2: output delta after error is dropped with a diagnostic"]
 fn output_delta_after_error_is_dropped_with_a_diagnostic() {
     let s = session();
     let mut store = ConversationStore::new(s.clone());

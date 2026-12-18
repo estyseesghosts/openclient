@@ -13,6 +13,7 @@ mod error;
 mod event;
 mod snapshot;
 mod store;
+mod tool;
 mod types;
 
 pub use error::ConversationError;
