@@ -411,7 +411,41 @@ fn tool(
     ))
 }
 
+/// Names each committed part by the identity its live path uses. Text and
+/// reasoning take their per-kind position: opencode numbers each kind from 0
+/// and committed parts arrive in the same order, so the k-th text part is
+/// ordinal k. Tool and unknown parts have no live identity; they take their
+/// position in `parts`, which keeps the list the same length as `parts`.
+fn committed_part_ids(
+    message: &str,
+    parts: &[domain::ContentPart],
+) -> Result<Vec<domain::PartId>, TranslationError> {
+    let mut texts = 0_u64;
+    let mut reasonings = 0_u64;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let native = match part {
+                domain::ContentPart::Text(_) => {
+                    texts += 1;
+                    format!("{message}/text/{}", texts - 1)
+                }
+                domain::ContentPart::Reasoning { .. } => {
+                    reasonings += 1;
+                    format!("{message}/reasoning/{}", reasonings - 1)
+                }
+                domain::ContentPart::Tool(_) => format!("{message}/tool/{index}"),
+                domain::ContentPart::Unknown(_) => format!("{message}/unknown/{index}"),
+            };
+            domain::PartId::try_new(native)
+                .map_err(|error| TranslationError::Identity(error.to_string()))
+        })
+        .collect()
+}
+
 fn assistant(
+    message: &str,
     value: wire::AssistantMessage,
     raw: &Value,
 ) -> Result<domain::AssistantContent, TranslationError> {
@@ -455,7 +489,7 @@ fn assistant(
         wire::FinishReason::Other => domain::FinishReason::Other,
     });
     Ok(domain::AssistantContent {
-        part_ids: Vec::new(),
+        part_ids: committed_part_ids(message, &parts)?,
         agent: value.agent,
         model: value.model.map(|model| domain::ObservedModel {
             provider: model.provider_id,
@@ -616,7 +650,7 @@ pub fn decode_history_entry(
         wire::Message::Assistant(m) => (
             m.id.clone(),
             m.time,
-            domain::EntryContent::Assistant(Box::new(assistant(m, raw)?)),
+            domain::EntryContent::Assistant(Box::new(assistant(&m.id.shared_spelling(), m, raw)?)),
         ),
         wire::Message::Compaction(m) => (
             m.id,
@@ -2296,5 +2330,40 @@ fn tool_kind(name: &str) -> domain::ToolKind {
         | "agent_integrate" | "subagent" => domain::ToolKind::Delegate,
         "todowrite" | "todoread" => domain::ToolKind::Todo,
         _ => domain::ToolKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod committed_part_identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session() -> SessionKey {
+        SessionKey::new(ServerId::new(), SessionId::try_new("ses_test").unwrap())
+    }
+
+    #[test]
+    fn committed_part_ids_match_the_streamed_identity_of_the_same_part() {
+        let raw = json!({"type":"assistant", "id":"msg_1", "time":{"created":1.0}, "content":[{"type":"reasoning","text":"think"},{"type":"text","text":"answer"}], "finish":"stop"});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        let domain::EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("expected assistant")
+        };
+        let committed: Vec<&str> = assistant
+            .part_ids
+            .iter()
+            .map(domain::PartId::as_str)
+            .collect();
+        assert_eq!(committed, ["msg_1/reasoning/0", "msg_1/text/0"]);
+
+        let streamed: protocol_v2::EventEnvelope = serde_json::from_value(json!({"id":"evt_1","type":"session.text.delta","data":{"sessionID":"ses_test","assistantMessageID":"msg_1","ordinal":0,"delta":"a"}})).unwrap();
+        let mut events = translate_event(ServerId::new(), &streamed).unwrap();
+        let event = events.pop().unwrap();
+        let domain::ConversationChange::TextDelta { target, .. } = event.change() else {
+            panic!("expected a text delta")
+        };
+        assert_eq!(target.part().as_str(), committed[1]);
     }
 }
