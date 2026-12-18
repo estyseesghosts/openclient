@@ -358,6 +358,19 @@ impl ToolInputTarget {
             id: text_key(input, "id"),
         }
     }
+
+    /// The target for `state`. Running, completed and error states carry
+    /// settled input. A streaming or unknown state yields an empty target,
+    /// since presentation never read keys from those.
+    #[must_use]
+    pub fn from_state(state: &ToolState) -> Self {
+        match state {
+            ToolState::Running { input, .. }
+            | ToolState::Completed { input, .. }
+            | ToolState::Error { input, .. } => Self::from_input(input),
+            ToolState::Streaming { .. } | ToolState::Unknown(_) => Self::default(),
+        }
+    }
 }
 
 fn text_key(input: &DataValue, key: &str) -> Option<String> {
@@ -1372,5 +1385,43 @@ mod tests {
             loaded.content,
             EntryContent::Assistant(content) if content.part_ids.is_empty()
         ));
+    }
+}
+
+#[cfg(test)]
+mod input_target_tests {
+    use std::collections::BTreeMap;
+
+    use super::DataValue;
+    use super::ToolInputTarget;
+    use super::ToolState;
+
+    fn text(value: &str) -> DataValue {
+        DataValue::Text(value.to_owned())
+    }
+
+    #[test]
+    fn reads_only_text_presentation_keys() {
+        let mut values = BTreeMap::new();
+        values.insert("filePath".to_owned(), text("src/lib.rs"));
+        values.insert("command".to_owned(), DataValue::Signed(7));
+        values.insert("pattern".to_owned(), text("needle"));
+        values.insert("unrelated".to_owned(), text("kept out"));
+        let target = ToolInputTarget::from_input(&DataValue::Object(values));
+        assert_eq!(target.file_path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(target.pattern.as_deref(), Some("needle"));
+        assert_eq!(target.command, None, "non-text values stay unset");
+        assert_eq!(target.path, None);
+    }
+
+    #[test]
+    fn a_streaming_state_has_no_settled_target() {
+        let state = ToolState::Streaming {
+            input: "{\"command\":\"x\"}".to_owned(),
+        };
+        assert_eq!(
+            ToolInputTarget::from_state(&state),
+            ToolInputTarget::default()
+        );
     }
 }

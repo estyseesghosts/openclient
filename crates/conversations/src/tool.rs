@@ -335,6 +335,7 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
         }
     };
     tool.state = next;
+    tool.input_target = harness_api::ToolInputTarget::from_state(&tool.state);
     if !matches!(transition, ToolTransition::Dropped(_)) {
         if let Some(executed) = executed {
             tool.executed = executed;
