@@ -758,6 +758,8 @@ mod tests {
 
     fn edit(kind: harness_api::ToolKind, name: &str, input: Value) -> ToolCall {
         ToolCall {
+            title: None,
+            summary: None,
             kind,
             id: "tool_1".into(),
             name: name.into(),
@@ -1001,6 +1003,8 @@ mod tests {
     #[test]
     fn a_failed_edit_keeps_its_error_text_instead_of_the_diff_summary() {
         let tool = ToolCall {
+            title: None,
+            summary: None,
             kind: harness_api::ToolKind::Edit,
             id: "tool_2".into(),
             name: "edit".into(),

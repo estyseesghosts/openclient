@@ -451,6 +451,8 @@ impl Shared {
                 if let Some(event) = tool_update(&key, params, |target| {
                     let message = items::bounded(string(params, "message")?.to_owned());
                     Some(ConversationChange::ToolProgress {
+                        title: None,
+                        summary: None,
                         target,
                         metadata: DataValue::Object(
                             [("progress".to_owned(), DataValue::Text(message))].into(),

@@ -83,6 +83,8 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
                 created,
                 completed| {
         ContentPart::Tool(Box::new(ToolCall {
+            title: None,
+            summary: None,
             kind,
             id: id.into(),
             name: name.into(),

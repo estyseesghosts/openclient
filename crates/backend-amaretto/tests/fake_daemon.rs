@@ -815,24 +815,14 @@ async fn history_nests_scripts_and_prompts_flow() {
     assert_eq!(
         nested[1].3,
         harness_api::DataValue::Object(
-            [
-                (
-                    "path".to_owned(),
-                    harness_api::DataValue::Text("src/lib.rs".to_owned())
-                ),
-                (
-                    "oldString".to_owned(),
-                    harness_api::DataValue::Text("old line".to_owned())
-                ),
-                (
-                    "newString".to_owned(),
-                    harness_api::DataValue::Text("new line".to_owned())
-                ),
-            ]
+            [(
+                "path".to_owned(),
+                harness_api::DataValue::Text("src/lib.rs".to_owned())
+            ),]
             .into_iter()
             .collect()
         ),
-        "edit child input is repaired into old/new for a diff"
+        "edit child input is the summary path only; the diff is typed changes"
     );
 
     // One message by its provider id.

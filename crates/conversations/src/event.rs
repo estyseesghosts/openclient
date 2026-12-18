@@ -301,8 +301,15 @@ impl ConversationStore {
                         target,
                         metadata,
                         changes,
+                        title,
+                        summary,
                     } => {
-                        let event = ToolEvent::Progress { metadata, changes };
+                        let event = ToolEvent::Progress {
+                            metadata,
+                            changes,
+                            title: title.as_deref(),
+                            summary: summary.as_deref(),
+                        };
                         let transition = self.apply_tool(target, event)?;
                         self.resolve_tool_transition(transition)
                     }
@@ -750,6 +757,8 @@ impl ConversationStore {
             return Err(ConversationError::OrdinalTooLarge);
         }
         assistant.parts.push(ContentPart::Tool(Box::new(ToolCall {
+            title: None,
+            summary: None,
             kind,
             id: target.native().into(),
             name: name.into(),

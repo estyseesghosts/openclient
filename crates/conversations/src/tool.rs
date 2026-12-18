@@ -47,6 +47,8 @@ pub(crate) enum ToolEvent<'a> {
     Progress {
         metadata: &'a DataValue,
         changes: &'a [FileDiff],
+        title: Option<&'a str>,
+        summary: Option<&'a str>,
     },
     /// `ToolOutputDelta`: streamed output while running.
     Output { delta: &'a str },
@@ -200,12 +202,20 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
             ToolEvent::Progress {
                 metadata: next_metadata,
                 changes,
+                title,
+                summary,
             },
         ) => {
             let metadata_differs = metadata != *next_metadata;
             let changes_differ = tool.changes != changes;
             if changes_differ {
                 tool.changes = changes.to_vec();
+            }
+            let display_differs =
+                tool.title.as_deref() != title || tool.summary.as_deref() != summary;
+            if display_differs {
+                tool.title = title.map(str::to_owned);
+                tool.summary = summary.map(str::to_owned);
             }
             let metadata = if metadata_differs {
                 next_metadata.clone()
@@ -218,7 +228,7 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
                     metadata,
                     output,
                 },
-                if metadata_differs || changes_differ {
+                if metadata_differs || changes_differ || display_differs {
                     ToolTransition::Changed
                 } else {
                     ToolTransition::Unchanged

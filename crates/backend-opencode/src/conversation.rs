@@ -290,6 +290,8 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 break;
             }
             children.push(domain::ToolCall {
+                title: None,
+                summary: None,
                 kind: tool_kind(tool_name),
                 id: format!("{parent_id}/call-{index}"),
                 name: tool_name.to_owned(),
@@ -394,6 +396,8 @@ fn tool(
     };
     Ok((
         domain::ToolCall {
+            title: None,
+            summary: None,
             kind: tool_kind(&value.name),
             id: value.id,
             name: value.name,
@@ -1092,6 +1096,8 @@ pub(crate) fn translate_decoded_event(
             (
                 session_id,
                 domain::ConversationChange::ToolProgress {
+                    title: None,
+                    summary: None,
                     target: tool_target(server, session_id, message_id, tool_call_id)?,
                     metadata: data(metadata)?,
                     changes: crate::session_values::tool_changes(metadata),
@@ -1132,6 +1138,8 @@ pub(crate) fn translate_decoded_event(
                 extras.insert(
                     0,
                     domain::ConversationChange::ToolProgress {
+                        title: None,
+                        summary: None,
                         target: tool_target(server, session_id, message_id, tool_call_id)?,
                         metadata: data(metadata)?,
                         changes: crate::session_values::tool_changes(metadata),
@@ -1189,6 +1197,8 @@ pub(crate) fn translate_decoded_event(
                 extras.insert(
                     0,
                     domain::ConversationChange::ToolProgress {
+                        title: None,
+                        summary: None,
                         target: tool_target(server, session_id, message_id, tool_call_id)?,
                         metadata: data(metadata)?,
                         changes: crate::session_values::tool_changes(metadata),

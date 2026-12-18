@@ -455,6 +455,8 @@ fn tool_children_replace_the_parent_and_stale_targets_error() {
         ))
         .unwrap();
     let child = harness_api::ToolCall {
+        title: None,
+        summary: None,
         kind: harness_api::ToolKind::Read,
         id: "child_1".into(),
         name: "read".into(),
@@ -1010,6 +1012,8 @@ fn tool_over_streaming_text_still_rejects() {
         .apply_event(&delta(&s, "t1", 0, "visible"))
         .expect("text applies");
     let tool = harness_api::ToolCall {
+        title: None,
+        summary: None,
         kind: harness_api::ToolKind::Shell,
         id: "call_1".into(),
         name: "bash".into(),

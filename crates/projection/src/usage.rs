@@ -509,6 +509,8 @@ mod tests {
 
         fn tool(kind: harness_api::ToolKind, name: &str, children: Vec<ToolCall>) -> ToolCall {
             ToolCall {
+                title: None,
+                summary: None,
                 kind,
                 id: format!("call-{name}"),
                 name: name.into(),

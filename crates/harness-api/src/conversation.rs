@@ -317,6 +317,14 @@ pub struct ToolCall {
     /// synthesized from edit input. Missing on older persisted data.
     #[serde(default)]
     pub changes: Vec<FileDiff>,
+    /// Server-provided display title for the call. Set when the call settles
+    /// from the harness result; `None` when the harness sends none.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Server-provided one-line summary of the result. Set when the call
+    /// settles; `None` when the harness sends none.
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 /// Vector order is native part order; no sorting by content kind is permitted.
@@ -669,11 +677,15 @@ pub enum ConversationChange {
     },
     /// Running metadata for a tool, replacing the previous snapshot wholesale.
     /// `changes` is the typed file-change report decoded from the same
-    /// metadata; a store applies it only while the tool is running.
+    /// metadata; a store applies it only while the tool is running. `title`
+    /// and `summary` are the server's display text, carried here so a settle
+    /// can replace them without a new variant.
     ToolProgress {
         target: ToolTarget,
         metadata: DataValue,
         changes: Vec<FileDiff>,
+        title: Option<String>,
+        summary: Option<String>,
     },
     /// Output from a running tool. Its terminal result supplies canonical output.
     ToolOutputDelta {
@@ -905,6 +917,8 @@ mod tests {
 
     fn tool_call(id: &str, children: Vec<ToolCall>) -> ToolCall {
         ToolCall {
+            title: None,
+            summary: None,
             kind: ToolKind::Code,
             id: id.into(),
             name: "execute".into(),

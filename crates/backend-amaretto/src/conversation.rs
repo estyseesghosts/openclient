@@ -353,42 +353,15 @@ fn object_data(pairs: Vec<(&str, DataValue)>) -> DataValue {
     )
 }
 
-/// Parses an edit diff body (`@@ <rel>` then `- `/`+ ` lines) back
-/// into `(path, old_string, new_string)`.
-fn parse_edit_diff(body: &str) -> Option<(String, String, String)> {
-    let mut lines = body.lines();
-    let header = lines.next()?;
-    let path = header.strip_prefix("@@ ")?.trim().to_owned();
-    if path.is_empty() {
-        return None;
-    }
-    let mut old_lines: Vec<&str> = Vec::new();
-    let mut new_lines: Vec<&str> = Vec::new();
-    for line in lines {
-        if let Some(text) = line.strip_prefix("- ") {
-            old_lines.push(text);
-        } else if let Some(text) = line.strip_prefix("+ ") {
-            new_lines.push(text);
-        }
-    }
-    if old_lines.is_empty() && new_lines.is_empty() {
-        return None;
-    }
-    Some((path, old_lines.join("\n"), new_lines.join("\n")))
-}
-
-/// Synthesises the minimal input a nested call can honestly carry:
-/// the started summary is the call's subject (path, pattern or
-/// command by tool), and an edit result body carries its diff.
-fn synthesized_input(canonical: &str, summary: &str, body: &str) -> DataValue {
+/// Synthesises the minimal input a nested or started call can carry. The
+/// started summary is the call's subject (path, pattern or command by tool).
+///
+/// Deficiency B3: amaretto sends no typed input for nested calls, so the
+/// subject is recovered from display text here. Edit diffs never come through
+/// this path; a result's `ui.diff` settles as typed `changes`. Remove this
+/// once nested calls carry typed input.
+fn synthesized_input(canonical: &str, summary: &str) -> DataValue {
     if canonical == "edit" {
-        if let Some((path, old, new)) = parse_edit_diff(body) {
-            return object_data(vec![
-                ("path", DataValue::Text(path)),
-                ("oldString", DataValue::Text(old)),
-                ("newString", DataValue::Text(new)),
-            ]);
-        }
         if summary.is_empty() {
             return DataValue::Object(BTreeMap::new());
         }
@@ -491,6 +464,8 @@ fn tool_part(
     metadata: DataValue,
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
+        title: None,
+        summary: None,
         kind: tool_kind(original_name),
         id: native_id,
         name: canonical_name(original_name),
@@ -536,6 +511,8 @@ fn assistant_entry(
                     },
                 };
                 ContentPart::Tool(Box::new(ToolCall {
+                    title: None,
+                    summary: None,
                     kind: tool_kind(name),
                     id: id.clone(),
                     name: canonical_name(name),
@@ -661,18 +638,18 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
             ),
             ("script_id", DataValue::Text(payload.script_id.clone())),
             ("origin", DataValue::Text("script-call".to_owned())),
-            ("ui_title", DataValue::Text(payload.ui.title.clone())),
-            ("ui_summary", DataValue::Text(payload.ui.summary.clone())),
         ],
     );
     ToolCall {
+        title: None,
+        summary: None,
         kind: tool_kind(&payload.name),
         id: synthetic.to_owned(),
         name: canonical_name(&payload.name),
         executed: true,
         state: ToolState::Running {
             output: None,
-            input: synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, ""),
+            input: synthesized_input(&canonical_name(&payload.name), &payload.ui.summary),
             metadata,
         },
         time: ConversationTime::default(),
@@ -690,11 +667,7 @@ fn settle_script_child(
     synthetic: &str,
     payload: &ScriptCallResultPayload,
 ) -> bool {
-    let synthesized = synthesized_input(
-        &canonical_name(&payload.name),
-        &payload.ui.summary,
-        &payload.ui.body,
-    );
+    let synthesized = synthesized_input(&canonical_name(&payload.name), &payload.ui.summary);
     if let Some(child) = children.iter_mut().find(|child| child.id == synthetic) {
         apply_script_result(child, payload, synthesized);
         return true;
@@ -715,6 +688,8 @@ fn settle_script_child(
             .collect::<Vec<_>>(),
     );
     let mut child = ToolCall {
+        title: None,
+        summary: None,
         kind: tool_kind(&payload.name),
         id: synthetic.to_owned(),
         name: canonical_name(&payload.name),
@@ -755,27 +730,18 @@ fn apply_script_result(
     } else {
         payload.content.clone()
     };
-    let diff_input = if canonical_name(&payload.name) == "edit" {
-        parse_edit_diff(&payload.ui.body).map(|(path, old, new)| {
-            object_data(vec![
-                ("path", DataValue::Text(path)),
-                ("oldString", DataValue::Text(old)),
-                ("newString", DataValue::Text(new)),
-            ])
-        })
-    } else {
-        None
-    };
-    // An edit result body is richer than the started summary, so let
-    // it replace the input only when the diff actually parsed. A
-    // summary-only input may be filled from the result when the start
-    // gave none.
-    let replacement = match &diff_input {
-        Some(diff) => Some(diff.clone()),
-        None => match tool_input_of(child) {
-            DataValue::Object(ref map) if map.is_empty() => Some(synthesized),
-            _ => None,
-        },
+    // The typed diff is the change report; the input is never rebuilt from it.
+    child.changes = payload
+        .ui
+        .diff
+        .iter()
+        .map(|file| crate::operations::file_diff(file, false))
+        .collect();
+    // A summary-only input may be filled from the result when the start
+    // gave none (B3 fallback, see `synthesized_input`).
+    let replacement = match tool_input_of(child) {
+        DataValue::Object(ref map) if map.is_empty() => Some(synthesized),
+        _ => None,
     };
     if let (Some(replacement), ToolState::Running { input: slot, .. }) =
         (replacement, &mut child.state)
@@ -783,6 +749,7 @@ fn apply_script_result(
         *slot = replacement;
     }
     let metadata = merge_metadata(&tool_metadata_of(child), script_result_metadata(payload));
+    child.summary = Some(payload.ui.summary.clone()).filter(|value| !value.is_empty());
     settle_tool(child, payload.is_error, &message, metadata);
 }
 
@@ -833,6 +800,12 @@ fn result_changes(payload: &ToolResultPayload) -> Vec<harness_api::FileDiff> {
         .iter()
         .map(|file| crate::operations::file_diff(file, false))
         .collect()
+}
+
+/// The server's one-line result summary for a settled call. The result frame
+/// carries no title (the started frame does), and an empty summary means none.
+fn result_summary(payload: &ToolResultPayload) -> Option<String> {
+    Some(payload.ui.summary.clone()).filter(|value| !value.is_empty())
 }
 
 fn result_metadata(payload: &ToolResultPayload) -> DataValue {
@@ -1065,11 +1038,7 @@ impl<'a> Projector<'a> {
             self.diagnostic(event, "duplicate-script-call-result", &synthetic);
             return;
         }
-        let input = synthesized_input(
-            &canonical_name(&payload.name),
-            &payload.ui.summary,
-            &payload.ui.body,
-        );
+        let input = synthesized_input(&canonical_name(&payload.name), &payload.ui.summary);
         let message = if payload.is_error {
             if !payload.content.is_empty() {
                 payload.content.clone()
@@ -1109,6 +1078,8 @@ impl<'a> Projector<'a> {
                 .collect::<Vec<_>>(),
         );
         let mut tool = ToolCall {
+            title: None,
+            summary: None,
             kind: tool_kind(&payload.name),
             id: synthetic.clone(),
             name: canonical_name(&payload.name),
@@ -1239,16 +1210,8 @@ impl<'a> Projector<'a> {
                 self.with_tool(index, &payload.tool_call_id, |tool| {
                     tool.name = canonical_name(&payload.name);
                     tool.executed = true;
-                    let metadata = merge_metadata(
-                        &tool_metadata_of(tool),
-                        vec![
-                            ("ui_title", DataValue::Text(payload.ui.title.clone())),
-                            ("ui_summary", DataValue::Text(payload.ui.summary.clone())),
-                        ],
-                    );
-                    if let ToolState::Running { metadata: slot, .. } = &mut tool.state {
-                        *slot = metadata;
-                    }
+                    // The started frame is the only carrier of the server's title.
+                    tool.title = Some(payload.ui.title.clone()).filter(|value| !value.is_empty());
                 });
             }
             amaretto_proto::events::TOOL_RESULT => {
@@ -1264,11 +1227,13 @@ impl<'a> Projector<'a> {
                 let text = payload.content.text();
                 let metadata = result_metadata(&payload);
                 let changes = result_changes(&payload);
+                let summary = result_summary(&payload);
                 self.with_tool(index, &payload.tool_call_id, |tool| {
                     settle_tool(tool, payload.is_error, &text, metadata);
                     // The result is authoritative for the change report: a
                     // result without `ui.diff` settles with no changes.
                     tool.changes = changes;
+                    tool.summary = summary;
                 });
             }
             amaretto_proto::events::SCRIPT_CALL_STARTED => {
@@ -1294,8 +1259,7 @@ impl<'a> Projector<'a> {
                     self.diagnostic(event, "script-children-overflow", &synthetic);
                     return;
                 }
-                let input =
-                    synthesized_input(&canonical_name(&payload.name), &payload.ui.summary, "");
+                let input = synthesized_input(&canonical_name(&payload.name), &payload.ui.summary);
                 let metadata = tool_metadata(
                     &payload.name,
                     vec![
@@ -1305,8 +1269,6 @@ impl<'a> Projector<'a> {
                         ),
                         ("script_id", DataValue::Text(payload.script_id.clone())),
                         ("origin", DataValue::Text("script-call".to_owned())),
-                        ("ui_title", DataValue::Text(payload.ui.title.clone())),
-                        ("ui_summary", DataValue::Text(payload.ui.summary.clone())),
                     ],
                 );
                 let part = tool_part(synthetic.clone(), &payload.name, input, metadata);
@@ -3078,9 +3040,11 @@ impl LiveTranslator {
                 }
             }
         });
-        // The settle carries no changes slot, so file changes the result
-        // reports ride a progress update emitted just before the settle,
-        // as the opencode adapter does. No changes, no extra event.
+        // The settle carries no changes or display slot, so the file
+        // changes and the server's title and summary ride a progress update
+        // emitted just before the settle, as the opencode adapter does. Nothing
+        // to carry means no extra event.
+        let summary = result_summary(payload);
         let progress = match Self::tool_target(&loc, &payload.tool_call_id) {
             Ok(target) if !changes.is_empty() => Some(checked_server_event(
                 created,
@@ -3093,6 +3057,8 @@ impl LiveTranslator {
                         target,
                         metadata: result_metadata(payload),
                         changes,
+                        title: None,
+                        summary,
                     },
                 )),
             )),
@@ -3340,13 +3306,11 @@ mod tests {
             .find(|tool| tool.id == "call_1/s-1/sc-9")
             .expect("synthesised child");
         assert_eq!(edit.name, "edit");
+        // Input is the summary's path only; the diff body is no longer
+        // re-parsed into old and new strings (deficiency B3).
         assert_eq!(
             tool_input_of(edit),
-            object_data(vec![
-                ("path", DataValue::Text("a.rs".to_owned())),
-                ("oldString", DataValue::Text("old".to_owned())),
-                ("newString", DataValue::Text("new".to_owned())),
-            ])
+            object_data(vec![("path", DataValue::Text("a.rs".to_owned()))])
         );
         assert!(matches!(&edit.state, ToolState::Error { .. }));
     }

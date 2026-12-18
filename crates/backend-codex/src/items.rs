@@ -160,6 +160,8 @@ fn tool(
     time: ConversationTime,
 ) -> ContentPart {
     ContentPart::Tool(Box::new(ToolCall {
+        title: None,
+        summary: None,
         kind,
         id,
         name,
