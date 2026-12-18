@@ -326,6 +326,122 @@ impl PresentationRow {
     }
 }
 
+/// One painted unit of a routine row's calls, in order.
+///
+/// Ranges index the row's `children`, so a group or tree is described without
+/// copying its calls. The row builder decides every boundary here; a painter
+/// only walks the nodes it is given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowNode {
+    /// One call painted on its own row.
+    Call(usize),
+    /// Consecutive routine calls folded under one summary. `edit` marks a diff
+    /// group, which the accordion treats as an edit group.
+    Group {
+        range: std::ops::Range<usize>,
+        edit: bool,
+    },
+    /// Consecutive delegate launches painted as one agent tree.
+    Agents(std::ops::Range<usize>),
+}
+
+impl PresentationRow {
+    /// The painted units of this row's calls. Compact folds routine runs and
+    /// delegate trees; Detailed paints every call on its own.
+    #[must_use]
+    pub fn nodes(&self, detailed: bool) -> Vec<RowNode> {
+        row_nodes(&self.children, detailed)
+    }
+}
+
+/// The one grouping rule for a row's calls. Compact folds each run of
+/// foldable routine calls (a run breaks where the edit flag flips, and a
+/// failed call or a delegate is never folded) and gathers each run of
+/// delegate launches into one tree.
+/// Groups one routine row's calls into the nodes a painter walks.
+#[must_use]
+pub fn row_nodes(children: &[ToolChild], detailed: bool) -> Vec<RowNode> {
+    if detailed {
+        return (0..children.len()).map(RowNode::Call).collect();
+    }
+    let runs = folded_runs(children);
+    let mut nodes = Vec::new();
+    let mut run = 0usize;
+    let mut index = 0usize;
+    while index < children.len() {
+        if let Some(folded) = runs.get(run).filter(|folded| folded.start == index) {
+            nodes.push(RowNode::Group {
+                range: folded.clone(),
+                edit: is_edit_call(&children[folded.start]),
+            });
+            index = folded.end;
+            run += 1;
+            continue;
+        }
+        if is_delegate_launch(&children[index]) {
+            let start = index;
+            while index < children.len() && is_delegate_launch(&children[index]) {
+                index += 1;
+            }
+            if index - start == 1 {
+                nodes.push(RowNode::Call(start));
+            } else {
+                nodes.push(RowNode::Agents(start..index));
+            }
+            continue;
+        }
+        nodes.push(RowNode::Call(index));
+        index += 1;
+    }
+    nodes
+}
+
+/// Every foldable run that paints as a group, in order. A lone edit keeps its
+/// own row; neighbouring runs with nothing between them merge.
+fn folded_runs(children: &[ToolChild]) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut index = 0usize;
+    while index < children.len() {
+        if !is_foldable_call(&children[index]) {
+            index += 1;
+            continue;
+        }
+        let edit = is_edit_call(&children[index]);
+        let start = index;
+        while index < children.len()
+            && is_foldable_call(&children[index])
+            && is_edit_call(&children[index]) == edit
+        {
+            index += 1;
+        }
+        runs.push((start..index, edit));
+    }
+    let mut grouped: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for (range, edit) in runs {
+        if edit && range.len() == 1 {
+            continue;
+        }
+        match grouped.last_mut() {
+            Some((previous, _)) if previous.end == range.start => previous.end = range.end,
+            _ => grouped.push((range, edit)),
+        }
+    }
+    grouped.into_iter().map(|(range, _)| range).collect()
+}
+
+/// A failed call and a delegation are never folded into a group.
+fn is_foldable_call(child: &ToolChild) -> bool {
+    child.status != ItemStatus::Failed && !is_delegate_launch(child)
+}
+
+fn is_delegate_launch(child: &ToolChild) -> bool {
+    ToolCategory::from(child.kind) == ToolCategory::Delegate
+        || child.name.eq_ignore_ascii_case("delegate")
+}
+
+fn is_edit_call(child: &ToolChild) -> bool {
+    ToolCategory::from(child.kind) == ToolCategory::Edit
+}
 /// Rows, expansion and inspector state for the open conversation.
 #[derive(Debug)]
 pub struct TranscriptState {
@@ -1633,10 +1749,13 @@ mod tests {
     use runtime::ActiveConversation;
 
     use super::change_entries;
+    use super::row_nodes;
     use super::ListPlan;
     use super::PresentationId;
     use super::PresentationKind;
+    use super::RowNode;
     use super::TranscriptState;
+    use projection::ToolCategory;
 
     fn session(name: &str) -> SessionKey {
         SessionKey::new(
@@ -1708,6 +1827,136 @@ mod tests {
             has_full_content: true,
             truncated: false,
         }
+    }
+
+    /// The painter's grouping as it was before the builder owned it. The row
+    /// builder must reproduce it for every sequence below.
+    fn reference_runs(children: &[ToolChild]) -> Vec<(std::ops::Range<usize>, bool)> {
+        let foldable = |child: &ToolChild| {
+            child.status != ItemStatus::Failed
+                && ToolCategory::from(child.kind) != ToolCategory::Delegate
+        };
+        let delegate = |child: &ToolChild| {
+            ToolCategory::from(child.kind) == ToolCategory::Delegate
+                || child.name.eq_ignore_ascii_case("delegate")
+        };
+        let edit = |child: &ToolChild| ToolCategory::from(child.kind) == ToolCategory::Edit;
+        let mut runs = Vec::new();
+        let mut index = 0usize;
+        while index < children.len() {
+            if !foldable(&children[index]) || delegate(&children[index]) {
+                index += 1;
+                continue;
+            }
+            let flag = edit(&children[index]);
+            let start = index;
+            while index < children.len()
+                && foldable(&children[index])
+                && !delegate(&children[index])
+                && edit(&children[index]) == flag
+            {
+                index += 1;
+            }
+            runs.push((start..index, flag));
+        }
+        let mut grouped: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        for (range, flag) in runs {
+            if flag && range.len() == 1 {
+                continue;
+            }
+            match grouped.last_mut() {
+                Some(previous) if previous.0.end == range.start => previous.0.end = range.end,
+                _ => grouped.push((range, flag)),
+            }
+        }
+        grouped
+    }
+
+    fn reference_nodes(children: &[ToolChild], detailed: bool) -> Vec<RowNode> {
+        if detailed {
+            return (0..children.len()).map(RowNode::Call).collect();
+        }
+        let delegate = |child: &ToolChild| {
+            ToolCategory::from(child.kind) == ToolCategory::Delegate
+                || child.name.eq_ignore_ascii_case("delegate")
+        };
+        let runs = reference_runs(children);
+        let mut nodes = Vec::new();
+        let mut segment = 0usize;
+        let mut index = 0usize;
+        while index < children.len() {
+            if let Some((range, flag)) = runs.get(segment).filter(|(range, _)| range.start == index)
+            {
+                nodes.push(RowNode::Group {
+                    range: range.clone(),
+                    edit: *flag,
+                });
+                index = range.end;
+                segment += 1;
+                continue;
+            }
+            if delegate(&children[index]) {
+                let start = index;
+                while index < children.len() && delegate(&children[index]) {
+                    index += 1;
+                }
+                if index - start == 1 {
+                    nodes.push(RowNode::Call(start));
+                } else {
+                    nodes.push(RowNode::Agents(start..index));
+                }
+                continue;
+            }
+            nodes.push(RowNode::Call(index));
+            index += 1;
+        }
+        nodes
+    }
+
+    #[test]
+    fn the_row_builder_reproduces_the_painters_grouping_for_every_short_sequence() {
+        use harness_api::ToolKind;
+        let variants = [
+            (ToolKind::Read, "read", ItemStatus::Completed),
+            (ToolKind::Read, "read", ItemStatus::Failed),
+            (ToolKind::Edit, "edit", ItemStatus::Completed),
+            (ToolKind::Edit, "edit", ItemStatus::Failed),
+            (ToolKind::Shell, "bash", ItemStatus::Running),
+            (ToolKind::Shell, "bash", ItemStatus::Completed),
+            (ToolKind::Delegate, "task", ItemStatus::Completed),
+            (ToolKind::Delegate, "task", ItemStatus::Failed),
+        ];
+        let mut checked = 0usize;
+        for length in 0..=5u32 {
+            for code in 0..variants.len().pow(length) {
+                let children: Vec<ToolChild> = (0..length as usize)
+                    .map(|position| {
+                        let (kind, name, status) =
+                            variants[(code / variants.len().pow(position as u32)) % variants.len()];
+                        ToolChild {
+                            id: TranscriptItemId::from_encoded(format!("call-{position}")),
+                            name: name.into(),
+                            kind,
+                            label: format!("{name} {position}"),
+                            status,
+                            body: String::new(),
+                            diffs: Vec::new(),
+                            has_full_content: false,
+                            truncated: false,
+                        }
+                    })
+                    .collect();
+                for detailed in [false, true] {
+                    assert_eq!(
+                        row_nodes(&children, detailed),
+                        reference_nodes(&children, detailed),
+                        "length {length}, code {code}, detailed {detailed}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2 * (1 + 8 + 64 + 512 + 4096 + 32768));
     }
 
     #[test]
