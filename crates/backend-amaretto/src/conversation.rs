@@ -2797,11 +2797,13 @@ impl LiveTranslator {
                     .unnamed_live_tools
                     .iter()
                     .filter(|(owner, call)| {
-                        owner == &ended_sid && self.tools.get(&(owner.clone(), call.clone())).is_none()
+                        owner == &ended_sid
+                            && self.tools.get(&(owner.clone(), call.clone())).is_none()
                     })
                     .cloned()
                     .collect();
-                self.unnamed_live_tools.retain(|(owner, _)| owner != &ended_sid);
+                self.unnamed_live_tools
+                    .retain(|(owner, _)| owner != &ended_sid);
                 for (_, call) in unnamed {
                     let diagnostic = diagnostic(
                         "live-tool-output",
@@ -4851,7 +4853,11 @@ mod identified_streaming_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(diagnostics.len(), 1, "one diagnostic at turn end: {after:?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "one diagnostic at turn end: {after:?}"
+        );
         assert_eq!(diagnostics[0].kind(), "live-tool-output");
     }
 
@@ -4881,6 +4887,47 @@ mod identified_streaming_tests {
                     if diagnostic.kind() == "resource-kind"
             )),
             "the unknown kind must leave a trace: {pending:?}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_tool_reusing_a_committed_call_id_is_reported() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let commit = translator.translate(
+            &key,
+            &committed(
+                3,
+                "msg_a",
+                vec![IrBlock::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "read_file".to_owned(),
+                    input: serde_json::json!({"path": "a.rs"}),
+                    input_raw: None,
+                }],
+            ),
+        );
+        drained(&mut translator, commit);
+
+        translator.translate_live(&key, stream_start(Some("msg_b")));
+        let streamed = translator.translate_live(
+            &key,
+            LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "tool_use".to_owned(),
+                text: String::new(),
+                tool_name: Some("read_file".to_owned()),
+                tool_call_id: Some("call_1".to_owned()),
+            },
+        );
+        let changes = drained(&mut translator, streamed);
+        let reported = changes.iter().any(|change| {
+            matches!(change, ConversationChange::Diagnostic(diagnostic)
+                if diagnostic.kind() == "duplicate-tool-call-id")
+        });
+        assert!(
+            reported,
+            "a streamed call id already held by an earlier message is reported: {changes:?}"
         );
     }
 
