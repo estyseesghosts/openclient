@@ -752,6 +752,7 @@ impl Actor {
                             self.spawn_location_pending(&client);
                         }
                         self.refresh_mcp();
+                        self.sweep_root_jobs();
                     }
                     Err(error) => self.connection.last_error = Some(error.message),
                 }

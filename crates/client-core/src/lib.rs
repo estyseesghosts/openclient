@@ -196,6 +196,7 @@ pub use overview::PendingInput;
 pub use overview::QueuedMessages;
 pub use overview::ServerLocality;
 pub use overview::SessionOverview;
+pub use overview::SessionState;
 pub use overview_coordinator::OverviewCoordinator;
 pub use portable_actions::PreparedCompaction;
 pub use portable_actions::PreparedHistoryRevert;

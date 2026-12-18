@@ -500,6 +500,10 @@ pub struct SessionResource {
     pub inbox: InboxState,
     /// Queued items when the inbox is authoritative; `None` when unread.
     pub queued: Option<usize>,
+    /// Running background jobs, counted from the server's job list for this
+    /// session. `None` means unknown: never read on this connection, stale,
+    /// or unsupported by the server. `Some(0)` is a confirmed empty list.
+    pub running_jobs: Option<usize>,
     /// Pending permissions for this session.
     pub pending_permissions: usize,
     /// Pending forms for this session.

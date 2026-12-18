@@ -1,7 +1,8 @@
-//! Background job lifecycle per observed session against the fake server.
+//! Background job lifecycle per session against the fake server.
 //!
-//! Jobs are read for every session a reader observes, not only the displayed
-//! one, and the state never invents zero jobs for a server without the list.
+//! Jobs are read for every session a reader observes, and for every catalog
+//! root, so the overview can say which idle roots still have background work.
+//! The state never invents zero jobs for a server without the list.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -463,7 +464,7 @@ async fn a_burst_of_job_events_coalesces_into_one_follow_up_read() {
 }
 
 #[tokio::test]
-async fn unobserved_sessions_are_not_polled_and_unsupported_is_not_zero_jobs() {
+async fn unobserved_roots_are_read_and_unsupported_is_not_zero_jobs() {
     let mut settings = three_sessions();
     settings.jobs_unsupported = true;
     let fake = FakeServer::start(settings).await.expect("fake");
@@ -513,9 +514,37 @@ async fn unobserved_sessions_are_not_polled_and_unsupported_is_not_zero_jobs() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // Every catalog root is read, observed or not: an idle root's background
+    // job must reach the overview. C was never opened, yet its list was read.
     let reads = job_reads(&fake).await;
-    assert_eq!(reads.get("ses_c"), None, "nobody observes C");
+    assert!(
+        reads.get("ses_c").copied().unwrap_or_default() >= 1,
+        "an unobserved root is read for background state: {reads:?}"
+    );
     assert!(reads.get("ses_b").copied().unwrap_or_default() >= 2);
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn an_unopened_root_publishes_its_running_job_count_in_the_catalog_resource() {
+    // Regression: running jobs were read only for the open conversation, so an
+    // idle root that was never opened showed no background work at all.
+    let fake = FakeServer::start(three_sessions()).await.expect("fake");
+    set_jobs(&fake, "ses_c", vec![job("job_c", "shell", "running")]).await;
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot: &ServerSnapshot| {
+        snapshot.resources.iter().any(|resource| {
+            resource.key == key(server, "ses_c") && resource.running_jobs == Some(1)
+        })
+    })
+    .await;
     handle
         .send(ServerCommand::Shutdown)
         .await

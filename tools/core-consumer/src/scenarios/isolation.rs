@@ -260,7 +260,7 @@ pub(crate) async fn overview_freshness_marks_cached_hosts_stale() {
         "cached rows stay visible on an unauthorized host"
     );
     assert!(
-        second.sessions.iter().all(|session| !session.is_active()),
+        second.sessions.iter().all(|session| !session.is_working()),
         "cached activity on a rejected host is not current"
     );
     assert_eq!(

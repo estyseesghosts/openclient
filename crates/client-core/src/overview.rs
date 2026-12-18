@@ -142,6 +142,10 @@ pub struct OverviewSession {
     pub parent: Option<identity::SessionId>,
     /// Direct child count.
     pub child_count: usize,
+    /// Working descendants at any depth on the same server. Counted for every
+    /// session, from the catalog's own activity, so a root with a busy child
+    /// is never shown as idle work.
+    pub busy_descendant_count: usize,
     /// Authoritative server activity.
     pub activity: SessionActivity,
     /// Terminal result of the last execution.
@@ -152,12 +156,50 @@ pub struct OverviewSession {
     pub pending_input: PendingInput,
     /// Undelivered queued prompts, authoritative only for the active session.
     pub queued: QueuedMessages,
+    /// Running background jobs from the server's job list for this session.
+    /// `None` when that list was not read on a live connection; never zero by
+    /// default.
+    pub running_jobs: Option<usize>,
     /// Whether the session is archived.
     pub archived: bool,
     /// Local or remote server.
     pub locality: ServerLocality,
     /// Freshness of the row's source.
     pub freshness: OverviewFreshness,
+}
+
+/// What one session row is doing, as one explicit state.
+///
+/// [`OverviewSession::state`] picks exactly one, in this precedence:
+///
+/// 1. `NeedsInput`: a live, actionable permission or form. The reader must act,
+///    so it outranks everything else.
+/// 2. `Unknown`: the row's source is not live, so cached activity is not
+///    current. Nothing is claimed about it.
+/// 3. `Idle` for an archived row. Archived rows never count as working.
+/// 4. `Working`: the session's own activity is busy or retrying.
+/// 5. `WorkingInBackground`: the session's own activity is not busy (idle or
+///    unknown), but a working descendant or a running background job remains.
+///    Work still in progress outranks a failed last execution.
+/// 6. `Unknown`: no authoritative activity observation on this connection.
+///    Unknown is never presented as `Idle`.
+/// 7. `Errored`: the last execution failed and nothing has run since.
+/// 8. `Idle`: observed idle, with nothing above applying.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionState {
+    /// Observed idle with no background work.
+    Idle,
+    /// Executing now.
+    Working,
+    /// Not executing itself, but a descendant or a background job is running.
+    WorkingInBackground,
+    /// Waiting for a live permission or form answer from the reader.
+    NeedsInput,
+    /// The last execution failed and nothing has run since.
+    Errored,
+    /// Not known: no live observation, or no activity read on this connection.
+    Unknown,
 }
 
 impl OverviewSession {
@@ -167,12 +209,48 @@ impl OverviewSession {
         self.pending_input.needs_input()
     }
 
-    /// Whether the row may be presented as currently working.
+    /// Whether the session is doing work, in the foreground or in background,
+    /// independent of whether it also waits on the reader.
     ///
-    /// Cached activity on an offline server is not current.
+    /// This is the membership rule of [`OverviewFilter::Active`]. It is not the
+    /// display state: a busy session blocked on a permission is `NeedsInput`
+    /// for display and still belongs to the currently-working view. Cached rows
+    /// on a server that is not live never qualify.
     #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.freshness.is_live() && self.activity.is_working() && !self.archived
+    pub fn is_working(&self) -> bool {
+        self.freshness.is_live()
+            && !self.archived
+            && (self.activity.is_working()
+                || self.busy_descendant_count > 0
+                || matches!(self.running_jobs, Some(count) if count > 0))
+    }
+
+    /// The one state of this row, by the precedence documented on
+    /// [`SessionState`].
+    #[must_use]
+    pub fn state(&self) -> SessionState {
+        if self.needs_input() {
+            return SessionState::NeedsInput;
+        }
+        if !self.freshness.is_live() {
+            return SessionState::Unknown;
+        }
+        if self.archived {
+            return SessionState::Idle;
+        }
+        if self.activity.is_working() {
+            return SessionState::Working;
+        }
+        if self.busy_descendant_count > 0 || matches!(self.running_jobs, Some(count) if count > 0) {
+            return SessionState::WorkingInBackground;
+        }
+        if matches!(self.activity, SessionActivity::Unknown) {
+            return SessionState::Unknown;
+        }
+        if self.last_execution == Some(ExecutionResult::Failed) {
+            return SessionState::Errored;
+        }
+        SessionState::Idle
     }
 }
 
@@ -203,7 +281,9 @@ pub enum OverviewFilter {
     Local,
     /// Sessions on paired remote servers.
     Remote,
-    /// Live sessions currently working (cached busy rows do not qualify).
+    /// Live sessions currently working, in the foreground or in background:
+    /// [`SessionState::Working`] or [`SessionState::WorkingInBackground`].
+    /// Cached busy rows do not qualify.
     Active,
     /// Sessions with pending permissions or forms.
     NeedsInput,
@@ -343,6 +423,7 @@ impl SessionOverview {
         for resource in snapshot.resources.iter() {
             resources.entry(&resource.key).or_insert(resource);
         }
+        let busy_descendants = busy_descendant_counts(snapshot);
         let mut project_lookup: HashMap<(String, String), usize> = HashMap::new();
         for summary in snapshot.sessions.iter() {
             let group = (
@@ -367,6 +448,10 @@ impl SessionOverview {
                 location: summary.location.clone(),
                 parent: summary.parent.clone(),
                 child_count: index.child_count(&summary.key),
+                busy_descendant_count: busy_descendants
+                    .get(&summary.key)
+                    .copied()
+                    .unwrap_or_default(),
                 activity: summary.activity.clone(),
                 last_execution: summary.last_execution,
                 updated_ms: summary.updated_ms,
@@ -382,6 +467,9 @@ impl SessionOverview {
                             .flatten()
                     })
                     .map_or(QueuedMessages::NotLoaded, QueuedMessages::Loaded),
+                running_jobs: resources
+                    .get(&summary.key)
+                    .and_then(|resource| resource.running_jobs),
                 archived: summary.archived,
                 locality: input.locality,
                 freshness,
@@ -436,10 +524,45 @@ impl SessionOverview {
             OverviewFilter::All => true,
             OverviewFilter::Local => session.locality == ServerLocality::Local,
             OverviewFilter::Remote => session.locality == ServerLocality::Remote,
-            OverviewFilter::Active => session.is_active(),
+            OverviewFilter::Active => session.is_working(),
             OverviewFilter::NeedsInput => session.needs_input(),
         })
     }
+}
+
+/// Counts, for every session, the working descendants at any depth on its
+/// server. Each working session credits every ancestor it can reach, so a busy
+/// grandchild counts for its root. The parent walk keeps a visited set, so a
+/// parent cycle credits each ancestor once and stops.
+fn busy_descendant_counts(snapshot: &ServerSnapshot) -> HashMap<SessionKey, usize> {
+    let parents: HashMap<&SessionKey, Option<SessionKey>> = snapshot
+        .sessions
+        .iter()
+        .map(|summary| {
+            let parent = summary
+                .parent
+                .clone()
+                .map(|parent| SessionKey::new(snapshot.server, parent));
+            (&summary.key, parent)
+        })
+        .collect();
+    let mut counts: HashMap<SessionKey, usize> = HashMap::new();
+    for summary in snapshot.sessions.iter() {
+        if !summary.activity.is_working() || summary.archived {
+            continue;
+        }
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(summary.key.clone());
+        let mut ancestor = parents.get(&summary.key).cloned().flatten();
+        while let Some(key) = ancestor {
+            if !visited.insert(key.clone()) {
+                break;
+            }
+            *counts.entry(key.clone()).or_default() += 1;
+            ancestor = parents.get(&key).cloned().flatten();
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -459,8 +582,10 @@ mod tests {
 
     use super::OverviewFilter;
     use super::OverviewInput;
+    use super::OverviewSession;
     use super::ServerLocality;
     use super::SessionOverview;
+    use super::SessionState;
 
     fn session(server: ServerId, name: &str, project: &str, busy: bool) -> SessionSummary {
         SessionSummary {
@@ -512,6 +637,7 @@ mod tests {
                 history_error: None,
                 inbox: runtime::InboxState::NotLoaded,
                 queued: None,
+                running_jobs: None,
                 pending_permissions: 0,
                 pending_forms: 0,
                 pending_reads: runtime::PendingReads::default(),
@@ -1231,10 +1357,305 @@ mod tests {
         assert!(child_row.pending_input.actionable);
         assert!(child_row.needs_input());
         assert!(!parent_row.needs_input());
-        assert!(child_row.is_active());
-        assert!(!parent_row.is_active());
+        assert_eq!(child_row.state(), SessionState::NeedsInput);
+        // The parent is idle itself, but its busy child keeps it in background work.
+        assert_eq!(parent_row.state(), SessionState::WorkingInBackground);
         assert_eq!(overview.filtered(OverviewFilter::NeedsInput).count(), 1);
+        // The busy child waits on the reader and is still working.
+        assert_eq!(overview.filtered(OverviewFilter::Active).count(), 2);
+    }
+
+    fn child_of(server: ServerId, name: &str, parent: &str, busy: bool) -> SessionSummary {
+        let mut summary = session(server, name, "prj", busy);
+        summary.parent = Some(SessionId::try_new(parent).expect("parent id"));
+        summary
+    }
+
+    fn row<'a>(overview: &'a SessionOverview, server: ServerId, name: &str) -> &'a OverviewSession {
+        overview
+            .session(&SessionKey::new(
+                server,
+                SessionId::try_new(name).expect("session id"),
+            ))
+            .expect("overview row")
+    }
+
+    fn refreshed(snapshot: &ServerSnapshot) -> SessionOverview {
+        let mut overview = SessionOverview::new();
+        overview.refresh(&[OverviewInput {
+            snapshot,
+            locality: ServerLocality::Local,
+        }]);
+        overview
+    }
+
+    /// Sets one session's background job count, as the runtime publishes it.
+    fn set_running_jobs(snapshot: &mut ServerSnapshot, name: &str, count: Option<usize>) {
+        let mut resources: Vec<runtime::SessionResource> =
+            snapshot.resources.iter().cloned().collect();
+        for resource in &mut resources {
+            if resource.key.session().as_str() == name {
+                resource.running_jobs = count;
+            }
+        }
+        snapshot.resources = resources.into();
+    }
+
+    /// Sets one session's last execution result, as the catalog publishes it.
+    fn set_last_execution(
+        snapshot: &mut ServerSnapshot,
+        name: &str,
+        result: Option<runtime::ExecutionResult>,
+    ) {
+        let mut sessions: Vec<SessionSummary> = snapshot.sessions.iter().cloned().collect();
+        for summary in &mut sessions {
+            if summary.key.session().as_str() == name {
+                summary.last_execution = result;
+            }
+        }
+        snapshot.sessions = sessions.into();
+    }
+
+    #[test]
+    fn a_root_with_a_busy_child_is_in_the_currently_working_filter() {
+        // Regression: the filter used to list only the busy child, so an idle
+        // root whose subagent was running vanished from "currently working".
+        let server = ServerId::new();
+        let input = snapshot(
+            server,
+            vec![
+                session(server, "ses_root", "prj", false),
+                child_of(server, "ses_child", "ses_root", true),
+            ],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        let overview = refreshed(&input);
+        let root = row(&overview, server, "ses_root");
+        assert_eq!(root.busy_descendant_count, 1);
+        assert_eq!(root.state(), SessionState::WorkingInBackground);
+        let working: Vec<&str> = overview
+            .filtered(OverviewFilter::Active)
+            .map(|session| session.key.session().as_str())
+            .collect();
+        assert_eq!(working, ["ses_root", "ses_child"]);
+    }
+
+    #[test]
+    fn a_running_background_job_keeps_an_idle_root_in_the_working_filter() {
+        // Regression: background jobs were dropped from the overview, so an
+        // idle root with a running shell was not working anywhere.
+        let server = ServerId::new();
+        let mut input = snapshot(
+            server,
+            vec![session(server, "ses_root", "prj", false)],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        set_running_jobs(&mut input, "ses_root", Some(2));
+        let overview = refreshed(&input);
+        let root = row(&overview, server, "ses_root");
+        assert_eq!(root.running_jobs, Some(2));
+        assert_eq!(root.state(), SessionState::WorkingInBackground);
         assert_eq!(overview.filtered(OverviewFilter::Active).count(), 1);
+    }
+
+    #[test]
+    fn a_confirmed_empty_job_list_and_an_unread_one_are_not_background_work() {
+        let server = ServerId::new();
+        let mut input = snapshot(
+            server,
+            vec![session(server, "ses_a", "prj", false)],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        set_running_jobs(&mut input, "ses_a", Some(0));
+        let confirmed_empty = refreshed(&input);
+        assert_eq!(
+            row(&confirmed_empty, server, "ses_a").state(),
+            SessionState::Idle
+        );
+
+        set_running_jobs(&mut input, "ses_a", None);
+        let unread = refreshed(&input);
+        assert_eq!(row(&unread, server, "ses_a").state(), SessionState::Idle);
+        assert_eq!(unread.filtered(OverviewFilter::Active).count(), 0);
+    }
+
+    #[test]
+    fn unknown_activity_is_never_presented_as_idle() {
+        let server = ServerId::new();
+        let mut summary = session(server, "ses_a", "prj", false);
+        summary.activity = SessionActivity::Unknown;
+        let input = snapshot(server, vec![summary], 1, 1, ConnectionStatus::Ready);
+        let overview = refreshed(&input);
+        assert_eq!(
+            row(&overview, server, "ses_a").state(),
+            SessionState::Unknown
+        );
+        assert_eq!(overview.filtered(OverviewFilter::Active).count(), 0);
+    }
+
+    #[test]
+    fn a_failed_last_execution_is_errored_until_work_resumes_or_continues() {
+        let server = ServerId::new();
+        let mut input = snapshot(
+            server,
+            vec![
+                session(server, "ses_failed", "prj", false),
+                session(server, "ses_busy", "prj", true),
+                session(server, "ses_parent", "prj", false),
+                child_of(server, "ses_child", "ses_parent", true),
+            ],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        for name in ["ses_failed", "ses_busy", "ses_parent"] {
+            set_last_execution(&mut input, name, Some(runtime::ExecutionResult::Failed));
+        }
+        let overview = refreshed(&input);
+        assert_eq!(
+            row(&overview, server, "ses_failed").state(),
+            SessionState::Errored
+        );
+        // Running now outranks the earlier failure.
+        assert_eq!(
+            row(&overview, server, "ses_busy").state(),
+            SessionState::Working
+        );
+        // Background work still in progress outranks the earlier failure too.
+        assert_eq!(
+            row(&overview, server, "ses_parent").state(),
+            SessionState::WorkingInBackground
+        );
+    }
+
+    #[test]
+    fn an_interrupted_or_unknown_last_execution_is_not_an_error() {
+        let server = ServerId::new();
+        let mut input = snapshot(
+            server,
+            vec![
+                session(server, "ses_interrupted", "prj", false),
+                session(server, "ses_unknown", "prj", false),
+            ],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        set_last_execution(
+            &mut input,
+            "ses_interrupted",
+            Some(runtime::ExecutionResult::Interrupted),
+        );
+        set_last_execution(
+            &mut input,
+            "ses_unknown",
+            Some(runtime::ExecutionResult::Unknown),
+        );
+        let overview = refreshed(&input);
+        assert_eq!(
+            row(&overview, server, "ses_interrupted").state(),
+            SessionState::Idle
+        );
+        assert_eq!(
+            row(&overview, server, "ses_unknown").state(),
+            SessionState::Idle
+        );
+    }
+
+    #[test]
+    fn cached_rows_on_an_offline_server_are_unknown_whatever_their_cached_activity() {
+        let server = ServerId::new();
+        let input = snapshot(
+            server,
+            vec![
+                session(server, "ses_idle", "prj", false),
+                session(server, "ses_busy", "prj", true),
+            ],
+            1,
+            1,
+            ConnectionStatus::Offline,
+        );
+        let overview = refreshed(&input);
+        assert_eq!(
+            row(&overview, server, "ses_idle").state(),
+            SessionState::Unknown
+        );
+        assert_eq!(
+            row(&overview, server, "ses_busy").state(),
+            SessionState::Unknown
+        );
+        assert_eq!(overview.filtered(OverviewFilter::Active).count(), 0);
+    }
+
+    #[test]
+    fn an_archived_busy_session_is_idle_and_not_working() {
+        let server = ServerId::new();
+        let mut summary = session(server, "ses_old", "prj", true);
+        summary.archived = true;
+        let input = snapshot(server, vec![summary], 1, 1, ConnectionStatus::Ready);
+        let overview = refreshed(&input);
+        assert_eq!(
+            row(&overview, server, "ses_old").state(),
+            SessionState::Idle
+        );
+        assert_eq!(overview.filtered(OverviewFilter::Active).count(), 0);
+    }
+
+    #[test]
+    fn a_busy_session_waiting_on_the_reader_shows_needs_input_and_stays_working() {
+        let server = ServerId::new();
+        let mut input = snapshot(
+            server,
+            vec![session(server, "ses_a", "prj", true)],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        input.permissions = vec![permission(server, "ses_a", "perm_1")].into();
+        let overview = refreshed(&input);
+        let busy = row(&overview, server, "ses_a");
+        // Display precedence: the reader's action is the one thing to show.
+        assert_eq!(busy.state(), SessionState::NeedsInput);
+        // Membership is separate: the session is still doing work.
+        assert!(busy.is_working());
+        assert_eq!(overview.filtered(OverviewFilter::Active).count(), 1);
+    }
+
+    #[test]
+    fn descendant_counts_reach_the_root_through_a_grandchild_and_stop_on_a_cycle() {
+        let server = ServerId::new();
+        let input = snapshot(
+            server,
+            vec![
+                session(server, "ses_root", "prj", false),
+                child_of(server, "ses_mid", "ses_root", false),
+                child_of(server, "ses_leaf", "ses_mid", true),
+                // A two-session parent cycle with a busy member must terminate.
+                child_of(server, "ses_a", "ses_b", false),
+                {
+                    let mut b = session(server, "ses_b", "prj", false);
+                    b.parent = Some(SessionId::try_new("ses_a").expect("id"));
+                    b
+                },
+                child_of(server, "ses_cycle_busy", "ses_a", true),
+            ],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        let overview = refreshed(&input);
+        assert_eq!(row(&overview, server, "ses_root").busy_descendant_count, 1);
+        assert_eq!(row(&overview, server, "ses_mid").busy_descendant_count, 1);
+        assert_eq!(row(&overview, server, "ses_leaf").busy_descendant_count, 0);
+        // Each ancestor is credited once despite the cycle.
+        assert_eq!(row(&overview, server, "ses_a").busy_descendant_count, 1);
+        assert_eq!(row(&overview, server, "ses_b").busy_descendant_count, 1);
     }
 
     #[test]

@@ -63,16 +63,73 @@ impl Jobs {
     }
 }
 
+/// Roots whose job list should be read without anyone opening them: every
+/// non-archived root with no confirmed reading yet, or only a stale one.
+///
+/// A background job of an idle root is invisible until its list is read, and
+/// the overview's "working in background" state is built from these lists.
+/// Children are not read here: a job belongs to the session that launched it,
+/// and the catalog root is where background work is reported. Unsupported
+/// servers are never asked again.
+pub(super) fn sweep_targets(
+    sessions: &[crate::snapshot::SessionSummary],
+    jobs: &Jobs,
+    ready: Readiness,
+) -> Vec<SessionKey> {
+    sessions
+        .iter()
+        .filter(|summary| summary.parent.is_none() && !summary.archived)
+        .filter(|summary| {
+            matches!(
+                jobs.state(&summary.key, ready),
+                JobsState::Unavailable | JobsState::Stale(_)
+            )
+        })
+        .map(|summary| summary.key.clone())
+        .collect()
+}
+
 impl Actor {
-    /// Whether some reader observes the session, so its jobs are worth reading.
-    pub(super) fn jobs_observed(&self, session: &SessionKey) -> bool {
+    /// Whether the session is in the catalog or observed, so its jobs are worth
+    /// reading. Every catalog session carries a job count in its resource.
+    pub(super) fn jobs_tracked(&self, session: &SessionKey) -> bool {
         self.sessions.active_key.as_ref() == Some(session)
             || self.conversation.view_for(session).is_some()
+            || self
+                .sessions
+                .all
+                .iter()
+                .any(|summary| &summary.key == session)
     }
 
-    /// Re-reads an observed session's jobs after a lifecycle event.
+    /// The session's running job count as last confirmed on a live
+    /// connection. `None` is unknown and is never reported as zero.
+    pub(super) fn running_job_count(&self, session: &SessionKey) -> Option<usize> {
+        let ready = if self.connection.status == crate::ConnectionStatus::Ready {
+            Readiness::Ready
+        } else {
+            Readiness::NotReady
+        };
+        running_count(&self.jobs.state(session, ready))
+    }
+
+    /// Reads the job list of every sweep target that has no confirmed reading.
+    /// Runs after a session list is installed, so background work already in
+    /// progress when the client connected is visible without opening anything.
+    pub(super) fn sweep_root_jobs(&mut self) {
+        let ready = if self.connection.status == crate::ConnectionStatus::Ready {
+            Readiness::Ready
+        } else {
+            Readiness::NotReady
+        };
+        for key in sweep_targets(&self.sessions.all, &self.jobs, ready) {
+            self.request_jobs(key);
+        }
+    }
+
+    /// Re-reads a tracked session's jobs after a lifecycle event.
     pub(super) fn note_job_event(&mut self, session: &SessionKey) {
-        if self.jobs_observed(session) {
+        if self.jobs_tracked(session) {
             self.request_jobs(session.clone());
         }
         // A watched parent's job answers decide which children are running;
@@ -92,7 +149,7 @@ impl Actor {
     /// Schedules one bounded re-read after a tool call, for a job the server
     /// may register just after the call.
     pub(super) fn probe_jobs_later(&mut self, session: &SessionKey) {
-        if !self.jobs_observed(session) || !self.jobs.probes.insert(session.clone()) {
+        if !self.jobs_tracked(session) || !self.jobs.probes.insert(session.clone()) {
             return;
         }
         let epoch = self.connection.epoch;
@@ -309,4 +366,133 @@ impl Actor {
 pub(super) enum Readiness {
     Ready,
     NotReady,
+}
+
+/// Running jobs in a confirmed list. Only a confirmed list yields a count: a
+/// stale, unread or unsupported one is unknown, never zero, so an idle root
+/// is not presented as having no background work when nobody has looked.
+fn running_count(state: &JobsState) -> Option<usize> {
+    match state {
+        JobsState::Confirmed(jobs) => {
+            Some(jobs.iter().filter(|job| job.status == "running").count())
+        }
+        JobsState::Stale(_) | JobsState::Unsupported | JobsState::Unavailable => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_api::JobInfo;
+    use identity::ServerId;
+    use identity::SessionId;
+    use identity::SessionKey;
+
+    use super::running_count;
+    use super::sweep_targets;
+    use super::Jobs;
+    use super::Readiness;
+    use crate::snapshot::JobsState;
+    use crate::snapshot::SessionActivity;
+    use crate::snapshot::SessionSummary;
+
+    fn job(id: &str, status: &str) -> JobInfo {
+        JobInfo {
+            id: id.into(),
+            session_id: None,
+            kind: "shell".into(),
+            status: status.into(),
+            title: None,
+            command: None,
+            description: None,
+            shell_id: Some(id.into()),
+            child_session_id: None,
+        }
+    }
+
+    fn summary(
+        server: ServerId,
+        name: &str,
+        parent: Option<&str>,
+        archived: bool,
+    ) -> SessionSummary {
+        SessionSummary {
+            revert: None,
+            key: SessionKey::new(server, SessionId::try_new(name).expect("session id")),
+            title: name.into(),
+            project_id: identity::ProjectId::try_new("prj").expect("project id"),
+            location: "/srv/prj".into(),
+            parent: parent.map(|parent| SessionId::try_new(parent).expect("parent id")),
+            updated_ms: 0,
+            agent: None,
+            model: None,
+            pending_agent: None,
+            pending_model: None,
+            cost: None,
+            tokens: harness_api::Usage::default(),
+            outcome: None,
+            viewed: false,
+            idle_ms: None,
+            busy_ms: None,
+            activity: SessionActivity::Idle,
+            last_execution: None,
+            status_observed_ms: 0,
+            busy: false,
+            archived,
+            binding: identity::BindingRevision::INITIAL,
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_list_counts_running_jobs() {
+        let confirmed = JobsState::Confirmed(vec![job("a", "running"), job("b", "completed")]);
+        assert_eq!(running_count(&confirmed), Some(1));
+        assert_eq!(running_count(&JobsState::Confirmed(Vec::new())), Some(0));
+        // Unknown is never reported as zero.
+        assert_eq!(running_count(&JobsState::Unavailable), None);
+        assert_eq!(running_count(&JobsState::Unsupported), None);
+        assert_eq!(
+            running_count(&JobsState::Stale(vec![job("a", "running")])),
+            None
+        );
+    }
+
+    #[test]
+    fn sweep_reads_unobserved_roots_until_they_have_a_confirmed_list() {
+        let server = ServerId::new();
+        let sessions = vec![
+            summary(server, "ses_root", None, false),
+            summary(server, "ses_child", Some("ses_root"), false),
+            summary(server, "ses_archived", None, true),
+        ];
+        let mut jobs = Jobs::default();
+        let root = SessionKey::new(server, SessionId::try_new("ses_root").expect("id"));
+        assert_eq!(
+            sweep_targets(&sessions, &jobs, Readiness::Ready),
+            vec![root.clone()],
+            "an unread, non-archived root is read; children and archived roots are not"
+        );
+
+        jobs.sessions.insert(
+            root.clone(),
+            JobsState::Confirmed(vec![job("a", "running")]),
+        );
+        assert!(
+            sweep_targets(&sessions, &jobs, Readiness::Ready).is_empty(),
+            "a confirmed reading is left alone"
+        );
+
+        jobs.sessions
+            .insert(root.clone(), JobsState::Stale(vec![job("a", "running")]));
+        assert_eq!(
+            sweep_targets(&sessions, &jobs, Readiness::Ready),
+            vec![root.clone()],
+            "a stale reading is read again"
+        );
+
+        jobs.sessions.insert(root, JobsState::Unsupported);
+        assert!(
+            sweep_targets(&sessions, &jobs, Readiness::Ready).is_empty(),
+            "an unsupported server is never asked again"
+        );
+    }
 }

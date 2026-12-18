@@ -335,6 +335,7 @@ impl Actor {
                     .and_then(|view| view.history_error.clone()),
                 inbox,
                 queued,
+                running_jobs: self.running_job_count(&summary.key),
                 pending_permissions,
                 pending_forms,
                 pending_reads: self
