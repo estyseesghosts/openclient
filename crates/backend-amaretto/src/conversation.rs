@@ -253,6 +253,15 @@ pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
     Some(total as f64)
 }
 
+/// The duplicate-call report for a streamed or committed tool call id that an
+/// earlier message in the same session already held.
+fn duplicate_tool_call(call_id: &str, earlier: &str) -> ConversationChange {
+    ConversationChange::Diagnostic(diagnostic(
+        "duplicate-tool-call-id",
+        &format!("{call_id} also in message {earlier}"),
+    ))
+}
+
 fn diagnostic(kind: &str, raw: &str) -> Diagnostic {
     fn limit(text: &str) -> (&str, bool) {
         if text.len() <= Diagnostic::MAX_FIELD_BYTES {
@@ -1719,18 +1728,94 @@ fn streamed_tool_native(tool_call_id: Option<&str>, block_index: u32) -> String 
     tool_call_id.map_or_else(|| format!("stream-tool-{block_index}"), str::to_owned)
 }
 
+/// Tool locations of one connection. `by_message` is the authoritative
+/// registry keyed by (session native id, message native id, tool call id),
+/// because call ids are unique only within a message. `by_call` is the
+/// call-id view keyed by (session native id, tool call id), pointing at the
+/// message that registered the call last, so a call id that arrives without
+/// its message (live output, child parents) still finds one location.
+#[derive(Default)]
+struct ToolRegistry {
+    by_message: HashMap<(String, String, String), ToolLoc>,
+    by_call: HashMap<(String, String), String>,
+}
+
+impl ToolRegistry {
+    /// The call-id view's location for `key` (session, call id).
+    fn get(&self, key: &(String, String)) -> Option<&ToolLoc> {
+        let message = self.by_call.get(key)?;
+        self.by_message
+            .get(&(key.0.clone(), message.clone(), key.1.clone()))
+    }
+
+    /// Registers one tool under its message. Returns the earlier message that
+    /// held the same call id in this session, when it differs.
+    fn insert(
+        &mut self,
+        session: &str,
+        message: &str,
+        call_id: &str,
+        loc: ToolLoc,
+    ) -> Option<String> {
+        let shadowed = self
+            .by_call
+            .insert((session.to_owned(), call_id.to_owned()), message.to_owned())
+            .filter(|earlier| earlier != message);
+        self.by_message.insert(
+            (session.to_owned(), message.to_owned(), call_id.to_owned()),
+            loc,
+        );
+        shadowed
+    }
+
+    /// Forgets one tool of one message, and its call-id view when that view
+    /// points at this message.
+    fn remove_in(&mut self, session: &str, message: &str, call_id: &str) {
+        self.by_message
+            .remove(&(session.to_owned(), message.to_owned(), call_id.to_owned()));
+        let key = (session.to_owned(), call_id.to_owned());
+        if self
+            .by_call
+            .get(&key)
+            .is_some_and(|latest| latest == message)
+        {
+            self.by_call.remove(&key);
+        }
+    }
+
+    /// Drops every location of one session.
+    fn retain_session(&mut self, session: &str) {
+        self.by_message.retain(|(owner, _, _), _| owner != session);
+        self.by_call.retain(|(owner, _), _| owner != session);
+    }
+
+    /// Number of registered tools across messages.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_message.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.by_message.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_call(&self, key: &(String, String)) -> bool {
+        self.by_call.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn calls(&self) -> impl Iterator<Item = &(String, String)> {
+        self.by_call.keys()
+    }
+}
+
 /// Stateful translator for live committed events on one connection.
 #[derive(Default)]
 pub(crate) struct LiveTranslator {
-    /// Tool locations keyed by (session native id, native tool id):
-    /// ids are only unique inside one session, so a bare id would
-    /// let one session's call overwrite another's.
-    tools: HashMap<(String, String), ToolLoc>,
-    /// The authoritative tool registry, keyed by (session native id,
-    /// message native id, tool call id). Call ids are unique only within
-    /// a message, so two messages can register the same call id here
-    /// side by side. `tools` is the call-id view over this registry.
-    tools_by_message: HashMap<(String, String, String), ToolLoc>,
+    /// Tool locations of this connection; see [`ToolRegistry`].
+    tools: ToolRegistry,
     /// Session native id to the turn currently running there,
     /// learned from turn-started events. A diff body is only
     /// attributed to a turn when this knows one; otherwise the
@@ -2043,20 +2128,15 @@ impl LiveTranslator {
             "tool_use" => {
                 let name = tool_name.unwrap_or_default();
                 let native = streamed_tool_native(tool_call_id.as_deref(), block_index);
-                if let Some(call_id) = tool_call_id.as_deref() {
-                    Self::register_streamed_tool(
-                        &mut self.tools,
-                        &mut self.tools_by_message,
-                        session,
-                        call_id,
-                        &item,
-                        &message,
-                    );
-                }
+                let shadowed = tool_call_id.as_deref().and_then(|call_id| {
+                    Self::register_streamed_tool(&mut self.tools, session, call_id, &item, &message)
+                        .map(|earlier| duplicate_tool_call(call_id, &earlier))
+                });
                 let Ok(target) = ToolTarget::new(item, message.clone(), native) else {
                     return checked_server_event(None, ServerChange::Other, None);
                 };
                 let mut changes = Vec::new();
+                changes.extend(shadowed);
                 if first {
                     changes.push(ConversationChange::ToolInputStarted {
                         target: target.clone(),
@@ -2193,14 +2273,15 @@ impl LiveTranslator {
                     let native =
                         streamed_tool_native(block.tool_call_id.as_deref(), block.block_index);
                     if let Some(call_id) = block.tool_call_id.as_deref() {
-                        Self::register_streamed_tool(
+                        if let Some(earlier) = Self::register_streamed_tool(
                             &mut self.tools,
-                            &mut self.tools_by_message,
                             session,
                             call_id,
                             &item,
                             &message,
-                        );
+                        ) {
+                            changes.push(duplicate_tool_call(call_id, &earlier));
+                        }
                     }
                     let Ok(target) = ToolTarget::new(item.clone(), message.clone(), native) else {
                         continue;
@@ -2378,54 +2459,31 @@ impl LiveTranslator {
     /// entry names it, so running output lands on the streamed tool. The
     /// committed `assistant-message` overwrites this location.
     fn register_streamed_tool(
-        tools: &mut HashMap<(String, String), ToolLoc>,
-        by_message: &mut HashMap<(String, String, String), ToolLoc>,
+        tools: &mut ToolRegistry,
         session: &SessionKey,
         call_id: &str,
         item: &ItemId,
         message: &MessageId,
-    ) {
-        // A stream frame has no event to report a shadowed call id on; the
-        // committed entry reports it at commit time instead.
-        let _shadowed = Self::register_tool(
-            tools,
-            by_message,
-            session,
-            call_id,
-            item,
-            message,
-            DataValue::Null,
-        );
+    ) -> Option<String> {
+        Self::register_tool(tools, session, call_id, item, message, DataValue::Null)
     }
 
-    /// Registers one tool under its message. The call-id view points at the
-    /// latest registrant; when an earlier message held the same call id, its
-    /// message native id is returned so the caller can report the shadowing.
+    /// Registers one tool under its message. Returns the earlier message that
+    /// held the same call id in this session, when it differs.
     fn register_tool(
-        tools: &mut HashMap<(String, String), ToolLoc>,
-        by_message: &mut HashMap<(String, String, String), ToolLoc>,
+        tools: &mut ToolRegistry,
         session: &SessionKey,
         call_id: &str,
         item: &ItemId,
         message: &MessageId,
         input: DataValue,
     ) -> Option<String> {
-        let sid = session.session().as_str().to_owned();
-        let shadowed = tools
-            .get(&(sid.clone(), call_id.to_owned()))
-            .map(|loc| loc.message.native().to_owned())
-            .filter(|native| native != message.native());
         let loc = ToolLoc {
             item: item.clone(),
             message: message.clone(),
             input,
         };
-        by_message.insert(
-            (sid.clone(), message.native().to_owned(), call_id.to_owned()),
-            loc.clone(),
-        );
-        tools.insert((sid, call_id.to_owned()), loc);
-        shadowed
+        tools.insert(session.session().as_str(), message.native(), call_id, loc)
     }
 
     /// Registers the assistant entry's tools. Returns `(call id, earlier
@@ -2449,7 +2507,6 @@ impl LiveTranslator {
                 if let ContentPart::Tool(tool) = part {
                     if let Some(earlier) = Self::register_tool(
                         &mut self.tools,
-                        &mut self.tools_by_message,
                         session,
                         &tool.id,
                         &item,
@@ -2751,9 +2808,7 @@ impl LiveTranslator {
                 // otherwise accumulate for the connection's life.
                 // Script children above already consumed what they
                 // needed from this map.
-                self.tools.retain(|(owner, _), _| owner != &ended_sid);
-                self.tools_by_message
-                    .retain(|(owner, _, _), _| owner != &ended_sid);
+                self.tools.retain_session(&ended_sid);
                 self.turns.remove(session.session().as_str());
                 let outcome = match payload.reason.as_str() {
                     "end_turn" => TurnOutcome::Succeeded,
@@ -3024,12 +3079,8 @@ impl LiveTranslator {
             &loc,
             &payload.tool_call_id,
         );
-        self.tools.remove(&tool_key);
-        self.tools_by_message.remove(&(
-            tool_key.0.clone(),
-            loc.message.native().to_owned(),
-            tool_key.1.clone(),
-        ));
+        self.tools
+            .remove_in(&tool_key.0, loc.message.native(), &tool_key.1);
         let text = payload.content.text();
         let content = if text.is_empty() {
             Vec::new()
@@ -3754,7 +3805,7 @@ mod tests {
             &assistant_call(4, "msg_b", "tools.read_file({path: 'b.rs'})"),
         );
         assert_eq!(
-            translator.tools_by_message.len(),
+            translator.tools.len(),
             2,
             "both messages keep their own tool"
         );
@@ -3784,11 +3835,11 @@ mod tests {
         assert!(settled_text.contains("msg_b"), "{settled_text}");
         assert!(!settled_text.contains("msg_a"), "{settled_text}");
         assert_eq!(
-            translator.tools_by_message.len(),
+            translator.tools.len(),
             1,
             "the earlier message keeps its tool"
         );
-        assert!(translator.tools_by_message.contains_key(&(
+        assert!(translator.tools.by_message.contains_key(&(
             "ses_test".to_owned(),
             "msg_a".to_owned(),
             "call_1".to_owned()
@@ -3859,13 +3910,13 @@ mod tests {
         assert!(
             !translator
                 .tools
-                .contains_key(&("ses_test".to_owned(), "call_1".to_owned())),
+                .contains_call(&("ses_test".to_owned(), "call_1".to_owned())),
             "settled loc evicted"
         );
         assert!(
             translator
                 .tools
-                .contains_key(&("ses_other".to_owned(), "call_1".to_owned())),
+                .contains_call(&("ses_other".to_owned(), "call_1".to_owned())),
             "session B loc untouched"
         );
         let duplicate = translator.translate(&key_a, &tool_result(5, false, "again"));
@@ -4091,7 +4142,7 @@ mod tests {
         assert!(
             translator
                 .tools
-                .keys()
+                .calls()
                 .all(|(owner, _)| owner == "ses_other"),
             "the ended session's calls are evicted even without a result; the other session is untouched"
         );
