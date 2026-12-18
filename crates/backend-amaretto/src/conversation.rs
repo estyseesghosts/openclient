@@ -837,14 +837,9 @@ fn result_changes(payload: &ToolResultPayload) -> Vec<harness_api::FileDiff> {
 
 fn result_metadata(payload: &ToolResultPayload) -> DataValue {
     let mut pairs: Vec<(&str, DataValue)> = vec![
-        ("summary", DataValue::Text(payload.ui.summary.clone())),
-        ("body_kind", DataValue::Text(payload.ui.body_kind.clone())),
         ("synthetic", DataValue::Boolean(payload.synthetic)),
         ("duration_ms", DataValue::Signed(payload.duration_ms)),
     ];
-    if !payload.ui.body.is_empty() {
-        pairs.push(("body", DataValue::Text(payload.ui.body.clone())));
-    }
     if let Some(blob) = &payload.blob {
         pairs.push(("blob", DataValue::Text(blob.clone())));
     }
@@ -852,16 +847,10 @@ fn result_metadata(payload: &ToolResultPayload) -> DataValue {
 }
 
 fn script_result_metadata(payload: &ScriptCallResultPayload) -> Vec<(&str, DataValue)> {
-    let mut pairs: Vec<(&str, DataValue)> = vec![
-        ("summary", DataValue::Text(payload.ui.summary.clone())),
-        ("body_kind", DataValue::Text(payload.ui.body_kind.clone())),
+    vec![
         ("synthetic", DataValue::Boolean(payload.synthetic)),
         ("duration_ms", DataValue::Signed(payload.duration_ms)),
-    ];
-    if !payload.ui.body.is_empty() {
-        pairs.push(("body", DataValue::Text(payload.ui.body.clone())));
-    }
-    pairs
+    ]
 }
 
 fn payload_of<T>(event: &Event) -> Option<T>
@@ -4339,6 +4328,49 @@ mod result_change_tests {
             "patch carries the hunk header from the frame's line numbers: {}",
             changes[0].patch
         );
+    }
+
+    #[test]
+    fn two_hunks_keep_their_own_line_numbers_in_the_change() {
+        let changes = result_changes(&payload(json!({
+            "summary": "edited a.txt (+2 −2)", "body_kind": "diff", "body": "",
+            "diff": [{
+                "path": "a.txt", "status": "modified", "old_path": null,
+                "binary": false, "additions": 2, "deletions": 2,
+                "hunks": [
+                    {
+                        "old_start": 2, "old_lines": 1, "new_start": 2, "new_lines": 1,
+                        "lines": [
+                            {"kind": "deleted", "text": "b", "old_lineno": 2, "new_lineno": null},
+                            {"kind": "added", "text": "B", "old_lineno": null, "new_lineno": 2}
+                        ]
+                    },
+                    {
+                        "old_start": 9, "old_lines": 1, "new_start": 9, "new_lines": 1,
+                        "lines": [
+                            {"kind": "context", "text": "x", "old_lineno": 8, "new_lineno": 8},
+                            {"kind": "deleted", "text": "y", "old_lineno": 9, "new_lineno": null},
+                            {"kind": "added", "text": "Y", "old_lineno": null, "new_lineno": 9}
+                        ]
+                    }
+                ]
+            }]
+        })));
+        assert_eq!(changes.len(), 1);
+        let patch = &changes[0].patch;
+        assert!(
+            patch.contains("@@ -2,1 +2,1 @@"),
+            "first hunk header: {patch}"
+        );
+        assert!(
+            patch.contains("@@ -9,1 +9,1 @@"),
+            "second hunk header: {patch}"
+        );
+        assert!(
+            patch.contains("\n x\n-y\n+Y\n"),
+            "context and both lines kept: {patch}"
+        );
+        assert_eq!((changes[0].additions, changes[0].deletions), (2, 2));
     }
 
     #[test]
