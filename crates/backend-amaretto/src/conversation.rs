@@ -3606,3 +3606,285 @@ mod tool_kind_tests {
         assert!(matches!(tool_kind("repl_stop"), ToolKind::Code));
     }
 }
+
+#[cfg(test)]
+mod identified_streaming_tests {
+    use super::*;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            identity::ServerId::new(),
+            SessionId::try_new("ses_test").expect("valid session id"),
+        )
+    }
+
+    fn stream_start(message_id: Option<&str>) -> LiveFrame {
+        LiveFrame::StreamStart {
+            message_id: message_id.map(str::to_owned),
+        }
+    }
+
+    fn delta(block_index: u32, block_type: &str, text: &str, tool: Option<&str>) -> LiveFrame {
+        LiveFrame::StreamDelta {
+            block_index,
+            block_type: block_type.to_owned(),
+            text: text.to_owned(),
+            tool_name: tool.map(str::to_owned),
+        }
+    }
+
+    fn committed(seq: i64, message_id: &str, content: Vec<IrBlock>) -> Event {
+        Event {
+            seq,
+            ts: "2026-01-01T00:00:00.000Z".to_owned(),
+            kind: amaretto_proto::events::ASSISTANT_MESSAGE.to_owned(),
+            payload: serde_json::to_value(AssistantMessagePayload {
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                message_id: Some(message_id.to_owned()),
+                content,
+                stop_reason: "end_turn".to_owned(),
+                usage: amaretto_proto::events::Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+                interrupted: false,
+                usage_raw: None,
+                request_sha256: None,
+                tail_sha256: None,
+                request_blob: None,
+            })
+            .expect("payload serialises"),
+        }
+    }
+
+    /// Every content change a live translation carries, primary first,
+    /// then whatever the translator queued behind it.
+    fn drained(translator: &mut LiveTranslator, primary: ServerEvent) -> Vec<ConversationChange> {
+        let mut events = vec![primary];
+        events.extend(translator.take_pending());
+        events
+            .iter()
+            .filter_map(|event| event.content.as_ref())
+            .filter_map(|update| update.event.as_ref().ok())
+            .filter_map(|event| event.as_ref())
+            .map(|event| event.change().clone())
+            .collect()
+    }
+
+    fn item_of(session: &SessionKey, native: &str) -> ItemId {
+        ItemId::try_new(session.clone(), None, native).expect("valid item id")
+    }
+
+    fn message_of(session: &SessionKey, native: &str) -> MessageId {
+        MessageId::try_new(session.clone(), native).expect("valid message id")
+    }
+
+    #[test]
+    #[ignore = "B1: pending implementation"]
+    fn thinking_and_text_deltas_become_identified_parts() {
+        let session = session();
+        let item = item_of(&session, "msg_1");
+        let message = message_of(&session, "msg_1");
+        let mut translator = LiveTranslator::default();
+        let start = translator.translate_live(&session, stream_start(Some("msg_1")));
+        assert!(drained(&mut translator, start).is_empty());
+
+        let thinking = translator.translate_live(&session, delta(0, "thinking", "why", None));
+        assert_eq!(
+            drained(&mut translator, thinking),
+            vec![
+                ConversationChange::TextStarted {
+                    target: harness_api::PartTarget::new(item.clone(), Some(message.clone()), 0)
+                        .expect("same session"),
+                    kind: harness_api::TextKind::Reasoning,
+                },
+                ConversationChange::TextDelta {
+                    target: harness_api::PartTarget::new(item.clone(), Some(message.clone()), 0)
+                        .expect("same session"),
+                    kind: harness_api::TextKind::Reasoning,
+                    delta: "why".to_owned(),
+                },
+            ],
+            "a thinking block is a reasoning part keyed by (message, block_index)"
+        );
+
+        let text = translator.translate_live(&session, delta(1, "text", "Hel", None));
+        assert_eq!(
+            drained(&mut translator, text),
+            vec![
+                ConversationChange::TextStarted {
+                    target: harness_api::PartTarget::new(item.clone(), Some(message.clone()), 1)
+                        .expect("same session"),
+                    kind: harness_api::TextKind::Answer,
+                },
+                ConversationChange::TextDelta {
+                    target: harness_api::PartTarget::new(item, Some(message), 1)
+                        .expect("same session"),
+                    kind: harness_api::TextKind::Answer,
+                    delta: "Hel".to_owned(),
+                },
+            ],
+            "a text block is an answer part at its block index"
+        );
+    }
+
+    #[test]
+    #[ignore = "B1: pending implementation"]
+    fn committed_message_replaces_streamed_parts_in_place() {
+        let session = session();
+        let item = item_of(&session, "msg_1");
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_1")));
+        let streamed = translator.translate_live(&session, delta(0, "text", "Hel", None));
+        drained(&mut translator, streamed);
+
+        let commit = translator.translate(
+            &session,
+            &committed(
+                5,
+                "msg_1",
+                vec![IrBlock::Text {
+                    text: "Hello".to_owned(),
+                }],
+            ),
+        );
+        let changes = drained(&mut translator, commit);
+        assert_eq!(
+            changes.len(),
+            1,
+            "the commit is one replacement, no extra parts"
+        );
+        match &changes[0] {
+            ConversationChange::EntryReplaced(entry) => {
+                assert_eq!(entry.item(), &item, "same identity as the streamed parts");
+            }
+            other => panic!("expected EntryReplaced, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "B1: pending implementation"]
+    fn tool_use_deltas_commit_and_output_produce_one_typed_tool() {
+        let session = session();
+        let item = item_of(&session, "msg_1");
+        let message = message_of(&session, "msg_1");
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_1")));
+
+        let input =
+            translator.translate_live(&session, delta(0, "tool_use", "{\"pa", Some("read_file")));
+        let streamed = drained(&mut translator, input);
+        assert!(
+            matches!(
+                streamed.first(),
+                Some(ConversationChange::ToolInputStarted { target, name, kind })
+                    if target.item() == &item
+                        && target.message() == &message
+                        && name == "read"
+                        && *kind == tool_kind("read_file")
+            ),
+            "tool_use opens one streamed tool of the read_file kind: {streamed:?}"
+        );
+        assert!(
+            matches!(
+                streamed.get(1),
+                Some(ConversationChange::ToolInputDelta { .. })
+            ),
+            "tool input deltas follow the start"
+        );
+
+        let commit = translator.translate(
+            &session,
+            &committed(
+                5,
+                "msg_1",
+                vec![IrBlock::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "read_file".to_owned(),
+                    input: serde_json::json!({"path": "a.rs"}),
+                    input_raw: None,
+                }],
+            ),
+        );
+        drained(&mut translator, commit);
+
+        let output = translator.translate_live(
+            &session,
+            LiveFrame::ToolOutput {
+                tool_call_id: "call_1".to_owned(),
+                data: "line\n".to_owned(),
+            },
+        );
+        let output = drained(&mut translator, output);
+        assert_eq!(output.len(), 1, "one output change: {output:?}");
+        match &output[0] {
+            ConversationChange::ToolOutputDelta { target, delta } => {
+                assert_eq!(target.native(), "call_1");
+                assert_eq!(target.item(), &item);
+                assert_eq!(delta, "line\n");
+            }
+            other => panic!("expected ToolOutputDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "B1: pending implementation"]
+    fn stream_reset_removes_in_flight_parts() {
+        let session = session();
+        let item = item_of(&session, "msg_1");
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_1")));
+        let streamed = translator.translate_live(&session, delta(0, "text", "hi", None));
+        drained(&mut translator, streamed);
+
+        let reset = translator.translate_live(&session, LiveFrame::StreamReset);
+        assert_eq!(
+            drained(&mut translator, reset),
+            vec![ConversationChange::EntryRemoved(item)],
+            "a reset removes the in-flight message's parts"
+        );
+    }
+
+    #[test]
+    #[ignore = "B1: pending implementation"]
+    fn old_core_stream_without_message_id_uses_the_fallback() {
+        let session = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(None));
+        let streamed = translator.translate_live(&session, delta(0, "text", "Hi", None));
+        let streamed_item = drained(&mut translator, streamed)
+            .into_iter()
+            .find_map(|change| match change {
+                ConversationChange::TextDelta { target, .. } => Some(target.item().clone()),
+                _ => None,
+            })
+            .expect("the streamed delta names a part");
+
+        let commit = translator.translate(
+            &session,
+            &committed(
+                5,
+                "msg_9",
+                vec![IrBlock::Text {
+                    text: "Hi".to_owned(),
+                }],
+            ),
+        );
+        let changes = drained(&mut translator, commit);
+        assert!(
+            changes.contains(&ConversationChange::EntryRemoved(streamed_item)),
+            "the provisional stream is removed once the next assistant-message names its id: {changes:?}"
+        );
+        assert!(
+            changes.iter().any(|change| matches!(
+                change,
+                ConversationChange::EntryReplaced(entry)
+                    if entry.item() == &item_of(&session, "msg_9")
+            )),
+            "the committed message lands under its own id"
+        );
+    }
+}
