@@ -23,6 +23,7 @@ use harness_api::FinishReason;
 use harness_api::HistoryRecord;
 use harness_api::ItemId;
 use harness_api::MessageId;
+use harness_api::PartId;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
 use harness_api::ToolKind;
@@ -173,9 +174,30 @@ fn tool(
     }))
 }
 
-fn assistant(parts: Vec<ContentPart>, finish: Option<FinishReason>) -> EntryContent {
+/// Names committed parts by the ids their live path uses. An agent message or
+/// plan is one part named by its item. A reasoning item's parts are its summary
+/// sections, named by item and section index, which is the `summaryIndex` on
+/// the live delta. Other parts take their position in the item. Empty when any
+/// identity cannot be formed, so the store derives one instead.
+fn committed_part_ids(native: &str, parts: &[ContentPart]) -> Vec<PartId> {
+    let ids: Option<Vec<PartId>> = parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let id = match part {
+                ContentPart::Text(_) => native.to_owned(),
+                ContentPart::Reasoning { .. } => format!("{native}/summary/{index}"),
+                ContentPart::Tool(_) | ContentPart::Unknown(_) => format!("{native}/part/{index}"),
+            };
+            PartId::try_new(id).ok()
+        })
+        .collect();
+    ids.unwrap_or_default()
+}
+
+fn assistant(native: &str, parts: Vec<ContentPart>, finish: Option<FinishReason>) -> EntryContent {
     EntryContent::Assistant(Box::new(AssistantContent {
-        part_ids: Vec::new(),
+        part_ids: committed_part_ids(native, &parts),
         agent: None,
         model: None,
         parts,
@@ -251,13 +273,13 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                 return None;
             }
             let finish = (phase.as_deref() == Some("final_answer")).then_some(FinishReason::Stop);
-            assistant(vec![ContentPart::Text(text)], finish)
+            assistant(&native, vec![ContentPart::Text(text)], finish)
         }
         Item::Plan { text } => {
             if text.is_empty() {
                 return None;
             }
-            assistant(vec![ContentPart::Text(text)], None)
+            assistant(&native, vec![ContentPart::Text(text)], None)
         }
         Item::Reasoning { summary, content } => {
             let source = if summary.is_empty() { content } else { summary };
@@ -272,7 +294,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                     completed: None,
                 })
                 .collect();
-            assistant(parts, None)
+            assistant(&native, parts, None)
         }
         Item::CommandExecution {
             command,
@@ -293,6 +315,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
             let failure = exit_code.map(|code| format!("{status} with exit code {code}"));
             let state = tool_state(&status, input, output, metadata, failure);
             assistant(
+                &native,
                 vec![tool(
                     native.clone(),
                     "shell".into(),
@@ -326,7 +349,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                     )
                 })
                 .collect();
-            assistant(parts, None)
+            assistant(&native, parts, None)
         }
         Item::McpToolCall {
             server,
@@ -349,6 +372,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
             );
             let name = format!("{server}_{name}");
             assistant(
+                &native,
                 vec![tool(native.clone(), name, ToolKind::Other, state, time)],
                 None,
             )
@@ -360,6 +384,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
         } => {
             let state = tool_state(&status, data(arguments), Vec::new(), DataValue::Null, None);
             assistant(
+                &native,
                 vec![tool(native.clone(), name, ToolKind::Other, state, time)],
                 None,
             )
@@ -372,6 +397,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                 metadata: DataValue::Null,
             };
             assistant(
+                &native,
                 vec![tool(
                     native.clone(),
                     "websearch".into(),
@@ -463,6 +489,38 @@ mod tests {
 
     fn content(raw: Value) -> Option<HistoryRecord> {
         item_record(&session(), "turn", raw)
+    }
+
+    #[test]
+    fn committed_part_ids_are_the_live_ids_of_the_same_parts() {
+        let session = session();
+        let message = item_record(
+            &session,
+            "t1",
+            json!({"type": "agentMessage", "id": "msg1", "text": "a"}),
+        );
+        let reasoning = item_record(
+            &session,
+            "t1",
+            json!({"type": "reasoning", "id": "rs4", "summary": ["a", "b"]}),
+        );
+        let (Some(HistoryRecord::Entry(message)), Some(HistoryRecord::Entry(reasoning))) =
+            (message, reasoning)
+        else {
+            panic!("expected entries");
+        };
+        let ids = |entry: &ConversationEntry| -> Vec<String> {
+            let EntryContent::Assistant(content) = &entry.content else {
+                panic!("expected assistant content")
+            };
+            content
+                .part_ids
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&message), ["msg1"]);
+        assert_eq!(ids(&reasoning), ["rs4/summary/0", "rs4/summary/1"]);
     }
 
     #[test]
