@@ -1689,7 +1689,9 @@ impl LiveTranslator {
                 turn,
                 text,
             }),
-            LiveFrame::StreamStart => plain(ServerChange::LiveStreamStarted { session: sid, turn }),
+            LiveFrame::StreamStart { .. } => {
+                plain(ServerChange::LiveStreamStarted { session: sid, turn })
+            }
             LiveFrame::StreamReset => plain(ServerChange::LiveStreamReset { session: sid, turn }),
             LiveFrame::StreamDelta {
                 block_index,
@@ -2534,6 +2536,7 @@ mod tests {
                     summary: "1 calls, ok".to_owned(),
                     body_kind: "code".to_owned(),
                     body: String::new(),
+                    diff: Vec::new(),
                 },
             },
         )
@@ -2581,6 +2584,7 @@ mod tests {
                     summary: summary.to_owned(),
                     body_kind: "text".to_owned(),
                     body: body.to_owned(),
+                    diff: Vec::new(),
                 },
             },
         )
@@ -3283,6 +3287,9 @@ mod tests {
                 source: "subagent".to_owned(),
                 reference: Some("child-1".to_owned()),
                 text: wake_text.to_owned(),
+                agent: None,
+                sid: None,
+                outcome: None,
             },
         );
         let user = event(

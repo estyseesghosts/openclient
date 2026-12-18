@@ -96,7 +96,7 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
             text: Some("thinking".to_owned()),
         },
     );
-    daemon.broadcast_live(PARENT, &LiveFrame::StreamStart);
+    daemon.broadcast_live(PARENT, &LiveFrame::StreamStart { message_id: None });
     daemon.broadcast_live(
         PARENT,
         &LiveFrame::StreamDelta {

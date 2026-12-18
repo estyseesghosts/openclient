@@ -486,7 +486,10 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
 
     // Live frames broadcast by the fake daemon reach the event consumer
     // as ephemeral live changes under the running turn, in order.
-    daemon.broadcast_live(PARENT, &amaretto_proto::live::LiveFrame::StreamStart);
+    daemon.broadcast_live(
+        PARENT,
+        &amaretto_proto::live::LiveFrame::StreamStart { message_id: None },
+    );
     let event = next_event(&mut source).await;
     assert_eq!(
         event.change,

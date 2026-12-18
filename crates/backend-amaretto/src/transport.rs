@@ -1115,6 +1115,7 @@ mod tests {
         assert!(state.sessions.contains_key("s-10"));
         let mut live = LiveState {
             activity: Some("x".repeat(MAX_ACTIVITY_BYTES * 2)),
+            message_id: None,
             blocks: (0..100u32)
                 .map(|block_index| LiveBlock {
                     block_index,

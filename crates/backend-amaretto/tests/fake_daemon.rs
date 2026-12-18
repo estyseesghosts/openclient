@@ -288,6 +288,9 @@ fn turn_note_event(seq: i64, source: &str, text: &str) -> Event {
             source: source.to_owned(),
             reference: None,
             text: text.to_owned(),
+            agent: None,
+            sid: None,
+            outcome: None,
         },
     )
 }
@@ -433,6 +436,7 @@ fn history_events() -> Vec<Event> {
                     summary: "1 lines".to_owned(),
                     body_kind: "none".to_owned(),
                     body: String::new(),
+                    diff: Vec::new(),
                 },
             },
         ),
@@ -452,6 +456,7 @@ fn history_events() -> Vec<Event> {
                     summary: "edited src/lib.rs (+1 -1)".to_owned(),
                     body_kind: "diff".to_owned(),
                     body: "@@ src/lib.rs\n- old line\n+ new line\n".to_owned(),
+                    diff: Vec::new(),
                 },
             },
         ),
@@ -470,6 +475,7 @@ fn history_events() -> Vec<Event> {
                     summary: "1 calls, ok".to_owned(),
                     body_kind: "code".to_owned(),
                     body: String::new(),
+                    diff: Vec::new(),
                 },
             },
         ),
