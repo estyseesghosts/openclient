@@ -381,6 +381,11 @@ pub struct OpenCodeClient {
 
 impl OpenCodeClient {
     /// Builds a client for one server generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the limits fail validation, the HTTP client cannot be built,
+    /// or on Android no TLS crypto provider can be installed.
     pub fn new(
         server: ServerId,
         epoch: ConnectionEpoch,
@@ -449,6 +454,12 @@ impl OpenCodeClient {
     ///
     /// A `404` is classified as incompatible because it means this process is
     /// not a v2 service with the health route, not that it is an old version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn info(&self) -> Result<ServerInfo, TransportError> {
         let request = self.request("server.info", &[], &[])?;
         self.send_json(request).await.map_err(|error| {
@@ -470,6 +481,12 @@ impl OpenCodeClient {
     /// [`Self::info`] on a client that carries it before persisting anything.
     /// An expired or already used code is `Unauthorized`. A redirect, which
     /// is what a browser-style response would be, is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the server returns an empty pairing token, or the request
+    /// cannot be built, the transport fails or times out, the server returns a non-success status,
+    /// the response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn redeem_pairing_code(
         &self,
         code: &SecretString,
@@ -494,6 +511,12 @@ impl OpenCodeClient {
     ///
     /// The catalog supplies the human-readable model name; it is not identity.
     /// A missing or failed catalog never blocks a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_models(&self, directory: &str) -> Result<Vec<ModelInfo>, TransportError> {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("model.list", &[], &query)?;
@@ -502,6 +525,12 @@ impl OpenCodeClient {
     }
 
     /// Lists the MCP servers configured for one location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_mcp_servers(
         &self,
         directory: &str,
@@ -513,6 +542,12 @@ impl OpenCodeClient {
     }
 
     /// Reads one provider's display-safe availability at a location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn provider(
         &self,
         provider_id: &str,
@@ -525,6 +560,12 @@ impl OpenCodeClient {
     }
 
     /// Lists integration identities at a location without connection details.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_integrations(
         &self,
         directory: &str,
@@ -536,6 +577,12 @@ impl OpenCodeClient {
     }
 
     /// Reads one integration identity without connection or credential data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn integration(
         &self,
         integration_id: &str,
@@ -552,6 +599,12 @@ impl OpenCodeClient {
     }
 
     /// Reads OpenCode Go and Console limits. `None` is a genuine null.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn usage_limits(
         &self,
         directory: &str,
@@ -563,6 +616,12 @@ impl OpenCodeClient {
     }
 
     /// Reads MCP resource metadata. Templates are distinct from resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn mcp_resource_catalog(
         &self,
         directory: &str,
@@ -574,6 +633,12 @@ impl OpenCodeClient {
     }
 
     /// Lists the server's skill identities without reading any skill file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_skills(&self, directory: &str) -> Result<Vec<SkillSummary>, TransportError> {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("skill.list", &[], &query)?;
@@ -582,6 +647,12 @@ impl OpenCodeClient {
     }
 
     /// Reads one agent's display-safe identity at a location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn agent(
         &self,
         agent_id: &str,
@@ -596,6 +667,12 @@ impl OpenCodeClient {
     /// Lists pending permission requests owned by a location.
     ///
     /// This is discovery only; it never grants a permission or invents one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_location_permissions(
         &self,
         directory: &str,
@@ -607,6 +684,12 @@ impl OpenCodeClient {
     }
 
     /// Lists authoritative projects, including those without sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_projects(&self) -> Result<Vec<ProjectInfo>, TransportError> {
         let request = self.request("project.list", &[], &[])?;
         let projects: Vec<ProjectInfo> = self.send_json(request).await?;
@@ -614,6 +697,12 @@ impl OpenCodeClient {
     }
 
     /// Validates one directory and returns its server-owned project identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn location(&self, directory: &str) -> Result<LocationPublicInfo, TransportError> {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("location.get", &[], &query)?;
@@ -624,6 +713,12 @@ impl OpenCodeClient {
     ///
     /// The delivery boundary is sent only when the caller selected one. This
     /// is a server mutation; a lost acknowledgement is never retried locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn move_session(
         &self,
         target: &OperationTarget,
@@ -647,6 +742,12 @@ impl OpenCodeClient {
     /// Lists the saved worktree inventory for one project.
     ///
     /// The route answers a bare array, not a `data` envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_worktrees(
         &self,
         project_id: &str,
@@ -661,6 +762,12 @@ impl OpenCodeClient {
     /// An ID missing from the result is idle at this snapshot, not proof that
     /// a later event or permission was removed. Unknown states are not treated
     /// as running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn active_sessions(&self) -> Result<Vec<SessionId>, TransportError> {
         let request = self.request("session.active", &[], &[])?;
         let snapshot: ActiveSessions = self.send_json(request).await?;
@@ -670,6 +777,12 @@ impl OpenCodeClient {
     /// Reads the active context messages since compaction for one session.
     ///
     /// This is not the canonical transcript and must never replace it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn session_context(&self, key: &SessionKey) -> Result<Vec<Message>, TransportError> {
         self.ensure_session(key)?;
         let request = self.request(
@@ -682,6 +795,12 @@ impl OpenCodeClient {
     }
 
     /// Lists shells currently running at one location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_shells(&self, directory: &str) -> Result<Vec<ShellInfo>, TransportError> {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("shell.list", &[], &query)?;
@@ -690,6 +809,12 @@ impl OpenCodeClient {
     }
 
     /// Reads the final status and exit information for one shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn get_shell(
         &self,
         shell_id: &str,
@@ -706,6 +831,11 @@ impl OpenCodeClient {
     /// This is a transition request, not shell removal or session interrupt. A
     /// finished job may legitimately no-op. A lost acknowledgement is never
     /// retried automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn cancel_job(&self, job_id: &str) -> Result<(), TransportError> {
         let request = self.request("experimental.job.cancel", &[("id", job_id)], &[])?;
         self.send_empty(request).await
@@ -715,6 +845,12 @@ impl OpenCodeClient {
     ///
     /// `from` selects the user message whose turn starts the range. `None`
     /// asks for the newest turn. `to` extends the range to a later turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn session_diff(
         &self,
         key: &SessionKey,
@@ -748,6 +884,12 @@ impl OpenCodeClient {
     /// after the last byte in `output`, so the caller can consume incrementally
     /// without refetching the whole buffer. UTF-8 boundaries are the server's
     /// responsibility; Sandcat treats the cursor as a byte count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn shell_output(
         &self,
         key: &SessionKey,
@@ -775,6 +917,12 @@ impl OpenCodeClient {
     /// Removes one background shell. OpenCode kills a still-running command
     /// (it reports one `shell.exited` with status `killed`, then
     /// `shell.deleted`); an unknown id is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, or reading
+    /// the acknowledgement fails.
     pub async fn remove_shell(
         &self,
         key: &SessionKey,
@@ -791,6 +939,12 @@ impl OpenCodeClient {
     }
 
     /// The model a session without an explicit choice would use here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn default_model(
         &self,
         directory: &str,
@@ -802,6 +956,12 @@ impl OpenCodeClient {
     }
 
     /// Fuzzy file and folder search under a location, on the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn find_files(
         &self,
         directory: &str,
@@ -825,6 +985,12 @@ impl OpenCodeClient {
     ///
     /// This never silently switches the session location or crawls outside the
     /// requested path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_files(
         &self,
         directory: &str,
@@ -844,6 +1010,12 @@ impl OpenCodeClient {
     /// The path is sent as explicit URL segments in the server's spelling; it
     /// is never used to construct a client filesystem destination. An oversize
     /// body is rejected before it is buffered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the remote path is not valid, the remote file URL cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, or the
+    /// file exceeds the size limit.
     pub async fn read_file(
         &self,
         directory: &str,
@@ -913,6 +1085,12 @@ impl OpenCodeClient {
     }
 
     /// Lists read-only file references for composer suggestions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_references(
         &self,
         directory: &str,
@@ -924,6 +1102,12 @@ impl OpenCodeClient {
     }
 
     /// Lists display-safe automation metadata for one directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_automations(
         &self,
         directory: &str,
@@ -935,6 +1119,12 @@ impl OpenCodeClient {
     }
 
     /// Reads one automation's display-safe metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn automation(
         &self,
         automation_id: &str,
@@ -949,6 +1139,12 @@ impl OpenCodeClient {
     }
 
     /// Requests a pause transition and returns the authoritative new state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn pause_automation(
         &self,
         automation_id: &str,
@@ -966,6 +1162,12 @@ impl OpenCodeClient {
     ///
     /// A missed one-time schedule may execute on resume; the caller must
     /// confirm that effect before invoking this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn resume_automation(
         &self,
         automation_id: &str,
@@ -980,6 +1182,11 @@ impl OpenCodeClient {
     }
 
     /// Deletes one explicitly selected automation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn delete_automation(&self, automation_id: &str) -> Result<(), TransportError> {
         let request = self.request(
             "experimental.automation.delete",
@@ -990,6 +1197,12 @@ impl OpenCodeClient {
     }
 
     /// Lists the agent catalog available at one location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_agents(&self, directory: &str) -> Result<Vec<AgentInfo>, TransportError> {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("agent.list", &[], &query)?;
@@ -998,6 +1211,12 @@ impl OpenCodeClient {
     }
 
     /// Lists named OpenCode commands available at one location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_commands(&self, directory: &str) -> Result<Vec<CommandInfo>, TransportError> {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("command.list", &[], &query)?;
@@ -1009,6 +1228,12 @@ impl OpenCodeClient {
     ///
     /// `Ok(None)` is the server saying there is no goal. A missing plugin or a
     /// failed read is an error, never an absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn get_goal(
         &self,
         key: &SessionKey,
@@ -1027,6 +1252,12 @@ impl OpenCodeClient {
     }
 
     /// Moves blocking foreground tools into background observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn background_tools(&self, target: &OperationTarget) -> Result<(), TransportError> {
         self.ensure_target(target)?;
         let request = self.request(
@@ -1039,6 +1270,12 @@ impl OpenCodeClient {
 
     /// Executes one named command. The request proves acceptance, not that the
     /// resulting prompt has finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn run_command(
         &self,
         target: &OperationTarget,
@@ -1070,6 +1307,12 @@ impl OpenCodeClient {
     }
 
     /// Lists sessions visible to this server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_sessions(
         &self,
         query: &SessionQuery,
@@ -1085,6 +1328,12 @@ impl OpenCodeClient {
     /// project and model choice. Creation is never retried here: a transport
     /// failure leaves the outcome unknown and the caller lists sessions to
     /// reconcile, exactly like prompt admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn create_session(&self, new: &NewSession) -> Result<SessionInfo, TransportError> {
         let body = new_session_body(new);
         let request = self.request("session.create", &[], &[])?;
@@ -1093,6 +1342,12 @@ impl OpenCodeClient {
     }
 
     /// Reads one authoritative session summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn get_session(&self, key: &SessionKey) -> Result<SessionInfo, TransportError> {
         self.ensure_session(key)?;
         let request = self.request("session.get", &[("sessionID", key.session().as_str())], &[])?;
@@ -1101,6 +1356,13 @@ impl OpenCodeClient {
     }
 
     /// Updates mutable session properties and returns the authoritative summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, neither a title nor an archived flag is given, or the request
+    /// cannot be built, the transport fails or times out, the server returns a non-success status,
+    /// or reading the acknowledgement fails.
     pub async fn update_session(
         &self,
         target: &OperationTarget,
@@ -1136,6 +1398,12 @@ impl OpenCodeClient {
     }
 
     /// Deletes one session and its descendants, as the server defines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn delete_session(&self, target: &OperationTarget) -> Result<(), TransportError> {
         self.ensure_target(target)?;
         let request = self.request(
@@ -1147,6 +1415,12 @@ impl OpenCodeClient {
     }
 
     /// Forks one session before a message, or copies its full history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn fork_session(
         &self,
         key: &SessionKey,
@@ -1165,6 +1439,13 @@ impl OpenCodeClient {
     }
 
     /// Marks the idle transition observed by this viewer as viewed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, the idle value is not finite, or the request cannot be built, the
+    /// transport fails or times out, the server returns a non-success status, or reading the
+    /// acknowledgement fails.
     pub async fn mark_viewed(
         &self,
         target: &OperationTarget,
@@ -1193,6 +1474,12 @@ impl OpenCodeClient {
     }
 
     /// Lists a session's messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn list_messages(
         &self,
         key: &SessionKey,
@@ -1209,6 +1496,12 @@ impl OpenCodeClient {
     }
 
     /// Read raw history rows for provider-boundary translation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn list_raw_messages(
         &self,
         key: &SessionKey,
@@ -1225,6 +1518,12 @@ impl OpenCodeClient {
     }
 
     /// Fetches one message authoritatively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn get_message(&self, key: &MessageKey) -> Result<Message, TransportError> {
         self.ensure_session(key.session())?;
         let request = self.request(
@@ -1240,6 +1539,12 @@ impl OpenCodeClient {
     }
 
     /// Fetch a raw row before provider decoding discards unknown fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn get_raw_message(&self, key: &MessageKey) -> Result<Value, TransportError> {
         self.ensure_session(key.session())?;
         let request = self.request(
@@ -1260,6 +1565,13 @@ impl OpenCodeClient {
     /// and cost count toward the session, so callers must reconcile them with
     /// usage events rather than adding them twice. A transport failure leaves
     /// completion unknown; this method never retries the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, the prompt is blank, or the request cannot be built, the transport
+    /// fails or times out, the server returns a non-success status, the response exceeds the size
+    /// limit, or the body does not match the pinned v2 contract.
     pub async fn generate(
         &self,
         target: &OperationTarget,
@@ -1291,6 +1603,13 @@ impl OpenCodeClient {
     /// A transport failure here leaves admission unknown. The caller must
     /// inspect the inbox/messages before retrying; this method never retries a
     /// mutation (`PROJECT-RULES.md` 10).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, the draft text is blank, or the request cannot be built, the
+    /// transport fails or times out, the server returns a non-success status, the response exceeds
+    /// the size limit, or the body does not match the pinned v2 contract.
     pub async fn send_prompt(
         &self,
         target: &OperationTarget,
@@ -1320,6 +1639,12 @@ impl OpenCodeClient {
     ///
     /// The boolean only reports whether this server process owned an active
     /// execution; it is not proof that an agent stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn interrupt(&self, key: &SessionKey) -> Result<bool, TransportError> {
         self.ensure_session(key)?;
         let request = self.request(
@@ -1332,6 +1657,12 @@ impl OpenCodeClient {
     }
 
     /// Lists pending permissions owned by one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn list_permissions(
         &self,
         key: &SessionKey,
@@ -1351,6 +1682,12 @@ impl OpenCodeClient {
     /// The target is revalidated here before the request is formed. A `409`
     /// means the request was already settled; callers refresh rather than
     /// replaying the answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn reply_permission(
         &self,
         target: &OperationTarget,
@@ -1371,6 +1708,12 @@ impl OpenCodeClient {
     }
 
     /// Lists pending forms owned by one session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn list_forms(&self, key: &SessionKey) -> Result<Vec<FormInfo>, TransportError> {
         self.ensure_session(key)?;
         let request = self.request(
@@ -1383,6 +1726,12 @@ impl OpenCodeClient {
     }
 
     /// Submits a schema-valid form answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn reply_form(
         &self,
         target: &OperationTarget,
@@ -1404,6 +1753,12 @@ impl OpenCodeClient {
     }
 
     /// Cancels one session-owned form, optionally saying why.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn cancel_form(
         &self,
         target: &OperationTarget,
@@ -1429,6 +1784,12 @@ impl OpenCodeClient {
 
     /// Pending forms owned by a location rather than a session, such as an MCP
     /// elicitation. The server files them under the session id `global`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
     pub async fn list_location_forms(
         &self,
         directory: &str,
@@ -1444,6 +1805,11 @@ impl OpenCodeClient {
     }
 
     /// Answers a location-owned form. The location header is what routes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn reply_location_form(
         &self,
         directory: &str,
@@ -1461,6 +1827,11 @@ impl OpenCodeClient {
     }
 
     /// Cancels a location-owned form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn cancel_location_form(
         &self,
         directory: &str,
@@ -1480,6 +1851,12 @@ impl OpenCodeClient {
     /// OpenCode's inbox is an untagged union of user prompts and synthetic
     /// entries. Only `user` entries can be promoted, edited or cancelled, so
     /// other kinds are ignored rather than failing the whole read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn list_inbox(&self, key: &SessionKey) -> Result<Vec<InboxUser>, TransportError> {
         self.ensure_session(key)?;
         let request = self.request(
@@ -1504,6 +1881,12 @@ impl OpenCodeClient {
     }
 
     /// Compaction requests still waiting in the session's inbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn pending_compactions(
         &self,
         key: &SessionKey,
@@ -1534,6 +1917,13 @@ impl OpenCodeClient {
     /// Queues a compaction. The returned inbox item proves admission only.
     ///
     /// A transport failure leaves admission unknown; this method never retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, the response exceeds the size limit, or the body
+    /// does not match the pinned v2 contract.
     pub async fn compact(
         &self,
         target: &OperationTarget,
@@ -1554,6 +1944,14 @@ impl OpenCodeClient {
     /// clear the stage is conversation-only. The choice is explicit at this
     /// boundary and is threaded into the body rather than defaulted here, so
     /// a conversation-only stage can never be silently sent as `files: true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, the response exceeds the size limit, or the body
+    /// does not match the pinned v2 contract.
+    // xtask-allow(bool-parameter): the pinned v2 revert body carries the boolean "files" wire field
     pub async fn revert_stage(
         &self,
         target: &OperationTarget,
@@ -1573,6 +1971,12 @@ impl OpenCodeClient {
     }
 
     /// Makes the staged boundary permanent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn revert_commit(&self, target: &OperationTarget) -> Result<(), TransportError> {
         self.ensure_target(target)?;
         let request = self.request(
@@ -1584,6 +1988,12 @@ impl OpenCodeClient {
     }
 
     /// Cancels the staged revert. The server restores files again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn revert_clear(&self, target: &OperationTarget) -> Result<(), TransportError> {
         self.ensure_target(target)?;
         let request = self.request(
@@ -1595,6 +2005,12 @@ impl OpenCodeClient {
     }
 
     /// Runs one shell command in the session's directory on the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn run_shell(
         &self,
         target: &OperationTarget,
@@ -1611,6 +2027,12 @@ impl OpenCodeClient {
     }
 
     /// Background jobs of one session. Experimental on the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
     pub async fn list_jobs(&self, key: &SessionKey) -> Result<Vec<JobInfo>, TransportError> {
         self.ensure_session(key)?;
         let request = self.request(
@@ -1626,6 +2048,12 @@ impl OpenCodeClient {
     ///
     /// Steering wakes execution; the caller must re-read the authoritative
     /// inbox afterwards rather than assuming the item was delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn update_inbox_delivery(
         &self,
         target: &OperationTarget,
@@ -1646,6 +2074,12 @@ impl OpenCodeClient {
     }
 
     /// Cancels an inbox item that has not been delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn cancel_inbox(
         &self,
         target: &OperationTarget,
@@ -1664,6 +2098,12 @@ impl OpenCodeClient {
     }
 
     /// Switches the session's model using a server-advertised reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, or the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
     pub async fn switch_model(
         &self,
         target: &OperationTarget,
@@ -1680,6 +2120,13 @@ impl OpenCodeClient {
     }
 
     /// Switches the session's agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, the agent name is empty, or the request cannot be built, the
+    /// transport fails or times out, the server returns a non-success status, or reading the
+    /// acknowledgement fails.
     pub async fn switch_agent(
         &self,
         target: &OperationTarget,
@@ -1708,6 +2155,11 @@ impl OpenCodeClient {
     ///
     /// Events arriving during disconnection are lost. The caller reconciles
     /// after every reconnect or overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the event subscription cannot be opened, as described for
+    /// [`OpenCodeClient::event_stream_after`].
     pub async fn event_stream(&self) -> Result<EventStream, TransportError> {
         self.event_stream_after(None).await
     }
@@ -1718,6 +2170,12 @@ impl OpenCodeClient {
     /// supplies the value from a previous stream. A server that ignores the
     /// header simply starts live, as with [`Self::event_stream`], and the
     /// caller still reconciles after reconnecting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the subscribe operation is missing from the inventory or its
+    /// URL cannot be built, the resume id is not a valid header value, the connection fails or does
+    /// not respond within the request timeout, or the server returns a non-success status.
     pub async fn event_stream_after(
         &self,
         last_event_id: Option<&str>,
@@ -1905,7 +2363,7 @@ impl OpenCodeClient {
         TransportError::from_response_with_retry_after(
             status.as_u16(),
             tag,
-            message,
+            &message,
             retry_after_ms,
         )
     }
@@ -1924,6 +2382,16 @@ pub struct EventStream {
     ended: bool,
     server: ServerId,
     epoch: ConnectionEpoch,
+}
+
+impl std::fmt::Debug for EventStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventStream")
+            .field("server", &self.server)
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventStream {
@@ -2044,7 +2512,7 @@ async fn read_error_body(
             return Err(TransportError::from_response(
                 status.as_u16(),
                 None,
-                "error response exceeded the diagnostic budget".into(),
+                "error response exceeded the diagnostic budget",
             ));
         }
         body.extend_from_slice(&chunk);
@@ -2154,7 +2622,10 @@ fn is_valid_remote_path(remote_path: &str) -> bool {
 }
 
 /// Outcome of installing the Android rustls crypto provider.
-#[allow(dead_code)]
+#[cfg_attr(
+    all(not(test), not(target_os = "android")),
+    expect(dead_code, reason = "the provider probe is Android-only outside tests")
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CryptoProviderOutcome {
     /// This call installed the provider.
@@ -2168,7 +2639,10 @@ enum CryptoProviderOutcome {
 /// Decides the Android provider outcome from the install result and
 /// whether a default provider exists afterwards. Production code is
 /// Android-only; the decision itself is tested on every platform.
-#[allow(dead_code)]
+#[cfg_attr(
+    all(not(test), not(target_os = "android")),
+    expect(dead_code, reason = "the provider probe is Android-only outside tests")
+)]
 const fn crypto_provider_outcome(
     install_failed: bool,
     provider_present: bool,
@@ -2375,7 +2849,7 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 1024];
-                let _ = socket.read(&mut buffer).await;
+                drop(socket.read(&mut buffer).await);
                 // Hold the connection open and never send headers.
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
@@ -2402,9 +2876,8 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), client.event_stream())
             .await
             .expect("subscription must not hang waiting for headers");
-        let error = match result {
-            Ok(_) => panic!("no headers ever arrive"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("no headers ever arrive");
         };
         assert_eq!(error.kind, ApiErrorKind::Timeout);
     }
@@ -2421,14 +2894,14 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 2048];
-                let _ = socket.read(&mut buffer).await;
+                drop(socket.read(&mut buffer).await);
                 let payload =
                     "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                drop(socket.write_all(response.as_bytes()).await);
                 // Keep the socket open: a usable stream would block here
                 // waiting for more bytes instead of answering.
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -2477,7 +2950,7 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 2048];
-                let _ = socket.read(&mut buffer).await;
+                drop(socket.read(&mut buffer).await);
                 let payload =
                     "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
                 let mut body = payload.as_bytes().to_vec();
@@ -2489,7 +2962,7 @@ mod tests {
                 .into_bytes();
                 response.extend_from_slice(&body);
                 response.extend_from_slice(b"\r\n");
-                let _ = socket.write_all(&response).await;
+                drop(socket.write_all(&response).await);
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
@@ -2544,13 +3017,13 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 2048];
-                let _ = socket.read(&mut buffer).await;
+                drop(socket.read(&mut buffer).await);
                 // An invalid chunk size is a transport-level body error.
-                let _ = socket
+                drop(socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n",
                     )
-                    .await;
+                    .await);
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
@@ -2588,9 +3061,8 @@ mod tests {
 
         // A resume id that is not a header value fails before any network.
         let client = client(ServerId::new(), ConnectionEpoch::INITIAL);
-        let error = match client.event_stream_after(Some("evt\r\nInjected: 1")).await {
-            Ok(_) => panic!("newline in a resume id must be rejected"),
-            Err(error) => error,
+        let Err(error) = client.event_stream_after(Some("evt\r\nInjected: 1")).await else {
+            panic!("newline in a resume id must be rejected");
         };
         assert_eq!(error.kind, ApiErrorKind::Decode);
 
@@ -2603,14 +3075,14 @@ mod tests {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 4096];
                 let read = socket.read(&mut buffer).await.unwrap_or(0);
-                let _ = request_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                drop(request_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned()));
                 let payload =
                     "id: evt-42\ndata: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                drop(socket.write_all(response.as_bytes()).await);
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
@@ -2659,12 +3131,12 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 2048];
-                let _ = socket.read(&mut buffer).await;
-                let _ = socket
+                drop(socket.read(&mut buffer).await);
+                drop(socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
                     )
-                    .await;
+                    .await);
                 // Hold the connection open and never send a chunk: the
                 // wedged-but-open shape that used to block forever.
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -2714,22 +3186,22 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 2048];
-                let _ = socket.read(&mut buffer).await;
-                let _ = socket
+                drop(socket.read(&mut buffer).await);
+                drop(socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
                     )
-                    .await;
+                    .await);
                 // Six heartbeats at 40ms intervals: each chunk resets the
                 // 150ms idle budget, so the stream outlives the budget in
                 // total without ever expiring.
                 for _ in 0..6 {
-                    let _ = socket.write_all(chunk(": heartbeat\n\n").as_bytes()).await;
+                    drop(socket.write_all(chunk(": heartbeat\n\n").as_bytes()).await);
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
                 let event =
                     "data: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
-                let _ = socket.write_all(chunk(event).as_bytes()).await;
+                drop(socket.write_all(chunk(event).as_bytes()).await);
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
@@ -2956,12 +3428,12 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 1024];
-                let _ = socket.read(&mut buffer).await;
-                let _ = socket
+                drop(socket.read(&mut buffer).await);
+                drop(socket
                     .write_all(
                         b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
                     )
-                    .await;
+                    .await);
                 loop {
                     if socket.write_all(b"1\r\nx\r\n").await.is_err() {
                         break;
@@ -2990,9 +3462,8 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), client.event_stream())
             .await
             .expect("subscription must not hang on a trickling error body");
-        let error = match result {
-            Ok(_) => panic!("a trickling 500 was accepted"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("a trickling 500 was accepted");
         };
         assert_eq!(error.kind, ApiErrorKind::Timeout);
     }
@@ -3009,14 +3480,14 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buffer = [0_u8; 1024];
-                let _ = socket.read(&mut buffer).await;
+                drop(socket.read(&mut buffer).await);
                 let body = vec![b'x'; 4096];
-                let _ = socket
+                drop(socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n",
                     )
-                    .await;
-                let _ = socket.write_all(&body).await;
+                    .await);
+                drop(socket.write_all(&body).await);
             }
         });
         let server = ServerId::new();

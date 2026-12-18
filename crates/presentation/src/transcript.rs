@@ -350,7 +350,25 @@ impl PresentationRow {
     /// delegate trees; Detailed paints every call on its own.
     #[must_use]
     pub fn nodes(&self, detailed: bool) -> Vec<RowNode> {
-        row_nodes(&self.children, detailed)
+        row_nodes(&self.children, call_detail(detailed))
+    }
+}
+
+/// How a row's tool calls are painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallDetail {
+    /// Routine runs fold into groups and delegate launches into trees.
+    Grouped,
+    /// Every call is painted on its own.
+    Itemized,
+}
+
+/// Maps the boolean detail flag used by the internal helpers onto [`CallDetail`].
+const fn call_detail(detailed: bool) -> CallDetail {
+    if detailed {
+        CallDetail::Itemized
+    } else {
+        CallDetail::Grouped
     }
 }
 
@@ -360,8 +378,8 @@ impl PresentationRow {
 /// delegate launches into one tree.
 /// Groups one routine row's calls into the nodes a painter walks.
 #[must_use]
-pub fn row_nodes(children: &[ToolChild], detailed: bool) -> Vec<RowNode> {
-    if detailed {
+pub fn row_nodes(children: &[ToolChild], detail: CallDetail) -> Vec<RowNode> {
+    if detail == CallDetail::Itemized {
         return (0..children.len()).map(RowNode::Call).collect();
     }
     let runs = folded_runs(children);
@@ -697,9 +715,10 @@ impl TranscriptState {
     pub fn apply(
         &mut self,
         active: Option<&ActiveConversation>,
-        detailed: bool,
+        detail: CallDetail,
         shell_outputs: &[ShellOutputView],
     ) -> ListPlan {
+        let detailed = detail == CallDetail::Itemized;
         let Some(active) = active else {
             self.session = None;
             self.rows.clear();
@@ -1192,28 +1211,6 @@ fn build_rows_from(
     shell_outputs: &[ShellOutputView],
     start: usize,
 ) -> Vec<std::sync::Arc<PresentationRow>> {
-    let mut rows: Vec<PresentationRow> = Vec::new();
-    // Child session -> the status its background result reports. Built once
-    // per pass: a background launch row reads its child's state from here.
-    let outcomes = background_outcomes(&active.items);
-    // Child -> owning canonical item. Built once per pass so flushing a burst
-    // never rescans every canonical item to discover a child's group.
-    let mut owners: HashMap<TranscriptItemId, TranscriptItemId> = HashMap::new();
-    for item in active.items.iter().skip(start) {
-        for child in &item.children {
-            owners.insert(child.id.clone(), item.id.clone());
-        }
-    }
-    // Parent identity is kept with each child so search and Inspector can
-    // still resolve the canonical tool group that produced the work.
-    let mut burst: Vec<(TranscriptItemId, ToolChild)> = Vec::new();
-    // The open delegate run: the canonical item where it began, and its
-    // launches so far. A run is one agent tree (M8). Reasoning and markers
-    // keep their canonical order but wait behind an open run, so the tree
-    // stays whole; every other row ends it. Routine calls split bursts (F3).
-    let mut delegates: Option<(&TranscriptItem, Vec<ToolChild>)> = None;
-    let mut held: Vec<PresentationRow> = Vec::new();
-
     fn flush_burst(
         rows: &mut Vec<PresentationRow>,
         burst: &mut Vec<(TranscriptItemId, ToolChild)>,
@@ -1268,6 +1265,27 @@ fn build_rows_from(
         }
         rows.append(held);
     }
+    let mut rows: Vec<PresentationRow> = Vec::new();
+    // Child session -> the status its background result reports. Built once
+    // per pass: a background launch row reads its child's state from here.
+    let outcomes = background_outcomes(&active.items);
+    // Child -> owning canonical item. Built once per pass so flushing a burst
+    // never rescans every canonical item to discover a child's group.
+    let mut owners: HashMap<TranscriptItemId, TranscriptItemId> = HashMap::new();
+    for item in active.items.iter().skip(start) {
+        for child in &item.children {
+            owners.insert(child.id.clone(), item.id.clone());
+        }
+    }
+    // Parent identity is kept with each child so search and Inspector can
+    // still resolve the canonical tool group that produced the work.
+    let mut burst: Vec<(TranscriptItemId, ToolChild)> = Vec::new();
+    // The open delegate run: the canonical item where it began, and its
+    // launches so far. A run is one agent tree (M8). Reasoning and markers
+    // keep their canonical order but wait behind an open run, so the tree
+    // stays whole; every other row ends it. Routine calls split bursts (F3).
+    let mut delegates: Option<(&TranscriptItem, Vec<ToolChild>)> = None;
+    let mut held: Vec<PresentationRow> = Vec::new();
 
     for item in active.items.iter().skip(start) {
         if matches!(item.kind, ItemKind::ToolGroup | ItemKind::Tool) {
@@ -1789,8 +1807,10 @@ mod tests {
     use projection::TranscriptItemId;
     use runtime::ActiveConversation;
 
+    use super::call_detail;
     use super::change_entries;
     use super::row_nodes;
+    use super::CallDetail;
     use super::ListPlan;
     use super::PresentationId;
     use super::PresentationKind;
@@ -1996,7 +2016,7 @@ mod tests {
                     .collect();
                 for detailed in [false, true] {
                     assert_eq!(
-                        row_nodes(&children, detailed),
+                        row_nodes(&children, call_detail(detailed)),
                         reference_nodes(&children, detailed),
                         "length {length}, code {code}, detailed {detailed}"
                     );
@@ -2409,7 +2429,7 @@ mod tests {
                 first,
                 vec![item("msg_a", 1), item("msg_b", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(
@@ -2426,7 +2446,7 @@ mod tests {
 
         let plan = state.apply(
             Some(&conversation(second, vec![item("msg_c", 1)])),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(
@@ -2446,7 +2466,7 @@ mod tests {
         let mut state = TranscriptState::new();
         state.apply(
             Some(&conversation(key.clone(), vec![item("msg_b", 1)])),
-            false,
+            CallDetail::Grouped,
             &[],
         );
 
@@ -2455,7 +2475,7 @@ mod tests {
                 key.clone(),
                 vec![item("msg_b", 1), item("msg_c", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(plan, ListPlan::Append { count: 1 });
@@ -2465,7 +2485,7 @@ mod tests {
                 key,
                 vec![item("msg_a", 1), item("msg_b", 1), item("msg_c", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(plan, ListPlan::Prepend { count: 1 });
@@ -2481,7 +2501,7 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), item("msg_b", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
 
@@ -2490,7 +2510,7 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), item("msg_b", 2)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
@@ -2502,7 +2522,7 @@ mod tests {
 
         let plan = state.apply(
             Some(&conversation(key, vec![item("msg_a", 1), item("msg_b", 2)])),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(plan, ListPlan::None);
@@ -2518,11 +2538,15 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), item("msg_b", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
 
-        let plan = state.apply(Some(&conversation(key, vec![item("msg_b", 1)])), false, &[]);
+        let plan = state.apply(
+            Some(&conversation(key, vec![item("msg_b", 1)])),
+            CallDetail::Grouped,
+            &[],
+        );
         assert_eq!(
             plan,
             ListPlan::Replace {
@@ -2540,7 +2564,7 @@ mod tests {
         let mut state = TranscriptState::new();
         state.apply(
             Some(&conversation(key.clone(), vec![item("a", 1), item("c", 1)])),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let plan = state.apply(
@@ -2548,7 +2572,7 @@ mod tests {
                 key,
                 vec![item("a", 2), item("b", 1), item("c", 2)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(
@@ -2628,13 +2652,29 @@ mod tests {
             ]
         };
         let mut state = TranscriptState::new();
-        state.apply(Some(&conversation(key.clone(), sequence(false))), true, &[]);
+        state.apply(
+            Some(&conversation(key.clone(), sequence(false))),
+            CallDetail::Itemized,
+            &[],
+        );
         let mut fresh = TranscriptState::new();
-        fresh.apply(Some(&conversation(key.clone(), sequence(false))), true, &[]);
+        fresh.apply(
+            Some(&conversation(key.clone(), sequence(false))),
+            CallDetail::Itemized,
+            &[],
+        );
         assert_eq!(state.ids(), fresh.ids());
 
-        state.apply(Some(&conversation(key.clone(), sequence(true))), true, &[]);
-        fresh.apply(Some(&conversation(key, sequence(true))), true, &[]);
+        state.apply(
+            Some(&conversation(key.clone(), sequence(true))),
+            CallDetail::Itemized,
+            &[],
+        );
+        fresh.apply(
+            Some(&conversation(key, sequence(true))),
+            CallDetail::Itemized,
+            &[],
+        );
         assert_eq!(state.ids(), fresh.ids());
         let unique: HashSet<&PresentationId> = state.ids().iter().collect();
         assert_eq!(
@@ -2679,7 +2719,7 @@ mod tests {
             vec![first, reasoning("thinking"), second],
         );
         let mut state = TranscriptState::new();
-        state.apply(Some(&active), true, &[]);
+        state.apply(Some(&active), CallDetail::Itemized, &[]);
         assert_eq!(
             kinds(&state),
             [
@@ -2720,7 +2760,7 @@ mod tests {
                     ),
                 ],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert!(matches!(plan, ListPlan::Reset { len: 1, .. }));
@@ -2771,7 +2811,7 @@ mod tests {
                     ],
                 )],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         // Reads, the edit, the search and the failure share one Activity box.
@@ -2811,7 +2851,7 @@ mod tests {
                     ],
                 )],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let row = state.row(0).expect("activity burst");
@@ -2841,7 +2881,7 @@ mod tests {
                     vec![edit("e1", "src/lib.rs", 3), edit("e2", "ci.yml", 1)],
                 )],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let row = state.row(0).expect("activity burst");
@@ -2875,7 +2915,7 @@ mod tests {
                     ),
                 ],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let before = state.ids().to_vec();
@@ -2903,7 +2943,7 @@ mod tests {
                     ),
                 ],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
@@ -2934,7 +2974,7 @@ mod tests {
         let mut state = TranscriptState::new();
         state.apply(
             Some(&conversation(key.clone(), vec![shell.clone()])),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let id = state.ids()[0].clone();
@@ -2943,7 +2983,7 @@ mod tests {
 
         let plan = state.apply(
             Some(&conversation(key.clone(), vec![shell])),
-            false,
+            CallDetail::Grouped,
             &[runtime::ShellOutputView {
                 session: shell_session,
                 shell_id: "sh_watch".into(),
@@ -2993,7 +3033,7 @@ mod tests {
                     marker: None,
                 })],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert!(!state.is_expanded(&shell_id));
@@ -3015,12 +3055,12 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), shell.clone()],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let plan = state.apply(
             Some(&conversation(key, vec![item("msg_a", 1), shell])),
-            false,
+            CallDetail::Grouped,
             &[runtime::ShellOutputView {
                 session: shell_session,
                 shell_id: "sh_watch".into(),
@@ -3068,10 +3108,14 @@ mod tests {
             .collect();
         items.push(shell.clone());
         let mut state = TranscriptState::new();
-        state.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
         let plan = state.apply(
             Some(&conversation(key.clone(), items)),
-            false,
+            CallDetail::Grouped,
             &[shell_view(&shell_session, "sh_watch", 10, "grew\n")],
         );
         assert_eq!(plan, ListPlan::Refresh { rows: vec![500] });
@@ -3085,12 +3129,16 @@ mod tests {
         let shell_session = shell.session.clone();
         let items = vec![item("msg_before", 1), shell.clone(), item("msg_after", 1)];
         let mut state = TranscriptState::new();
-        state.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
         let before = state.row(0).cloned();
         let shell_before = state.row(1).map(|row| row.content_rev);
         let plan = state.apply(
             Some(&conversation(key.clone(), items)),
-            false,
+            CallDetail::Grouped,
             &[shell_view(&shell_session, "sh_mid", 5, "mid\n")],
         );
         assert_eq!(plan, ListPlan::Refresh { rows: vec![1] });
@@ -3112,10 +3160,10 @@ mod tests {
         let views = vec![shell_view(&shell_session, "sh_watch", 5, "same\n")];
         state.apply(
             Some(&conversation(key.clone(), items.clone())),
-            false,
+            CallDetail::Grouped,
             &views,
         );
-        let plan = state.apply(Some(&conversation(key, items)), false, &views);
+        let plan = state.apply(Some(&conversation(key, items)), CallDetail::Grouped, &views);
         assert_eq!(plan, ListPlan::None);
         assert_eq!(state.rows_rebuilt_last(), 0);
     }
@@ -3130,10 +3178,14 @@ mod tests {
         let views = vec![shell_view(&shell_session, "sh_watch", 5, "same\n")];
         state.apply(
             Some(&conversation(key.clone(), items.clone())),
-            false,
+            CallDetail::Grouped,
             &views,
         );
-        state.apply(Some(&conversation(key, items)), true, &views);
+        state.apply(
+            Some(&conversation(key, items)),
+            CallDetail::Itemized,
+            &views,
+        );
         assert_eq!(state.rows_rebuilt_last(), 2);
     }
 
@@ -3156,7 +3208,7 @@ mod tests {
             let views = vec![shell_view(&shell_session, "sh_watch", cursor, "grew\n")];
             state.apply(
                 Some(&conversation(key.clone(), items.clone())),
-                false,
+                CallDetail::Grouped,
                 &views,
             );
         }
@@ -3177,7 +3229,7 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), reasoning("r1"), item("msg_b", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let anchor = state
@@ -3195,7 +3247,7 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), reasoning("r1"), item("msg_b", 1)],
             )),
-            true,
+            CallDetail::Itemized,
             &[],
         );
         assert!(matches!(plan, ListPlan::Replace { .. }));
@@ -3207,7 +3259,7 @@ mod tests {
                 key.clone(),
                 vec![item("msg_a", 1), reasoning("r1"), item("msg_b", 1)],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert!(matches!(plan, ListPlan::Replace { .. }));
@@ -3229,9 +3281,9 @@ mod tests {
         let active = conversation(session, projected.items().to_vec());
 
         let mut first = TranscriptState::new();
-        first.apply(Some(&active), false, &[]);
+        first.apply(Some(&active), CallDetail::Grouped, &[]);
         let mut second = TranscriptState::new();
-        second.apply(Some(&active), false, &[]);
+        second.apply(Some(&active), CallDetail::Grouped, &[]);
         assert_eq!(first.ids(), second.ids());
         let first_revs: Vec<u64> = (0..first.ids().len())
             .filter_map(|index| first.row(index).map(|row| row.content_rev))
@@ -3323,7 +3375,7 @@ mod tests {
         let mut state = TranscriptState::new();
         state.apply(
             Some(&conversation(session("ses_a"), realistic_turn())),
-            detailed,
+            call_detail(detailed),
             &[],
         );
         state
@@ -3431,7 +3483,7 @@ mod tests {
                     ),
                 ],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         let ids = state.ids().to_vec();
@@ -3471,7 +3523,7 @@ mod tests {
                     ),
                 ],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(
@@ -3519,7 +3571,7 @@ mod tests {
                     ),
                 ],
             )),
-            false,
+            CallDetail::Grouped,
             &[],
         );
         assert_eq!(
@@ -3551,7 +3603,7 @@ mod tests {
 
         let plan = state.apply(
             Some(&conversation(key.clone(), realistic_turn())),
-            true,
+            CallDetail::Itemized,
             &[],
         );
         assert!(matches!(plan, ListPlan::Replace { .. }));
@@ -3562,7 +3614,11 @@ mod tests {
         );
         assert_eq!(state.row_index_for(&anchor), Some(anchor_before + 1));
 
-        state.apply(Some(&conversation(key, realistic_turn())), false, &[]);
+        state.apply(
+            Some(&conversation(key, realistic_turn())),
+            CallDetail::Grouped,
+            &[],
+        );
         assert_eq!(state.ids(), compact_ids, "Compact rows return unchanged");
         assert_eq!(state.row_index_for(&anchor), Some(anchor_before));
     }
@@ -3575,7 +3631,11 @@ mod tests {
             item("msg_b", 1),
         ];
         let mut compact = TranscriptState::new();
-        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        compact.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
         assert_eq!(
             kinds(&compact),
             vec![
@@ -3589,7 +3649,7 @@ mod tests {
             .is_some());
 
         let mut detailed_state = TranscriptState::new();
-        detailed_state.apply(Some(&conversation(key, items)), true, &[]);
+        detailed_state.apply(Some(&conversation(key, items)), CallDetail::Itemized, &[]);
         assert!(detailed_state
             .row_index_for(&TranscriptItemId::from_encoded("msg_interrupt"))
             .is_some());
@@ -3604,12 +3664,20 @@ mod tests {
             item("msg_b", 1),
         ];
         let mut compact = TranscriptState::new();
-        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        compact.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
         assert!(compact
             .row_index_for(&TranscriptItemId::from_encoded("msg_bg"))
             .is_some());
         let mut detailed_state = TranscriptState::new();
-        detailed_state.apply(Some(&conversation(key.clone(), items)), true, &[]);
+        detailed_state.apply(
+            Some(&conversation(key.clone(), items)),
+            CallDetail::Itemized,
+            &[],
+        );
         assert!(detailed_state
             .row_index_for(&TranscriptItemId::from_encoded("msg_bg"))
             .is_some());
@@ -3622,12 +3690,16 @@ mod tests {
             item("msg_b", 1),
         ];
         let mut compact = TranscriptState::new();
-        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        compact.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
         assert!(compact
             .row_index_for(&TranscriptItemId::from_encoded("msg_plain_system"))
             .is_none());
         let mut detailed_state = TranscriptState::new();
-        detailed_state.apply(Some(&conversation(key, items)), true, &[]);
+        detailed_state.apply(Some(&conversation(key, items)), CallDetail::Itemized, &[]);
         assert!(detailed_state
             .row_index_for(&TranscriptItemId::from_encoded("msg_plain_system"))
             .is_some());
@@ -3642,12 +3714,16 @@ mod tests {
             item("msg_b", 1),
         ];
         let mut compact = TranscriptState::new();
-        compact.apply(Some(&conversation(key.clone(), items.clone())), false, &[]);
+        compact.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
         assert!(compact
             .row_index_for(&TranscriptItemId::from_encoded("msg_plain"))
             .is_none());
         let mut detailed_state = TranscriptState::new();
-        detailed_state.apply(Some(&conversation(key, items)), true, &[]);
+        detailed_state.apply(Some(&conversation(key, items)), CallDetail::Itemized, &[]);
         assert!(detailed_state
             .row_index_for(&TranscriptItemId::from_encoded("msg_plain"))
             .is_some());

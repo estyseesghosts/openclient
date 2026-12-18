@@ -222,7 +222,11 @@ pub(crate) async fn long_transcript_is_on_demand() {
 
     let mut transcript = presentation::TranscriptState::new();
     assert_ne!(
-        transcript.apply(Some(active), false, &tail.shell_outputs),
+        transcript.apply(
+            Some(active),
+            presentation::CallDetail::Grouped,
+            &tail.shell_outputs
+        ),
         presentation::ListPlan::None
     );
     let anchor = active
@@ -308,7 +312,11 @@ pub(crate) async fn long_transcript_is_on_demand() {
     ids.dedup();
     assert_eq!(unique, ids.len(), "history paging must not duplicate rows");
     assert_ne!(
-        transcript.apply(Some(merged_active), false, &merged.shell_outputs),
+        transcript.apply(
+            Some(merged_active),
+            presentation::CallDetail::Grouped,
+            &merged.shell_outputs
+        ),
         presentation::ListPlan::None
     );
     assert!(transcript.row_index_for(&anchor).is_some());
@@ -369,7 +377,11 @@ pub(crate) async fn long_transcript_is_on_demand() {
     // Presentation, not projection, groups repeated calls: one row must hold
     // more than one call.
     let mut presented = presentation::TranscriptState::new();
-    presented.apply(Some(complete_active), false, &[]);
+    presented.apply(
+        Some(complete_active),
+        presentation::CallDetail::Grouped,
+        &[],
+    );
     assert!(
         (0..presented.ids().len()).any(|index| presented
             .row(index)

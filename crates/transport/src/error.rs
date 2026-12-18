@@ -32,13 +32,13 @@ pub struct TransportError {
 impl TransportError {
     /// Builds an error from an HTTP failure body.
     #[must_use]
-    pub fn from_response(status: u16, wire_tag: Option<String>, message: String) -> Self {
+    pub fn from_response(status: u16, wire_tag: Option<String>, message: &str) -> Self {
         let kind = ApiErrorKind::from_status(status, wire_tag.as_deref());
         Self {
             kind,
             status: Some(status),
             wire_tag,
-            message: redact_and_bound(&message),
+            message: redact_and_bound(message),
             retry_after_ms: None,
         }
     }
@@ -49,7 +49,7 @@ impl TransportError {
     pub fn from_response_with_retry_after(
         status: u16,
         wire_tag: Option<String>,
-        message: String,
+        message: &str,
         retry_after_ms: Option<u64>,
     ) -> Self {
         let mut error = Self::from_response(status, wire_tag, message);
@@ -540,7 +540,7 @@ mod tests {
         let error = TransportError::from_response_with_retry_after(
             429,
             None,
-            "slow down".into(),
+            "slow down",
             parse_retry_after_ms("3"),
         );
         assert_eq!(error.retry_after_ms, Some(3000));
@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn diagnostic_text_is_bounded() {
-        let error = TransportError::from_response(500, None, "x".repeat(4096));
+        let error = TransportError::from_response(500, None, &"x".repeat(4096));
 
         assert!(error.message.chars().count() <= 513);
     }
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn status_classification_survives_transport_errors() {
-        let error = TransportError::from_response(401, None, "no".into());
+        let error = TransportError::from_response(401, None, "no");
 
         assert_eq!(error.kind, ApiErrorKind::Unauthorized);
         assert_eq!(error.status, Some(401));
@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn copied_diagnostics_stay_redacted() {
         let error =
-            TransportError::from_response(500, None, "request failed with password=hunter2".into());
+            TransportError::from_response(500, None, "request failed with password=hunter2");
         let display = format!("{error}");
         let debug = format!("{error:?}");
         assert!(!display.contains("hunter2"));

@@ -928,9 +928,8 @@ async fn an_event_subscription_error_body_is_bounded_too() {
         small_limits(8_192, 1_024, Duration::from_secs(2)),
     );
 
-    let error = match client.event_stream().await {
-        Ok(_) => panic!("oversized subscription error was accepted"),
-        Err(error) => error,
+    let Err(error) = client.event_stream().await else {
+        panic!("oversized subscription error was accepted");
     };
     assert_eq!(error.kind, ApiErrorKind::ServerFailure);
     assert_eq!(error.status, Some(500));
@@ -1212,12 +1211,12 @@ async fn prompt_agents_and_resume_are_echoed() {
 async fn raw_post_status(server: &FakeServer, path: &str, body: serde_json::Value) -> u16 {
     let addr = server.base_url().trim_start_matches("http://").to_owned();
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || raw_post_status_blocking(addr, &path, body))
+    tokio::task::spawn_blocking(move || raw_post_status_blocking(addr, &path, &body))
         .await
         .expect("raw post task")
 }
 
-fn raw_post_status_blocking(addr: String, path: &str, body: serde_json::Value) -> u16 {
+fn raw_post_status_blocking(addr: String, path: &str, body: &serde_json::Value) -> u16 {
     use std::io::Read;
     use std::io::Write;
     let payload = body.to_string();

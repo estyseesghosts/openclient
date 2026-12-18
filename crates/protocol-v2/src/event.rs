@@ -77,6 +77,11 @@ impl EventEnvelope {
     /// but whose payload does not match the pinned schema returns an error so
     /// the caller can schedule an authoritative refresh instead of applying a
     /// partial mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the payload of a known kind does not match the
+    /// pinned schema.
     pub fn decode(&self) -> Result<DecodedEvent, DecodeError> {
         match self.kind.as_str() {
             "server.connected" => Ok(DecodedEvent::ServerConnected),

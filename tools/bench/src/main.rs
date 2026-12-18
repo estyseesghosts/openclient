@@ -658,7 +658,7 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
     let _ = streamed_projection.refresh(&store);
     let mut transcript = TranscriptState::new();
     let primed = active_conversation(&streamed_projection);
-    let _ = transcript.apply(Some(&primed), false, &[]);
+    let _ = transcript.apply(Some(&primed), presentation::CallDetail::Grouped, &[]);
 
     let mut work = WorkCounts::default();
     let mut stream_index = 0_u64;
@@ -680,7 +680,7 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
             + usize::from(changes.reordered);
         let active = active_conversation(&streamed_projection);
         work.canonical_items_traversed += canonical_item_count(&active);
-        let plan = transcript.apply(Some(&active), false, &[]);
+        let plan = transcript.apply(Some(&active), presentation::CallDetail::Grouped, &[]);
         work.presentation_rows_rebuilt += transcript.rows_rebuilt_last();
         work.changed_rows_returned += plan_changed_rows(&plan);
     }));

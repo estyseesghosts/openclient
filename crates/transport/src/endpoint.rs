@@ -29,6 +29,13 @@ impl ServerEndpoint {
     /// Embedded credentials, fragments and a base query are rejected. The
     /// credential belongs in the secure store and is injected at request time,
     /// never encoded in the URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointError`] when the input is not a URL, it carries embedded
+    /// credentials, a fragment, or a query, it has no host, it uses plaintext HTTP
+    /// without [`TransportSecurity::AllowPlaintext`], or its scheme is neither
+    /// `https` nor `http`.
     pub fn parse(input: &str, security: TransportSecurity) -> Result<Self, EndpointError> {
         let base = Url::parse(input).map_err(|error| EndpointError::InvalidUrl {
             reason: error.to_string(),
@@ -74,6 +81,12 @@ impl ServerEndpoint {
     ///
     /// Every `{name}` placeholder must occupy a whole path segment. Values are
     /// percent-encoded as segment content. Query values are encoded by `url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointError`] when the base URL cannot take path segments, a
+    /// placeholder has no matching parameter or an empty value, a placeholder or
+    /// literal segment is `.` or `..`, or a segment holds an unsupported placeholder.
     pub fn request_url(
         &self,
         path_template: &str,

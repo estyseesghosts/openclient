@@ -142,7 +142,11 @@ pub(crate) async fn pair_identity_and_event_isolation() {
 
     let snapshot = harness.snapshot(0);
     let mut transcript = presentation::TranscriptState::new();
-    let plan = transcript.apply(snapshot.active.as_deref(), false, &snapshot.shell_outputs);
+    let plan = transcript.apply(
+        snapshot.active.as_deref(),
+        presentation::CallDetail::Grouped,
+        &snapshot.shell_outputs,
+    );
     assert_ne!(plan, presentation::ListPlan::None);
     assert!(transcript.rows_rebuilt_last() > 0);
     assert!(transcript.row(0).is_some());

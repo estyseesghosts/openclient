@@ -270,6 +270,14 @@ impl std::fmt::Display for ModelUnavailable {
 /// used in. `None` means that catalog has not loaded, which never passes, so
 /// a billable request never goes out with a model nobody confirmed. A variant
 /// is checked against the model it is paired with, never dropped.
+///
+/// # Errors
+///
+/// Returns [`ModelUnavailable::CatalogNotLoaded`] when `catalog` is `None`,
+/// [`ModelUnavailable::Unknown`] when the model id is empty or not listed under
+/// its provider, [`ModelUnavailable::Disabled`] when the listed model is disabled,
+/// or [`ModelUnavailable::UnknownVariant`] when the variant is not one the model
+/// lists.
 pub fn check_model(
     model: &crate::ModelRef,
     catalog: Option<&[ModelInfo]>,

@@ -21,6 +21,7 @@ mod transcript;
 pub use transcript::row_nodes;
 pub use transcript::ActivityBurst;
 pub use transcript::ActivityFailure;
+pub use transcript::CallDetail;
 pub use transcript::ChangeEntry;
 pub use transcript::InspectedItem;
 pub use transcript::InspectorState;

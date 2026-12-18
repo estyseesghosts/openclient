@@ -24,6 +24,7 @@ pub mod info;
 pub mod interaction;
 pub mod job;
 pub mod location;
+mod looks_compatible;
 pub mod mcp;
 pub mod message;
 pub mod model;
@@ -97,6 +98,11 @@ pub use job::JobList;
 pub use job::JobStatus;
 pub use location::LocationPublicRef;
 pub use location::LocationRef;
+#[expect(
+    deprecated,
+    reason = "the re-export keeps the deprecated hint public for existing callers"
+)]
+pub use looks_compatible::looks_compatible;
 pub use mcp::McpServerInfo;
 pub use mcp::McpStatus;
 pub use message::AssistantMessage;
@@ -150,29 +156,16 @@ pub use workspace::ProjectInfo;
 pub use workspace::ProjectTime;
 pub use workspace::WorktreeDirectory;
 
-/// Whether a server version is one this build has declared evidence for.
-///
-/// This used to accept any `2.x` major line. That made the name a footgun:
-/// a future `2.x` this client has never seen passed merely for sharing the
-/// major line (audit2 #58). It now accepts exactly the versions
-/// [`declared_in`] knows (2.3.0, 2.4.3, 2.4.4), and it is deprecated
-/// because even that is not a compatibility gate: no caller may treat
-/// `true` as evidence that any operation is supported. Compatibility
-/// decisions route through [`declared_in`] and the capability evidence
-/// in [`crate::capability`], which know exact per-version operation sets.
-#[deprecated = "use declared_in for per-operation evidence; a version string alone proves nothing"]
-#[must_use]
-pub fn looks_compatible(server_version: &str) -> bool {
-    matches!(server_version, "2.3.0" | "2.4.3" | "2.4.4")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // The deprecated hint is exercised here only to pin its tightened
     // semantics; new code must use declared_in instead (audit2 #58).
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "pins the deprecated hint's tightened semantics; new code uses declared_in"
+    )]
     #[test]
     fn version_probe_does_not_guess_unknown_lines() {
         assert!(looks_compatible("2.3.0"));
@@ -185,7 +178,10 @@ mod tests {
         assert!(!looks_compatible(""));
     }
 
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "pins the deprecated hint's tightened semantics; new code uses declared_in"
+    )]
     #[test]
     fn the_version_hint_is_not_operation_evidence() {
         // Even a known version string proves nothing about operations:

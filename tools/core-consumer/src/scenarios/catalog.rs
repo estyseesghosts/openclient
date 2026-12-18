@@ -224,7 +224,11 @@ pub(crate) async fn transcript_reorder() {
     assert_eq!(bodies(&before), ["hello", "single transcript answer"]);
     let mut transcript = presentation::TranscriptState::new();
     assert_ne!(
-        transcript.apply(before.active.as_deref(), false, &before.shell_outputs),
+        transcript.apply(
+            before.active.as_deref(),
+            presentation::CallDetail::Grouped,
+            &before.shell_outputs
+        ),
         presentation::ListPlan::None
     );
 
@@ -259,7 +263,11 @@ pub(crate) async fn transcript_reorder() {
         "a reorder must advance the published transcript revision"
     );
     assert_ne!(
-        transcript.apply(after.active.as_deref(), false, &after.shell_outputs),
+        transcript.apply(
+            after.active.as_deref(),
+            presentation::CallDetail::Grouped,
+            &after.shell_outputs
+        ),
         presentation::ListPlan::None,
         "the presentation sees the structural change"
     );

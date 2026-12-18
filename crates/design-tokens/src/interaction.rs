@@ -213,6 +213,11 @@ impl NavigationStack {
     }
 
     /// Current screen.
+    ///
+    /// # Panics
+    ///
+    /// Cannot panic in practice: the stack starts with the root screen, and no
+    /// operation removes the root, so the last entry always exists.
     #[must_use]
     pub fn current(&self) -> Screen {
         *self.screens.last().expect("the stack is never empty")

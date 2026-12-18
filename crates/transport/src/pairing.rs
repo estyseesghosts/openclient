@@ -32,6 +32,12 @@ impl PairingLink {
     /// Credentials in the URL, a query or a fragment are refused: none of them
     /// belongs in a pairing link, and each could leak a secret into history
     /// or logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PairingLinkError`] when the link is not an http or https URL with
+    /// a host, it carries credentials, a query, or a fragment, or its path has no
+    /// connect route with a code.
     pub fn parse(link: &str) -> Result<Self, PairingLinkError> {
         let url = Url::parse(link.trim()).map_err(|_| PairingLinkError::NotAUrl)?;
         if !url.username().is_empty() || url.password().is_some() {
