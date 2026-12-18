@@ -361,7 +361,8 @@ impl Projection {
         for entry in &self.raw {
             flat.extend(entry.rows.iter().cloned());
         }
-        let merged = merge_adjacent_tool_groups(flat, &self.mcp_servers);
+        let trees = merge_delegate_trees(flat, &self.mcp_servers);
+        let merged = merge_adjacent_tool_groups(trees, &self.mcp_servers);
         let next_items: Vec<Arc<TranscriptItem>> = merged
             .into_iter()
             .map(|item| {
@@ -519,6 +520,93 @@ fn shell_exit_code(exit: Option<&DataValue>) -> Option<i32> {
         DataValue::Text(value) => value.trim().parse().ok(),
         _ => None,
     }
+}
+
+/// Whether a failed call is split into its own row.
+///
+/// Failed calls split out, so a failure is never hidden inside a folded run
+/// (E2). Delegate launches are the exception (M8): a failed delegate stays in
+/// its tree with its failed status.
+fn splits_out(child: &ToolChild) -> bool {
+    child.failed() && child.kind != harness_api::ToolKind::Delegate
+}
+
+/// Whether a row is a group made only of delegate launches.
+fn is_delegate_group(item: &TranscriptItem) -> bool {
+    item.kind == ItemKind::ToolGroup
+        && !item.children.is_empty()
+        && item
+            .children
+            .iter()
+            .all(|child| child.kind == harness_api::ToolKind::Delegate)
+}
+
+/// Whether a row sits between two delegate launches without ending their
+/// agent tree. Reasoning and markers are the only such rows.
+fn is_tree_interruption(item: &TranscriptItem) -> bool {
+    matches!(item.kind, ItemKind::Reasoning | ItemKind::Marker)
+}
+
+/// Joins delegate launches into one agent tree across reasoning and markers
+/// (M8).
+///
+/// Consecutive delegate-only groups of one model become one group whose
+/// children are the launches in order. The interrupting rows still appear,
+/// placed after the tree in their original order, so the reasoning is kept
+/// and the tree stays whole. Any other row ends the tree. A tree of one
+/// group keeps its original `Arc`.
+fn merge_delegate_trees(
+    items: Vec<Arc<TranscriptItem>>,
+    mcp_servers: &std::collections::BTreeSet<String>,
+) -> Vec<Arc<TranscriptItem>> {
+    let mut out: Vec<Arc<TranscriptItem>> = Vec::with_capacity(items.len());
+    let mut items = items.into_iter().peekable();
+    while let Some(first) = items.next() {
+        if !is_delegate_group(&first) {
+            out.push(first);
+            continue;
+        }
+        // The children are copied only once a second launch joins, so a row
+        // that stays alone is never cloned.
+        let mut children: Vec<ToolChild> = Vec::new();
+        let mut trailing: Vec<Arc<TranscriptItem>> = Vec::new();
+        let mut joined = false;
+        loop {
+            let mut interruptions = Vec::new();
+            while items.peek().is_some_and(|next| is_tree_interruption(next)) {
+                interruptions.extend(items.next());
+            }
+            let continues = items
+                .peek()
+                .is_some_and(|next| is_delegate_group(next) && next.model == first.model);
+            if !continues {
+                trailing.extend(interruptions);
+                break;
+            }
+            if let Some(next) = items.next() {
+                if !joined {
+                    children.extend(first.children.iter().cloned());
+                }
+                children.extend(next.children.iter().cloned());
+                joined = true;
+                trailing.extend(interruptions);
+            }
+        }
+        if joined {
+            out.push(Arc::new(tool_group(
+                &first.session,
+                first.item.clone(),
+                first.message.clone(),
+                children,
+                &first.model,
+                Some(mcp_servers),
+            )));
+        } else {
+            out.push(first);
+        }
+        out.extend(trailing);
+    }
+    out
 }
 
 /// Merges adjacent folded rows produced by consecutive tool-only messages.
@@ -886,7 +974,7 @@ fn project_assistant(
             }
             ContentPart::Tool(tool) => {
                 for child in expanded_tool_children(entry, tool, ordinal) {
-                    if child.failed() {
+                    if splits_out(&child) {
                         flush_tools(session, entry, &mut pending, &model, items);
                         items.push(tool_group(
                             session,
@@ -2627,6 +2715,119 @@ mod tests {
         assert_ne!(base, make(Some("other.rs"), 0, false));
         assert_ne!(base, make(Some("file.rs"), 3, false));
         assert_ne!(base, make(Some("file.rs"), 0, true));
+    }
+
+    fn fixture_message(session: &SessionKey) -> MessageKey {
+        MessageKey::new(
+            session.clone(),
+            MessageId::try_new("msg_m8").expect("message id"),
+        )
+    }
+
+    fn delegate_launch(id: &str, status: ItemStatus) -> ToolChild {
+        ToolChild {
+            id: TranscriptItemId::from_encoded(id),
+            name: "task".into(),
+            kind: harness_api::ToolKind::Delegate,
+            label: format!("Delegate {id}"),
+            status,
+            body: String::new(),
+            diffs: Vec::new(),
+            has_full_content: false,
+            truncated: false,
+        }
+    }
+
+    fn reasoning_row(session: &SessionKey) -> Arc<TranscriptItem> {
+        let mut row = legacy_tool_group(
+            session,
+            Some(fixture_message(session)),
+            vec![delegate_launch("reason", ItemStatus::Completed)],
+            &None,
+        );
+        row.kind = ItemKind::Reasoning;
+        row.children.clear();
+        Arc::new(row)
+    }
+
+    #[test]
+    fn delegate_launches_form_one_tree_across_reasoning_and_keep_a_failed_one() {
+        let session = session();
+        let launch = |id: &str, status: ItemStatus| {
+            Arc::new(legacy_tool_group(
+                &session,
+                Some(fixture_message(&session)),
+                vec![delegate_launch(id, status)],
+                &None,
+            ))
+        };
+        let items = vec![
+            launch("a", ItemStatus::Completed),
+            reasoning_row(&session),
+            launch("b", ItemStatus::Failed),
+            launch("c", ItemStatus::Completed),
+        ];
+
+        let merged = merge_delegate_trees(items, &std::collections::BTreeSet::new());
+
+        assert_eq!(
+            merged.len(),
+            2,
+            "one tree, then the reasoning it interrupted"
+        );
+        let tree = &merged[0];
+        assert_eq!(tree.kind, ItemKind::ToolGroup);
+        let children: Vec<&str> = tree
+            .children
+            .iter()
+            .map(|child| child.id.as_str())
+            .collect();
+        assert_eq!(children.len(), 3);
+        assert!(children[0].ends_with("a"));
+        assert!(children[2].ends_with("c"));
+        assert_eq!(
+            tree.status,
+            ItemStatus::Failed,
+            "the failed launch stays in the tree"
+        );
+        assert!(tree.children[1].failed());
+        assert_eq!(
+            merged[1].kind,
+            ItemKind::Reasoning,
+            "the reasoning still shows"
+        );
+    }
+
+    #[test]
+    fn reasoning_still_splits_a_run_of_ordinary_tools() {
+        let session = session();
+        let read = |id: &str| {
+            Arc::new(legacy_tool_group(
+                &session,
+                Some(fixture_message(&session)),
+                vec![ToolChild {
+                    id: TranscriptItemId::from_encoded(id),
+                    name: "read".into(),
+                    kind: harness_api::ToolKind::Read,
+                    label: format!("Read {id}.rs"),
+                    status: ItemStatus::Completed,
+                    body: String::new(),
+                    diffs: Vec::new(),
+                    has_full_content: true,
+                    truncated: false,
+                }],
+                &None,
+            ))
+        };
+        let items = vec![read("a"), reasoning_row(&session), read("b")];
+
+        let merged = merge_adjacent_tool_groups(items, &std::collections::BTreeSet::new());
+
+        assert_eq!(
+            merged.len(),
+            3,
+            "[read, reasoning, read] keeps its order and splits"
+        );
     }
 
     #[test]
