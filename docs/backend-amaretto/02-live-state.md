@@ -1,13 +1,11 @@
-# Live State: Adapter Folding, Not Provisional Projection Rows
+# Live State: Streamed Content Is Transcript Content
 
-Amaretto's ephemeral live frames should be folded inside the
-adapter and surfaced as ephemeral snapshot state, never as
-provisional entries in projection. That is the decision. The
-live fold already exists, is shared, and is capped
-(`amaretto/crates/proto/src/live.rs`). Projection has no concept
-that matches it, and forcing one in would corrupt the two
-invariants projection depends on: stable row identity and a
-persisted canonical store.
+Amaretto's streamed frames are transcript content, not a separate
+live channel. ADR-0007 (`adr/0007-streamed-content-identity.md`)
+decides this: streamed text, reasoning, tool input and tool output
+fold into identified transcript parts, and committed content replaces
+them by identity. Provisional rows survive only for old cores that
+send no message ids, and they are removed when the turn commits.
 
 ## What Amaretto sends
 
@@ -49,97 +47,60 @@ repaint one row. The whole pipeline rests on identity:
 OpenCode names the message and part up front, and the final
 record fills in exactly that slot.
 
-Amaretto names nothing up front. A `stream.delta` has a block
-index and no id. The committed `assistant-message` that ends
-the stream carries its own IR blocks with provider-assigned
-identities the adapter cannot predict from live frames. So
-provisional projection entries would be invented ids that the
-committed row cannot reuse. At commit, every provisional row
-is removed and a differently-identified row inserted. That is
-flicker, scroll movement, and broken copy and search anchors,
-every turn, forever. It is the entire cost of the provisional
-option, paid on the happy path.
+A `stream.delta` carries a block index and no id, so the adapter
+addresses each streamed part by its message id and block index.
+Once a core sends message ids, the committed `assistant-message`
+replaces the same part by identity, not by a clearing rule. Cores
+without message ids still need a row to stream into, so the
+adapter creates provisional rows for them. Each one is removed at
+commit and replaced by the committed entry. That removal is the
+cost of the old-core path only, not of the happy path.
 
 ## The reset and retry cases
 
-Walk the retry sequence through both designs. The core streams
-"Hel", resets, and streams "Hello" before committing.
+Walk the retry sequence through the identified design. The core
+streams "Hel", resets, and streams "Hello" before committing.
 
-Under adapter folding, `stream.reset` clears the block list in
-the folded state, the next delta rebuilds block zero, and the
-snapshot the client renders simply stops showing "Hel". No
-row ever existed, so nothing is retracted, nothing was
-persisted, and a client attaching after the reset receives the
-folded state with only "Hello" in it. This is exactly the
-proto fold's tested behavior
-(`live.rs` test `stream_reset_discards_the_first_attempt`).
+`stream.reset` removes the in-flight parts of the attempt it
+discards, by identity. The retry's parts carry the identity of
+the message they belong to, so the discarded attempt is removed
+rather than rewritten, and the reader never sees "Hel" replaced
+in place under a reused identity. Because the parts live in the
+canonical store, a client that attaches after the reset receives
+the transcript with only "Hello" in it.
 
-Under provisional projection, the "Hel" delta creates a
-provisional row. The reset has no canonical expression: there
-is no retract-a-part change, only `EntryRemoved` or
-`TextFinalized` with replacement text. Emitting a removal
-makes the row vanish and reappear under a new identity for the
-second attempt, and if the entry was persisted on the way in,
-as OpenCode's streamed path persists, the discarded attempt
-can leak into the local store and search until a history
-re-read reconciles it. The `content_rev` fingerprint makes
-this worse, not better: replacement text under the same
-identity would silently rewrite what the reader already saw,
-which is precisely what a retry is telling the truth about not
-having happened.
+The commit case works the same way. `assistant-message` emits
+`EntryReplaced` for the same message id, so committed blocks
+take the slots of the streamed parts. Old cores without message
+ids remove their provisional rows at commit, as described above.
 
-The commit case is the mirror image. `assistant-message`
-clears blocks and activity in the fold, `tool-result` drops
-that tool's tail, and `turn-ended` clears everything
-(`proto/src/live.rs` `on_event`). Adapter folding applies
-those clearing rules to ephemeral snapshot state, and the
-canonical rows arrive through the normal committed-event path
-with proper identities. Provisional entries would need the
-same clearing expressed as removals, synchronized against
-insertions, for every turn ending.
-
-`tool.output` and `task.activity` split the same way.
-`tool.output` is a tail of a running tool whose canonical
-identity exists, so in principle it could map to
-`ToolOutputDelta`. But its 4 KiB tail cap is a live-state
-rule, and the canonical store would accumulate the full output
-append by append, with projection clipping display to 2,400
-characters while the store retains everything. Folding keeps
-the cap where Amaretto put it. `task.activity` has no
-canonical counterpart at all. It is an activity line, eight at
-most. Provisional projection would need a new item kind to
-hold it, and then a removal rule for when the task ends.
+`tool.output` maps to `ToolOutputDelta`, addressed by its tool
+call id, as ADR-0007 revives that variant. `task.activity` is not
+transcript content. It sets the session status line, outside the
+transcript, and keeps its eight-entry cap in the adapter.
 
 ## Recommendation
 
-Fold inside `backend-amaretto`, reimplementing the proto fold
-rules exactly: block append by index, tail caps at 256 KiB and
-4 KiB, task activity capped at eight with oldest dropped,
-`stream.start` and `stream.reset` clearing blocks, and the
-`on_event` clearing side effects on commit. Expose the result
-as ephemeral state on the session view snapshot, next to
-`revision` and `transcript_revision`
-(`runtime/src/snapshot.rs:461`), driven by a new neutral
-`ServerChange` variant or an adapter-owned live channel, and
-gone when the connection epoch changes. Renderers may paint a
-live region from it or ignore it. Projection, the conversation
-store, and persistence never see a live frame.
+Follow ADR-0007. In `backend-amaretto`, fold streamed deltas into
+identified transcript parts keyed by message id and block index,
+and emit the existing `ConversationChange` variants for them. Keep
+the caps the proto fold sets: 256 KiB per block, 4 KiB of tool
+output tail, and eight task activity lines. Projection and the
+conversation store see streamed content as ordinary transcript
+content, and persistence stores it like any other entry.
 
-Two consequences are worth stating plainly. First, the adapter
-must fold anyway, because Amaretto's daemon sends folded state
-on attach and the adapter is the client of that daemon. The
-provisional option would not remove the fold, it would
-duplicate it in projection with worse semantics. Second, the
-exceptions prove the rule: delegated prompts and approvals
-already travel as committed `ServerChange` events in both
-harnesses, and `question-asked` inside a script is a committed
-event too. Anything Amaretto commits to its log is canonical.
-Anything it frames as live is not, and the word "live" in its
-protocol is doing honest work. Believe it.
+Two consequences follow. First, the adapter still folds inbound
+frames, because Amaretto's daemon sends folded state on attach and
+the adapter is that daemon's client. Second, anything Amaretto
+commits to its log is canonical. A frame that carries a message id
+is transcript content with identity. A frame without one is a
+provisional row for an old core, and it is removed at commit.
+
 ## Addendum: the neutral live surface as implemented
 
-The recommendation above is now implemented up to the neutral
-event surface. The adapter folds live frames as before, and
+This addendum records the neutral live surface as it was built. ADR-0007
+(Decision 2) removes the `Live*` variants it describes from `ServerChange`,
+so read it as history. The adapter folds live frames as before, and
 each frame also becomes one ephemeral `ServerChange` in arrival
 order, carrying the running turn when a turn-started event named
 one and None after attaching mid-turn or after the turn ends.
