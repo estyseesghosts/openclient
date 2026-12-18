@@ -375,6 +375,8 @@ fn item_signature(item: &TranscriptItem) -> u64 {
             ItemStatus::Completed => 2,
             ItemStatus::Failed => 3,
             ItemStatus::Marker => 4,
+            ItemStatus::TimedOut => 5,
+            ItemStatus::Unknown => 6,
         }
     }
 

@@ -619,7 +619,8 @@ fn project_message(
             let row_status = match status {
                 ShellStatus::Running => ItemStatus::Running,
                 ShellStatus::Exited => ItemStatus::Completed,
-                ShellStatus::Timeout | ShellStatus::Unknown => ItemStatus::None,
+                ShellStatus::Timeout => ItemStatus::TimedOut,
+                ShellStatus::Unknown => ItemStatus::Unknown,
                 ShellStatus::Killed => ItemStatus::Failed,
             };
             let shell_end = match status {
@@ -1938,7 +1939,11 @@ mod tests {
             items.remove(0)
         };
         let timed_out = project(shell("timeout", serde_json::Value::Null));
-        assert_eq!(timed_out.status, ItemStatus::None, "timeout is not failure");
+        assert_eq!(
+            timed_out.status,
+            ItemStatus::TimedOut,
+            "timeout is not failure"
+        );
         assert_eq!(timed_out.shell_end, Some(crate::model::ShellEnd::TimedOut));
         assert_eq!(timed_out.exit_code, None, "a timeout has no exit code");
 

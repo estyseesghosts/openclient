@@ -148,6 +148,10 @@ pub enum ItemStatus {
     Completed,
     /// Tool or shell failed.
     Failed,
+    /// A shell hit its time limit. Not a failure, and never animated.
+    TimedOut,
+    /// The harness reported a state this client does not understand.
+    Unknown,
     /// The content is a compact timeline marker.
     Marker,
 }

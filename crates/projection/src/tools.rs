@@ -404,7 +404,7 @@ fn presentation(tool: &ToolCall) -> (ItemStatus, String, bool, bool) {
             let stored = output.as_ref().is_some_and(|output| output.truncated);
             (ItemStatus::Failed, body, true, truncated || stored)
         }
-        ToolState::Unknown(_) => (ItemStatus::None, String::new(), false, false),
+        ToolState::Unknown(_) => (ItemStatus::Unknown, String::new(), false, false),
     }
 }
 
