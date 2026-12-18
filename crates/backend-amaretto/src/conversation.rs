@@ -512,12 +512,27 @@ fn tool_part(
     }))
 }
 
+/// Names each committed block by the identity its live path uses: the block's
+/// position in the committed content, which the stream carries as its
+/// `block_index` (Z1). Empty when an identity cannot be formed, so the store
+/// derives one instead of getting a partial list.
+fn committed_block_ids(message: &MessageId, count: usize) -> Vec<PartId> {
+    let ids: Option<Vec<PartId>> = (0..count)
+        .map(|index| {
+            u32::try_from(index)
+                .ok()
+                .and_then(|index| block_part(message, index).ok())
+        })
+        .collect();
+    ids.unwrap_or_default()
+}
+
 fn assistant_entry(
     session: &SessionKey,
     event: &Event,
     payload: &AssistantMessagePayload,
 ) -> ConversationEntry {
-    let parts = payload
+    let parts: Vec<ContentPart> = payload
         .content
         .iter()
         .map(|block| match block {
@@ -565,12 +580,16 @@ fn assistant_entry(
         .clone()
         .filter(|id| MessageId::try_new(session.clone(), id.clone()).is_ok())
         .unwrap_or_else(|| format!("assistant-{}", event.seq));
+    let part_ids = MessageId::try_new(session.clone(), native.clone())
+        .ok()
+        .map(|message| committed_block_ids(&message, parts.len()))
+        .unwrap_or_default();
     entry(
         session,
         native,
         event,
         EntryContent::Assistant(Box::new(AssistantContent {
-            part_ids: Vec::new(),
+            part_ids,
             agent: None,
             model: Some(ObservedModel {
                 provider: payload.provider.clone(),
@@ -5034,6 +5053,47 @@ mod identified_streaming_tests {
             "the block's identity is its index"
         );
         assert_eq!((full_ordinal, attached_ordinal), (1, 0));
+    }
+
+    #[test]
+    fn committed_block_ids_name_the_same_block_as_its_stream() {
+        let session = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_1")));
+        let streamed = translator.translate_live(&session, delta(2, "text", "c", None));
+        let streamed_id = drained(&mut translator, streamed)
+            .iter()
+            .find_map(|change| match change {
+                ConversationChange::TextStarted { target, .. }
+                | ConversationChange::TextDelta { target, .. } => Some(target.part().clone()),
+                _ => None,
+            })
+            .expect("a streamed text part");
+
+        let blocks = vec![
+            IrBlock::Text {
+                text: "a".to_owned(),
+            },
+            IrBlock::Text {
+                text: "b".to_owned(),
+            },
+            IrBlock::Text {
+                text: "c".to_owned(),
+            },
+        ];
+        let commit = translator.translate(&session, &committed(5, "msg_1", blocks));
+        let changes = drained(&mut translator, commit);
+        let ConversationChange::EntryReplaced(entry) = &changes[0] else {
+            panic!("expected EntryReplaced, got {changes:?}")
+        };
+        let EntryContent::Assistant(content) = &entry.content else {
+            panic!("expected assistant content")
+        };
+        assert_eq!(content.part_ids.len(), content.parts.len());
+        assert_eq!(
+            content.part_ids[2], streamed_id,
+            "block 2 keeps its identity"
+        );
     }
 
     #[test]
