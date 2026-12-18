@@ -203,6 +203,24 @@ impl Actor {
             }
             return;
         }
+        if let ServerChange::SessionDiagnostic {
+            session,
+            diagnostic,
+        } = &event.change
+        {
+            // A frame the adapter could not place belongs to one session's
+            // transcript. Record it there when the session is loaded; with no
+            // view, the connection's bounded list keeps the kind only.
+            let key = SessionKey::new(self.config.server, session.clone());
+            if let Some(view) = self.conversation.view_for_mut(&key) {
+                view.store.record_diagnostics([diagnostic.clone()]);
+                self.publish();
+            } else {
+                let text = format!("session diagnostic: {}", diagnostic.kind());
+                self.push_diagnostic(DiagnosticKind::UnknownEvent, text, created_ms);
+            }
+            return;
+        }
         if let ServerChange::Unknown(kind) = &event.change {
             // Benign: the server named an event this build does not
             // recognize. Record its type (never its payload, which can be

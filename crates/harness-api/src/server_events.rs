@@ -11,6 +11,7 @@ use identity::SessionId;
 
 use crate::conversation::ConversationEvent;
 use crate::conversation::DataValue;
+use crate::conversation::Diagnostic;
 use crate::conversation::TextKind;
 use crate::interactions::FormInfo;
 use crate::interactions::PermissionRequest;
@@ -637,6 +638,15 @@ pub enum ServerChange {
     /// server's event `type`, retained so the diagnostic can name it; the
     /// payload itself is never carried here.
     Unknown(String),
+    /// A bounded diagnostic about one session's live stream: a frame the
+    /// adapter could not place, which the session's store records beside its
+    /// transcript instead of dropping it silently.
+    SessionDiagnostic {
+        /// Owning session.
+        session: SessionId,
+        /// What the adapter could not place.
+        diagnostic: Diagnostic,
+    },
     /// Nothing beyond any transcript content.
     Other,
 }
@@ -650,7 +660,8 @@ impl ServerChange {
             Self::PermissionReplied { session, .. }
             | Self::FormReplied { session, .. }
             | Self::FormCancelled { session, .. }
-            | Self::InboxEnqueued { session, .. } => Some(session),
+            | Self::InboxEnqueued { session, .. }
+            | Self::SessionDiagnostic { session, .. } => Some(session),
             Self::FormCreated(form) => Some(&form.session_id),
             _ => None,
         }
@@ -817,5 +828,20 @@ mod tests {
             ),
         );
         assert!(agreeing.is_ok());
+    }
+
+    #[test]
+    fn session_diagnostics_name_their_session() {
+        let diagnostic = Diagnostic::new("tool-output".to_owned(), "call-1".to_owned(), false)
+            .expect("small diagnostic");
+        let change = ServerChange::SessionDiagnostic {
+            session: SessionId::try_new("s1").expect("session id"),
+            diagnostic,
+        };
+        assert_eq!(
+            change.session().map(SessionId::as_str),
+            Some("s1"),
+            "a session diagnostic must route to its session"
+        );
     }
 }
