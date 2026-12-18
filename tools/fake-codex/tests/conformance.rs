@@ -145,7 +145,17 @@ async fn open(kind: Kind, server: &Server) -> SessionKey {
 
 #[tokio::test]
 async fn opencode_goal_actions_require_the_location_command_and_confirm_readback() {
-    let without_plugin = start(Kind::OpenCode).await;
+    // A server without the goal plugin answers NotFoundError for /goal. The
+    // catalog refresh no longer refuses it up front, so dispatch reaches the
+    // server and the NotFoundError maps to the unsupported outcome.
+    let without_plugin = opencode(
+        fake_opencode::FakeServer::start(fake_opencode::server::FakeConfig {
+            goal_command_not_found: true,
+            ..fake_opencode::server::FakeConfig::default()
+        })
+        .await
+        .expect("fixture starts"),
+    );
     let session = open(Kind::OpenCode, &without_plugin).await;
     let target = without_plugin
         .handle

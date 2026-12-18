@@ -64,6 +64,18 @@ fn before_dispatch(error: TransportError) -> BackendError {
     }
 }
 
+/// Maps a refused `/goal` dispatch. OpenCode's server encodes its internal
+/// `Command.NotFoundError` as the wire tag `CommandNotFoundError` (see
+/// fixtures/opencode-v2/openapi-v2.4.3.json), which means the command does not
+/// exist there, so nothing was admitted and the action is
+/// unsupported rather than a failed mutation.
+fn dispatch_error(error: TransportError) -> BackendError {
+    if error.wire_tag.as_deref() == Some("CommandNotFoundError") {
+        return BackendError::unsupported("OpenCode goal command at this location");
+    }
+    backend_error(error)
+}
+
 fn confirms(
     action: &NativeGoalAction,
     previous: Option<&GoalState>,
@@ -119,9 +131,14 @@ pub(crate) async fn change(
         .await
         .map_err(before_dispatch)?;
     if !commands.iter().any(|command| command.name == "goal") {
-        return Err(BackendError::unsupported(
-            "OpenCode goal command at this location",
-        ));
+        // A fresh session can omit its command catalog until OpenCode loads
+        // it, so one refresh comes first. If goal is still absent, dispatch
+        // anyway: OpenCode answers CommandNotFoundError for a command it lacks, and
+        // that maps to unsupported below, before anything is admitted.
+        client
+            .list_commands(directory)
+            .await
+            .map_err(before_dispatch)?;
     }
     let before = client
         .get_goal(session, directory)
@@ -130,7 +147,7 @@ pub(crate) async fn change(
     client
         .run_command(target, "goal", &arguments, &[], &[], None)
         .await
-        .map_err(backend_error)?;
+        .map_err(dispatch_error)?;
     let after = client.get_goal(session, directory).await.map_err(|error| {
         BackendError::decode(format!(
             "the goal action was admitted but readback failed: {}",
@@ -256,5 +273,123 @@ mod tests {
             !confirms(&NativeGoalAction::Pause, None, Some(&paused)),
             "a goal that appeared during pause is not this action's transition"
         );
+    }
+
+    mod dispatch {
+        use fake_opencode::server::FakeConfig;
+        use fake_opencode::FakeServer;
+        use harness_api::ErrorKind;
+        use harness_api::NativeGoalAction;
+        use identity::BindingRevision;
+        use identity::ConnectionEpoch;
+        use identity::OperationTarget;
+        use identity::ServerId;
+        use identity::SessionId;
+        use identity::SessionKey;
+        use serde_json::json;
+        use transport::ClientLimits;
+        use transport::OpenCodeClient;
+        use transport::ServerEndpoint;
+        use transport::TransportSecurity;
+
+        use super::super::change;
+
+        fn session_payload() -> serde_json::Value {
+            json!({
+                "id": "ses_shared",
+                "projectID": "prj_shared",
+                "agent": "build",
+                "model": {"id": "model", "providerID": "provider"},
+                "cost": 0.0,
+                "tokens": {
+                    "input": 0, "output": 0, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}
+                },
+                "time": {"created": 1.0, "updated": 2.0},
+                "title": "Shared session",
+                "location": {"directory": "/srv/repo"},
+                "outcome": "succeeded"
+            })
+        }
+
+        fn goal_command() -> serde_json::Value {
+            json!({"name": "goal", "description": "Set or inspect the session goal"})
+        }
+
+        async fn start(settings: FakeConfig) -> (FakeServer, OpenCodeClient, OperationTarget) {
+            let server = FakeServer::start(settings).await.expect("fake server");
+            let server_id = ServerId::new();
+            let epoch = ConnectionEpoch::new(1);
+            let endpoint =
+                ServerEndpoint::parse(&server.base_url(), TransportSecurity::AllowPlaintext)
+                    .expect("plaintext test endpoint");
+            let client =
+                OpenCodeClient::new(server_id, epoch, endpoint, None, ClientLimits::default())
+                    .expect("client");
+            let session = SessionKey::new(
+                server_id,
+                SessionId::try_new("ses_shared").expect("session id"),
+            );
+            let target = OperationTarget::new(session, BindingRevision::new(1), epoch);
+            (server, client, target)
+        }
+
+        fn set_goal() -> NativeGoalAction {
+            NativeGoalAction::Set {
+                objective: "ship it".to_owned(),
+                token_budget: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stale_command_catalog_is_refreshed_before_goal_dispatch() {
+            let settings = FakeConfig {
+                sessions: vec![session_payload()],
+                commands: vec![goal_command()],
+                goal_commands: true,
+                stale_command_lists: 1,
+                ..FakeConfig::default()
+            };
+            let (server, client, target) = start(settings).await;
+            let goal = change(&client, &target, &set_goal())
+                .await
+                .expect("the refreshed catalog admits /goal");
+            assert!(goal.is_some(), "readback confirms the new goal");
+            {
+                let state = server.state();
+                let locked = state.lock().await;
+                assert_eq!(
+                    locked.command_list_reads, 2,
+                    "one refresh after the stale read"
+                );
+                assert_eq!(locked.command_runs.len(), 1, "/goal was dispatched once");
+            }
+            server.shutdown();
+        }
+
+        #[tokio::test]
+        async fn a_command_the_server_does_not_know_maps_to_unsupported() {
+            let settings = FakeConfig {
+                sessions: vec![session_payload()],
+                commands: vec![goal_command()],
+                goal_command_not_found: true,
+                ..FakeConfig::default()
+            };
+            let (server, client, target) = start(settings).await;
+            let error = change(&client, &target, &set_goal())
+                .await
+                .expect_err("a CommandNotFoundError command is not admitted");
+            assert_eq!(error.kind, ErrorKind::Incompatible);
+            assert_eq!(
+                error.message,
+                "this harness does not support OpenCode goal command at this location"
+            );
+            {
+                let state = server.state();
+                let locked = state.lock().await;
+                assert!(locked.command_runs.is_empty(), "nothing was admitted");
+            }
+            server.shutdown();
+        }
     }
 }

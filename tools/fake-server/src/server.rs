@@ -185,6 +185,12 @@ pub struct FakeConfig {
     pub goal_commands: bool,
     /// If set, the goal RPC fails with a server error.
     pub goal_failure: bool,
+    /// The first this-many command-catalog reads omit every command, as a
+    /// fresh session can before OpenCode advertises its commands.
+    pub stale_command_lists: usize,
+    /// If set, `goal` command runs are answered with OpenCode's
+    /// `NotFoundError` and are not admitted.
+    pub goal_command_not_found: bool,
     /// If set, `POST /api/session/{id}/compact` queues the request and then
     /// drops the connection before responding.
     pub drop_compact_response: bool,
@@ -263,6 +269,8 @@ impl Default for FakeConfig {
             goals: HashMap::new(),
             goal_commands: false,
             goal_failure: false,
+            stale_command_lists: 0,
+            goal_command_not_found: false,
             fail_revert_reply: false,
             drop_shell_reply: false,
             shell_commands: Vec::new(),
@@ -791,6 +799,8 @@ pub struct StateData {
     pub dropped_prompt_response: bool,
     /// Whether a named command ran and its response was deliberately lost.
     pub dropped_command_response: bool,
+    /// Command-catalog reads served so far, for `stale_command_lists`.
+    pub command_list_reads: usize,
     /// Whether the credential has been revoked for all subsequent requests.
     pub auth_revoked: bool,
 }
@@ -942,6 +952,7 @@ impl FakeServer {
                 fork_counter: session_seed,
                 dropped_prompt_response: false,
                 dropped_command_response: false,
+                command_list_reads: 0,
                 auth_revoked,
             })),
         };
@@ -1248,10 +1259,16 @@ async fn list_commands(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    let state = delay_and_relock(&shared, state).await;
+    let mut state = delay_and_relock(&shared, state).await;
+    state.command_list_reads += 1;
+    let data = if state.command_list_reads <= state.config.stale_command_lists {
+        Vec::new()
+    } else {
+        state.config.commands.clone()
+    };
     Json(json!({
         "location": {"directory": "/srv/repo"},
-        "data": state.config.commands
+        "data": data
     }))
     .into_response()
 }
@@ -1533,6 +1550,9 @@ async fn run_command(
             &session_id,
             &session_id,
         );
+    }
+    if state.config.goal_command_not_found && body["name"] == "goal" {
+        return not_found("CommandNotFoundError", "name", "goal", &session_id);
     }
     if state.config.goal_commands && body["name"] == "goal" {
         let text = body["text"].as_str().unwrap_or_default();

@@ -12,6 +12,7 @@ workspace = true
 
 [dev-dependencies]
 conversations.workspace = true
+fake-opencode.workspace = true
 
 [dependencies]
 harness-api.workspace = true

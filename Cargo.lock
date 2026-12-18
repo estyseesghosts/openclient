@@ -147,6 +147,7 @@ name = "backend-opencode"
 version = "0.2.3"
 dependencies = [
  "conversations",
+ "fake-opencode",
  "harness-api",
  "identity",
  "protocol-v2",
