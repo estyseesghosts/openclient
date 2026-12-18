@@ -172,16 +172,30 @@ fn entry_update(
     content(key, &place, false, wrap(*entry))
 }
 
+/// Names a streamed text part from Codex's own ids. An agent message or plan
+/// is one part per item. A reasoning item carries one part per summary
+/// section, so the section's `summaryIndex` joins the item id; without it two
+/// sections of one item would share a part. The index is also the ordinal hint.
+fn part_id(kind: TextKind, item: &str, summary_index: u64) -> Option<PartId> {
+    let native = match kind {
+        TextKind::Answer => item.to_owned(),
+        TextKind::Reasoning => format!("{item}/summary/{summary_index}"),
+    };
+    PartId::try_new(native).ok()
+}
+
 fn text_delta(key: &SessionKey, params: &Value, kind: TextKind) -> Option<ServerEvent> {
-    let place = items::place(key, string(params, "turnId")?, string(params, "itemId")?)?;
+    let item = string(params, "itemId")?;
+    let place = items::place(key, string(params, "turnId")?, item)?;
     let ordinal = params
         .get("summaryIndex")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let part = part_id(kind, item, ordinal)?;
     let target = PartTarget::new(
         place.item.clone(),
         Some(place.message.clone()),
-        ordinal_part(ordinal),
+        part,
         ordinal,
     )
     .ok()?;
@@ -870,15 +884,15 @@ impl Handler for Incoming {
     }
 }
 
-/// Temporary until the Codex item id is threaded through (commit 4).
-fn ordinal_part(ordinal: u64) -> PartId {
-    PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
-}
-
 #[cfg(test)]
 mod tests {
+    use super::text_delta;
     use super::usage;
     use crate::wire::TokenCounts;
+    use harness_api::ConversationChange;
+    use harness_api::ServerEvent;
+    use harness_api::TextKind;
+    use identity::{ServerId, SessionId, SessionKey};
 
     #[test]
     fn usage_saturates_on_untrusted_counts() {
@@ -892,5 +906,52 @@ mod tests {
         let usage = usage(counts);
         assert_eq!(usage.input, 0.0);
         assert_eq!(usage.output, 3.0);
+    }
+
+    fn part_of(event: Option<ServerEvent>) -> String {
+        let event = event.expect("a content event");
+        let update = event.content.expect("a content update");
+        let conversation = update
+            .event
+            .expect("a valid conversation event")
+            .expect("a conversation event");
+        match conversation.change() {
+            ConversationChange::TextDelta { target, .. } => target.part().as_str().to_owned(),
+            other => panic!("expected a text delta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streamed_text_is_named_by_codex_item_ids_not_positions() {
+        let session = SessionId::try_new("thr_1").expect("valid session");
+        let key = SessionKey::new(ServerId::new(), session);
+        let delta = |item: &str, summary: Option<u64>| {
+            let mut params = serde_json::json!({"turnId": "turn_1", "itemId": item, "delta": "x"});
+            if let Some(index) = summary {
+                params["summaryIndex"] = serde_json::json!(index);
+            }
+            params
+        };
+        assert_eq!(
+            part_of(text_delta(&key, &delta("msg4", None), TextKind::Answer)),
+            "msg4"
+        );
+        assert_eq!(
+            part_of(text_delta(
+                &key,
+                &delta("rs4", Some(0)),
+                TextKind::Reasoning
+            )),
+            "rs4/summary/0"
+        );
+        assert_eq!(
+            part_of(text_delta(
+                &key,
+                &delta("rs4", Some(1)),
+                TextKind::Reasoning
+            )),
+            "rs4/summary/1",
+            "a later summary section keeps its own part when earlier ones are absent"
+        );
     }
 }
