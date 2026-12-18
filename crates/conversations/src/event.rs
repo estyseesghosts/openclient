@@ -11,6 +11,7 @@ use harness_api::MessageId;
 use harness_api::PartTarget;
 use harness_api::TextKind;
 use harness_api::ToolCall;
+use harness_api::ToolKind;
 use harness_api::ToolState;
 use harness_api::ToolTarget;
 
@@ -254,8 +255,8 @@ impl ConversationStore {
                     ConversationChange::TextFinalized { target, kind, text } => {
                         self.update_text(target, *kind, text, true)?
                     }
-                    ConversationChange::ToolInputStarted { target, name } => {
-                        self.ensure_tool(target, name)?
+                    ConversationChange::ToolInputStarted { target, name, kind } => {
+                        self.ensure_tool(target, name, *kind)?
                     }
                     ConversationChange::ToolInputDelta { target, delta } => {
                         self.update_tool_input(target, delta, false)?
@@ -750,7 +751,12 @@ impl ConversationStore {
             Ok(true)
         }
     }
-    fn ensure_tool(&mut self, target: &ToolTarget, name: &str) -> Result<bool, ConversationError> {
+    fn ensure_tool(
+        &mut self,
+        target: &ToolTarget,
+        name: &str,
+        kind: ToolKind,
+    ) -> Result<bool, ConversationError> {
         self.ensure_assistant(target.item(), Some(target.message()))?;
         let assistant = self.assistant_mut(target.item())?;
         if assistant
@@ -764,7 +770,7 @@ impl ConversationStore {
             return Err(ConversationError::OrdinalTooLarge);
         }
         assistant.parts.push(ContentPart::Tool(Box::new(ToolCall {
-            kind: Default::default(),
+            kind,
             id: target.native().into(),
             name: name.into(),
             executed: false,

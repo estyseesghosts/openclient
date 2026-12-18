@@ -1172,7 +1172,7 @@ fn build_rows_from(
                 }
                 let mut used_parent = false;
                 for child in &item.children {
-                    if projection::classify(&child.name) == ToolCategory::Delegate {
+                    if ToolCategory::from(child.kind) == ToolCategory::Delegate {
                         // Delegation is its own long-lived work stream.
                         flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
                         flush_markers(&mut rows, &mut markers);
@@ -1334,7 +1334,7 @@ fn activity_burst(children: &[ToolChild]) -> ActivityBurst {
             if burst.running.len() < ACTIVITY_VISIBLE_NAMES {
                 burst.running.push(RunningActivity {
                     id: child.id.clone(),
-                    category: projection::classify(&child.name),
+                    category: ToolCategory::from(child.kind),
                     label: bounded(subject_of(&child.label), 56),
                 });
             }
@@ -1349,14 +1349,14 @@ fn activity_burst(children: &[ToolChild]) -> ActivityBurst {
                     .map_or_else(|| bounded(&child.body, 56), |line| bounded(&line, 56));
                 burst.failures.push(ActivityFailure {
                     id: child.id.clone(),
-                    category: projection::classify(&child.name),
+                    category: ToolCategory::from(child.kind),
                     label: bounded(subject_of(&child.label), 56),
                     detail,
                 });
             }
             continue;
         }
-        match projection::classify(&child.name) {
+        match ToolCategory::from(child.kind) {
             ToolCategory::Read | ToolCategory::Web => {
                 burst.file_count += 1;
                 let name = basename(subject_of(&child.label));
@@ -1640,9 +1640,10 @@ mod tests {
         })
     }
 
-    fn child(id: &str, name: &str, status: ItemStatus) -> ToolChild {
+    fn child(id: &str, kind: harness_api::ToolKind, name: &str, status: ItemStatus) -> ToolChild {
         ToolChild {
             id: TranscriptItemId::from_encoded(id),
+            kind,
             name: name.into(),
             label: format!("{name} {id}"),
             status,
@@ -1657,6 +1658,7 @@ mod tests {
         ToolChild {
             id: TranscriptItemId::from_encoded(id),
             name: "edit".into(),
+            kind: harness_api::ToolKind::Edit,
             label: format!("Edit {path}"),
             status: ItemStatus::Completed,
             body: String::new(),
@@ -1981,12 +1983,21 @@ mod tests {
         let key = session("ses_a");
         let sequence = |running: bool| {
             vec![
-                group("g1", vec![child("c1", "read", ItemStatus::Completed)]),
+                group(
+                    "g1",
+                    vec![child(
+                        "c1",
+                        harness_api::ToolKind::Read,
+                        "read",
+                        ItemStatus::Completed,
+                    )],
+                ),
                 reasoning("r1"),
                 group(
                     "g2",
                     vec![child(
                         "c2",
+                        harness_api::ToolKind::Search,
                         "grep",
                         if running {
                             ItemStatus::Running
@@ -2033,9 +2044,25 @@ mod tests {
             Some(&conversation(
                 key,
                 vec![
-                    group("g1", vec![child("c1", "read", ItemStatus::Completed)]),
+                    group(
+                        "g1",
+                        vec![child(
+                            "c1",
+                            harness_api::ToolKind::Read,
+                            "read",
+                            ItemStatus::Completed,
+                        )],
+                    ),
                     reasoning("r1"),
-                    group("g2", vec![child("c2", "grep", ItemStatus::Completed)]),
+                    group(
+                        "g2",
+                        vec![child(
+                            "c2",
+                            harness_api::ToolKind::Search,
+                            "grep",
+                            ItemStatus::Completed,
+                        )],
+                    ),
                 ],
             )),
             false,
@@ -2061,11 +2088,31 @@ mod tests {
                 vec![group(
                     "g1",
                     vec![
-                        child("r1", "read", ItemStatus::Completed),
-                        child("r2", "read", ItemStatus::Completed),
+                        child(
+                            "r1",
+                            harness_api::ToolKind::Read,
+                            "read",
+                            ItemStatus::Completed,
+                        ),
+                        child(
+                            "r2",
+                            harness_api::ToolKind::Read,
+                            "read",
+                            ItemStatus::Completed,
+                        ),
                         edit("e1", "src/lib.rs", 3),
-                        child("s1", "grep", ItemStatus::Completed),
-                        child("x1", "bash", ItemStatus::Failed),
+                        child(
+                            "s1",
+                            harness_api::ToolKind::Search,
+                            "grep",
+                            ItemStatus::Completed,
+                        ),
+                        child(
+                            "x1",
+                            harness_api::ToolKind::Shell,
+                            "bash",
+                            ItemStatus::Failed,
+                        ),
                     ],
                 )],
             )),
@@ -2162,7 +2209,15 @@ mod tests {
                 key.clone(),
                 vec![
                     item("msg_a", 1),
-                    group("g1", vec![child("r1", "read", ItemStatus::Completed)]),
+                    group(
+                        "g1",
+                        vec![child(
+                            "r1",
+                            harness_api::ToolKind::Read,
+                            "read",
+                            ItemStatus::Completed,
+                        )],
+                    ),
                 ],
             )),
             false,
@@ -2177,8 +2232,18 @@ mod tests {
                     group(
                         "g1",
                         vec![
-                            child("r1", "read", ItemStatus::Completed),
-                            child("r2", "read", ItemStatus::Completed),
+                            child(
+                                "r1",
+                                harness_api::ToolKind::Read,
+                                "read",
+                                ItemStatus::Completed,
+                            ),
+                            child(
+                                "r2",
+                                harness_api::ToolKind::Read,
+                                "read",
+                                ItemStatus::Completed,
+                            ),
                         ],
                     ),
                 ],
@@ -2553,14 +2618,44 @@ mod tests {
             group(
                 "g1",
                 vec![
-                    child("c1", "read", ItemStatus::Completed),
-                    child("c2", "grep", ItemStatus::Completed),
-                    child("c3", "bash", ItemStatus::Completed),
-                    child("c4", "execute", ItemStatus::Completed),
+                    child(
+                        "c1",
+                        harness_api::ToolKind::Read,
+                        "read",
+                        ItemStatus::Completed,
+                    ),
+                    child(
+                        "c2",
+                        harness_api::ToolKind::Search,
+                        "grep",
+                        ItemStatus::Completed,
+                    ),
+                    child(
+                        "c3",
+                        harness_api::ToolKind::Shell,
+                        "bash",
+                        ItemStatus::Completed,
+                    ),
+                    child(
+                        "c4",
+                        harness_api::ToolKind::Code,
+                        "execute",
+                        ItemStatus::Completed,
+                    ),
                     edit("e1", "src/app.rs", 16),
                     edit("e2", "crates/foo.rs", 4),
-                    child("d1", "task", ItemStatus::Completed),
-                    child("x1", "read", ItemStatus::Failed),
+                    child(
+                        "d1",
+                        harness_api::ToolKind::Delegate,
+                        "task",
+                        ItemStatus::Completed,
+                    ),
+                    child(
+                        "x1",
+                        harness_api::ToolKind::Read,
+                        "read",
+                        ItemStatus::Failed,
+                    ),
                 ],
             ),
             with_kind(item("s1", 1), ItemKind::Shell),
@@ -2663,8 +2758,18 @@ mod tests {
                     group(
                         "g1",
                         vec![
-                            child("r1", "read", ItemStatus::Completed),
-                            child("w1", "bash", ItemStatus::Running),
+                            child(
+                                "r1",
+                                harness_api::ToolKind::Read,
+                                "read",
+                                ItemStatus::Completed,
+                            ),
+                            child(
+                                "w1",
+                                harness_api::ToolKind::Shell,
+                                "bash",
+                                ItemStatus::Running,
+                            ),
                         ],
                     ),
                 ],
@@ -2693,8 +2798,18 @@ mod tests {
                     group(
                         "g1",
                         vec![
-                            child("r1", "read", ItemStatus::Completed),
-                            child("w1", "bash", ItemStatus::Completed),
+                            child(
+                                "r1",
+                                harness_api::ToolKind::Read,
+                                "read",
+                                ItemStatus::Completed,
+                            ),
+                            child(
+                                "w1",
+                                harness_api::ToolKind::Shell,
+                                "bash",
+                                ItemStatus::Completed,
+                            ),
                         ],
                     ),
                 ],
@@ -2726,9 +2841,25 @@ mod tests {
                 key,
                 vec![
                     item("msg_a", 1),
-                    group("g1", vec![child("c1", "read", ItemStatus::Completed)]),
+                    group(
+                        "g1",
+                        vec![child(
+                            "c1",
+                            harness_api::ToolKind::Read,
+                            "read",
+                            ItemStatus::Completed,
+                        )],
+                    ),
                     item("msg_b", 1),
-                    group("g2", vec![child("c2", "grep", ItemStatus::Completed)]),
+                    group(
+                        "g2",
+                        vec![child(
+                            "c2",
+                            harness_api::ToolKind::Search,
+                            "grep",
+                            ItemStatus::Completed,
+                        )],
+                    ),
                 ],
             )),
             false,

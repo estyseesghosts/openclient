@@ -1114,6 +1114,7 @@ pub(crate) fn translate_decoded_event(
                 domain::ConversationChange::ToolInputStarted {
                     target: tool_target(server, session_id, message_id, tool_call_id)?,
                     name: name.clone(),
+                    kind: tool_kind(name),
                 },
             )
         }

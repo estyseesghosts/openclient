@@ -74,9 +74,16 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
             variant: None,
         })
     };
-    let tool = |id: &str, name: &str, key: &str, value: &str, output: &str, created, completed| {
+    let tool = |kind: harness_api::ToolKind,
+                id: &str,
+                name: &str,
+                key: &str,
+                value: &str,
+                output: &str,
+                created,
+                completed| {
         ContentPart::Tool(Box::new(ToolCall {
-            kind: Default::default(),
+            kind,
             id: id.into(),
             name: name.into(),
             executed: true,
@@ -131,6 +138,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
                 },
                 ContentPart::Text("The fixture answer stays short.".into()),
                 tool(
+                    harness_api::ToolKind::Read,
                     "call_read",
                     "read",
                     "path",
@@ -146,6 +154,7 @@ pub fn fixture_messages() -> Result<Vec<ConversationEntry>, String> {
             5.0,
             Some(6.0),
             assistant(vec![tool(
+                harness_api::ToolKind::Search,
                 "call_grep",
                 "grep",
                 "pattern",

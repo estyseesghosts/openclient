@@ -272,6 +272,7 @@ mod tests {
         let child = |name: &str| ToolChild {
             id: TranscriptItemId::from_encoded(name),
             name: "read".into(),
+            kind: harness_api::ToolKind::Read,
             label: format!("Read {name}"),
             status: ItemStatus::Completed,
             body: String::new(),

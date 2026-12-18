@@ -151,6 +151,7 @@ fn bounded_tool_output_is_labelled_by_who_truncated_it() {
     let child = |id: &str, recoverable: bool, status: ItemStatus| ToolChild {
         id: TranscriptItemId::from_encoded(id),
         name: "bash".into(),
+        kind: harness_api::ToolKind::Shell,
         label: id.into(),
         status,
         body: "preview".into(),

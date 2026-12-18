@@ -710,7 +710,7 @@ mod tests {
             &live_tool_output("toolu_1", "half the output"),
         );
         let tool = harness_api::ToolCall {
-            kind: Default::default(),
+            kind: harness_api::ToolKind::Shell,
             id: "toolu_1".to_owned(),
             name: "shell".to_owned(),
             executed: true,

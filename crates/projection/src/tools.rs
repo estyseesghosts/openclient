@@ -8,6 +8,7 @@
 use harness_api::DataValue;
 use harness_api::ToolCall;
 use harness_api::ToolContent;
+use harness_api::ToolKind;
 use harness_api::ToolState;
 
 use crate::ItemStatus;
@@ -110,6 +111,8 @@ pub struct ToolChild {
     pub id: TranscriptItemId,
     /// Upstream tool name (for example `read` or `lotus.step_frame`).
     pub name: String,
+    /// Typed kind copied from the call; display code reads this, not `name`.
+    pub kind: ToolKind,
     /// Short human label, for example `Read src/lib.rs`.
     pub label: String,
     /// Lifecycle state.
@@ -132,19 +135,20 @@ impl ToolChild {
     }
 }
 
-/// Maps an upstream tool name to its display category.
-#[must_use]
-pub fn classify(name: &str) -> ToolCategory {
-    match name.to_ascii_lowercase().as_str() {
-        "read" | "view" => ToolCategory::Read,
-        "list" | "ls" | "glob" | "grep" | "search" | "codesearch" => ToolCategory::Search,
-        "edit" | "write" | "patch" | "apply_patch" | "multiedit" | "replace" => ToolCategory::Edit,
-        "bash" | "shell" => ToolCategory::Shell,
-        "execute" => ToolCategory::Code,
-        "webfetch" | "websearch" | "fetch" => ToolCategory::Web,
-        "task" | "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
-        | "agent_integrate" | "subagent" => ToolCategory::Delegate,
-        _ => ToolCategory::Other,
+impl From<ToolKind> for ToolCategory {
+    /// Maps a typed tool kind to its display category. `Write` renders as an
+    /// edit, and `Todo` keeps the `Other` rendering that unnamed tools had.
+    fn from(kind: ToolKind) -> Self {
+        match kind {
+            ToolKind::Read => Self::Read,
+            ToolKind::Search => Self::Search,
+            ToolKind::Edit | ToolKind::Write => Self::Edit,
+            ToolKind::Shell => Self::Shell,
+            ToolKind::Code => Self::Code,
+            ToolKind::Web => Self::Web,
+            ToolKind::Delegate => Self::Delegate,
+            ToolKind::Todo | ToolKind::Other => Self::Other,
+        }
     }
 }
 
@@ -172,6 +176,7 @@ pub fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
         }
     }
     ToolChild {
+        kind: tool.kind,
         id,
         name: tool.name.clone(),
         label,
@@ -208,7 +213,7 @@ pub fn summarize_with(
 
     let mut buckets: Vec<Bucket> = Vec::new();
     for child in children {
-        let category = classify(&child.name);
+        let category = ToolCategory::from(child.kind);
         let (key, phrase) = match category {
             ToolCategory::Read => ("read".to_owned(), "Read".to_owned()),
             ToolCategory::Search => ("search".to_owned(), "Searched for".to_owned()),
@@ -301,7 +306,7 @@ fn word(count: usize, singular: &'static str) -> &'static str {
 /// Best single-line label for a tool call.
 #[must_use]
 pub fn label(tool: &ToolCall, path: Option<&str>, diff: Option<&DiffPreview>) -> String {
-    let category = classify(&tool.name);
+    let category = ToolCategory::from(tool.kind);
     let input = input(tool);
     let subject = match category {
         ToolCategory::Read => path
@@ -482,7 +487,7 @@ pub fn tool_path(tool: &ToolCall) -> Option<String> {
 /// edit is unknown, so none are fabricated.
 #[must_use]
 pub fn edit_diff(tool: &ToolCall) -> Option<DiffPreview> {
-    let category = classify(&tool.name);
+    let category = ToolCategory::from(tool.kind);
     if category != ToolCategory::Edit {
         return None;
     }
@@ -777,9 +782,9 @@ mod tests {
         }
     }
 
-    fn edit(name: &str, input: Value) -> ToolCall {
+    fn edit(kind: harness_api::ToolKind, name: &str, input: Value) -> ToolCall {
         ToolCall {
-            kind: Default::default(),
+            kind,
             id: "tool_1".into(),
             name: name.into(),
             executed: true,
@@ -796,6 +801,7 @@ mod tests {
     #[test]
     fn an_edit_synthesises_a_patch_and_counts() {
         let tool = edit(
+            harness_api::ToolKind::Edit,
             "edit",
             serde_json::json!({
                 "filePath": "src/lib.rs",
@@ -814,7 +820,11 @@ mod tests {
     }
 
     fn server_patch_tool(patch: &str) -> ToolCall {
-        let mut tool = edit("edit", serde_json::json!({ "filePath": "src/lib.rs" }));
+        let mut tool = edit(
+            harness_api::ToolKind::Edit,
+            "edit",
+            serde_json::json!({ "filePath": "src/lib.rs" }),
+        );
         tool.state = ToolState::Completed {
             input: value(serde_json::json!({ "filePath": "src/lib.rs" })),
             content: Vec::new(),
@@ -864,6 +874,7 @@ mod tests {
     #[test]
     fn synthesised_diff_is_unnumbered() {
         let tool = edit(
+            harness_api::ToolKind::Edit,
             "edit",
             serde_json::json!({
                 "filePath": "src/lib.rs",
@@ -886,7 +897,11 @@ mod tests {
         // marker part contributes nothing. Concatenate-then-clip would
         // also drop the tail, but only after copying the whole body;
         // the bounded builder stops consuming parts once full.
-        let mut tool = edit("read", serde_json::json!({ "filePath": "big.rs" }));
+        let mut tool = edit(
+            harness_api::ToolKind::Read,
+            "read",
+            serde_json::json!({ "filePath": "big.rs" }),
+        );
         tool.state = ToolState::Completed {
             input: value(serde_json::json!({ "filePath": "big.rs" })),
             content: vec![
@@ -903,7 +918,11 @@ mod tests {
 
     #[test]
     fn an_empty_leading_part_adds_no_separator() {
-        let mut tool = edit("read", serde_json::json!({ "filePath": "a.rs" }));
+        let mut tool = edit(
+            harness_api::ToolKind::Read,
+            "read",
+            serde_json::json!({ "filePath": "a.rs" }),
+        );
         tool.state = ToolState::Completed {
             input: value(serde_json::json!({ "filePath": "a.rs" })),
             content: vec![
@@ -919,6 +938,7 @@ mod tests {
     #[test]
     fn synthesised_diff_has_no_fabricated_hunk_header() {
         let tool = edit(
+            harness_api::ToolKind::Edit,
             "edit",
             serde_json::json!({
                 "filePath": "src/lib.rs",
@@ -974,6 +994,7 @@ mod tests {
     #[test]
     fn labels_stay_short_and_prefer_the_file_path() {
         let tool = edit(
+            harness_api::ToolKind::Read,
             "read",
             serde_json::json!({ "filePath": "a/very/long/path/that/still/reads.rs" }),
         );
@@ -993,7 +1014,7 @@ mod tests {
     #[test]
     fn a_failed_edit_keeps_its_error_text_instead_of_the_diff_summary() {
         let tool = ToolCall {
-            kind: Default::default(),
+            kind: harness_api::ToolKind::Edit,
             id: "tool_2".into(),
             name: "edit".into(),
             executed: true,
@@ -1026,7 +1047,11 @@ mod tests {
     #[test]
     fn an_mcp_prefix_is_named_only_when_the_location_reports_that_server() {
         let tool = build_child(
-            &edit("github.issue", serde_json::json!({})),
+            &edit(
+                harness_api::ToolKind::Other,
+                "github.issue",
+                serde_json::json!({}),
+            ),
             TranscriptItemId::from_encoded("mcp"),
         );
         let known = std::collections::BTreeSet::from(["github".to_owned()]);
@@ -1043,25 +1068,21 @@ mod tests {
 
     #[test]
     fn agent_family_classifies_and_summarises_as_delegate() {
-        for name in [
-            "task",
-            "agent",
-            "agent_result",
-            "agent_send",
-            "agent_status",
-            "agent_stop",
-            "agent_integrate",
-            "subagent",
-        ] {
-            assert_eq!(classify(name), ToolCategory::Delegate, "{name}");
-        }
-        assert_eq!(classify("wait"), ToolCategory::Other);
+        assert_eq!(
+            ToolCategory::from(ToolKind::Delegate),
+            ToolCategory::Delegate
+        );
+        assert_eq!(ToolCategory::from(ToolKind::Other), ToolCategory::Other);
         let children: Vec<ToolChild> = ["agent", "agent_result", "agent_send"]
             .iter()
             .enumerate()
             .map(|(index, name)| {
                 build_child(
-                    &edit(name, serde_json::json!({ "agent": "scout" })),
+                    &edit(
+                        harness_api::ToolKind::Delegate,
+                        name,
+                        serde_json::json!({ "agent": "scout" }),
+                    ),
                     TranscriptItemId::from_encoded(format!("agent-{index}")),
                 )
             })
@@ -1077,15 +1098,24 @@ mod tests {
     #[test]
     fn a_summary_counts_by_category_in_first_appearance_order() {
         let read = build_child(
-            &edit("read", serde_json::json!({ "filePath": "a.rs" })),
+            &edit(
+                harness_api::ToolKind::Read,
+                "read",
+                serde_json::json!({ "filePath": "a.rs" }),
+            ),
             TranscriptItemId::from_encoded("a"),
         );
         let shell = build_child(
-            &edit("shell", serde_json::json!({ "command": "cargo test" })),
+            &edit(
+                harness_api::ToolKind::Shell,
+                "shell",
+                serde_json::json!({ "command": "cargo test" }),
+            ),
             TranscriptItemId::from_encoded("b"),
         );
         let edit = build_child(
             &edit(
+                harness_api::ToolKind::Edit,
                 "edit",
                 serde_json::json!({ "filePath": "b.rs", "oldString": "x", "newString": "y" }),
             ),

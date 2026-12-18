@@ -369,6 +369,7 @@ fn tool_lifecycle_is_applied_in_order() {
             ConversationChange::ToolInputStarted {
                 target: target.clone(),
                 name: "bash".into(),
+                kind: harness_api::ToolKind::Shell,
             },
         ),
         (
@@ -436,11 +437,12 @@ fn tool_children_replace_the_parent_and_stale_targets_error() {
             ConversationChange::ToolInputStarted {
                 target: target.clone(),
                 name: "execute".into(),
+                kind: harness_api::ToolKind::Code,
             },
         ))
         .unwrap();
     let child = harness_api::ToolCall {
-        kind: Default::default(),
+        kind: harness_api::ToolKind::Read,
         id: "child_1".into(),
         name: "read".into(),
         executed: true,
@@ -654,6 +656,7 @@ fn tool_completion_before_input_finalization_does_not_lose_output() {
             ConversationChange::ToolInputStarted {
                 target: target.clone(),
                 name: "tool".into(),
+                kind: harness_api::ToolKind::Other,
             },
         ))
         .unwrap();
@@ -992,7 +995,7 @@ fn tool_over_streaming_text_still_rejects() {
         .apply_event(&delta(&s, "t1", 0, "visible"))
         .expect("text applies");
     let tool = harness_api::ToolCall {
-        kind: Default::default(),
+        kind: harness_api::ToolKind::Shell,
         id: "call_1".into(),
         name: "bash".into(),
         executed: false,
@@ -1070,6 +1073,7 @@ fn a_failed_event_is_not_marked_seen_and_redelivery_applies() {
             ConversationChange::ToolInputStarted {
                 target: target.clone(),
                 name: "bash".into(),
+                kind: harness_api::ToolKind::Shell,
             },
         ))
         .unwrap();
@@ -1344,6 +1348,7 @@ fn streamed_tool_input_beyond_the_part_cap_is_rejected_and_stays_unseen() {
             ConversationChange::ToolInputStarted {
                 target: target.clone(),
                 name: "bash".into(),
+                kind: harness_api::ToolKind::Shell,
             },
         ))
         .unwrap();
@@ -1437,6 +1442,7 @@ fn tool_output_delta_before_its_tool_stays_unseen_for_redelivery() {
             ConversationChange::ToolInputStarted {
                 target: target.clone(),
                 name: "bash".into(),
+                kind: harness_api::ToolKind::Shell,
             },
         ))
         .unwrap();

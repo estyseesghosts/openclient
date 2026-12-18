@@ -623,6 +623,10 @@ pub enum ConversationChange {
     ToolInputStarted {
         target: ToolTarget,
         name: String,
+        /// Typed category the adapter assigned from its own tool vocabulary.
+        /// Stored on the streamed `ToolCall` so consumers never classify
+        /// `name`. Fixed for the life of the tool call.
+        kind: ToolKind,
     },
     ToolInputDelta {
         target: ToolTarget,
@@ -871,7 +875,7 @@ mod tests {
 
     fn tool_call(id: &str, children: Vec<ToolCall>) -> ToolCall {
         ToolCall {
-            kind: Default::default(),
+            kind: ToolKind::Code,
             id: id.into(),
             name: "execute".into(),
             executed: true,

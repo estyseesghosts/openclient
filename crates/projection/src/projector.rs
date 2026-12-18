@@ -1947,13 +1947,14 @@ mod tests {
     }
 
     fn domain_tool(
+        kind: harness_api::ToolKind,
         id: &str,
         name: &str,
         state: harness_api::ToolState,
         children: Vec<harness_api::ToolCall>,
     ) -> harness_api::ToolCall {
         harness_api::ToolCall {
-            kind: Default::default(),
+            kind,
             id: id.into(),
             name: name.into(),
             executed: true,
@@ -2013,6 +2014,7 @@ mod tests {
     fn execute_children_project_as_the_real_operations_in_order() {
         let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let shell = domain_tool(
+            harness_api::ToolKind::Shell,
             "call_shell",
             "bash",
             harness_api::ToolState::Completed {
@@ -2023,6 +2025,7 @@ mod tests {
             Vec::new(),
         );
         let edit = domain_tool(
+            harness_api::ToolKind::Edit,
             "call_edit",
             "edit",
             harness_api::ToolState::Completed {
@@ -2037,6 +2040,7 @@ mod tests {
             Vec::new(),
         );
         let read = domain_tool(
+            harness_api::ToolKind::Read,
             "call_read",
             "read",
             harness_api::ToolState::Completed {
@@ -2047,6 +2051,7 @@ mod tests {
             Vec::new(),
         );
         let failed = domain_tool(
+            harness_api::ToolKind::Search,
             "call_grep",
             "grep",
             harness_api::ToolState::Error {
@@ -2064,6 +2069,7 @@ mod tests {
             Vec::new(),
         );
         let host = domain_tool(
+            harness_api::ToolKind::Code,
             "call_execute",
             "execute",
             harness_api::ToolState::Completed {
@@ -2099,6 +2105,7 @@ mod tests {
     #[test]
     fn a_childless_execute_still_projects_as_one_code_row() {
         let host = domain_tool(
+            harness_api::ToolKind::Code,
             "call_execute",
             "execute",
             harness_api::ToolState::Completed {
@@ -2119,6 +2126,7 @@ mod tests {
     #[test]
     fn a_failed_execute_emits_its_children_then_itself() {
         let read = domain_tool(
+            harness_api::ToolKind::Read,
             "call_read",
             "read",
             harness_api::ToolState::Completed {
@@ -2129,6 +2137,7 @@ mod tests {
             Vec::new(),
         );
         let host = domain_tool(
+            harness_api::ToolKind::Code,
             "call_execute",
             "execute",
             harness_api::ToolState::Error {
@@ -2160,6 +2169,7 @@ mod tests {
         // the cap node itself as an ordinary row.
         let total = MAX_TOOL_CHILD_DEPTH + 3;
         let mut tool = domain_tool(
+            harness_api::ToolKind::Other,
             &format!("level-{total}"),
             &format!("node-{total}"),
             completed_state(),
@@ -2167,19 +2177,27 @@ mod tests {
         );
         for level in (1..total).rev() {
             let leaf = domain_tool(
+                harness_api::ToolKind::Other,
                 &format!("leaf-{level}"),
                 &format!("leaf-{level}"),
                 completed_state(),
                 Vec::new(),
             );
             tool = domain_tool(
+                harness_api::ToolKind::Other,
                 &format!("level-{level}"),
                 &format!("node-{level}"),
                 completed_state(),
                 vec![leaf, tool],
             );
         }
-        let host = domain_tool("call_execute", "execute", completed_state(), vec![tool]);
+        let host = domain_tool(
+            harness_api::ToolKind::Code,
+            "call_execute",
+            "execute",
+            completed_state(),
+            vec![tool],
+        );
         let items = project_single_tool(host);
         let children = projected_children(&items);
         let names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
@@ -2271,6 +2289,7 @@ mod tests {
         let child = |index: usize| ToolChild {
             id: TranscriptItemId::from_encoded(format!("msg_run/tool/call_{index}")),
             name: "read".into(),
+            kind: harness_api::ToolKind::Read,
             label: format!("Read file_{index}.rs"),
             status: ItemStatus::Completed,
             body: String::new(),
@@ -2341,6 +2360,7 @@ mod tests {
         let child = |truncated: bool, has_full_content: bool| ToolChild {
             id: TranscriptItemId::from_encoded("msg_flags/tool/call_1"),
             name: "read".into(),
+            kind: harness_api::ToolKind::Read,
             label: "Read file.rs".into(),
             status: ItemStatus::Completed,
             body: "body".into(),
@@ -2383,6 +2403,7 @@ mod tests {
                 vec![ToolChild {
                     id: TranscriptItemId::from_encoded("msg_diff/tool/call_1"),
                     name: "edit".into(),
+                    kind: harness_api::ToolKind::Edit,
                     label: "Edit file.rs".into(),
                     status: ItemStatus::Completed,
                     body: "body".into(),
@@ -2425,6 +2446,7 @@ mod tests {
             vec![ToolChild {
                 id: TranscriptItemId::from_encoded("msg_lone/tool/call_1"),
                 name: "read".into(),
+                kind: harness_api::ToolKind::Read,
                 label: "Read lone.rs".into(),
                 status: ItemStatus::Completed,
                 body: String::new(),
@@ -2451,6 +2473,7 @@ mod tests {
         let child = |index: usize| ToolChild {
             id: TranscriptItemId::from_encoded(format!("msg_{index}/tool/call_{index}")),
             name: "read".into(),
+            kind: harness_api::ToolKind::Read,
             label: format!("Read file_{index}.rs"),
             status: ItemStatus::Completed,
             body: String::new(),
@@ -2868,9 +2891,9 @@ mod tests {
         .expect("entry")
     }
 
-    fn mcp_tool(name: &str) -> ContentPart {
+    fn mcp_tool(kind: harness_api::ToolKind, name: &str) -> ContentPart {
         ContentPart::Tool(Box::new(harness_api::ToolCall {
-            kind: Default::default(),
+            kind,
             id: format!("call-{name}"),
             name: name.into(),
             executed: true,
@@ -2894,7 +2917,7 @@ mod tests {
                 EntryContent::Assistant(Box::new(harness_api::AssistantContent {
                     agent: None,
                     model: None,
-                    parts: vec![mcp_tool("github.issue")],
+                    parts: vec![mcp_tool(harness_api::ToolKind::Other, "github.issue")],
                     finish: None,
                     raw_finish: None,
                     error: None,

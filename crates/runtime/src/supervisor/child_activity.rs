@@ -194,7 +194,7 @@ impl Actor {
                     for child in item.children.iter().rev() {
                         if child.status == ItemStatus::Running {
                             activity.label = Some(child.label.clone());
-                            activity.category = Some(projection::classify(&child.name));
+                            activity.category = Some(projection::ToolCategory::from(child.kind));
                             break 'scan;
                         }
                     }

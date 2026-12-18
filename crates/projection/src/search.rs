@@ -178,6 +178,7 @@ mod tests {
         items[2].children.push(ToolChild {
             id: TranscriptItemId::from_encoded("child-1"),
             name: "read".into(),
+            kind: harness_api::ToolKind::Read,
             label: "Read src/lib.rs".into(),
             status: ItemStatus::Completed,
             body: String::new(),

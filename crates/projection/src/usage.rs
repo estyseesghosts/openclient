@@ -14,7 +14,6 @@ use harness_api::ObservedModel;
 use harness_api::ToolState;
 use harness_api::Usage;
 
-use crate::tools::classify;
 use crate::tools::ToolCategory;
 
 /// Tool calls in the loaded messages, by category.
@@ -223,7 +222,7 @@ fn count_tool(tool: &harness_api::ToolCall, depth: usize, activity: &mut Activit
         }
     }
     activity.tool_calls += 1;
-    activity.categories.add(classify(&tool.name));
+    activity.categories.add(ToolCategory::from(tool.kind));
     let count = match tool.state {
         ToolState::Completed { .. } => &mut activity.succeeded,
         ToolState::Error { .. } => &mut activity.failed,
@@ -508,9 +507,9 @@ mod tests {
         use harness_api::ToolCall;
         use harness_api::ToolState;
 
-        fn tool(name: &str, children: Vec<ToolCall>) -> ToolCall {
+        fn tool(kind: harness_api::ToolKind, name: &str, children: Vec<ToolCall>) -> ToolCall {
             ToolCall {
-                kind: Default::default(),
+                kind,
                 id: format!("call-{name}"),
                 name: name.into(),
                 executed: true,
@@ -530,8 +529,12 @@ mod tests {
         let item = ItemId::try_new(session.clone(), None, "msg_nested").expect("item");
         let message = DomainMessageId::try_new(session.clone(), "msg_nested").expect("message");
         let host = tool(
+            harness_api::ToolKind::Code,
             "execute",
-            vec![tool("read", Vec::new()), tool("bash", Vec::new())],
+            vec![
+                tool(harness_api::ToolKind::Read, "read", Vec::new()),
+                tool(harness_api::ToolKind::Shell, "bash", Vec::new()),
+            ],
         );
         let entry = ConversationEntry::new(
             item,
