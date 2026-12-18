@@ -117,24 +117,29 @@ for `filePath`, `path`, `file`, `fileName` (`tools.rs` at
 category, and `edit_diff` synthesizes a patch from `oldString`
 and `newString` input keys or takes a server patch from
 metadata. An unwrapped nested call with null input gets a bare
-label like "read_file" and no diff. That would waste the one
-piece of structured evidence Amaretto does send: the result
-`ui.body` for `edit_file` is a diff-shaped body, lines prefixed
-`- ` and `+ ` under an `@@ <rel>` header.
+label like "read_file" and no diff.
 
-The adapter should therefore synthesize a minimal input object
-for nested calls. The path, when `ui.summary` is one, goes in
-as `path`. For `edit_file`, the adapter parses the body back
-into `oldString` and `newString` by stripping the two-character
-prefixes and puts the `@@ <rel>` path in `path`. Projection then
-synthesizes its unnumbered diff through the existing
-`oldString`/`newString` path, which is the honest provenance:
-no line numbers are invented, because the adapter never had
-them. Putting the raw body in metadata `patchText` instead
-would mark the diff numbered and then fail to parse the `@@`
-header, leaving counts right and line numbers absent for the
-wrong reason. The synthesis route gets the same visible result
-through the front door.
+Amaretto now sends the diff as a typed value. The result frame's
+`ui.diff` (amaretto nuvywxuu) carries the file changes, and the
+adapter maps it straight to `FileDiff` values with no text
+parsing. Nothing rebuilds a diff from the display `ui.body`, so
+the old `parse_edit_diff` route is gone, and the `@@ <rel>` body
+is display text only.
+
+Input is the part Amaretto does not type. Neither script-call
+event carries arguments, so the adapter synthesizes a minimal
+input object for nested calls and for the started input of a
+top-level call. `synthesized_input` recovers only `path`,
+`pattern`, or `command` from `ui.summary`, and it never builds
+`oldString` or `newString` from the body. A summary that reads
+"edited <rel> (+n -m)" gives its path, and a started summary is
+the path itself. Anything else is left empty rather than guessed.
+
+This is a known gap, not a fix. Amaretto sends no typed nested
+input, so the summary is the only source, and a nested call
+shows a path or command label and nothing more. Closing it needs
+the server to type the nested arguments; it is tracked as ledger
+item B3.
 
 The same argument-translation duty applies, with real arguments
 this time, to top-level Amaretto calls translated from history.
