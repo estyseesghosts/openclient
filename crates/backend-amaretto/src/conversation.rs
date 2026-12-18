@@ -796,6 +796,18 @@ fn settle_tool(tool: &mut ToolCall, is_error: bool, content_text: &str, metadata
     };
 }
 
+/// The typed file changes a tool result reports in its structured
+/// `ui.diff`, rendered to patch text by the operations mapping. A result
+/// without `ui.diff` reports none. Edit input is never turned into a change.
+fn result_changes(payload: &ToolResultPayload) -> Vec<harness_api::FileDiff> {
+    payload
+        .ui
+        .diff
+        .iter()
+        .map(|file| crate::operations::file_diff(file, false))
+        .collect()
+}
+
 fn result_metadata(payload: &ToolResultPayload) -> DataValue {
     let mut pairs: Vec<(&str, DataValue)> = vec![
         ("summary", DataValue::Text(payload.ui.summary.clone())),
@@ -1190,8 +1202,12 @@ impl<'a> Projector<'a> {
                 };
                 let text = payload.content.text();
                 let metadata = result_metadata(&payload);
+                let changes = result_changes(&payload);
                 self.with_tool(index, &payload.tool_call_id, |tool| {
                     settle_tool(tool, payload.is_error, &text, metadata);
+                    // The result is authoritative for the change report: a
+                    // result without `ui.diff` settles with no changes.
+                    tool.changes = changes;
                 });
             }
             amaretto_proto::events::SCRIPT_CALL_STARTED => {
@@ -2444,6 +2460,7 @@ impl LiveTranslator {
             vec![ToolContent::Text(text)]
         };
         let message = loc.message.clone();
+        let changes = result_changes(payload);
         let change = Self::tool_target(&loc, &payload.tool_call_id).map(|target| {
             if payload.is_error {
                 ConversationChange::ToolFailed {
@@ -2470,6 +2487,26 @@ impl LiveTranslator {
                 }
             }
         });
+        // The settle carries no changes slot, so file changes the result
+        // reports ride a progress update emitted just before the settle,
+        // as the opencode adapter does. No changes, no extra event.
+        let progress = match Self::tool_target(&loc, &payload.tool_call_id) {
+            Ok(target) if !changes.is_empty() => Some(checked_server_event(
+                created,
+                ServerChange::Other,
+                Some(Self::content_update(
+                    session,
+                    event,
+                    loc.message.clone(),
+                    ConversationChange::ToolProgress {
+                        target,
+                        metadata: result_metadata(payload),
+                        changes,
+                    },
+                )),
+            )),
+            _ => None,
+        };
         let host_event = match change {
             Ok(change) => checked_server_event(
                 created,
@@ -2479,12 +2516,17 @@ impl LiveTranslator {
             ),
             Err(_) => checked_server_event(created, ServerChange::Other, None),
         };
-        match children_event {
-            Some(children_event) => {
+        match (children_event, progress) {
+            (Some(children_event), progress) => {
+                self.pending.extend(progress);
                 self.pending.push_back(host_event);
                 children_event
             }
-            None => host_event,
+            (None, Some(progress)) => {
+                self.pending.push_back(host_event);
+                progress
+            }
+            (None, None) => host_event,
         }
     }
 }
@@ -3095,6 +3137,49 @@ mod tests {
         assert!(translator.tools.is_empty(), "both locs evicted");
     }
 
+    #[test]
+    fn live_tool_result_file_changes_ride_a_progress_before_the_settle() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        let mut result = tool_result(4, false, "edited a.txt");
+        result.payload = serde_json::json!({
+            "tool_call_id": "call_1",
+            "name": "execute",
+            "content": "edited a.txt",
+            "is_error": false,
+            "synthetic": false,
+            "duration_ms": 3,
+            "ui": {
+                "summary": "edited a.txt (+1 −1)", "body_kind": "diff", "body": "",
+                "diff": [{
+                    "path": "a.txt", "status": "modified", "old_path": null,
+                    "binary": false, "additions": 1, "deletions": 1,
+                    "hunks": [{
+                        "old_start": 2, "old_lines": 1, "new_start": 2, "new_lines": 1,
+                        "lines": [
+                            {"kind": "deleted", "text": "b", "old_lineno": 2, "new_lineno": null},
+                            {"kind": "added", "text": "B", "old_lineno": null, "new_lineno": 2}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let first = translator.translate(&key, &result);
+        let ConversationChange::ToolProgress { changes, .. } = content_change(&first) else {
+            panic!("the file changes must arrive as progress before the settle");
+        };
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].file, "a.txt");
+        assert!(changes[0].patch.contains("@@ -2,1 +2,1 @@"));
+        let queued: Vec<ServerEvent> = translator.take_pending().into_iter().collect();
+        assert_eq!(queued.len(), 1, "the settle queues behind the progress");
+        assert!(matches!(
+            content_change(&queued[0]),
+            ConversationChange::ToolSucceeded { .. }
+        ));
+    }
+
     fn content_change(event: &ServerEvent) -> &ConversationChange {
         let update = event.content.as_ref().expect("content update");
         match &update.event {
@@ -3438,5 +3523,57 @@ mod tests {
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+-01:00"), None);
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+-5:00"), None);
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+01:-30"), None);
+    }
+}
+
+#[cfg(test)]
+mod result_change_tests {
+    use amaretto_proto::events::ToolResultPayload;
+    use serde_json::json;
+
+    use super::result_changes;
+
+    fn payload(ui: serde_json::Value) -> ToolResultPayload {
+        serde_json::from_value(json!({
+            "tool_call_id": "c1", "name": "edit_file", "content": "edited a.txt",
+            "is_error": false, "ui": ui,
+        }))
+        .expect("tool result payload")
+    }
+
+    #[test]
+    fn a_structured_ui_diff_becomes_one_numbered_change() {
+        let changes = result_changes(&payload(json!({
+            "summary": "edited a.txt (+1 −1)", "body_kind": "diff", "body": "",
+            "diff": [{
+                "path": "a.txt", "status": "modified", "old_path": null,
+                "binary": false, "additions": 1, "deletions": 1,
+                "hunks": [{
+                    "old_start": 2, "old_lines": 1, "new_start": 2, "new_lines": 1,
+                    "lines": [
+                        {"kind": "deleted", "text": "b", "old_lineno": 2, "new_lineno": null},
+                        {"kind": "added", "text": "B", "old_lineno": null, "new_lineno": 2}
+                    ]
+                }]
+            }]
+        })));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].file, "a.txt");
+        assert_eq!(changes[0].status, harness_api::FileStatus::Modified);
+        assert_eq!((changes[0].additions, changes[0].deletions), (1, 1));
+        assert!(
+            changes[0].patch.contains("@@ -2,1 +2,1 @@"),
+            "patch carries the hunk header from the frame's line numbers: {}",
+            changes[0].patch
+        );
+    }
+
+    #[test]
+    fn a_result_without_ui_diff_reports_no_change() {
+        let changes = result_changes(&payload(json!({
+            "summary": "wrote a.txt", "body_kind": "text",
+            "body": "@@ a.txt\n+ hello\n",
+        })));
+        assert!(changes.is_empty());
     }
 }
