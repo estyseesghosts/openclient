@@ -665,14 +665,6 @@ async fn dropped_daemon_events_map_to_neutral_changes() {
         }
         other => panic!("expected ResourceChanged, got {other:?}"),
     }
-    // The unknown kind also leaves a session diagnostic, right after its change.
-    let diagnostic = next_event(&mut source).await;
-    assert!(
-        matches!(&diagnostic.change, ServerChange::SessionDiagnostic { diagnostic, .. }
-            if diagnostic.kind() == "resource-kind"),
-        "{:?}",
-        diagnostic.change
-    );
     daemon.append_event(
         PARENT,
         amaretto_proto::events::RESOURCE_ENDED,
@@ -693,13 +685,6 @@ async fn dropped_daemon_events_map_to_neutral_changes() {
         }
         other => panic!("expected ResourceChanged end, got {other:?}"),
     }
-    let diagnostic = next_event(&mut source).await;
-    assert!(
-        matches!(&diagnostic.change, ServerChange::SessionDiagnostic { diagnostic, .. }
-            if diagnostic.kind() == "resource-kind"),
-        "{:?}",
-        diagnostic.change
-    );
 
     daemon.append_event(
         PARENT,

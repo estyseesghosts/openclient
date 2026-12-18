@@ -253,18 +253,26 @@ pub(crate) fn parse_ts_ms(text: &str) -> Option<f64> {
     Some(total as f64)
 }
 
-/// The diagnostic for a live resource whose kind this adapter does not
-/// interpret. The change still carries the resource; this records that the
-/// kind had no interpretation, so it is not dropped without a trace.
-fn resource_kind_diagnostic(session: SessionId, kind: &str) -> ServerEvent {
-    checked_server_event(
+/// The resource kinds amaretto documents on `resource-started` and
+/// `resource-ended` (docs/00-INIT.md, `proc`, `child`, `worktree`).
+const DOCUMENTED_RESOURCE_KINDS: [&str; 3] = ["proc", "child", "worktree"];
+
+/// The diagnostic for a live resource whose kind is not one amaretto
+/// documents. The change still carries the resource; this records that the
+/// kind had no interpretation, so it is not dropped without a trace. A
+/// documented kind yields nothing.
+fn undocumented_resource_kind_diagnostic(session: SessionId, kind: &str) -> Option<ServerEvent> {
+    if DOCUMENTED_RESOURCE_KINDS.contains(&kind) {
+        return None;
+    }
+    Some(checked_server_event(
         None,
         ServerChange::SessionDiagnostic {
             session,
             diagnostic: diagnostic("resource-kind", kind),
         },
         None,
-    )
+    ))
 }
 
 /// The duplicate-call report for a streamed or committed tool call id that an
@@ -2915,7 +2923,7 @@ impl LiveTranslator {
                         ResourceKind::Subagent => plain(ServerChange::ToolCalled { session: sid }),
                         ResourceKind::Other(kind) => {
                             self.pending
-                                .push_back(resource_kind_diagnostic(sid.clone(), &kind));
+                                .extend(undocumented_resource_kind_diagnostic(sid.clone(), &kind));
                             plain(ServerChange::ResourceChanged {
                                 session: sid,
                                 kind,
@@ -2936,7 +2944,7 @@ impl LiveTranslator {
                         }
                         ResourceKind::Other(kind) => {
                             self.pending
-                                .push_back(resource_kind_diagnostic(sid.clone(), &kind));
+                                .extend(undocumented_resource_kind_diagnostic(sid.clone(), &kind));
                             plain(ServerChange::ResourceChanged {
                                 session: sid,
                                 kind,
@@ -4929,6 +4937,33 @@ mod identified_streaming_tests {
             reported,
             "a streamed call id already held by an earlier message is reported: {changes:?}"
         );
+    }
+
+    #[test]
+    fn documented_resource_kinds_are_not_diagnosed() {
+        for kind in ["proc", "worktree"] {
+            let key = session();
+            let mut translator = LiveTranslator::default();
+            let started = translator.translate(
+                &key,
+                &Event {
+                    seq: 6,
+                    ts: "2026-01-01T00:00:00.000Z".to_owned(),
+                    kind: amaretto_proto::events::RESOURCE_STARTED.to_owned(),
+                    payload: serde_json::json!({"kind": kind, "id": "r-1", "name": "res"}),
+                },
+            );
+            assert!(
+                matches!(&started.change, ServerChange::ResourceChanged { kind: seen, .. } if seen == kind),
+                "{:?}",
+                started.change
+            );
+            let pending: Vec<ServerEvent> = translator.take_pending().into_iter().collect();
+            assert!(
+                pending.is_empty(),
+                "documented kind {kind} needs no diagnostic: {pending:?}"
+            );
+        }
     }
 
     #[test]
