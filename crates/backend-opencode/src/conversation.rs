@@ -1937,12 +1937,27 @@ mod audit_regressions {
             domain::ConversationChange::ToolSucceeded { .. }
         ));
     }
+
+    #[test]
+    fn tool_kind_maps_mcp_resource_tools() {
+        assert!(matches!(
+            tool_kind("read_mcp_resource"),
+            domain::ToolKind::Read
+        ));
+        assert!(matches!(
+            tool_kind("list_mcp_resources"),
+            domain::ToolKind::Search
+        ));
+    }
 }
 
 /// Maps an OpenCode tool name to its typed kind. OpenCode's names are its own
 /// vocabulary, so this table is the only place they are interpreted.
 fn tool_kind(name: &str) -> domain::ToolKind {
     match name.to_ascii_lowercase().as_str() {
+        "read_mcp_resource" => domain::ToolKind::Read,
+        "list_mcp_resources" => domain::ToolKind::Search,
+        // Legacy names older opencode versions emitted; kept so stored sessions keep their kind.
         "read" | "view" => domain::ToolKind::Read,
         "list" | "ls" | "glob" | "grep" | "search" | "codesearch" => domain::ToolKind::Search,
         "edit" | "patch" | "apply_patch" | "multiedit" | "replace" => domain::ToolKind::Edit,

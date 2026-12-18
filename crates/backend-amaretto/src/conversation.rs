@@ -287,16 +287,17 @@ fn canonical_name(original: &str) -> String {
 /// name, before [`canonical_name`] renames the file tools.
 fn tool_kind(original: &str) -> ToolKind {
     match original.to_ascii_lowercase().as_str() {
-        "read_file" | "read" | "view" => ToolKind::Read,
-        "write_file" | "write" => ToolKind::Write,
-        "edit_file" | "edit" | "patch" | "apply_patch" | "multiedit" | "replace" => ToolKind::Edit,
-        "list" | "ls" | "glob" | "grep" | "search" | "codesearch" => ToolKind::Search,
-        "bash" | "shell" => ToolKind::Shell,
-        "execute" => ToolKind::Code,
-        "webfetch" | "websearch" | "fetch" => ToolKind::Web,
-        "task" | "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
-        | "agent_integrate" | "subagent" => ToolKind::Delegate,
-        "todowrite" | "todoread" => ToolKind::Todo,
+        "read_file" | "read_tool_result" => ToolKind::Read,
+        "write_file" => ToolKind::Write,
+        "edit_file" => ToolKind::Edit,
+        "glob" | "grep" | "mcp_search" => ToolKind::Search,
+        // `bash` is not an Amaretto catalogue name, but the daemon's core_router
+        // test emits a tool result named `bash`, so it stays until that fixture moves.
+        "bash" | "shell" | "shell_output" => ToolKind::Shell,
+        "execute" | "repl_start" | "repl_send" | "repl_read" | "repl_stop" => ToolKind::Code,
+        "webfetch" => ToolKind::Web,
+        "agent" | "agent_result" | "agent_send" | "agent_status" | "agent_stop"
+        | "agent_integrate" => ToolKind::Delegate,
         _ => ToolKind::Other,
     }
 }
@@ -3575,5 +3576,20 @@ mod result_change_tests {
             "body": "@@ a.txt\n+ hello\n",
         })));
         assert!(changes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tool_kind_tests {
+    use super::tool_kind;
+    use harness_api::ToolKind;
+
+    #[test]
+    fn tool_kind_maps_catalogue_tools() {
+        assert!(matches!(tool_kind("shell_output"), ToolKind::Shell));
+        assert!(matches!(tool_kind("read_tool_result"), ToolKind::Read));
+        assert!(matches!(tool_kind("mcp_search"), ToolKind::Search));
+        assert!(matches!(tool_kind("repl_start"), ToolKind::Code));
+        assert!(matches!(tool_kind("repl_stop"), ToolKind::Code));
     }
 }
