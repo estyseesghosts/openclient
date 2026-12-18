@@ -2363,17 +2363,16 @@ impl LiveTranslator {
                     ConversationChange::EntryReplaced,
                 );
                 if let Some((item, message)) = superseded {
-                    let removal = Self::content_update(
+                    // The removal is its own update, not the commit's: the
+                    // store dedupes by native event id, so a removal that
+                    // shared the commit's seq would be dropped as a duplicate
+                    // and the provisional entry would stay beside the commit.
+                    let removal = Self::stream_update(
                         session,
-                        event,
-                        message,
+                        &message,
                         ConversationChange::EntryRemoved(item),
                     );
-                    self.pending.push_back(checked_server_event(
-                        None,
-                        ServerChange::Other,
-                        Some(removal),
-                    ));
+                    self.pending.push_back(removal);
                 }
                 checked_server_event(created, ServerChange::Other, Some(update))
             }
@@ -4343,6 +4342,113 @@ mod identified_streaming_tests {
             }
             other => panic!("expected one EntryReplaced and no removal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn live_output_after_commit_and_tool_started_reaches_the_committed_tool() {
+        let session = session();
+        let item = item_of(&session, "msg_live");
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_live")));
+        let input = translator.translate_live(
+            &session,
+            LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "tool_use".to_owned(),
+                text: "{\"pa".to_owned(),
+                tool_name: Some("read_file".to_owned()),
+                tool_call_id: Some("toolu_1".to_owned()),
+            },
+        );
+        drained(&mut translator, input);
+        let commit = translator.translate(
+            &session,
+            &committed(
+                81,
+                "msg_live",
+                vec![IrBlock::ToolCall {
+                    id: "toolu_1".to_owned(),
+                    name: "read_file".to_owned(),
+                    input: serde_json::json!({"path": "a.rs"}),
+                    input_raw: None,
+                }],
+            ),
+        );
+        drained(&mut translator, commit);
+        let started = translator.translate(
+            &session,
+            &Event {
+                seq: 82,
+                ts: "2026-01-01T00:00:00.000Z".to_owned(),
+                kind: amaretto_proto::events::TOOL_STARTED.to_owned(),
+                payload: serde_json::to_value(ToolStartedPayload {
+                    tool_call_id: "toolu_1".to_owned(),
+                    name: "read_file".to_owned(),
+                    ui: amaretto_proto::events::ToolStartedUi {
+                        title: "Read".to_owned(),
+                        summary: "a.rs".to_owned(),
+                    },
+                })
+                .expect("payload serializes"),
+            },
+        );
+        drained(&mut translator, started);
+        let output = translator.translate_live(
+            &session,
+            LiveFrame::ToolOutput {
+                tool_call_id: "toolu_1".to_owned(),
+                data: "line1\n".to_owned(),
+            },
+        );
+        let output = drained(&mut translator, output);
+        assert!(
+            matches!(
+                output.as_slice(),
+                [ConversationChange::ToolOutputDelta { target, delta }]
+                    if target.native() == "toolu_1" && target.item() == &item && delta == "line1\n"
+            ),
+            "output after the commit lands on the committed tool: {output:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_stream_removal_is_its_own_event_so_the_store_applies_it() {
+        let session = session();
+        let provisional = assistant_ids(&session, "stream-0")
+            .expect("provisional identity is valid")
+            .0;
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(None));
+        let text = translator.translate_live(&session, delta(0, "text", "Hello", None));
+        drained(&mut translator, text);
+
+        let commit = translator.translate(
+            &session,
+            &committed(
+                7,
+                "msg_9",
+                vec![IrBlock::Text {
+                    text: "Hello".to_owned(),
+                }],
+            ),
+        );
+        let mut events = vec![commit];
+        events.extend(translator.take_pending());
+        let conversation_events: Vec<&ConversationEvent> = events
+            .iter()
+            .filter_map(|event| event.content.as_ref())
+            .filter_map(|update| update.event.as_ref().ok())
+            .filter_map(|event| event.as_ref())
+            .collect();
+        let removal = conversation_events
+            .iter()
+            .find(|event| matches!(event.change(), ConversationChange::EntryRemoved(item) if item == &provisional))
+            .expect("the provisional Hello is removed by the commit");
+        assert!(
+            removal.native_event().is_none(),
+            "the removal shares the commit's event id, so the store drops it as a duplicate: {:?}",
+            removal.change()
+        );
     }
 
     #[test]
