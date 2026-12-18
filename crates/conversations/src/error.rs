@@ -18,8 +18,6 @@ pub enum ConversationError {
     NotAssistant(Box<ItemId>),
     #[error("item carries a conflicting message identity")]
     ConflictingMessage,
-    #[error("tool call {id} received an event that does not fit its state")]
-    ToolStateOutOfOrder { id: String },
     #[error("content ordinal {ordinal} has an inconsistent part kind")]
     InconsistentPart { ordinal: usize },
     #[error("content ordinal is too large")]

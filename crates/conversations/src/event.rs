@@ -266,23 +266,16 @@ impl ConversationStore {
                         self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolInputFinalized { target, text } => {
-                        // A finalized input that the tool cannot accept is
-                        // reported to the caller, not only recorded.
-                        match self.apply_tool(
+                        // Same rule as every tool event: a finalized input the
+                        // tool cannot accept is dropped with a diagnostic.
+                        let transition = self.apply_tool(
                             target,
                             ToolEvent::Input {
                                 text,
                                 replace: true,
                             },
-                        )? {
-                            ToolTransition::Dropped(diagnostic) => {
-                                self.record_diagnostics([diagnostic]);
-                                return Err(ConversationError::ToolStateOutOfOrder {
-                                    id: target.native().into(),
-                                });
-                            }
-                            transition => self.resolve_tool_transition(transition),
-                        }
+                        )?;
+                        self.resolve_tool_transition(transition)
                     }
                     ConversationChange::ToolCalled {
                         target,

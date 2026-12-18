@@ -690,17 +690,22 @@ fn tool_completion_before_input_finalization_does_not_lose_output() {
             },
         ))
         .unwrap();
-    assert!(matches!(
-        store.apply_event(&event(
+    let before = store.diagnostics().count();
+    store
+        .apply_event(&event(
             &s,
             "late",
             ConversationChange::ToolInputFinalized {
                 target,
-                text: "late".into()
-            }
-        )),
-        Err(ConversationError::ToolStateOutOfOrder { .. })
-    ));
+                text: "late".into(),
+            },
+        ))
+        .expect("a late input finalization is dropped, not an error");
+    assert_eq!(store.diagnostics().count(), before + 1);
+    assert_eq!(
+        store.diagnostics().last().map(|diagnostic| diagnostic.kind()),
+        Some("tool-transition-dropped")
+    );
     let EntryContent::Assistant(assistant) = &store.message(&item(&s, "msg_1")).unwrap().content
     else {
         panic!("assistant")
