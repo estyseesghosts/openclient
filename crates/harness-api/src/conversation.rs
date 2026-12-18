@@ -360,6 +360,9 @@ pub struct CompactionContent {
     pub error: Option<ContentError>,
     pub cost: Option<f64>,
     pub usage: Option<Usage>,
+    /// Harness fields with no typed home here, kept as provenance for an
+    /// inspection view. No renderer reads this map, and no visible output may
+    /// depend on it; a field that becomes visible needs a typed field instead.
     pub extra: BTreeMap<String, DataValue>,
 }
 
