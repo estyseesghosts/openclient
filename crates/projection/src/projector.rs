@@ -415,6 +415,7 @@ fn plain_item(
     status: ItemStatus,
 ) -> TranscriptItem {
     TranscriptItem {
+        background: None,
         id,
         session: entry.item().session().clone(),
         item: entry.item().clone(),
@@ -569,7 +570,11 @@ fn project_message(
                 ItemStatus::None,
             ));
         }
-        EntryContent::Synthetic { text, description } => {
+        EntryContent::Synthetic {
+            text,
+            description,
+            background,
+        } => {
             let mut row = plain_item(
                 TranscriptItemId::entry(item, message, "system"),
                 entry,
@@ -585,6 +590,7 @@ fn project_message(
             // Compact, like interruption markers.
             if description.as_deref() == Some(harness_api::BACKGROUND_RESULT_DESCRIPTION) {
                 row.marker = Some(crate::model::MarkerKind::BackgroundResult);
+                row.background = background.clone();
             }
             items.push(row);
         }
@@ -932,6 +938,7 @@ fn tool_group(
         None
     };
     TranscriptItem {
+        background: None,
         id: TranscriptItemId::group(&first.id),
         session: session.clone(),
         item,
@@ -2276,6 +2283,7 @@ mod tests {
             text: "Background agent scout finished. <background-result shipped</background-result>"
                 .to_owned(),
             description: Some("background result".to_owned()),
+            background: None,
         });
         assert_eq!(notice.len(), 1);
         assert_eq!(notice[0].kind, ItemKind::System);
@@ -2291,6 +2299,7 @@ mod tests {
             text: "Background agent scout finished. <background-result shipped</background-result>"
                 .to_owned(),
             description: None,
+            background: None,
         });
         assert_eq!(plain_synthetic[0].marker, None);
         let system_entry = project_entry(EntryContent::System {

@@ -35,6 +35,7 @@ fn row(
     body: &str,
 ) -> TranscriptItem {
     TranscriptItem {
+        background: None,
         id: TranscriptItemId::from_encoded(id),
         session: session.clone(),
         item: ItemId::try_new(session.clone(), None, message).expect("item"),

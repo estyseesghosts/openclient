@@ -220,6 +220,7 @@ mod tests {
         );
         let native = ItemId::try_new(session.clone(), None, format!("row-{id}")).expect("item id");
         Arc::new(TranscriptItem {
+            background: None,
             id: TranscriptItemId::entry(&native, None, "text"),
             session,
             message: None,

@@ -470,6 +470,45 @@ fn assistant(
     })
 }
 
+/// Reads a background-result notice once, at the adapter boundary: the
+/// `state`, `description` and `sessionID` attributes of the opening tag and
+/// the body after it. Downstream code never sees the notice text.
+fn background_result(text: &str) -> domain::BackgroundResult {
+    let trimmed = text.trim_start();
+    let tag_end = trimmed.find('>').unwrap_or(trimmed.len());
+    let tag = &trimmed[..tag_end];
+    let body = trimmed.get(tag_end + 1..).unwrap_or("").trim();
+    let body = body
+        .strip_suffix("</background-result>")
+        .unwrap_or(body)
+        .trim();
+    let outcome = match tag_attribute(tag, "state") {
+        Some("completed") => domain::BackgroundOutcome::Succeeded,
+        Some("error") => domain::BackgroundOutcome::Failed,
+        Some("cancelled") => domain::BackgroundOutcome::Cancelled,
+        Some("running") => domain::BackgroundOutcome::Running,
+        Some(other) => domain::BackgroundOutcome::unknown("state", other),
+        None => domain::BackgroundOutcome::unknown("state", ""),
+    };
+    domain::BackgroundResult {
+        agent: tag_attribute(tag, "description")
+            .unwrap_or_default()
+            .to_owned(),
+        session: tag_attribute(tag, "sessionID").map(str::to_owned),
+        outcome,
+        summary: (!body.is_empty()).then(|| body.to_owned()),
+    }
+}
+
+/// The value of `name="..."` in an opening tag, matched as a whole attribute
+/// name so that `id` never matches inside `sessionID`.
+fn tag_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!(" {name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
 /// Whether user text is a background-result notice: after leading
 /// whitespace it opens with the tag name at a boundary (whitespace,
 /// `>`, `/`, or end of text), so `<background-resultfoo` is prose.
@@ -506,6 +545,7 @@ pub fn decode_history_entry(
             let notice = is_background_result_notice(&m.text);
             let content = if notice && m.files.is_empty() {
                 domain::EntryContent::Synthetic {
+                    background: Some(background_result(&m.text)),
                     text: m.text,
                     description: Some(domain::BACKGROUND_RESULT_DESCRIPTION.to_owned()),
                 }
@@ -525,6 +565,7 @@ pub fn decode_history_entry(
             m.id,
             m.time,
             domain::EntryContent::Synthetic {
+                background: None,
                 text: m.text,
                 description: m.description,
             },
@@ -1847,6 +1888,58 @@ mod tests {
         assert!(derived.diagnostics.is_empty());
     }
 
+    fn background_of(state: &str, description: &str) -> domain::BackgroundResult {
+        let text = format!(
+            "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"{state}\" description=\"{description}\">\nanswer text\n</background-result>"
+        );
+        let raw = json!({"type": "user", "id": "msg_1", "time": {"created": 1}, "text": text});
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
+        };
+        let domain::EntryContent::Synthetic {
+            background: Some(result),
+            ..
+        } = entry.content
+        else {
+            panic!("expected a typed background result")
+        };
+        result
+    }
+
+    #[test]
+    fn background_result_states_are_typed_once_at_the_adapter() {
+        let completed = background_of("completed", "Explore");
+        assert_eq!(completed.outcome, domain::BackgroundOutcome::Succeeded);
+        assert_eq!(completed.agent, "Explore");
+        assert_eq!(completed.session.as_deref(), Some("ses_child"));
+        assert_eq!(completed.summary.as_deref(), Some("answer text"));
+        assert_eq!(
+            background_of("error", "Explore").outcome,
+            domain::BackgroundOutcome::Failed
+        );
+        assert_eq!(
+            background_of("cancelled", "Explore").outcome,
+            domain::BackgroundOutcome::Cancelled
+        );
+        assert_eq!(
+            background_of("running", "Explore").outcome,
+            domain::BackgroundOutcome::Running
+        );
+        let unknown = background_of("paused", "Explore");
+        let domain::BackgroundOutcome::Unknown(Some(diagnostic)) = unknown.outcome else {
+            panic!("an unrecognised state must carry a diagnostic")
+        };
+        assert_eq!(diagnostic.kind(), "background state");
+        assert_eq!(diagnostic.excerpt(), "paused");
+    }
+
+    #[test]
+    fn a_child_named_error_handler_that_succeeded_is_succeeded() {
+        let result = background_of("completed", "error-handler");
+        assert_eq!(result.agent, "error-handler");
+        assert_eq!(result.outcome, domain::BackgroundOutcome::Succeeded);
+    }
+
     #[test]
     fn background_result_user_messages_become_synthetic() {
         let text = "<background-result id=\"b1\">agent answer</background-result>";
@@ -1855,7 +1948,7 @@ mod tests {
             panic!("expected entry")
         };
         assert!(
-            matches!(&entry.content, domain::EntryContent::Synthetic { text: kept, description }
+            matches!(&entry.content, domain::EntryContent::Synthetic { text: kept, description, .. }
             if kept == text && description.as_deref() == Some("background result"))
         );
 

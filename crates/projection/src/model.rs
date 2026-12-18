@@ -212,6 +212,9 @@ pub struct TranscriptItem {
     /// Compact as well as Detailed; `None` rows stay detailed-only
     /// scaffolding in presentation.
     pub marker: Option<MarkerKind>,
+    /// Typed background-result payload, for a background-result notice row
+    /// (the same rows that carry [`MarkerKind::BackgroundResult`]).
+    pub background: Option<harness_api::BackgroundResult>,
 }
 
 /// What a compact-visible marker means.

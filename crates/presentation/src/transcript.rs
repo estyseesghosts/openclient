@@ -1617,6 +1617,7 @@ mod tests {
 
     fn item(id: &str, rev: u64) -> Arc<TranscriptItem> {
         Arc::new(TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded(id),
             session: session("ses_a"),
             message: None,
@@ -1698,6 +1699,7 @@ mod tests {
 
     fn group(id: &str, children: Vec<ToolChild>) -> Arc<TranscriptItem> {
         Arc::new(TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded(id),
             session: session("ses_a"),
             message: None,
@@ -2314,6 +2316,7 @@ mod tests {
             Some(&conversation(
                 key,
                 vec![Arc::new(TranscriptItem {
+                    background: None,
                     id: shell_id.clone(),
                     session: session("ses_a"),
                     message: None,

@@ -156,6 +156,7 @@ mod tests {
 
     fn row(id: &str, message: MessageId, kind: ItemKind, body: &str) -> TranscriptItem {
         TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded(id),
             session: session(),
             item: ItemId::try_new(session(), None, message.native()).expect("item"),
@@ -281,6 +282,7 @@ mod tests {
             truncated: false,
         };
         let group = TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded("g1"),
             session: session(),
             item: ItemId::try_new(session(), None, "m2").expect("item"),

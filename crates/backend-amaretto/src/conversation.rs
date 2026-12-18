@@ -826,6 +826,26 @@ fn script_result_metadata(payload: &ScriptCallResultPayload) -> Vec<(&str, DataV
     ]
 }
 
+/// The typed result of a subagent completion note, read from the note's own
+/// fields. The prose is never parsed: the child's turn-ended reason maps to
+/// the outcome, and a note without one is Unknown.
+fn amaretto_background(payload: &TurnNotePayload) -> harness_api::BackgroundResult {
+    let outcome = match payload.outcome.as_deref() {
+        Some("end_turn") => harness_api::BackgroundOutcome::Succeeded,
+        Some("error") => harness_api::BackgroundOutcome::Failed,
+        Some("interrupted") => harness_api::BackgroundOutcome::Cancelled,
+        Some("waiting") => harness_api::BackgroundOutcome::Running,
+        Some(other) => harness_api::BackgroundOutcome::unknown("outcome", other),
+        None => harness_api::BackgroundOutcome::unknown("outcome", ""),
+    };
+    harness_api::BackgroundResult {
+        agent: payload.agent.clone().unwrap_or_default(),
+        session: payload.sid.clone(),
+        outcome,
+        summary: Some(payload.text.clone()),
+    }
+}
+
 fn payload_of<T>(event: &Event) -> Option<T>
 where
     T: serde::de::DeserializeOwned,
@@ -1342,6 +1362,7 @@ impl<'a> Projector<'a> {
                             format!("turn-note-{}", event.seq),
                             event,
                             EntryContent::Synthetic {
+                                background: Some(amaretto_background(&payload)),
                                 text: payload.text,
                                 description: Some(
                                     harness_api::BACKGROUND_RESULT_DESCRIPTION.to_owned(),
@@ -2845,6 +2866,7 @@ impl LiveTranslator {
                             format!("turn-note-{}", event.seq),
                             event,
                             EntryContent::Synthetic {
+                                background: Some(amaretto_background(&payload)),
                                 text: payload.text.clone(),
                                 description: Some(
                                     harness_api::BACKGROUND_RESULT_DESCRIPTION.to_owned(),
@@ -4198,7 +4220,7 @@ mod tests {
             panic!("expected entry")
         };
         assert!(
-            matches!(&entry.content, EntryContent::Synthetic { text, description }
+            matches!(&entry.content, EntryContent::Synthetic { text, description, .. }
             if text == wake_text && description.as_deref() == Some("background result"))
         );
         let HistoryRecord::Entry(entry) = &records[1].record else {
@@ -5077,5 +5099,52 @@ mod stream_identity_tests {
             !seeded.is_empty(),
             "a message that has not committed is still seeded",
         );
+    }
+}
+
+#[cfg(test)]
+mod background_result_tests {
+    use super::*;
+
+    fn note(outcome: Option<&str>) -> TurnNotePayload {
+        TurnNotePayload {
+            source: "subagent".to_owned(),
+            reference: None,
+            text: "Background agent error-handler (s) finished (done).".to_owned(),
+            agent: Some("error-handler".to_owned()),
+            sid: Some("s".to_owned()),
+            outcome: outcome.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn turn_ended_reasons_map_to_typed_outcomes() {
+        let outcome = |reason: &str| amaretto_background(&note(Some(reason))).outcome;
+        assert_eq!(
+            outcome("end_turn"),
+            harness_api::BackgroundOutcome::Succeeded
+        );
+        assert_eq!(outcome("error"), harness_api::BackgroundOutcome::Failed);
+        assert_eq!(
+            outcome("interrupted"),
+            harness_api::BackgroundOutcome::Cancelled
+        );
+        assert_eq!(outcome("waiting"), harness_api::BackgroundOutcome::Running);
+        assert!(matches!(
+            outcome("budget"),
+            harness_api::BackgroundOutcome::Unknown(Some(_))
+        ));
+        assert!(matches!(
+            amaretto_background(&note(None)).outcome,
+            harness_api::BackgroundOutcome::Unknown(Some(_))
+        ));
+    }
+
+    #[test]
+    fn error_handler_child_that_succeeded_is_succeeded() {
+        let result = amaretto_background(&note(Some("end_turn")));
+        assert_eq!(result.agent, "error-handler");
+        assert_eq!(result.outcome, harness_api::BackgroundOutcome::Succeeded);
+        assert_eq!(result.session.as_deref(), Some("s"));
     }
 }

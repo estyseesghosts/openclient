@@ -126,6 +126,7 @@ mod tests {
 
     fn row(id: &str, kind: ItemKind, heading: &str, body: &str) -> TranscriptItem {
         TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded(id),
             session: session(),
             item: ItemId::try_new(session(), None, "msg_1").expect("item"),

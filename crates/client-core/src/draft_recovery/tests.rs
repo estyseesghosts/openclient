@@ -249,6 +249,7 @@ fn only_a_matching_prompt_sent_after_the_record_confirms_it() {
     let a = session(server, "ses_a");
     let row = |session: &SessionKey, kind, body: &str, created: Option<i64>| {
         Arc::new(TranscriptItem {
+            background: None,
             id: TranscriptItemId::from_encoded("row"),
             session: session.clone(),
             message: None,

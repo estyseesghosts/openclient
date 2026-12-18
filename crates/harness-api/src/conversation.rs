@@ -373,6 +373,43 @@ pub struct CompactionContent {
 /// change, never a silent divergence between producer and match.
 pub const BACKGROUND_RESULT_DESCRIPTION: &str = "background result";
 
+/// A background agent's result, typed by the adapter that reads the harness
+/// notice. Consumers read these fields and never parse the notice text.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BackgroundResult {
+    /// The child agent's label, as the harness names it. Empty when the
+    /// harness sent none.
+    pub agent: String,
+    /// The child's native session id, when the harness reports one.
+    pub session: Option<String>,
+    pub outcome: BackgroundOutcome,
+    /// The child's answer or status text; `None` when the notice has none.
+    pub summary: Option<String>,
+}
+
+/// Outcome of a background agent. `Running` is a progress report: the child
+/// has not finished. `Unknown` carries a diagnostic naming the value the
+/// adapter could not place.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum BackgroundOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Running,
+    Unknown(Option<Diagnostic>),
+}
+
+impl BackgroundOutcome {
+    /// An outcome the adapter cannot place. The diagnostic names the field
+    /// and a bounded excerpt of the raw value.
+    #[must_use]
+    pub fn unknown(field: &str, raw: &str) -> Self {
+        let excerpt: String = raw.chars().take(256).collect();
+        let truncated = excerpt.len() < raw.len();
+        Self::Unknown(Diagnostic::new(format!("background {field}"), excerpt, truncated).ok())
+    }
+}
+
 /// Semantic entry payload, including non-visible markers and inspectable unknowns.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum EntryContent {
@@ -383,6 +420,10 @@ pub enum EntryContent {
     Synthetic {
         text: String,
         description: Option<String>,
+        /// The typed result of a background-result notice, read once by the
+        /// adapter. `None` for every other synthetic entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<BackgroundResult>,
     },
     System {
         text: String,

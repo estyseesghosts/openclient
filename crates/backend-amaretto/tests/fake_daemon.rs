@@ -932,7 +932,7 @@ async fn completion_notes_become_synthetic_and_other_notes_stay_out() {
     };
     assert!(matches!(
         &entry.content,
-        EntryContent::Synthetic { text, description }
+        EntryContent::Synthetic { text, description, .. }
             if text == "Background agent scout (child-1) finished (done). \
                           Read its answer with agent_result id child-1."
             && description.as_deref() == Some("background result")
