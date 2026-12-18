@@ -508,7 +508,10 @@ pub struct SessionResource {
     pub readiness: SessionReadiness,
 }
 
-/// The currently open conversation.
+/// The currently open conversation. Cloning shares the row chunks and the
+/// usage and response indexes, so a client can take a copy with different
+/// rows (for a local echo) without copying the transcript.
+#[derive(Clone)]
 pub struct ActiveConversation {
     /// Qualified session identity.
     pub key: SessionKey,
