@@ -338,6 +338,13 @@ impl EventEnvelope {
                     text: data.text,
                 })
             }
+            "session.message.content.updated" => {
+                let data: MessageContentUpdatedData = self.data()?;
+                Ok(DecodedEvent::MessageContentUpdated {
+                    session_id: data.session_id,
+                    message_id: data.message_id,
+                })
+            }
             "session.compaction.ended" => {
                 let data: CompactionEndedData = self.data()?;
                 Ok(DecodedEvent::CompactionEnded {
@@ -487,8 +494,7 @@ impl EventEnvelope {
             | "session.skill.activated"
             | "session.usage.recorded"
             | "session.instructions.updated"
-            | "session.viewed"
-            | "session.message.content.updated" => Ok(DecodedEvent::SessionChanged {
+            | "session.viewed" => Ok(DecodedEvent::SessionChanged {
                 session_id: self.session_only()?,
                 kind: self.kind.clone(),
             }),
@@ -836,6 +842,13 @@ pub enum DecodedEvent {
         session_id: SessionId,
         /// Incremental summary text.
         text: String,
+    },
+    /// A message's content was replaced after the fact (replay-only on the server).
+    MessageContentUpdated {
+        /// Owning session.
+        session_id: SessionId,
+        /// The message whose content changed.
+        message_id: MessageId,
     },
     /// A compaction replaced the context.
     CompactionEnded {
@@ -1305,6 +1318,14 @@ struct CompactionDeltaData {
 }
 
 #[derive(Deserialize)]
+struct MessageContentUpdatedData {
+    #[serde(rename = "sessionID")]
+    session_id: SessionId,
+    #[serde(rename = "messageID")]
+    message_id: MessageId,
+}
+
+#[derive(Deserialize)]
 struct CompactionEndedData {
     #[serde(rename = "sessionID")]
     session_id: SessionId,
@@ -1561,7 +1582,6 @@ mod tests {
             "session.usage.recorded",
             "session.instructions.updated",
             "session.viewed",
-            "session.message.content.updated",
             "session.tool.durable",
         ] {
             let decoded = envelope(kind, serde_json::json!({"sessionID": "ses_1"}))

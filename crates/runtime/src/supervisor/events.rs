@@ -632,6 +632,19 @@ impl Actor {
             ServerChange::Reload => {
                 self.refresh(inputs).await;
             }
+            // Lifetime usage has no slot on the session snapshot yet, so
+            // there is nothing to store. Per-message usage is derived from
+            // the messages themselves.
+            ServerChange::UsageUpdated { .. } => {}
+            // Only this message is stale. The backend's single-message read
+            // exists, but folding it into the store needs its own completion
+            // path, so for now re-read this session's history tail only.
+            ServerChange::MessageStale { session, .. } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                self.request_history_tail(key);
+            }
+            // Summary progress has no live slot yet; see the report.
+            ServerChange::CompactionProgress { .. } => {}
             _ => {}
         }
 

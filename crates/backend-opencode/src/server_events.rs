@@ -447,16 +447,35 @@ fn change(event: DecodedEvent) -> ServerChange {
             session: session_id,
             status: SessionStatus::Busy,
         },
-        // Lifetime counters move only on a step boundary; a reload
-        // re-reads them instead of letting the display go stale.
-        DecodedEvent::UsageUpdated { .. } => ServerChange::Reload,
+        // Lifetime counters carry their whole value, so the typed change
+        // replaces the previous reading without a session re-read.
+        DecodedEvent::UsageUpdated {
+            session_id,
+            cost,
+            tokens,
+        } => ServerChange::UsageUpdated {
+            session: session_id,
+            cost,
+            tokens: crate::conversation::usage(&tokens),
+        },
+        // Only this message's canonical content changed; re-read it alone.
+        DecodedEvent::MessageContentUpdated {
+            session_id,
+            message_id,
+        } => ServerChange::MessageStale {
+            session: session_id,
+            message: message_id,
+        },
         // Pinned session-scoped changes applied elsewhere (fork,
         // synthetic message, permissions, ...): reload re-reads the
         // session so they appear live rather than on the next refresh.
         DecodedEvent::SessionChanged { .. } => ServerChange::Reload,
-        // Compaction summary text streams here; reloading re-reads the
-        // session so the text does not sit stale until the end event.
-        DecodedEvent::CompactionDelta { .. } => ServerChange::Reload,
+        // Compaction summary text is progress only; the committed result
+        // arrives as its own ended event.
+        DecodedEvent::CompactionDelta { session_id, text } => ServerChange::CompactionProgress {
+            session: session_id,
+            text,
+        },
         DecodedEvent::LocationShutdown | DecodedEvent::FilesystemChanged => ServerChange::Reload,
         DecodedEvent::Unknown { kind } => ServerChange::Unknown(kind),
         _ => ServerChange::Other,
@@ -864,20 +883,52 @@ mod audit_regressions {
     }
 
     #[test]
-    fn usage_and_compaction_delta_trigger_reload() {
+    fn usage_compaction_and_content_updates_map_to_targeted_changes() {
         let mut t = fresh();
         let event = feed_one(
             &mut t,
             "session.usage.updated",
             json!({"sessionID": "ses_1", "cost": 1.5, "tokens": {"input": 10, "output": 5, "reasoning": 1, "cache": {"read": 2, "write": 0}}}),
         );
-        assert_eq!(event.change, ServerChange::Reload);
+        let ServerChange::UsageUpdated {
+            session,
+            cost,
+            tokens,
+        } = &event.change
+        else {
+            panic!("usage must map to UsageUpdated, got {:?}", event.change)
+        };
+        assert_eq!(session.as_str(), "ses_1");
+        assert_eq!(*cost, 1.5);
+        assert_eq!(
+            (tokens.input, tokens.output, tokens.reasoning),
+            (10.0, 5.0, 1.0)
+        );
+        assert_eq!((tokens.cache_read, tokens.cache_write), (2.0, 0.0));
         let event = feed_one(
             &mut t,
             "session.compaction.delta",
             json!({"sessionID": "ses_1", "text": "summary so far"}),
         );
-        assert_eq!(event.change, ServerChange::Reload);
+        assert_eq!(
+            event.change,
+            ServerChange::CompactionProgress {
+                session: identity::SessionId::try_new("ses_1").expect("test id is valid"),
+                text: "summary so far".to_owned(),
+            }
+        );
+        let event = feed_one(
+            &mut t,
+            "session.message.content.updated",
+            json!({"sessionID": "ses_1", "messageID": "msg_1", "content": []}),
+        );
+        assert_eq!(
+            event.change,
+            ServerChange::MessageStale {
+                session: identity::SessionId::try_new("ses_1").expect("test id is valid"),
+                message: identity::MessageId::try_new("msg_1").expect("test id is valid"),
+            }
+        );
     }
 
     #[test]

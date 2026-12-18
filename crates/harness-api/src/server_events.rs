@@ -278,6 +278,32 @@ pub enum ServerChange {
         session: SessionId,
         goal: Option<crate::NativeGoal>,
     },
+    /// Lifetime session usage changed. Carries the whole figure, so the
+    /// latest reading replaces the previous one rather than adding to it.
+    UsageUpdated {
+        /// Owning session.
+        session: SessionId,
+        /// Lifetime cost.
+        cost: f64,
+        /// Lifetime tokens.
+        tokens: crate::conversation::Usage,
+    },
+    /// A message's canonical content changed after it was delivered. Only
+    /// that message is stale; the rest of the session is still current.
+    MessageStale {
+        /// Owning session.
+        session: SessionId,
+        /// The message to re-read.
+        message: MessageId,
+    },
+    /// Summary text of a running compaction, streamed ephemerally. It is
+    /// progress only; the committed result arrives as `CompactionEnded`.
+    CompactionProgress {
+        /// Owning session.
+        session: SessionId,
+        /// Incremental summary text.
+        text: String,
+    },
     /// A compaction began.
     CompactionStarted {
         /// Owning session.
