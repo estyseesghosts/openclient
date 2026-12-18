@@ -1173,17 +1173,36 @@ fn build_rows_from(
                     continue;
                 }
                 let mut used_parent = false;
+                // Consecutive delegate launches form one agent row (M8). A
+                // routine call ends the run.
+                let mut delegates: Vec<ToolChild> = Vec::new();
                 for child in &item.children {
                     if ToolCategory::from(child.kind) == ToolCategory::Delegate {
                         // Delegation is its own long-lived work stream.
-                        flush_burst(&mut rows, &mut burst, &owners, detailed);
-                        rows.push(activity_row_for_child(item, child, &mut used_parent));
+                        if delegates.is_empty() {
+                            flush_burst(&mut rows, &mut burst, &owners, detailed);
+                        }
+                        delegates.push(child.clone());
                     } else {
+                        if !delegates.is_empty() {
+                            rows.push(activity_row_for_delegates(
+                                item,
+                                std::mem::take(&mut delegates),
+                                &mut used_parent,
+                            ));
+                        }
                         // Completed, running and failed routine work all stay
                         // in the same burst. Status changes content, never the
                         // top-level presentation identity.
                         burst.push((item.id.clone(), child.clone()));
                     }
+                }
+                if !delegates.is_empty() {
+                    rows.push(activity_row_for_delegates(
+                        item,
+                        delegates,
+                        &mut used_parent,
+                    ));
                 }
             }
         }
@@ -1269,16 +1288,17 @@ fn activity_row(item: &TranscriptItem, children: Vec<ToolChild>) -> Presentation
     }
 }
 
-fn activity_row_for_child(
+fn activity_row_for_delegates(
     item: &TranscriptItem,
-    child: &ToolChild,
+    children: Vec<ToolChild>,
     used_parent: &mut bool,
 ) -> PresentationRow {
-    let mut row = activity_row(item, vec![child.clone()]);
+    let sources: Vec<TranscriptItemId> = children.iter().map(|child| child.id.clone()).collect();
+    let mut row = activity_row(item, children);
     // The presented row is the child, not the canonical group. Context and
     // inspection must resolve to the child that was clicked.
     row.item = None;
-    row.sources = vec![child.id.clone()];
+    row.sources = sources;
     if !*used_parent {
         row.sources.push(item.id.clone());
         *used_parent = true;
