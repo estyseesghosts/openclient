@@ -1083,17 +1083,13 @@ fn build_rows_from(
     // Parent identity is kept with each child so search and Inspector can
     // still resolve the canonical tool group that produced the work.
     let mut burst: Vec<(TranscriptItemId, ToolChild)> = Vec::new();
-    // Reasoning is subordinate. It is represented separately in Detailed but
-    // is buffered so it never splits an otherwise continuous activity burst.
-    let mut markers: Vec<PresentationRow> = Vec::new();
-
-    fn flush_markers(rows: &mut Vec<PresentationRow>, markers: &mut Vec<PresentationRow>) {
-        rows.append(markers);
-    }
+    // Reasoning and markers keep their canonical position. Each one closes
+    // the open activity burst before it, so rows read in the order they
+    // happened: `[Tool A, Reasoning, Tool B]` is `Burst(A)`, reasoning,
+    // `Burst(B)`.
 
     fn flush_burst(
         rows: &mut Vec<PresentationRow>,
-        markers: &mut Vec<PresentationRow>,
         burst: &mut Vec<(TranscriptItemId, ToolChild)>,
         owners: &HashMap<TranscriptItemId, TranscriptItemId>,
         detailed: bool,
@@ -1101,7 +1097,6 @@ fn build_rows_from(
         if burst.is_empty() {
             return;
         }
-        flush_markers(rows, markers);
         // Deterministic source order: each child, then its parent, then the
         // owning canonical group discovered through the one-pass lookup.
         let mut sources = Vec::new();
@@ -1135,7 +1130,8 @@ fn build_rows_from(
         match item.kind {
             ItemKind::Reasoning | ItemKind::Skill => {
                 if detailed {
-                    markers.push(content_row(item));
+                    flush_burst(&mut rows, &mut burst, &owners, detailed);
+                    rows.push(content_row(item));
                 }
             }
             ItemKind::System => {
@@ -1144,7 +1140,8 @@ fn build_rows_from(
                 // visible in Compact too. Every other System marker
                 // stays detailed-only scaffolding.
                 if detailed || item.marker == Some(projection::MarkerKind::BackgroundResult) {
-                    markers.push(content_row(item));
+                    flush_burst(&mut rows, &mut burst, &owners, detailed);
+                    rows.push(content_row(item));
                 }
             }
             ItemKind::Marker => {
@@ -1152,23 +1149,21 @@ fn build_rows_from(
                 // the reader must see in Compact too; every other marker
                 // stays detailed-only scaffolding.
                 if detailed || item.marker.is_some() {
-                    markers.push(content_row(item));
+                    flush_burst(&mut rows, &mut burst, &owners, detailed);
+                    rows.push(content_row(item));
                 }
             }
             ItemKind::UserText | ItemKind::AssistantText | ItemKind::Compaction => {
-                flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
-                flush_markers(&mut rows, &mut markers);
+                flush_burst(&mut rows, &mut burst, &owners, detailed);
                 rows.push(content_row(item));
             }
             ItemKind::Shell => {
-                flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
-                flush_markers(&mut rows, &mut markers);
+                flush_burst(&mut rows, &mut burst, &owners, detailed);
                 rows.push(shell_row(item, shell_outputs));
             }
             ItemKind::ToolGroup | ItemKind::Tool => {
                 if item.children.is_empty() {
-                    flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
-                    flush_markers(&mut rows, &mut markers);
+                    flush_burst(&mut rows, &mut burst, &owners, detailed);
                     rows.push(activity_row(item, Vec::new()));
                     continue;
                 }
@@ -1176,8 +1171,7 @@ fn build_rows_from(
                 for child in &item.children {
                     if ToolCategory::from(child.kind) == ToolCategory::Delegate {
                         // Delegation is its own long-lived work stream.
-                        flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
-                        flush_markers(&mut rows, &mut markers);
+                        flush_burst(&mut rows, &mut burst, &owners, detailed);
                         rows.push(activity_row_for_child(item, child, &mut used_parent));
                     } else {
                         // Completed, running and failed routine work all stay
@@ -1189,8 +1183,7 @@ fn build_rows_from(
             }
         }
     }
-    flush_burst(&mut rows, &mut markers, &mut burst, &owners, detailed);
-    flush_markers(&mut rows, &mut markers);
+    flush_burst(&mut rows, &mut burst, &owners, detailed);
     rows.into_iter().map(std::sync::Arc::new).collect()
 }
 
@@ -2037,6 +2030,43 @@ mod tests {
         assert_eq!(
             super::shell_tail_lines("a\nb\n"),
             vec!["a".to_owned(), "b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn detailed_reasoning_between_tools_stays_between_their_bursts() {
+        let first = group(
+            "first",
+            vec![child(
+                "first/1",
+                harness_api::ToolKind::Read,
+                "read",
+                ItemStatus::Completed,
+            )],
+        );
+        let second = group(
+            "second",
+            vec![child(
+                "second/1",
+                harness_api::ToolKind::Read,
+                "read",
+                ItemStatus::Completed,
+            )],
+        );
+        let active = conversation(
+            session("reasoning_order"),
+            vec![first, reasoning("thinking"), second],
+        );
+        let mut state = TranscriptState::new();
+        state.apply(Some(&active), true, &[]);
+        assert_eq!(
+            kinds(&state),
+            [
+                PresentationKind::Routine,
+                PresentationKind::Content,
+                PresentationKind::Routine,
+            ],
+            "reasoning is not hoisted above the first burst"
         );
     }
 
