@@ -151,6 +151,9 @@ pub struct FakeConfig {
     /// Job lists by session ID; a session absent here gets one running shell
     /// job per entry of `shell_commands`.
     pub session_jobs: HashMap<String, Vec<Value>>,
+    /// Session IDs the active-session list reports as running; `None` keeps
+    /// the built-in pair.
+    pub running_sessions: Option<Vec<String>>,
     /// Gates the job list for one session ID.
     pub session_job_gates: HashMap<String, MessageGate>,
     /// Answers the job list with 404, as a server without it does.
@@ -256,6 +259,7 @@ impl Default for FakeConfig {
             unlisted_sessions: Vec::new(),
             location_models: HashMap::new(),
             session_jobs: HashMap::new(),
+            running_sessions: None,
             session_job_gates: HashMap::new(),
             jobs_unsupported: false,
             location_model_gates: HashMap::new(),
@@ -2355,6 +2359,13 @@ async fn active_sessions(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
+    if let Some(running) = &state.config.running_sessions {
+        let data: serde_json::Map<String, Value> = running
+            .iter()
+            .map(|id| (id.clone(), json!({"type": "running"})))
+            .collect();
+        return Json(json!({ "data": data })).into_response();
+    }
     Json(json!({
         "data": {
             "ses_shared": {"type": "running"},
@@ -2599,6 +2610,22 @@ async fn list_jobs(
     }
     if state.config.jobs_unsupported {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if !query.contains_key("sessionID") {
+        // Unfiltered: every configured job, each naming its owning session.
+        let mut owners: Vec<&String> = state.config.session_jobs.keys().collect();
+        owners.sort();
+        let mut all: Vec<Value> = Vec::new();
+        for owner in owners {
+            for job in &state.config.session_jobs[owner] {
+                let mut job = job.clone();
+                if job.get("sessionID").is_none() {
+                    job["sessionID"] = json!(owner);
+                }
+                all.push(job);
+            }
+        }
+        return Json(json!({ "data": all })).into_response();
     }
     if let Some(jobs) = state.config.session_jobs.get(&session) {
         let jobs: Vec<Value> = jobs

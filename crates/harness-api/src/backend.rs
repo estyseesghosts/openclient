@@ -441,6 +441,12 @@ pub trait SessionBackend: Send + Sync {
     fn events(&self) -> Pending<'_, Box<dyn EventSource>>;
     /// Lists sessions, newest first.
     fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage>;
+    /// Sessions the server reports as running right now. A complete answer is
+    /// authoritative for every session of the server: a session absent from
+    /// it is not running. Harnesses without such a list say so.
+    fn running_sessions(&self) -> Pending<'_, Vec<SessionId>> {
+        unsupported("running sessions")
+    }
     /// Reads one session.
     fn session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, SessionRecord>;
     /// Creates a session.
@@ -690,6 +696,12 @@ pub trait InboxBackend: Send + Sync {
 pub trait JobBackend: Send + Sync {
     /// A session's background jobs.
     fn list<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, Vec<JobInfo>> {
+        unsupported("background jobs")
+    }
+    /// Every background job the server lists, across its sessions, in one
+    /// read. Each job names its owning session; a job without one cannot be
+    /// attributed and is not returned as zero for anyone.
+    fn list_all<'a>(&'a self) -> Pending<'a, Vec<JobInfo>> {
         unsupported("background jobs")
     }
     /// Cancels one job.

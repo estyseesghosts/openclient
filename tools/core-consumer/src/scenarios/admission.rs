@@ -780,6 +780,8 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
     fake.fail_revert_reply = true;
     // Only a session the server reports idle may be staged.
     fake.sessions[0]["time"]["idle"] = json!(1_000);
+    // The server's running list agrees: nothing is running.
+    fake.running_sessions = Some(Vec::new());
     let mut harness = Harness::start(vec![ServerConfig::new(fake, SHARED)]).await;
     let key = harness.key(0, SHARED);
     harness

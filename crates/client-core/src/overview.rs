@@ -170,21 +170,21 @@ pub struct OverviewSession {
 
 /// What one session row is doing, as one explicit state.
 ///
-/// [`OverviewSession::state`] picks exactly one, in this precedence:
+/// [`OverviewSession::state`] picks exactly one, in this precedence. A row
+/// whose source is not live is classified by its last known data; its
+/// [`OverviewFreshness`] says the data may be out of date.
 ///
 /// 1. `NeedsInput`: a live, actionable permission or form. The reader must act,
 ///    so it outranks everything else.
-/// 2. `Unknown`: the row's source is not live, so cached activity is not
-///    current. Nothing is claimed about it.
-/// 3. `Idle` for an archived row. Archived rows never count as working.
-/// 4. `Working`: the session's own activity is busy or retrying.
-/// 5. `WorkingInBackground`: the session's own activity is not busy (idle or
+/// 2. `Idle` for an archived row. Archived rows never count as working.
+/// 3. `Working`: the session's own activity is busy or retrying.
+/// 4. `WorkingInBackground`: the session's own activity is not busy (idle or
 ///    unknown), but a working descendant or a running background job remains.
 ///    Work still in progress outranks a failed last execution.
-/// 6. `Unknown`: no authoritative activity observation on this connection.
+/// 5. `Unknown`: no authoritative activity observation on this connection.
 ///    Unknown is never presented as `Idle`.
-/// 7. `Errored`: the last execution failed and nothing has run since.
-/// 8. `Idle`: observed idle, with nothing above applying.
+/// 6. `Errored`: the last execution failed and nothing has run since.
+/// 7. `Idle`: observed idle, with nothing above applying.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionState {
@@ -209,31 +209,34 @@ impl OverviewSession {
         self.pending_input.needs_input()
     }
 
-    /// Whether the session is doing work, in the foreground or in background,
-    /// independent of whether it also waits on the reader.
-    ///
-    /// This is the membership rule of [`OverviewFilter::Active`]. It is not the
-    /// display state: a busy session blocked on a permission is `NeedsInput`
-    /// for display and still belongs to the currently-working view. Cached rows
-    /// on a server that is not live never qualify.
+    /// Whether the row's last known state is work, in the foreground or in
+    /// background, independent of freshness and of whether it also waits on
+    /// the reader. The sidebar lists these rows even while their server is
+    /// connecting or offline, labelled as last known.
     #[must_use]
-    pub fn is_working(&self) -> bool {
-        self.freshness.is_live()
-            && !self.archived
+    pub fn last_known_working(&self) -> bool {
+        !self.archived
             && (self.activity.is_working()
                 || self.busy_descendant_count > 0
                 || matches!(self.running_jobs, Some(count) if count > 0))
     }
 
+    /// Whether the session is working now: [`Self::last_known_working`] on a
+    /// live source. This is the membership rule of [`OverviewFilter::Active`].
+    /// It is not the display state: a busy session blocked on a permission is
+    /// `NeedsInput` for display and still belongs to the working view.
+    #[must_use]
+    pub fn is_working(&self) -> bool {
+        self.freshness.is_live() && self.last_known_working()
+    }
+
     /// The one state of this row, by the precedence documented on
-    /// [`SessionState`].
+    /// [`SessionState`]. A row whose source is not live reports its last known
+    /// state; [`Self::freshness`] says that it is not current.
     #[must_use]
     pub fn state(&self) -> SessionState {
         if self.needs_input() {
             return SessionState::NeedsInput;
-        }
-        if !self.freshness.is_live() {
-            return SessionState::Unknown;
         }
         if self.archived {
             return SessionState::Idle;
@@ -1569,28 +1572,64 @@ mod tests {
     }
 
     #[test]
-    fn cached_rows_on_an_offline_server_are_unknown_whatever_their_cached_activity() {
+    fn cached_rows_keep_their_last_known_state_but_are_not_current() {
         let server = ServerId::new();
+        let mut waiting = session(server, "ses_waiting", "prj", false);
+        waiting.parent = None;
         let input = snapshot(
             server,
             vec![
                 session(server, "ses_idle", "prj", false),
                 session(server, "ses_busy", "prj", true),
+                waiting,
             ],
             1,
             1,
             ConnectionStatus::Offline,
         );
+        let mut input = input;
+        set_running_jobs(&mut input, "ses_waiting", Some(1));
         let overview = refreshed(&input);
+        let busy = row(&overview, server, "ses_busy");
+        assert_eq!(
+            busy.state(),
+            SessionState::Working,
+            "last known, not current"
+        );
+        assert!(busy.last_known_working());
+        assert!(!busy.is_working(), "not live, so not working now");
         assert_eq!(
             row(&overview, server, "ses_idle").state(),
-            SessionState::Unknown
+            SessionState::Idle
         );
         assert_eq!(
-            row(&overview, server, "ses_busy").state(),
-            SessionState::Unknown
+            row(&overview, server, "ses_waiting").state(),
+            SessionState::WorkingInBackground
         );
         assert_eq!(overview.filtered(OverviewFilter::Active).count(), 0);
+        assert_eq!(
+            overview
+                .sessions()
+                .filter(|session| session.last_known_working())
+                .count(),
+            2,
+            "the busy and the background rows stay visible as last known"
+        );
+    }
+
+    #[test]
+    fn a_connecting_server_is_not_current_either() {
+        let server = ServerId::new();
+        let input = snapshot(
+            server,
+            vec![session(server, "ses_busy", "prj", true)],
+            1,
+            1,
+            ConnectionStatus::Connecting,
+        );
+        let overview = refreshed(&input);
+        assert!(!row(&overview, server, "ses_busy").is_working());
+        assert!(row(&overview, server, "ses_busy").last_known_working());
     }
 
     #[test]

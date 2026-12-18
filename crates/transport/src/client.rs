@@ -2044,6 +2044,20 @@ impl OpenCodeClient {
         Ok(envelope.data)
     }
 
+    /// Every background job the server lists, across sessions, in one request
+    /// (`experimental.job.list` without a session filter).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn list_all_jobs(&self) -> Result<Vec<JobInfo>, TransportError> {
+        let request = self.request("experimental.job.list", &[], &[])?;
+        let envelope: DataEnvelope<Vec<JobInfo>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
     /// Changes a pending inbox item's delivery mode.
     ///
     /// Steering wakes execution; the caller must re-read the authoritative

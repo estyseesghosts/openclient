@@ -6064,9 +6064,9 @@ fn resource(snapshot: &runtime::ServerSnapshot, key: &SessionKey) -> runtime::Se
 
 #[tokio::test]
 async fn per_session_ownership_survives_switching_and_reports_resident_state() {
-    let fake = FakeServer::start(three_session_long_config())
-        .await
-        .expect("fake server");
+    let mut fixture = three_session_long_config();
+    fixture.running_sessions = Some(vec!["ses_second".into()]);
+    let fake = FakeServer::start(fixture).await.expect("fake server");
     let server = ServerId::new();
     let a = SessionKey::new(
         server,
@@ -6206,10 +6206,11 @@ async fn per_session_ownership_survives_switching_and_reports_resident_state() {
         snapshot.status == ConnectionStatus::Ready
             && snapshot.epoch != previous_epoch
             && snapshot.active.is_some()
-            && snapshot
-                .resources
-                .iter()
-                .any(|resource| resource.key == a && resource.inbox == runtime::InboxState::Loaded)
+            && snapshot.resources.iter().any(|resource| {
+                resource.key == a
+                    && resource.inbox == runtime::InboxState::Loaded
+                    && resource.transcript == runtime::TranscriptState::Materialized
+            })
     })
     .await;
     assert_eq!(
@@ -7162,6 +7163,9 @@ async fn a_steer_to_b_backgrounds_b_work_while_a_is_displayed() {
     use harness_api::Delivery;
 
     let mut settings = two_session_config();
+    // B is busy with its shell: the server's running list must say so, since
+    // an authoritative list that omits it would correctly mark it idle.
+    settings.running_sessions = Some(vec!["ses_second".into()]);
     // B is executing a foreground shell; A is displayed and idle.
     settings.sessions[1]["time"] = json!({"created": 3.0, "updated": 4.0, "busy": 4.0});
     settings

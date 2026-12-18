@@ -320,6 +320,17 @@ pub(super) enum Completion {
         session: SessionKey,
         result: Result<Vec<harness_api::JobInfo>, BackendError>,
     },
+    /// The server's running-session list, read at `started_generation`.
+    RunningSessions {
+        epoch: ConnectionEpoch,
+        started_generation: u64,
+        result: Result<Vec<identity::SessionId>, BackendError>,
+    },
+    /// Every background job of the server.
+    AllJobs {
+        epoch: ConnectionEpoch,
+        result: Result<Vec<harness_api::JobInfo>, BackendError>,
+    },
     Shell {
         epoch: ConnectionEpoch,
         session: SessionKey,

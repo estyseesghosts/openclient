@@ -552,6 +552,75 @@ async fn an_unopened_root_publishes_its_running_job_count_in_the_catalog_resourc
     fake.shutdown();
 }
 
+fn activity_of(snapshot: &ServerSnapshot, name: &str) -> Option<runtime::SessionActivity> {
+    snapshot
+        .sessions
+        .iter()
+        .find(|summary| summary.key.session().as_str() == name)
+        .map(|summary| summary.activity.clone())
+}
+
+#[tokio::test]
+async fn one_running_list_seeds_activity_for_sessions_nobody_opened() {
+    // Regression: a session that was busy before this client connected stayed
+    // Unknown until its next event, so it never showed as working.
+    let mut settings = three_sessions();
+    settings.running_sessions = Some(vec!["ses_c".into()]);
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        activity_of(snapshot, "ses_c") == Some(runtime::SessionActivity::Busy)
+            && activity_of(snapshot, "ses_b") == Some(runtime::SessionActivity::Idle)
+            && activity_of(snapshot, "ses_a") == Some(runtime::SessionActivity::Idle)
+    })
+    .await;
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn every_root_gets_its_job_count_from_one_server_wide_read() {
+    // Cost: the job list is read once for the whole server, not once per root.
+    let mut settings = three_sessions();
+    settings
+        .session_jobs
+        .insert("ses_c".into(), vec![job("job_c", "shell", "running")]);
+    let fake = FakeServer::start(settings).await.expect("fake");
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        snapshot.resources.iter().any(|resource| {
+            resource.key == key(server, "ses_c") && resource.running_jobs == Some(1)
+        }) && snapshot.resources.iter().any(|resource| {
+            resource.key == key(server, "ses_b") && resource.running_jobs == Some(0)
+        })
+    })
+    .await;
+    let reads = job_reads(&fake).await;
+    assert_eq!(
+        reads.get("ses_c"),
+        None,
+        "no per-root read for an unopened root: {reads:?}"
+    );
+    assert!(
+        reads.get("").copied().unwrap_or_default() >= 1,
+        "the server-wide read ran: {reads:?}"
+    );
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
 fn child(id: &str, parent: &str, title: &str) -> Value {
     let mut value = session(id, "prj", "/srv/repo", title);
     value["parentID"] = json!(parent);

@@ -164,9 +164,11 @@ impl Actor {
             }
         }
 
-        // The connect path installs the catalog directly, so the root sweep
-        // that follows a session-list completion must run here too.
-        self.sweep_root_jobs();
+        // The connect path installs the catalog directly, so the bulk status
+        // reads that follow a session-list completion run here too: the
+        // running-session list seeds activity for every row, the job list
+        // seeds background state, and the periodic refresh keeps both current.
+        self.refresh_status();
         self.reconcile_compactions();
         if let Some(key) = self.sessions.active_key.clone() {
             self.load_session(key, inputs).await;

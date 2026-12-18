@@ -529,7 +529,27 @@ impl Actor {
         self.sessions.reap_refresh(id)
     }
 
-    fn next_catalog_generation(&mut self) -> u64 {
+    /// The latest catalog generation, without advancing it. A read stamped
+    /// with this value rejects only observations made after it began, and it
+    /// does not invalidate concurrent catalog reads such as a child listing.
+    /// Stamps a row's activity as observed at the current generation without
+    /// advancing it. A bulk status read is not a catalog change, so it must not
+    /// fail a child listing that is in flight; a later reconcile still keeps
+    /// activity observed after its own read began.
+    pub(super) fn stamp_activity_observed(&mut self, key: &SessionKey) {
+        let generation = self.sessions.generation;
+        self.sessions
+            .observations
+            .entry(key.clone())
+            .or_default()
+            .activity = generation;
+    }
+
+    pub(super) fn current_catalog_generation(&self) -> u64 {
+        self.sessions.generation
+    }
+
+    pub(super) fn next_catalog_generation(&mut self) -> u64 {
         self.sessions.generation = self.sessions.generation.wrapping_add(1);
         self.sessions.generation
     }

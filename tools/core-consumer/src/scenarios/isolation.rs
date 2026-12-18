@@ -268,7 +268,12 @@ pub(crate) async fn overview_freshness_marks_cached_hosts_stale() {
         second.sessions.len(),
         "remote rows remain visible but fresh-only filters exclude them"
     );
-    assert_eq!(overview.filtered(OverviewFilter::Active).count(), 0);
+    assert!(
+        overview
+            .filtered(OverviewFilter::Active)
+            .all(|row| !second.sessions.iter().any(|cached| cached.key == row.key)),
+        "no cached row of the rejected host is listed as working now"
+    );
 
     assert!(harness.shutdown().await, "storage file was not released");
 }

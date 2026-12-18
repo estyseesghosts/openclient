@@ -77,6 +77,7 @@ mod read_receipt;
 
 mod generation;
 
+mod bulk_status;
 mod goals;
 mod revert;
 mod shell;

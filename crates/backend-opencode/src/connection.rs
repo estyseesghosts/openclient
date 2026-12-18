@@ -501,6 +501,9 @@ impl domain::EventSource for Events {
 }
 
 impl domain::SessionBackend for OpenCodeConnection {
+    fn running_sessions(&self) -> Pending<'_, Vec<identity::SessionId>> {
+        call(self.client.active_sessions(), Ok)
+    }
     fn info(&self) -> Pending<'_, domain::BackendInfo> {
         call(self.client.info(), |info| {
             Ok(domain::BackendInfo {
@@ -960,6 +963,24 @@ impl domain::InboxBackend for OpenCodeConnection {
 impl domain::JobBackend for OpenCodeConnection {
     fn list<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<domain::JobInfo>> {
         call(self.client.list_jobs(session), |jobs| {
+            Ok(jobs
+                .into_iter()
+                .map(|job| domain::JobInfo {
+                    id: job.id,
+                    session_id: Some(job.session_id),
+                    kind: job.kind,
+                    status: job.status,
+                    title: job.title,
+                    command: job.command,
+                    description: job.description,
+                    shell_id: job.shell_id,
+                    child_session_id: job.child_session_id,
+                })
+                .collect())
+        })
+    }
+    fn list_all<'a>(&'a self) -> Pending<'a, Vec<domain::JobInfo>> {
+        call(self.client.list_all_jobs(), |jobs| {
             Ok(jobs
                 .into_iter()
                 .map(|job| domain::JobInfo {

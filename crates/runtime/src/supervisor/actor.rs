@@ -224,6 +224,7 @@ impl Actor {
                     self.reap_finished_requests();
                     self.reap_detail_subscriptions();
                     self.poll_shells();
+                    self.status_tick();
                 }
             }
         }
@@ -606,6 +607,12 @@ impl Actor {
         // Job reads, inbox loads, catalog reads, goal mutations and
         // compaction requests claimed by this request.
         self.jobs.in_flight.retain(|_, request| *request != id);
+        if self.jobs.running_in_flight == Some(id) {
+            self.jobs.running_in_flight = None;
+        }
+        if self.jobs.all_jobs_in_flight == Some(id) {
+            self.jobs.all_jobs_in_flight = None;
+        }
         cleared |= self.interactions.inboxes.reap_request(id);
         cleared |= self.catalogs.locations.reap_request(id);
         cleared |= self.goals.reap_request(id);
@@ -1332,6 +1339,12 @@ impl Actor {
                 result,
             } => self.complete_jobs(epoch, session, result),
             Completion::JobsProbe { epoch, session } => self.complete_jobs_probe(epoch, &session),
+            Completion::RunningSessions {
+                epoch,
+                started_generation,
+                result,
+            } => self.complete_running_sessions(epoch, started_generation, result),
+            Completion::AllJobs { epoch, result } => self.complete_all_jobs(epoch, result),
             Completion::Shell {
                 epoch,
                 session,
