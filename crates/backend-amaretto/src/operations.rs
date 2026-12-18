@@ -225,7 +225,7 @@ fn job_status(state: JobState, exit: Option<&JobExit>) -> &'static str {
 }
 
 /// Separator of a session-qualified job id: session#job. Session
-/// ids and daemon job ids (p<n>, or a numeric call id) never
+/// ids and daemon job ids (`p<n>`, or a numeric call id) never
 /// contain #, so the split is unambiguous.
 const JOB_ID_SEPARATOR: char = '#';
 

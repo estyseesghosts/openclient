@@ -295,7 +295,7 @@ pub enum ShellEnd {
     Killed,
 }
 
-/// A change set produced by [`Projection::refresh`].
+/// A change set produced by [`crate::Projection::refresh`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChangeSet {
     /// New items, in transcript order.

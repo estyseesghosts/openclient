@@ -12,11 +12,11 @@
 //! - [`SecretStore`] stores credentials in an operating system protected store.
 //!
 //! Applications name [`PlatformSecretStore`]. On Windows it is the tested
-//! Credential Manager adapter ([`WindowsSecretStore`]). On Linux it is
+//! Credential Manager adapter (`WindowsSecretStore`). On Linux it is
 //! [`SecretServiceStore`], the freedesktop Secret Service through
 //! `secret-tool`, whose `open()` fails closed when no service is reachable. On
 //! every other target it is [`UnverifiedSecretStore`], a fail-closed stub
-//! whose status is reported by [`PLATFORM_STATUS`]. Registration discovery
+//! whose status is reported by `PLATFORM_STATUS`. Registration discovery
 //! is the same validated file reading on every target, released channel
 //! first, but binding a discovered service still needs a working secret
 //! store, so an unverified target gains no local capability from a loopback

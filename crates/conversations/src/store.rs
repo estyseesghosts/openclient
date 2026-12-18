@@ -382,7 +382,7 @@ impl ConversationStore {
     /// Rebuilds one entry's part identities from its canonical parts.
     ///
     /// Committed content names its parts with `part_ids` when the backend
-    /// supplied them; otherwise [`derived_part_ids`] names them. Live
+    /// supplied them; otherwise [`harness_api::AssistantContent::part_identities`] names them. Live
     /// fragments arriving after the snapshot resolve against these
     /// identities. The per-kind positions are rebuilt alongside them, for
     /// the ordinal gap bookkeeping.

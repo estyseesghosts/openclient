@@ -19,7 +19,7 @@
 //! `complete_inbox`, `complete_catalogs`, `complete_session_diff`,
 //! `complete_shell_output`, `complete_interaction_reply`, …), all of which run
 //! on the actor thread in arrival order. Settled diff ranges are owned by
-//! [`DiffCache`], never by a renderer.
+//! `DiffCache`, never by a renderer.
 
 mod session_inbox;
 

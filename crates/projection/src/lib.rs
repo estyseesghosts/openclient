@@ -4,8 +4,8 @@
 //! renderer-specific. It produces stable item identities, bounded inline
 //! previews and a change set, so a renderer updates only affected rows.
 //!
-//! The root is declarations and reexports: semantic types live in [`model`],
-//! the projector in [`projector`], and concern-specific helpers in their own
+//! The root is declarations and reexports: semantic types live in `model`,
+//! the projector in `projector`, and concern-specific helpers in their own
 //! leaf modules.
 
 mod conformance;

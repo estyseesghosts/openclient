@@ -31,7 +31,7 @@ impl ConversationRevision {
 /// A snapshot request marker.
 ///
 /// Create it before issuing the HTTP read, then pass it to
-/// [`ConversationStore::apply_snapshot`]. Events applied between those points
+/// [`crate::ConversationStore::apply_snapshot`]. Events applied between those points
 /// raise the store revision and protect newer messages from the snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapshotTicket {

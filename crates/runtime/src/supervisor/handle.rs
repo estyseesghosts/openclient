@@ -546,8 +546,8 @@ impl ServerHandle {
     /// Reads one session's parent link from the server.
     ///
     /// This is evidence for ancestry verification only; it never changes the
-    /// session catalog. Callers cache [`ParentLookup::Found`] and
-    /// [`ParentLookup::Missing`] per connection epoch.
+    /// session catalog. Callers cache [`crate::ParentLookup::Found`] and
+    /// [`crate::ParentLookup::Missing`] per connection epoch.
     pub async fn session_parent(
         &self,
         session: SessionKey,
