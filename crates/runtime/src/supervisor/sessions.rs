@@ -33,6 +33,10 @@ pub(super) fn summary_from_info(
         (_, Some(_)) => crate::snapshot::SessionActivity::Idle,
         (None, None) => crate::snapshot::SessionActivity::Unknown,
     };
+    let permission_mode = session
+        .status_detail
+        .as_ref()
+        .and_then(|detail| detail.permission_mode);
     let last_execution = session
         .outcome
         .map(crate::snapshot::ExecutionResult::from_outcome);
@@ -62,6 +66,7 @@ pub(super) fn summary_from_info(
         status_observed_ms: 0,
         archived: session.archived,
         binding: BindingRevision::INITIAL,
+        permission_mode,
     }
 }
 

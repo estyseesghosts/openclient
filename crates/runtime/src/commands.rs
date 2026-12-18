@@ -951,6 +951,15 @@ pub enum ServerCommand {
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<Result<(), String>>,
     },
+    /// Apply a typed session change the harness makes in place.
+    SessionAction {
+        /// Captured target.
+        target: OperationTarget,
+        /// The change to apply.
+        action: SessionAction,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
     /// Select the session's model and optional variant.
     SwitchModel {
         /// Captured target.
@@ -1105,4 +1114,29 @@ pub enum ServerCommand {
     },
     /// Stop this supervisor and its event pump.
     Shutdown,
+}
+
+/// A typed change to one session that the harness applies in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    /// Undoes the file changes of the last `turns` turns.
+    UndoFileChanges {
+        /// How many turns back to undo; at least one.
+        turns: u32,
+    },
+    /// Redoes the file changes most recently undone.
+    RedoFileChanges,
+    /// Sets the session's permission mode.
+    SetPermissionMode(harness_api::PermissionMode),
+}
+
+impl SessionAction {
+    /// The harness feature this action needs.
+    #[must_use]
+    pub const fn feature(self) -> harness_api::Feature {
+        match self {
+            Self::UndoFileChanges { .. } | Self::RedoFileChanges => harness_api::Feature::FileUndo,
+            Self::SetPermissionMode(_) => harness_api::Feature::PermissionMode,
+        }
+    }
 }

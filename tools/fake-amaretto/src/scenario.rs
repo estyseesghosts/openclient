@@ -710,3 +710,32 @@ pub fn tool_result_event(seq: i64, tool_call_id: &str, name: &str, content: &str
         },
     )
 }
+
+/// A tool-approval prompt, as the daemon offers it on attach. Callers that
+/// drive a client through the fake need no proto types of their own.
+#[must_use]
+pub fn approval_prompt(prompt_id: &str, title: &str) -> amaretto_proto::client::Prompt {
+    amaretto_proto::client::Prompt {
+        prompt_id: prompt_id.to_owned(),
+        tool_call_id: "call".to_owned(),
+        title: title.to_owned(),
+        detail: "ls".to_owned(),
+        choices: vec![
+            amaretto_proto::events::PromptChoice {
+                id: "approve_once".to_owned(),
+                key: "y".to_owned(),
+                label: "Allow once".to_owned(),
+            },
+            amaretto_proto::events::PromptChoice {
+                id: "deny".to_owned(),
+                key: "n".to_owned(),
+                label: "Deny".to_owned(),
+            },
+        ],
+        kind: amaretto_proto::client::PromptKind::Approval,
+        allow_text: false,
+        text_placeholder: None,
+        timeout_s: None,
+        via_child: None,
+    }
+}

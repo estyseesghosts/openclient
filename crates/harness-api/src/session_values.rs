@@ -398,6 +398,8 @@ pub struct SessionStatusDetail {
     pub context_tokens: Option<u64>,
     /// Usable context limit, when reported.
     pub context_limit: Option<u64>,
+    /// The session's permission mode, when the harness reports one.
+    pub permission_mode: Option<crate::PermissionMode>,
 }
 
 /// One background job of a session.

@@ -679,7 +679,9 @@ impl domain::Connection for OpenCodeConnection {
             domain::Feature::HistoryRevert
             | domain::Feature::UsageLimits
             | domain::Feature::NativeReview
-            | domain::Feature::PermissionPolicy => false,
+            | domain::Feature::PermissionPolicy
+            | domain::Feature::FileUndo
+            | domain::Feature::PermissionMode => false,
         }
     }
     fn management(&self) -> &dyn domain::ManagementBackend {

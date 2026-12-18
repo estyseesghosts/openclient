@@ -375,6 +375,7 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::CancelInbox { target, .. }
         | ServerCommand::SwitchAgent { target, .. }
         | ServerCommand::SwitchModel { target, .. }
+        | ServerCommand::SessionAction { target, .. }
         | ServerCommand::SessionDiff { target, .. }
         | ServerCommand::ReadShellOutput { target, .. }
         | ServerCommand::RemoveShell { target, .. }
@@ -441,6 +442,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::CancelInbox { .. }
         | ServerCommand::SwitchAgent { .. }
         | ServerCommand::SwitchModel { .. }
+        | ServerCommand::SessionAction { .. }
         | ServerCommand::SessionDiff { .. }
         | ServerCommand::ReadShellOutput { .. }
         | ServerCommand::RemoveShell { .. }

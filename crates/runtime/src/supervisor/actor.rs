@@ -905,6 +905,11 @@ impl Actor {
                 agent,
                 completion,
             } => self.switch_agent(target, agent, completion),
+            ServerCommand::SessionAction {
+                target,
+                action,
+                completion,
+            } => self.session_action(target, action, completion),
             ServerCommand::SwitchModel {
                 target,
                 model,
@@ -1382,7 +1387,9 @@ impl Actor {
             | Completion::Export { .. }) => {
                 self.complete_child_request(completion);
             }
-            completion @ (Completion::SwitchAgent { .. } | Completion::SwitchModel { .. }) => {
+            completion @ (Completion::SwitchAgent { .. }
+            | Completion::SwitchModel { .. }
+            | Completion::SessionAction { .. }) => {
                 self.complete_switch(completion);
             }
             completion @ Completion::Pending { .. } => self.complete_pending(id, completion),

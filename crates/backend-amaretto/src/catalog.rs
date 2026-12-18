@@ -291,6 +291,7 @@ fn status_detail_of(status: &Status) -> SessionStatusDetail {
         },
         context_tokens: u64::try_from(status.context_tokens).ok().filter(|v| *v > 0),
         context_limit: u64::try_from(status.context_limit).ok().filter(|v| *v > 0),
+        permission_mode: harness_api::PermissionMode::from_wire(&status.permission_mode),
     }
 }
 

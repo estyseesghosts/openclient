@@ -7,6 +7,45 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+/// The permission mode of one session, as the harness names it. Modes are
+/// approval rules the harness applies, not a sandbox.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum PermissionMode {
+    /// The harness asks when it judges a request needs one.
+    Ask,
+    /// The harness decides on its own and asks less often than `Ask`.
+    Auto,
+    /// Read-only: writes are refused without a prompt.
+    Readonly,
+    /// The harness never asks.
+    Always,
+}
+
+impl PermissionMode {
+    /// Every mode, in the order a person cycles through them.
+    pub const ALL: [Self; 4] = [Self::Ask, Self::Auto, Self::Readonly, Self::Always];
+
+    /// The harness's own spelling of this mode.
+    #[must_use]
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Readonly => "readonly",
+            Self::Always => "always",
+        }
+    }
+
+    /// Reads a harness spelling. A spelling this build does not name is `None`
+    /// rather than a guessed mode.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.wire() == value)
+    }
+}
+
 /// How a harness asks a person before acting.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -83,5 +122,24 @@ mod tests {
         let unknown = serde_json::from_str::<PermissionPolicy>(future).expect("future policy");
         assert_eq!(unknown.approval, ApprovalPolicy::Unknown);
         assert_eq!(unknown.sandbox, SandboxPolicy::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod permission_mode_tests {
+    use super::PermissionMode;
+
+    #[test]
+    fn every_mode_round_trips_through_its_harness_spelling() {
+        for mode in PermissionMode::ALL {
+            assert_eq!(PermissionMode::from_wire(mode.wire()), Some(mode));
+        }
+        assert_eq!(PermissionMode::Readonly.wire(), "readonly");
+    }
+
+    #[test]
+    fn an_unnamed_mode_is_not_guessed() {
+        assert_eq!(PermissionMode::from_wire("full-access"), None);
+        assert_eq!(PermissionMode::from_wire(""), None);
     }
 }

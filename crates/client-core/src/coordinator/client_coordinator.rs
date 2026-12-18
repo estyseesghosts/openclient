@@ -872,6 +872,50 @@ impl<D> ClientCoordinator<D> {
         ))
     }
 
+    /// Prepares a typed session change (file undo or redo, or the permission
+    /// mode) for one intended session.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionBlocked`] when the session is not ready or its server has no
+    /// handle, or [`ActionBlocked::NotSelectable`] when the harness does not
+    /// support the change.
+    pub fn prepare_session_action(
+        &mut self,
+        session: &SessionKey,
+        action: runtime::SessionAction,
+    ) -> Result<crate::action_coordinator::PreparedSessionAction, ActionBlocked> {
+        let target = self.servers.ready_action_target(session)?;
+        let snapshot = self
+            .servers
+            .snapshot(session.server())
+            .ok_or(ActionBlocked::ServerNotAttached(session.server()))?;
+        let kind: crate::OperationKind = match action {
+            runtime::SessionAction::UndoFileChanges { .. } => crate::OperationKind::FileUndo,
+            runtime::SessionAction::RedoFileChanges => crate::OperationKind::FileRedo,
+            runtime::SessionAction::SetPermissionMode(_) => crate::OperationKind::PermissionMode,
+        };
+        if !kind.supported_by(snapshot.capabilities) {
+            return Err(ActionBlocked::NotSelectable {
+                session: session.clone(),
+                reason: "this harness does not offer that change".into(),
+            });
+        }
+        let handle = self
+            .servers
+            .handle(session.server())
+            .cloned()
+            .ok_or(ActionBlocked::ServerNotAttached(session.server()))?;
+        let operation = self.actions.issue();
+        Ok(crate::action_coordinator::PreparedSessionAction::new(
+            operation,
+            session.clone(),
+            target,
+            action,
+            handle,
+        ))
+    }
+
     /// Prepares an agent switch for one intended session.
     ///
     /// # Errors

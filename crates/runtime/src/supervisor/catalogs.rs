@@ -284,6 +284,63 @@ impl Actor {
         });
     }
 
+    pub(super) fn session_action(
+        &mut self,
+        target: OperationTarget,
+        action: crate::commands::SessionAction,
+        completion: oneshot::Sender<Result<(), String>>,
+    ) {
+        if target.session().server() != self.config.server {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("action target belongs to another server".into())));
+            return;
+        }
+        if let Some(block) = self.feature_block(&target, action.feature()) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(block.message().to_owned())));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the session was not changed".into())));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
+                "the local control queue is full; the session was not changed".into(),
+            )));
+            return;
+        };
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the session change was cancelled before dispatch".into()),
+            Err("connection changed before the session change was known".into()),
+        );
+        self.spawn_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = match action {
+                crate::commands::SessionAction::UndoFileChanges { turns } => {
+                    client.management().undo_file_changes(&target, turns).await
+                }
+                crate::commands::SessionAction::RedoFileChanges => {
+                    client.management().redo_file_changes(&target).await
+                }
+                crate::commands::SessionAction::SetPermissionMode(mode) => {
+                    client.management().set_permission_mode(&target, mode).await
+                }
+            };
+            let completion = settle.take_sender();
+            Completion::SessionAction {
+                epoch,
+                completion,
+                result,
+            }
+        });
+    }
+
     pub(super) fn switch_model(
         &mut self,
         target: OperationTarget,
@@ -451,6 +508,34 @@ impl Actor {
                         self.connection.last_error = None;
                         // The requester may have stopped waiting; a lost reply is not an error.
                         drop(completion.send(Ok(())));
+                        self.refresh_sessions();
+                    }
+                    Err(error) => {
+                        self.connection.last_error = Some(error.message.clone());
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Err(error.message)));
+                    }
+                }
+                self.publish();
+            }
+            Completion::SessionAction {
+                epoch,
+                completion,
+                result,
+            } => {
+                if epoch != self.connection.epoch {
+                    // The requester may have stopped waiting; a lost reply is not an error.
+                    drop(
+                        completion.send(Err("connection changed before the session change".into())),
+                    );
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.connection.last_error = None;
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(Ok(())));
+                        // The harness reports the new mode through the session record.
                         self.refresh_sessions();
                     }
                     Err(error) => {

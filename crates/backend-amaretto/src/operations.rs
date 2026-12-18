@@ -712,6 +712,36 @@ fn command_line(
     }
 }
 
+impl AmarettoConnection {
+    /// Sends one slash-command line to an owned session. A command is a
+    /// user message too: a creation-time agent deferred to the first message
+    /// applies ahead of it, and a refusal fails the command.
+    async fn send_command_line(
+        &self,
+        sid: &str,
+        line: String,
+        delivery: Option<Delivery>,
+    ) -> Result<(), BackendError> {
+        self.apply_deferred_agent(sid).await?;
+        // Steer goes to the core, which steers the command into the
+        // running turn or queues it after the turn, like a prompt.
+        let delivery = delivery.map(|delivery| match delivery {
+            Delivery::Steer => amaretto_proto::client::QueueDelivery::Steer,
+            Delivery::Queue => amaretto_proto::client::QueueDelivery::Queue,
+        });
+        let body = crate::connection::json_body(&SessionCommandReq {
+            text: line,
+            delivery,
+        })?;
+        // The reply is an empty success. The command's output arrives as
+        // core events on the session, not in the reply.
+        let _: EmptyBody = self
+            .session_typed(sid, amaretto_proto::client::SESSION_COMMAND, body)
+            .await?;
+        Ok(())
+    }
+}
+
 impl ManagementBackend for AmarettoConnection {
     fn switch_agent<'a>(&'a self, target: &'a OperationTarget, agent: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -744,26 +774,43 @@ impl ManagementBackend for AmarettoConnection {
         Box::pin(async move {
             let sid = self.own_target(target)?;
             let line = command_line(name, text, files, agents)?;
-            // A command is a user message too: a creation-time
-            // agent deferred to the first message applies ahead
-            // of it, with a refusal failing this command.
-            self.apply_deferred_agent(&sid).await?;
-            // Steer goes to the core, which steers the command into the
-            // running turn or queues it after the turn, like a prompt.
-            let delivery = delivery.map(|delivery| match delivery {
-                Delivery::Steer => amaretto_proto::client::QueueDelivery::Steer,
-                Delivery::Queue => amaretto_proto::client::QueueDelivery::Queue,
-            });
-            let body = crate::connection::json_body(&SessionCommandReq {
-                text: line,
-                delivery,
-            })?;
-            // The reply is an empty success. The command's output
-            // arrives as core events on the session, not in the reply.
-            let _: EmptyBody = self
-                .session_typed(&sid, amaretto_proto::client::SESSION_COMMAND, body)
-                .await?;
-            Ok(())
+            self.send_command_line(&sid, line, delivery).await
+        })
+    }
+
+    fn undo_file_changes<'a>(&'a self, target: &'a OperationTarget, turns: u32) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if turns == 0 {
+                return Err(BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "undo needs at least one turn",
+                ));
+            }
+            let sid = self.own_target(target)?;
+            // The daemon's `/undo N` reverts the file changes of the last N turns.
+            self.send_command_line(&sid, format!("/undo {turns}"), None)
+                .await
+        })
+    }
+
+    fn redo_file_changes<'a>(&'a self, target: &'a OperationTarget) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            self.send_command_line(&sid, "/redo".to_owned(), None).await
+        })
+    }
+
+    fn set_permission_mode<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        mode: harness_api::PermissionMode,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_target(target)?;
+            // `/permissions <mode>` sets the session's mode; the daemon's
+            // status frame reports the mode in effect.
+            self.send_command_line(&sid, format!("/permissions {}", mode.wire()), None)
+                .await
         })
     }
 

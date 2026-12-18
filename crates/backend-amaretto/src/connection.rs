@@ -2442,6 +2442,8 @@ impl Connection for AmarettoConnection {
                 | Feature::BackgroundTools
                 | Feature::Shell
                 | Feature::PermissionPolicy
+                | Feature::FileUndo
+                | Feature::PermissionMode
         )
     }
 

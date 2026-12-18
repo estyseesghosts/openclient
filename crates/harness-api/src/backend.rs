@@ -508,6 +508,26 @@ pub trait ManagementBackend: Send + Sync {
     ) -> Pending<'a, ()> {
         unsupported("history revert")
     }
+    /// Undoes the file changes of the last `turns` turns.
+    fn undo_file_changes<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _turns: u32,
+    ) -> Pending<'a, ()> {
+        unsupported("file undo")
+    }
+    /// Redoes the file changes most recently undone.
+    fn redo_file_changes<'a>(&'a self, _target: &'a OperationTarget) -> Pending<'a, ()> {
+        unsupported("file redo")
+    }
+    /// Sets the session's permission mode.
+    fn set_permission_mode<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _mode: crate::PermissionMode,
+    ) -> Pending<'a, ()> {
+        unsupported("permission mode")
+    }
     /// Pins the session's model.
     fn switch_model<'a>(
         &'a self,
@@ -902,7 +922,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 26] = [
+pub const FEATURES: [Feature; 28] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -929,6 +949,8 @@ pub const FEATURES: [Feature; 26] = [
     Feature::HistoryRevert,
     Feature::UsageLimits,
     Feature::PermissionPolicy,
+    Feature::FileUndo,
+    Feature::PermissionMode,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -987,6 +1009,10 @@ pub enum Feature {
     /// The permission policy applied at one location, as reported
     /// by InspectionBackend::permission_policy.
     PermissionPolicy,
+    /// Undoing and redoing the file changes of recent turns.
+    FileUndo,
+    /// Reading the session's permission mode and setting it.
+    PermissionMode,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1208,13 +1234,15 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 21] = [
+        let backed: [(Feature, bool); 23] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
             (Feature::AgentSelection, management),
             (Feature::ReadReceipts, management),
             (Feature::HistoryRevert, management),
+            (Feature::FileUndo, management),
+            (Feature::PermissionMode, management),
             (Feature::NativeReview, management),
             (Feature::Models, catalogs),
             (Feature::Agents, catalogs),
@@ -1778,7 +1806,7 @@ mod tests {
     #[test]
     fn every_feature_is_listed_and_permission_policy_is_backed() {
         assert!(super::FEATURES.contains(&Feature::PermissionPolicy));
-        assert_eq!(super::FEATURES.len(), 26);
+        assert_eq!(super::FEATURES.len(), 28);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();

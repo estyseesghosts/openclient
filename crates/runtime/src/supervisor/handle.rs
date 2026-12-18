@@ -15,6 +15,7 @@ use crate::commands::InboxOutcome;
 use crate::commands::InspectionOutcome;
 use crate::commands::InteractionReplyOutcome;
 use crate::commands::ServerCommand;
+use crate::commands::SessionAction;
 use crate::commands::SessionMutationOutcome;
 use crate::commands::ShellOutputOutcome;
 use crate::commands::SubmissionOutcome;
@@ -580,6 +581,26 @@ impl ServerHandle {
         self.send(ServerCommand::SwitchModel {
             target,
             model,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Applies a typed session change the harness makes in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn session_action(
+        &self,
+        target: OperationTarget,
+        action: SessionAction,
+    ) -> Result<Result<(), String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SessionAction {
+            target,
+            action,
             completion,
         })
         .await?;

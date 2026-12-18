@@ -131,6 +131,7 @@ mod tests {
 
     fn session(server: ServerId, name: &str) -> SessionSummary {
         SessionSummary {
+            permission_mode: None,
             revert: None,
             key: SessionKey::new(server, SessionId::try_new(name).expect("session id")),
             title: name.into(),

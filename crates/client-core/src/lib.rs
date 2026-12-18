@@ -86,6 +86,7 @@ pub use action_coordinator::PreparedLocationFormReply;
 pub use action_coordinator::PreparedModelSwitch;
 pub use action_coordinator::PreparedPermissionReply;
 pub use action_coordinator::PreparedPrompt;
+pub use action_coordinator::PreparedSessionAction;
 pub use action_coordinator::PreparedSideQuestion;
 pub use action_origin::command_draft_disposition;
 pub use action_origin::DraftActionOrigin;

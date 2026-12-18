@@ -354,6 +354,11 @@ pub(super) enum Completion {
         completion: oneshot::Sender<Result<(), String>>,
         result: Result<(), BackendError>,
     },
+    SessionAction {
+        epoch: ConnectionEpoch,
+        completion: oneshot::Sender<Result<(), String>>,
+        result: Result<(), BackendError>,
+    },
     SwitchModel {
         epoch: ConnectionEpoch,
         completion: oneshot::Sender<Result<(), String>>,

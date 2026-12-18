@@ -102,6 +102,7 @@ pub use models::ModelRef;
 pub use models::ModelUnavailable;
 pub use models::ModelVariant;
 pub use policy::ApprovalPolicy;
+pub use policy::PermissionMode;
 pub use policy::PermissionPolicy;
 pub use policy::SandboxPolicy;
 pub use server_events::CommandOutputKind;

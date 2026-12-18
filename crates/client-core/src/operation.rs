@@ -82,6 +82,12 @@ pub enum OperationKind {
     ModelSwitch,
     /// The session agent was switched.
     AgentSwitch,
+    /// The file changes of recent turns were undone.
+    FileUndo,
+    /// Undone file changes were redone.
+    FileRedo,
+    /// The session's permission mode was set.
+    PermissionMode,
 }
 
 impl OperationKind {
@@ -107,6 +113,8 @@ impl OperationKind {
             Self::LocationFormReply | Self::LocationFormCancel => Some(Feature::LocationForms),
             Self::ModelSwitch => Some(Feature::ModelSelection),
             Self::AgentSwitch => Some(Feature::AgentSelection),
+            Self::FileUndo | Self::FileRedo => Some(Feature::FileUndo),
+            Self::PermissionMode => Some(Feature::PermissionMode),
             Self::Prompt
             | Self::SessionMutation
             | Self::NamedCommand
@@ -232,5 +240,27 @@ mod tests {
         );
         assert_eq!(outcome.scope(Some(&a)), ActionScope::Current);
         assert_eq!(outcome.scope(Some(&b)), ActionScope::OtherSession);
+    }
+}
+
+#[cfg(test)]
+mod session_change_kind_tests {
+    use super::OperationKind;
+    use harness_api::Feature;
+
+    #[test]
+    fn file_undo_and_permission_mode_name_their_features() {
+        assert_eq!(
+            OperationKind::FileUndo.required_feature(),
+            Some(Feature::FileUndo)
+        );
+        assert_eq!(
+            OperationKind::FileRedo.required_feature(),
+            Some(Feature::FileUndo)
+        );
+        assert_eq!(
+            OperationKind::PermissionMode.required_feature(),
+            Some(Feature::PermissionMode)
+        );
     }
 }

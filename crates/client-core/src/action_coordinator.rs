@@ -668,6 +668,72 @@ impl PreparedModelSwitch {
     }
 }
 
+/// A validated typed session change (file undo or redo, or the permission
+/// mode) ready to dispatch.
+#[must_use]
+pub struct PreparedSessionAction {
+    operation: OperationId,
+    session: SessionKey,
+    target: OperationTarget,
+    action: runtime::SessionAction,
+    handle: ServerHandle,
+}
+
+impl fmt::Debug for PreparedSessionAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedSessionAction")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedSessionAction {
+    /// Captures a validated session change.
+    pub fn new(
+        operation: OperationId,
+        session: SessionKey,
+        target: OperationTarget,
+        action: runtime::SessionAction,
+        handle: ServerHandle,
+    ) -> Self {
+        Self {
+            operation,
+            session,
+            target,
+            action,
+            handle,
+        }
+    }
+
+    /// The identity assigned before dispatch.
+    #[must_use]
+    pub const fn operation(&self) -> OperationId {
+        self.operation
+    }
+
+    /// The session the change was captured against.
+    #[must_use]
+    pub const fn session(&self) -> &SessionKey {
+        &self.session
+    }
+
+    /// The operation kind this change settles as.
+    #[must_use]
+    pub const fn kind(&self) -> OperationKind {
+        match self.action {
+            runtime::SessionAction::UndoFileChanges { .. } => OperationKind::FileUndo,
+            runtime::SessionAction::RedoFileChanges => OperationKind::FileRedo,
+            runtime::SessionAction::SetPermissionMode(_) => OperationKind::PermissionMode,
+        }
+    }
+
+    /// Sends the change.
+    pub async fn dispatch(self) -> OperationOutcome<Result<(), String>> {
+        let kind = self.kind();
+        let result = self.handle.session_action(self.target, self.action).await;
+        OperationOutcome::new(self.operation, kind, Some(self.session), result)
+    }
+}
+
 /// A validated agent switch ready to dispatch.
 #[must_use]
 pub struct PreparedAgentSwitch {

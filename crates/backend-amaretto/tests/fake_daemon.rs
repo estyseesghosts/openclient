@@ -1836,6 +1836,53 @@ async fn server_commands_become_one_slash_line_on_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_undo_redo_and_permission_mode_are_typed_session_commands() {
+    use harness_api::PermissionMode;
+
+    let daemon = FakeDaemon::start(|frame| match frame.t.as_str() {
+        amaretto_proto::client::SESSION_ATTACH => Step::send(vec![reply(
+            frame,
+            attach_res(vec![user_event(1, "hi")], None, TurnState::Idle, Vec::new()),
+        )]),
+        _ => Step::send(vec![reply(frame, EmptyBody {})]),
+    });
+    let (server, connection) = daemon.connect();
+    let key = session_key(server);
+    let management = connection.management();
+
+    assert!(connection.supports(harness_api::Feature::FileUndo));
+    assert!(connection.supports(harness_api::Feature::PermissionMode));
+
+    management
+        .undo_file_changes(&target(&key), 2)
+        .await
+        .expect("undo the last two turns");
+    management
+        .redo_file_changes(&target(&key))
+        .await
+        .expect("redo the last undo");
+    management
+        .set_permission_mode(&target(&key), PermissionMode::Readonly)
+        .await
+        .expect("set the permission mode");
+
+    // Zero turns is refused locally and never reaches the wire.
+    let error = management
+        .undo_file_changes(&target(&key), 0)
+        .await
+        .expect_err("undo needs at least one turn");
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+
+    let texts: Vec<String> = daemon
+        .received()
+        .iter()
+        .filter(|frame| frame.t == amaretto_proto::client::SESSION_COMMAND)
+        .map(|frame| frame.body["text"].as_str().expect("text").to_owned())
+        .collect();
+    assert_eq!(texts, ["/undo 2", "/redo", "/permissions readonly"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_policy_reads_the_session_mode_in_its_directory() {
     use harness_api::ApprovalPolicy;
     use harness_api::PermissionPolicy;

@@ -333,6 +333,8 @@ pub struct SessionSummary {
     /// Captured targets for a non-active session use this value so one
     /// session's move cannot invalidate a sibling's action.
     pub binding: BindingRevision,
+    /// The permission mode the server reported for this session, when any.
+    pub permission_mode: Option<harness_api::PermissionMode>,
 }
 
 /// How one session's detailed transcript is currently owned.
