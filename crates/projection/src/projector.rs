@@ -200,6 +200,10 @@ impl Projection {
             return self.refresh(store);
         }
 
+        if let Some(published) = self.extend_tail_run(store, changes) {
+            return published;
+        }
+
         let mut recomputed = 0;
         let mut replacements = Vec::new();
         let mut same_shape = true;
@@ -287,6 +291,66 @@ impl Projection {
         self.slots = slots;
         self.recomputed_last = recomputed;
         self.rebuild_items()
+    }
+
+    /// Appends one new message that joins the open tool run at the transcript
+    /// tail. The run row is rebuilt from its own children plus the joining
+    /// call and replaced in place, so the merge is never recomputed over every
+    /// row. Anything else (a text, reasoning or marker row, a failed call, an
+    /// update to an older message, several changes at once) returns `None` and
+    /// takes the general path, which produces the same rows.
+    fn extend_tail_run(
+        &mut self,
+        store: &ConversationStore,
+        changes: &conversations::StoreChanges,
+    ) -> Option<ChangeSet> {
+        let [id] = changes.updated.as_slice() else {
+            return None;
+        };
+        if changes.full_rebuild || !changes.moved.is_empty() || self.slots.contains_key(id) {
+            return None;
+        }
+        if store.messages().last().map(ConversationEntry::item) != Some(id) {
+            return None;
+        }
+        let revision = store.message_revision(id)?;
+        let tail = self.items.last()?.clone();
+        if !is_mergeable_group(&tail) {
+            return None;
+        }
+        let rows = project_rows(&self.session, store.messages().last()?, &self.mcp_servers);
+        let [joining] = rows.as_slice() else {
+            return None;
+        };
+        if !is_mergeable_group(joining) || joining.model != tail.model {
+            return None;
+        }
+        let mut children = tail.children.clone();
+        children.extend(joining.children.iter().cloned());
+        let merged = Arc::new(tool_group(
+            &tail.session,
+            tail.item.clone(),
+            tail.message.clone(),
+            children,
+            &tail.model,
+            Some(&self.mcp_servers),
+        ));
+        if merged.id != tail.id {
+            return None;
+        }
+
+        let mut published = ChangeSet::default();
+        if merged.content_rev != tail.content_rev {
+            published.updated.push(merged.id.clone());
+            self.revision += 1;
+        }
+        let index = self.items.len() - 1;
+        self.items[index] = merged;
+        self.raw.push(RawMessage { revision, rows });
+        self.slots.insert(id.clone(), self.raw.len() - 1);
+        self.recomputed_last = 1;
+        published.revision = self.revision;
+        Some(published)
     }
 
     /// Flattens the cached message rows, merges adjacent tool runs and reuses
@@ -2977,6 +3041,25 @@ mod tests {
     }
 
     #[test]
+    fn applying_messages_one_by_one_matches_a_full_rebuild() {
+        let session = crate::fixture_session();
+        let messages = crate::fixture_messages().expect("fixture decodes");
+        let mut store = ConversationStore::new(session.clone());
+        let mut incremental = Projection::new(session.clone());
+        for count in 1..=messages.len() {
+            store
+                .0
+                .apply_snapshot(store.snapshot_ticket(), messages[..count].to_vec())
+                .expect("snapshot");
+            let changes = store.drain_changes();
+            incremental.refresh_changes(&store, &changes);
+            let mut full = Projection::new(session.clone());
+            full.refresh(&store);
+            assert_eq!(incremental.items(), full.items(), "after {count} messages");
+        }
+    }
+
+    #[test]
     fn consecutive_tool_messages_form_one_run_with_a_stable_id() {
         fn time() -> MessageTime {
             MessageTime {
@@ -3054,6 +3137,12 @@ mod tests {
             let id = projection.items()[0].id.clone();
             assert_eq!(*run_id.get_or_insert_with(|| id.clone()), id);
             assert_eq!(projection.items()[0].children.len(), count);
+            if count > 1 {
+                assert_eq!(
+                    projection.recomputed_last, 1,
+                    "only the joining message is projected"
+                );
+            }
         }
         assert_eq!(projection.items()[0].heading, "Read 3 files");
 
