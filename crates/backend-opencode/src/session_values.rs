@@ -54,8 +54,22 @@ pub fn tool_changes(metadata: &Value) -> Vec<domain::FileDiff> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|entry| serde_json::from_value::<domain::FileDiff>(entry.clone()).ok())
+        .filter_map(file_change)
         .collect()
+}
+
+/// Decodes one `metadata.files` entry. OpenCode omits `patch` for a file it
+/// reports by counts alone; that entry keeps its counts with an empty patch,
+/// the explicit "no hunks" state, and is never dropped. An entry missing
+/// `file`, status-free counts, or a decodable shape still yields `None`.
+pub(crate) fn file_change(entry: &Value) -> Option<domain::FileDiff> {
+    let mut entry = entry.clone();
+    if let Some(object) = entry.as_object_mut() {
+        object
+            .entry("patch")
+            .or_insert_with(|| Value::String(String::new()));
+    }
+    serde_json::from_value::<domain::FileDiff>(entry).ok()
 }
 
 /// Translates a goal state.

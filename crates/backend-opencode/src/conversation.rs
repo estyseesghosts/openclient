@@ -188,10 +188,11 @@ pub struct ExecuteChildren {
 /// Derives nested calls from execute metadata
 /// (`{toolCalls: [{tool, status, input?}], files?: [{file, status,
 /// patch?}]}`), in order. Rows that do not parse are skipped and
-/// noted, never invented. A file patch attaches to the one derived
-/// child naming that file; with no unambiguous match it becomes a
-/// synthetic `edit` child carrying it as a typed change, so a
-/// patch is never dropped silently.
+/// noted, never invented. `files` never attaches to a child: the
+/// rows carry no call id, so no file can be matched to a call without
+/// guessing. The execute call itself carries every file as its own
+/// change (see `session_values::tool_changes`), and children stay
+/// positional rows with no invented patches.
 pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
     let not_applicable = |diagnostics: Vec<domain::Diagnostic>| ExecuteChildren {
         applicable: false,
@@ -300,7 +301,9 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
             });
         }
     }
-    let derived_count = children.len();
+    // Files are validated, not attached: each entry that does not decode
+    // is noted, and every decodable entry reaches the execute call's own
+    // changes through `tool()`.
     if let Some(files) = files_raw {
         let Some(entries) = files.as_array() else {
             note("execute-files", files);
@@ -310,82 +313,14 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 diagnostics,
             };
         };
-        let mut synthetic_index = 0usize;
         for entry in entries {
-            let Some(entry_object) = entry.as_object() else {
-                note("execute-files", entry);
-                continue;
-            };
-            let Some(file) = entry_object
+            let named = entry
                 .get("file")
                 .and_then(Value::as_str)
-                .filter(|file| !file.is_empty())
-            else {
+                .is_some_and(|file| !file.is_empty());
+            if !named || crate::session_values::file_change(entry).is_none() {
                 note("execute-files", entry);
-                continue;
-            };
-            // An entry that does not decode as a changed file is dropped
-            // with a diagnostic. An entry with an empty patch is counts-only
-            // evidence: there is nothing to attach or synthesise from it.
-            let Ok(change) = serde_json::from_value::<domain::FileDiff>(entry.clone()) else {
-                note("execute-files", entry);
-                continue;
-            };
-            if change.patch.is_empty() {
-                continue;
             }
-            let matches: Vec<usize> = (0..derived_count)
-                .filter(|&index| {
-                    child_input_file(&children[index]) == Some(file)
-                        && children[index].changes.is_empty()
-                })
-                .collect();
-            if matches.len() == 1 && attach_change(&mut children[matches[0]], &change) {
-                continue;
-            }
-            if children.len() >= MAX_EXECUTE_CHILDREN {
-                note("execute-files", entry);
-                continue;
-            }
-            // No unambiguous owner: synthesise an edit child for the
-            // file, after the derived calls, carrying the reported change
-            // as its typed `changes`. Its metadata origin marks it as
-            // synthesised from execute file metadata, not reported
-            // as a call row. Its id uses a `file-` namespace with its
-            // own counter: derived rows keep raw toolCalls indexes
-            // (skipped malformed rows leave gaps), so a
-            // `children.len()`-based `call-` id could collide with a
-            // surviving derived row.
-            children.push(domain::ToolCall {
-                kind: domain::ToolKind::Edit,
-                id: format!("{parent_id}/file-{synthetic_index}"),
-                name: "edit".to_owned(),
-                executed: true,
-                state: domain::ToolState::Completed {
-                    output: None,
-                    input: domain::DataValue::Object(
-                        [(
-                            "filePath".to_owned(),
-                            domain::DataValue::Text(file.to_owned()),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    ),
-                    content: Vec::new(),
-                    metadata: domain::DataValue::Object(
-                        [(
-                            "origin".to_owned(),
-                            domain::DataValue::Text("execute-metadata-file".to_owned()),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    ),
-                },
-                time: domain::ConversationTime::default(),
-                children: Vec::new(),
-                changes: vec![change],
-            });
-            synthetic_index += 1;
         }
     }
     ExecuteChildren {
@@ -393,34 +328,6 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
         children,
         diagnostics,
     }
-}
-
-/// The file path a derived child's input names (`filePath`, else
-/// `path`), when it names one as text.
-fn child_input_file(child: &domain::ToolCall) -> Option<&str> {
-    let input = match &child.state {
-        domain::ToolState::Running { input, .. }
-        | domain::ToolState::Completed { input, .. }
-        | domain::ToolState::Error { input, .. } => input,
-        _ => return None,
-    };
-    let domain::DataValue::Object(fields) = input else {
-        return None;
-    };
-    match fields.get("filePath").or_else(|| fields.get("path")) {
-        Some(domain::DataValue::Text(path)) => Some(path.as_str()),
-        _ => None,
-    }
-}
-
-/// Attaches a file change to the derived child that owns it, when that child
-/// has none yet. The change is typed and is never written into call input.
-fn attach_change(child: &mut domain::ToolCall, change: &domain::FileDiff) -> bool {
-    if !child.changes.is_empty() {
-        return false;
-    }
-    child.changes = vec![change.clone()];
-    true
 }
 
 /// The metadata a settled or running tool state carries, or `Null` when the
@@ -1598,19 +1505,11 @@ mod tests {
             if content == &[domain::ToolContent::Text("script done".to_owned())])
         );
         let children = &host.children;
-        assert_eq!(children.len(), 4);
+        assert_eq!(children.len(), 3);
         let names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
-        assert_eq!(names, ["bash", "edit", "read", "edit"]);
+        assert_eq!(names, ["bash", "edit", "read"]);
         let ids: Vec<&str> = children.iter().map(|child| child.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "call_1/call-0",
-                "call_1/call-1",
-                "call_1/call-2",
-                "call_1/file-0"
-            ]
-        );
+        assert_eq!(ids, ["call_1/call-0", "call_1/call-1", "call_1/call-2"]);
         assert!(matches!(
             &children[0].state,
             domain::ToolState::Completed { .. }
@@ -1619,44 +1518,68 @@ mod tests {
             matches!(&children[2].state, domain::ToolState::Error { error, .. }
             if error.message == "tool failed")
         );
-        // The matched edit's patch is a typed file change, not an input
-        // field: projection builds its DiffPreview from `changes` alone.
-        let domain::DataValue::Object(edit_input) = (match &children[1].state {
-            domain::ToolState::Completed { input, .. } => input,
-            other => panic!("edit child not completed: {other:?}"),
-        }) else {
-            panic!("edit child input is not an object")
+        // Children carry no file changes: the rows name no file identity.
+        assert!(children.iter().all(|child| child.changes.is_empty()));
+        // Every reported file is a change on the execute call, in order.
+        let patches: Vec<&str> = host
+            .changes
+            .iter()
+            .map(|change| change.patch.as_str())
+            .collect();
+        assert_eq!(patches, [patch_lib, patch_other]);
+        let files: Vec<&str> = host
+            .changes
+            .iter()
+            .map(|change| change.file.as_str())
+            .collect();
+        assert_eq!(files, ["src/lib.rs", "src/other.rs"]);
+    }
+
+    #[test]
+    fn two_edits_to_one_file_stay_two_changes_on_the_execute_call() {
+        let first = "@@ -1 +1 @@\n-a\n+b\n";
+        let second = "@@ -5 +5 @@\n-c\n+d\n";
+        let raw = json!({
+            "type": "assistant", "id": "msg_1", "time": {"created": 1},
+            "content": [{
+                "type": "tool", "id": "call_1", "name": "execute", "executed": true,
+                "time": {"created": 1},
+                "state": {
+                    "status": "completed",
+                    "input": {"code": "edit()"},
+                    "metadata": {
+                        "toolCalls": [
+                            {"tool": "edit", "status": "completed", "input": {"filePath": "src/lib.rs"}},
+                            {"tool": "edit", "status": "completed", "input": {"filePath": "src/lib.rs"}}
+                        ],
+                        "files": [
+                            {"file": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1, "patch": first},
+                            {"file": "src/lib.rs", "status": "modified", "additions": 1, "deletions": 1, "patch": second},
+                            {"file": "src/count.rs", "status": "modified", "additions": 2, "deletions": 1}
+                        ]
+                    },
+                    "content": [{"type": "text", "text": "done"}]
+                }
+            }]
+        });
+        let HistoryEntry::Entry(entry) = decode_history_entry(&session(), &raw).unwrap() else {
+            panic!("expected entry")
         };
+        let host = host_tool(&entry);
         assert_eq!(
-            edit_input.get("filePath"),
-            Some(&domain::DataValue::Text("src/lib.rs".to_owned()))
+            host.changes.len(),
+            3,
+            "one FileDiff per metadata.files entry"
         );
-        assert_eq!(children[1].changes[0].patch, patch_lib);
-        assert!(edit_input.get("patchText").is_none());
-        // The unmatched patch became a synthetic edit child.
-        let synthetic = &children[3];
-        assert_eq!(synthetic.name, "edit");
-        let domain::ToolState::Completed {
-            input: synthetic_input,
-            metadata: synthetic_metadata,
-            ..
-        } = &synthetic.state
-        else {
-            panic!("synthetic child not completed")
-        };
-        let domain::DataValue::Object(synthetic_input) = synthetic_input else {
-            panic!("synthetic child input is not an object")
-        };
+        assert_eq!(host.changes[0].patch, first);
+        assert_eq!(host.changes[1].patch, second);
+        assert_eq!(host.changes[2].file, "src/count.rs");
+        assert_eq!(host.changes[2].patch, "", "a count-only entry has no hunks");
         assert_eq!(
-            synthetic_input.get("filePath"),
-            Some(&domain::DataValue::Text("src/other.rs".to_owned()))
+            (host.changes[2].additions, host.changes[2].deletions),
+            (2, 1)
         );
-        assert_eq!(children[3].changes[0].patch, patch_other);
-        assert!(synthetic_input.get("patchText").is_none());
-        assert!(
-            matches!(synthetic_metadata, domain::DataValue::Object(fields)
-            if fields.get("origin") == Some(&domain::DataValue::Text("execute-metadata-file".to_owned())))
-        );
+        assert!(host.children.iter().all(|child| child.changes.is_empty()));
     }
 
     #[test]
@@ -1830,10 +1753,10 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_patch_children_cannot_collide_with_derived_ids() {
+    fn file_entries_never_create_child_rows() {
         // The nameless first row is skipped, so the surviving bash
-        // row keeps its raw index (call-1). The synthetic patch
-        // child lives in the file- namespace and cannot reuse it.
+        // row keeps its raw index (call-1). A valid file entry adds
+        // no row and no diagnostic: it belongs to the execute call.
         let derived = execute_children(
             "call_1",
             &json!({
@@ -1852,8 +1775,12 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), derived.children.len(), "child ids are unique");
         assert!(ids.contains("call_1/call-1"));
-        assert!(ids.contains("call_1/file-0"));
-        assert_eq!(derived.diagnostics.len(), 1);
+        assert_eq!(derived.children.len(), 1);
+        assert!(derived
+            .children
+            .iter()
+            .all(|child| child.changes.is_empty()));
+        assert_eq!(derived.diagnostics.len(), 1, "only the nameless row");
     }
 
     #[test]
