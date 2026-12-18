@@ -747,6 +747,7 @@ mod tests {
             target: tool_target("toolu_1"),
             content: Vec::new(),
             executed: true,
+            summary: None,
         };
         assert!(states.retire_committed(&session, &change));
         let tails = &states.get(&session).expect("live state").tool_tails;
@@ -761,6 +762,7 @@ mod tests {
             target: tool_target("toolu_1"),
             content: Vec::new(),
             executed: true,
+            summary: None,
         };
         assert!(!states.retire_committed(&key(), &change));
         assert!(states.get(&key()).is_none());

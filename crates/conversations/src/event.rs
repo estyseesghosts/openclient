@@ -302,13 +302,11 @@ impl ConversationStore {
                         metadata,
                         changes,
                         title,
-                        summary,
                     } => {
                         let event = ToolEvent::Progress {
                             metadata,
                             changes,
                             title: title.as_deref(),
-                            summary: summary.as_deref(),
                         };
                         let transition = self.apply_tool(target, event)?;
                         self.resolve_tool_transition(transition)
@@ -325,10 +323,12 @@ impl ConversationStore {
                         target,
                         content,
                         executed,
+                        summary,
                     } => {
                         let event = ToolEvent::Succeeded {
                             content,
                             executed: *executed,
+                            summary: summary.as_deref(),
                         };
                         let transition = self.apply_tool(target, event)?;
                         self.resolve_tool_transition(transition)
@@ -338,11 +338,13 @@ impl ConversationStore {
                         error,
                         content,
                         executed,
+                        summary,
                     } => {
                         let event = ToolEvent::Failed {
                             error,
                             content,
                             executed: *executed,
+                            summary: summary.as_deref(),
                         };
                         let transition = self.apply_tool(target, event)?;
                         self.resolve_tool_transition(transition)

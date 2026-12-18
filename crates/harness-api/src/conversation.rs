@@ -678,30 +678,34 @@ pub enum ConversationChange {
     /// Running metadata for a tool, replacing the previous snapshot wholesale.
     /// `changes` is the typed file-change report decoded from the same
     /// metadata; a store applies it only while the tool is running. `title`
-    /// and `summary` are the server's display text, carried here so a settle
-    /// can replace them without a new variant.
+    /// is the server's display text, carried here so a settle can replace it
+    /// without a new variant.
     ToolProgress {
         target: ToolTarget,
         metadata: DataValue,
         changes: Vec<FileDiff>,
         title: Option<String>,
-        summary: Option<String>,
     },
     /// Output from a running tool. Its terminal result supplies canonical output.
     ToolOutputDelta {
         target: ToolTarget,
         delta: String,
     },
+    /// `summary` is the server's one-line result text. `None` keeps the summary
+    /// the tool already has, so a backend without one passes `None`.
     ToolSucceeded {
         target: ToolTarget,
         content: Vec<ToolContent>,
         executed: bool,
+        summary: Option<String>,
     },
+    /// `summary` follows the same rule as `ToolSucceeded`.
     ToolFailed {
         target: ToolTarget,
         error: ContentError,
         content: Vec<ToolContent>,
         executed: bool,
+        summary: Option<String>,
     },
     ToolReplaced {
         target: PartTarget,

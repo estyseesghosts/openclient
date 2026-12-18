@@ -1097,7 +1097,6 @@ pub(crate) fn translate_decoded_event(
                 session_id,
                 domain::ConversationChange::ToolProgress {
                     title: None,
-                    summary: None,
                     target: tool_target(server, session_id, message_id, tool_call_id)?,
                     metadata: data(metadata)?,
                     changes: crate::session_values::tool_changes(metadata),
@@ -1139,7 +1138,6 @@ pub(crate) fn translate_decoded_event(
                     0,
                     domain::ConversationChange::ToolProgress {
                         title: None,
-                        summary: None,
                         target: tool_target(server, session_id, message_id, tool_call_id)?,
                         metadata: data(metadata)?,
                         changes: crate::session_values::tool_changes(metadata),
@@ -1163,6 +1161,7 @@ pub(crate) fn translate_decoded_event(
                     target: tool_target(server, session_id, message_id, tool_call_id)?,
                     content: contents(content.iter().cloned(), envelope.data.get("content")),
                     executed: *executed,
+                    summary: None,
                 },
             )
         }
@@ -1198,7 +1197,6 @@ pub(crate) fn translate_decoded_event(
                     0,
                     domain::ConversationChange::ToolProgress {
                         title: None,
-                        summary: None,
                         target: tool_target(server, session_id, message_id, tool_call_id)?,
                         metadata: data(metadata)?,
                         changes: crate::session_values::tool_changes(metadata),
@@ -1223,6 +1221,7 @@ pub(crate) fn translate_decoded_event(
                     error: error(failure),
                     content: contents(content.iter().cloned(), envelope.data.get("content")),
                     executed: *executed,
+                    summary: None,
                 },
             )
         }

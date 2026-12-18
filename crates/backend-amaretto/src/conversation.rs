@@ -3031,20 +3031,21 @@ impl LiveTranslator {
                     },
                     content,
                     executed: true,
+                    summary: result_summary(payload),
                 }
             } else {
                 ConversationChange::ToolSucceeded {
                     target,
                     content,
                     executed: true,
+                    summary: result_summary(payload),
                 }
             }
         });
-        // The settle carries no changes or display slot, so the file
-        // changes and the server's title and summary ride a progress update
-        // emitted just before the settle, as the opencode adapter does. Nothing
-        // to carry means no extra event.
-        let summary = result_summary(payload);
+        // The settle carries no changes, so the file changes ride a progress
+        // update emitted just before the settle, as the opencode adapter does.
+        // The summary rides the settle itself, so it survives without changes.
+        // Nothing to carry means no extra event.
         let progress = match Self::tool_target(&loc, &payload.tool_call_id) {
             Ok(target) if !changes.is_empty() => Some(checked_server_event(
                 created,
@@ -3058,7 +3059,6 @@ impl LiveTranslator {
                         metadata: result_metadata(payload),
                         changes,
                         title: None,
-                        summary,
                     },
                 )),
             )),
@@ -3904,6 +3904,28 @@ mod tests {
             content_change(&queued[0]),
             ConversationChange::ToolSucceeded { .. }
         ));
+    }
+
+    #[test]
+    fn live_settle_without_diff_keeps_the_server_summary() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        let mut result = tool_result(4, false, "done");
+        result.payload = serde_json::json!({
+            "tool_call_id": "call_1",
+            "name": "execute",
+            "content": "done",
+            "is_error": false,
+            "synthetic": false,
+            "duration_ms": 3,
+            "ui": {"summary": "wrote a.txt", "body_kind": "text", "body": ""}
+        });
+        let settle = translator.translate(&key, &result);
+        let ConversationChange::ToolSucceeded { summary, .. } = content_change(&settle) else {
+            panic!("a result without ui.diff settles directly");
+        };
+        assert_eq!(summary.as_deref(), Some("wrote a.txt"));
     }
 
     fn content_change(event: &ServerEvent) -> &ConversationChange {

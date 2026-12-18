@@ -48,20 +48,21 @@ pub(crate) enum ToolEvent<'a> {
         metadata: &'a DataValue,
         changes: &'a [FileDiff],
         title: Option<&'a str>,
-        summary: Option<&'a str>,
     },
     /// `ToolOutputDelta`: streamed output while running.
     Output { delta: &'a str },
-    /// `ToolSucceeded`: the tool completes.
+    /// `ToolSucceeded`: the tool completes. A `Some` summary replaces the stored one.
     Succeeded {
         content: &'a [ToolContent],
         executed: bool,
+        summary: Option<&'a str>,
     },
-    /// `ToolFailed`: the tool settles as an error.
+    /// `ToolFailed`: the tool settles as an error. Same summary rule as `Succeeded`.
     Failed {
         error: &'a ContentError,
         content: &'a [ToolContent],
         executed: bool,
+        summary: Option<&'a str>,
     },
 }
 
@@ -161,6 +162,10 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
     let name = event.name();
     let state_name = state_label(&tool.state);
     let executed = event.executed();
+    let settle_summary = match &event {
+        ToolEvent::Succeeded { summary, .. } | ToolEvent::Failed { summary, .. } => *summary,
+        _ => None,
+    };
     let current = std::mem::replace(&mut tool.state, ToolState::Unknown(None));
     let (next, transition) = match (current, event) {
         (ToolState::Streaming { .. }, ToolEvent::Called { input: called, .. }) => (
@@ -203,7 +208,6 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
                 metadata: next_metadata,
                 changes,
                 title,
-                summary,
             },
         ) => {
             let metadata_differs = metadata != *next_metadata;
@@ -211,11 +215,9 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
             if changes_differ {
                 tool.changes = changes.to_vec();
             }
-            let display_differs =
-                tool.title.as_deref() != title || tool.summary.as_deref() != summary;
+            let display_differs = tool.title.as_deref() != title;
             if display_differs {
                 tool.title = title.map(str::to_owned);
-                tool.summary = summary.map(str::to_owned);
             }
             let metadata = if metadata_differs {
                 next_metadata.clone()
@@ -317,9 +319,12 @@ fn apply_by_value(tool: &mut ToolCall, event: ToolEvent<'_>) -> ToolTransition {
         }
     };
     tool.state = next;
-    if let Some(executed) = executed {
-        if !matches!(transition, ToolTransition::Dropped(_)) {
+    if !matches!(transition, ToolTransition::Dropped(_)) {
+        if let Some(executed) = executed {
             tool.executed = executed;
+        }
+        if let Some(summary) = settle_summary {
+            tool.summary = Some(summary.to_owned());
         }
     }
     transition

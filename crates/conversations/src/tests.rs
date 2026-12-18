@@ -400,6 +400,7 @@ fn tool_lifecycle_is_applied_in_order() {
                 target: target.clone(),
                 content: vec![ToolContent::Text("file".into())],
                 executed: true,
+                summary: None,
             },
         ),
         (
@@ -685,6 +686,7 @@ fn tool_completion_before_input_finalization_does_not_lose_output() {
                 target: target.clone(),
                 content: vec![ToolContent::Text("done".into())],
                 executed: true,
+                summary: None,
             },
         ))
         .unwrap();
@@ -1079,6 +1081,7 @@ fn a_failed_event_is_not_marked_seen_and_redelivery_applies() {
             target: target.clone(),
             content: vec![ToolContent::Text("file".into())],
             executed: true,
+            summary: None,
         },
     );
     assert!(matches!(
@@ -1547,6 +1550,7 @@ fn settle_after_streaming_keeps_parsed_input() {
                 target: target.clone(),
                 content: vec![ToolContent::Text("ok".into())],
                 executed: true,
+                summary: None,
             },
         ))
         .unwrap();
@@ -1576,6 +1580,7 @@ fn settle_after_streaming_keeps_unparseable_input_as_text() {
                 target: target.clone(),
                 content: Vec::new(),
                 executed: true,
+                summary: None,
             },
         ))
         .unwrap();
@@ -1599,6 +1604,7 @@ fn completed_to_running_is_dropped_with_a_diagnostic() {
                 target: target.clone(),
                 content: Vec::new(),
                 executed: true,
+                summary: None,
             },
         ))
         .unwrap();
@@ -1634,6 +1640,7 @@ fn input_delta_after_completed_is_dropped_with_a_diagnostic() {
                 target: target.clone(),
                 content: Vec::new(),
                 executed: true,
+                summary: None,
             },
         ))
         .unwrap();
@@ -1675,6 +1682,7 @@ fn output_delta_after_error_is_dropped_with_a_diagnostic() {
                 },
                 content: Vec::new(),
                 executed: true,
+                summary: None,
             },
         ))
         .unwrap();
