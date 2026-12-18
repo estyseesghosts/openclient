@@ -1759,8 +1759,11 @@ fn mcp_status(payload: &McpServerStatePayload) -> McpStatus {
 /// entry share one identity and the commit replaces it in place. Cores that
 /// predate the field send no id; their streamed tool keeps a block-scoped
 /// placeholder, which the committed entry replaces by identity.
-fn ordinal_part(ordinal: u64) -> PartId {
-    PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
+/// Amaretto names a block by its message and its IR block index (Z1). The
+/// index is the wire position, so it does not move when an earlier block is
+/// absent from a later snapshot the way a per-kind ordinal does.
+fn block_part(message: &MessageId, block_index: u32) -> Result<PartId, identity::IdentityError> {
+    PartId::try_new(format!("{}/block/{block_index}", message.native()))
 }
 
 fn streamed_tool_native(tool_call_id: Option<&str>, block_index: u32) -> String {
@@ -2154,9 +2157,10 @@ impl LiveTranslator {
                     TextKind::Reasoning
                 };
                 let ordinal = stream.part_ordinal(block_index, kind == TextKind::Reasoning);
-                let Ok(target) =
-                    PartTarget::new(item, Some(message.clone()), ordinal_part(ordinal), ordinal)
-                else {
+                let Ok(part) = block_part(&message, block_index) else {
+                    return checked_server_event(None, ServerChange::Other, None);
+                };
+                let Ok(target) = PartTarget::new(item, Some(message.clone()), part, ordinal) else {
                     return checked_server_event(None, ServerChange::Other, None);
                 };
                 let mut changes = Vec::new();
@@ -2301,12 +2305,12 @@ impl LiveTranslator {
                     };
                     let ordinal =
                         stream.part_ordinal(block.block_index, kind == TextKind::Reasoning);
-                    let Ok(target) = PartTarget::new(
-                        item.clone(),
-                        Some(message.clone()),
-                        ordinal_part(ordinal),
-                        ordinal,
-                    ) else {
+                    let Ok(part) = block_part(&message, block.block_index) else {
+                        continue;
+                    };
+                    let Ok(target) =
+                        PartTarget::new(item.clone(), Some(message.clone()), part, ordinal)
+                    else {
                         continue;
                     };
                     changes.push(ConversationChange::TextStarted {
@@ -4992,6 +4996,46 @@ mod identified_streaming_tests {
     }
 
     #[test]
+    fn a_block_keeps_its_part_id_when_an_earlier_block_is_absent() {
+        let session = session();
+        let mut full = LiveTranslator::default();
+        full.translate_live(&session, stream_start(Some("msg_1")));
+        for (index, kind, text) in [(0, "text", "a"), (1, "thinking", "b")] {
+            let event = full.translate_live(&session, delta(index, kind, text, None));
+            drained(&mut full, event);
+        }
+        let event = full.translate_live(&session, delta(2, "text", "c", None));
+        let full_changes = drained(&mut full, event);
+
+        // An attach that never saw blocks 0 and 1: block 2 is the first text
+        // part it knows about, so its per-kind ordinal restarts at 0.
+        let mut attached = LiveTranslator::default();
+        attached.translate_live(&session, stream_start(Some("msg_1")));
+        let event = attached.translate_live(&session, delta(2, "text", "c", None));
+        let attached_changes = drained(&mut attached, event);
+
+        let identity_of = |changes: &[ConversationChange]| {
+            changes
+                .iter()
+                .find_map(|change| match change {
+                    ConversationChange::TextStarted { target, .. }
+                    | ConversationChange::TextDelta { target, .. } => {
+                        Some((target.part().clone(), target.ordinal()))
+                    }
+                    _ => None,
+                })
+                .expect("a text change")
+        };
+        let (full_part, full_ordinal) = identity_of(&full_changes);
+        let (attached_part, attached_ordinal) = identity_of(&attached_changes);
+        assert_eq!(
+            full_part, attached_part,
+            "the block's identity is its index"
+        );
+        assert_eq!((full_ordinal, attached_ordinal), (1, 0));
+    }
+
+    #[test]
     fn thinking_after_text_starts_its_own_kind_ordinal() {
         let session = session();
         let mut translator = LiveTranslator::default();
@@ -5317,7 +5361,7 @@ mod stream_identity_tests {
                     target: PartTarget::new(
                         item.clone(),
                         Some(message.clone()),
-                        ordinal_part(0),
+                        block_part(&message, 0).expect("valid part id"),
                         0
                     )
                     .expect("same session"),
@@ -5327,7 +5371,7 @@ mod stream_identity_tests {
                     target: PartTarget::new(
                         item.clone(),
                         Some(message.clone()),
-                        ordinal_part(0),
+                        block_part(&message, 0).expect("valid part id"),
                         0
                     )
                     .expect("same session"),
