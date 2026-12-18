@@ -609,6 +609,7 @@ pub fn script_call_result_event(
                 summary: "ok".to_owned(),
                 body_kind: "none".to_owned(),
                 body: String::new(),
+                diff: Vec::new(),
             },
         },
     )
@@ -695,6 +696,7 @@ pub fn tool_result_event(seq: i64, tool_call_id: &str, name: &str, content: &str
                 summary: "ok".to_owned(),
                 body_kind: "none".to_owned(),
                 body: String::new(),
+                diff: Vec::new(),
             },
         },
     )
