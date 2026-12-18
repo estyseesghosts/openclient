@@ -844,6 +844,7 @@ async fn attach_mid_stream_then_stream_reset_replaces_the_snapshot() {
             block_type: "text".to_owned(),
             text: "first attempt".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
 
@@ -861,6 +862,7 @@ async fn attach_mid_stream_then_stream_reset_replaces_the_snapshot() {
             block_type: "text".to_owned(),
             text: "second".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     for _ in 0..3 {
@@ -932,6 +934,7 @@ async fn unknown_event_oversized_live_and_error_frame() {
             block_type: "text".to_owned(),
             text: "a".repeat(300 * 1024),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     let live_frame = client.next("oversized live").await;
@@ -1008,6 +1011,7 @@ async fn replay_plus_live_interleaving_then_disconnect_reconnect_replay_window()
             block_type: "text".to_owned(),
             text: "while gone".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
 

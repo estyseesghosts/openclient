@@ -1122,6 +1122,7 @@ mod tests {
                     block_type: "text".to_owned(),
                     text: "t".to_owned(),
                     tool_name: None,
+                    tool_call_id: None,
                 })
                 .collect(),
             tools: (0..100u32)
@@ -1158,6 +1159,7 @@ mod tests {
                 block_type: "text".to_owned(),
                 text: text.to_owned(),
                 tool_name: None,
+                tool_call_id: None,
             })
         };
         update_shared(&shared, &delta("attempt one"));

@@ -355,6 +355,9 @@ pub struct AmarettoConnection {
     /// for a failed compaction. Shared with the live event
     /// source, which is where that frame arrives.
     pub(crate) compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
+    /// Live state of each session's latest attach snapshot, drained by the
+    /// live event source so a stream already in flight seeds its parts.
+    pub(crate) stream_seeds: Arc<Mutex<HashMap<String, amaretto_proto::live::LiveState>>>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -476,6 +479,7 @@ impl AmarettoConnection {
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
+            stream_seeds: Arc::new(Mutex::new(HashMap::new())),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -506,6 +510,7 @@ impl AmarettoConnection {
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
+            stream_seeds: Arc::new(Mutex::new(HashMap::new())),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -862,6 +867,12 @@ impl AmarettoConnection {
             .request_typed(amaretto_proto::client::SESSION_ATTACH, Some(sid), body)
             .await?;
         transport.note_attach(sid, &attach)?;
+        self.stream_seeds
+            .lock()
+            .map_err(|_| {
+                BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
+            })?
+            .insert(sid.to_owned(), attach.live.clone());
         // A poisoned attached lock must fail loudly: silently
         // skipping the insert leaves the session unregistered
         // for every later reconnect while looking attached now.
@@ -1508,6 +1519,8 @@ struct LiveEvents {
     /// live compaction.failed frame can settle (drop) the entry
     /// it finished: no committed event ever lands for a failure.
     compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
+    /// Attach snapshots' live state, shared with the connection.
+    stream_seeds: Arc<Mutex<HashMap<String, amaretto_proto::live::LiveState>>>,
 }
 
 impl LiveEvents {
@@ -1791,6 +1804,23 @@ impl LiveEvents {
 impl EventSource for LiveEvents {
     fn next(&mut self) -> harness_api::NextEvent<'_> {
         Box::pin(async move {
+            // Seeds from attaches since the last read go first, so a stream
+            // already in flight at attach has its parts before its deltas.
+            let seeded = match self.stream_seeds.lock() {
+                Ok(mut seeds) => std::mem::take(&mut *seeds),
+                Err(_) => {
+                    return Some(Err(BackendError::new(
+                        ErrorKind::Transport,
+                        "amaretto connection lock poisoned",
+                    )))
+                }
+            };
+            for (sid, live) in seeded {
+                if let Ok(key) = self.session_key(&sid) {
+                    let events = self.translator.seed_stream(&key, &live);
+                    self.pending.extend(events);
+                }
+            }
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
             }
@@ -1903,6 +1933,7 @@ impl SessionBackend for AmarettoConnection {
                 pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
                 compact_requests: Arc::clone(&self.compact_requests),
+                stream_seeds: Arc::clone(&self.stream_seeds),
             }) as Box<dyn EventSource>)
         })
     }
@@ -3138,6 +3169,7 @@ mod tests {
             pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
+            stream_seeds: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -3378,33 +3410,13 @@ mod tests {
                 session: session.clone(),
                 turn: turn.clone(),
             },
-            ServerChange::LiveTextDelta {
-                session: session.clone(),
-                turn: turn.clone(),
-                block_index: 0,
-                kind: harness_api::TextKind::Reasoning,
-                delta: "why".to_owned(),
-            },
-            ServerChange::LiveTextDelta {
-                session: session.clone(),
-                turn: turn.clone(),
-                block_index: 1,
-                kind: harness_api::TextKind::Answer,
-                delta: "Hel".to_owned(),
-            },
-            ServerChange::LiveToolInputDelta {
-                session: session.clone(),
-                turn: turn.clone(),
-                block_index: 2,
-                tool_name: Some("read_file".to_owned()),
-                delta: "{\"pa".to_owned(),
-            },
-            ServerChange::LiveToolOutput {
-                session: session.clone(),
-                turn: turn.clone(),
-                tool_call_id: "call_1".to_owned(),
-                delta: "line\n".to_owned(),
-            },
+            // Streamed content rides in the content update of an Other
+            // change; the test reads only the primary change.
+            ServerChange::Other,
+            ServerChange::Other,
+            ServerChange::Other,
+            // No committed entry has named call_1, so its output waits.
+            ServerChange::Other,
             ServerChange::LiveTaskActivity {
                 session: session.clone(),
                 turn: turn.clone(),
@@ -3415,23 +3427,11 @@ mod tests {
                 session: session.clone(),
                 turn: turn.clone(),
             },
-            ServerChange::LiveTextDelta {
-                session: session.clone(),
-                turn: turn.clone(),
-                block_index: 1,
-                kind: harness_api::TextKind::Answer,
-                delta: "Hello".to_owned(),
-            },
+            ServerChange::Other,
             ServerChange::SessionIdle {
                 session: session.clone(),
             },
-            ServerChange::LiveTextDelta {
-                session,
-                turn: None,
-                block_index: 1,
-                kind: harness_api::TextKind::Answer,
-                delta: "late".to_owned(),
-            },
+            ServerChange::Other,
         ];
         assert_eq!(changes, expected);
         assert!(
@@ -3454,14 +3454,8 @@ mod tests {
             events
                 .translate(live(serde_json::json!({"kind": "stream.delta", "block_index": 0, "block_type": "text", "text": "hi"})))
                 .change,
-            ServerChange::LiveTextDelta {
-                session: session.clone(),
-                turn: None,
-                block_index: 0,
-                kind: harness_api::TextKind::Answer,
-                delta: "hi".to_owned(),
-            },
-            "a delta before any turn-started carries no invented turn"
+            ServerChange::Other,
+            "a delta before any turn-started is content with no invented turn"
         );
         assert_eq!(
             events
@@ -3774,6 +3768,7 @@ mod tests {
                 block_type: "text".to_owned(),
                 text: "partial".to_owned(),
                 tool_name: None,
+                tool_call_id: None,
             },
         );
         // The reader folds asynchronously; poll the cache until

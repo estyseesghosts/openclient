@@ -93,9 +93,11 @@ scrolls up.
   kept behind a single function, flagged and tested. It breaks on attach
   mid-stream and on core restart, which is why Z1 is required rather than
   nice to have.
-- `block_index` must equal the block's index in the committed IR content
-  array, because the wire adapter emits the provider's own index. Z1
-  documents the guarantee. Without it, folding by position is the same
+- `block_index` is the block's IR position on amaretto's wire, which Z1
+  guarantees. The adapter maps it to the store's per-kind ordinal (answer and
+  reasoning counted separately, in block order), the same convention opencode
+  uses. Opaque part ids (A2) will replace ordinals as identity. Without the
+  Z1 guarantee, folding by position is the same
   positional guess this decision removes.
 - The runtime loses state instead of gaining it: `LiveState`'s blocks, tails
   and command outputs are deleted, and `retire_committed` goes with them.
@@ -149,7 +151,8 @@ additions stay valid either way, because they are additive.
   why.
 - Amaretto's wire tests for `message_id` and `block_index`: `stream.start`
   and `assistant-message` carry the same `message_id`; a `stream.delta`'s
-  `block_index` equals the block's index in the committed IR `content`; an
+  `block_index` equals the block's IR index in the committed `content`, and
+  each streamed part's per-kind ordinal equals the committed part's; an
   attach mid-stream, whose snapshot has no `stream.start`, still reconciles
   without duplicate rows.
 - Contract tests in openclient: no producer of `LiveTextDelta`,

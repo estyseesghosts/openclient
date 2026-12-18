@@ -67,6 +67,7 @@ use harness_api::McpStatus;
 use harness_api::MessageId;
 use harness_api::NativeEventId;
 use harness_api::ObservedModel;
+use harness_api::PartTarget;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionStatus;
@@ -397,14 +398,10 @@ fn entry(
     event: &Event,
     content: EntryContent,
 ) -> ConversationEntry {
-    let native = if MessageId::try_new(session.clone(), native.clone()).is_ok() {
-        native
-    } else {
-        format!("event-{}", event.seq)
-    };
-    let message =
-        MessageId::try_new(session.clone(), native.clone()).expect("fallback native id is valid");
-    let item = ItemId::try_new(session.clone(), None, native).expect("fallback native id is valid");
+    let (item, message) = assistant_ids(session, &native).unwrap_or_else(|| {
+        assistant_ids(session, &format!("event-{}", event.seq))
+            .expect("fallback native id is valid")
+    });
     ConversationEntry::new(
         item,
         Some(message),
@@ -1690,6 +1687,80 @@ pub(crate) struct LiveTranslator {
     /// a bare id would let one session's prompt overwrite another's
     /// and a resolution could emit the wrong replied kind.
     prompts: HashMap<(String, String), amaretto_proto::client::PromptKind>,
+    /// The in-flight streamed response per session native id, opened by
+    /// stream.start (or by the first delta of an unannounced stream) and
+    /// closed by its committed assistant-message or its reset.
+    streams: HashMap<String, InFlight>,
+    /// Counts provisional stream identities so each unannounced stream
+    /// gets its own id.
+    provisional_streams: u64,
+}
+
+/// One streamed response in flight: the ids its parts and its committed
+/// entry share, and which blocks already have an open part.
+struct InFlight {
+    item: ItemId,
+    message: MessageId,
+    opened: HashSet<u32>,
+    /// Per-kind part ordinal assigned to each text or thinking block.
+    part_ordinals: HashMap<u32, u64>,
+    /// Next per-kind ordinal, indexed by `reasoning as usize`.
+    kind_counts: [u64; 2],
+}
+
+impl InFlight {
+    /// The store numbers answer and reasoning parts separately, so a block's
+    /// part ordinal is its position among blocks of its own kind in first-seen
+    /// order. The content index is not that ordinal: a thinking block after a
+    /// text block would otherwise leave a gap the store pads with unknown parts.
+    fn part_ordinal(&mut self, block_index: u32, reasoning: bool) -> u64 {
+        if let Some(ordinal) = self.part_ordinals.get(&block_index) {
+            return *ordinal;
+        }
+        let counter = &mut self.kind_counts[usize::from(reasoning)];
+        let ordinal = *counter;
+        *counter += 1;
+        self.part_ordinals.insert(block_index, ordinal);
+        ordinal
+    }
+}
+
+/// The message identity of one streamed response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamIdentity {
+    /// The core named the message; the committed entry carries the same id.
+    Declared(String),
+    /// The core did not name the message yet. The stream lives under this
+    /// provisional native id until the session's next assistant-message.
+    Provisional(String),
+}
+
+/// Decides the message identity of one streamed response.
+///
+/// This is the temporary compromise from the plan (ADR-0007, Z1). A core
+/// that predates message identity sends stream.start without a message_id,
+/// so the stream is held under a provisional id, and the next committed
+/// assistant-message of the session names its message, which replaces the
+/// provisional parts. The Z1 message_id replaces this fallback; nothing
+/// else in the adapter may assume that ordering.
+fn stream_identity(
+    session: &SessionKey,
+    message_id: Option<&str>,
+    provisional_seq: u64,
+) -> StreamIdentity {
+    match message_id {
+        Some(id) if assistant_ids(session, id).is_some() => StreamIdentity::Declared(id.to_owned()),
+        _ => StreamIdentity::Provisional(format!("stream-{provisional_seq}")),
+    }
+}
+
+/// The item and message ids of an assistant entry with native id `native`.
+/// Committed assistant-message events and streamed parts both derive their
+/// ids here, so a streamed entry and its committed entry share them.
+fn assistant_ids(session: &SessionKey, native: &str) -> Option<(ItemId, MessageId)> {
+    let message = MessageId::try_new(session.clone(), native).ok()?;
+    let item = ItemId::try_new(session.clone(), None, native).ok()?;
+    Some((item, message))
 }
 
 impl LiveTranslator {
@@ -1711,34 +1782,26 @@ impl LiveTranslator {
         self.turns.get(sid).cloned()
     }
 
-    /// Translates one ephemeral live frame into its neutral live event.
-    ///
-    /// Live frames carry no message, part, or turn identity, so none of
-    /// these become transcript content (docs/backend-amaretto/02-live-state.md):
-    /// each maps to an ephemeral ServerChange a live region renders until
-    /// the committed entry replaces it. The running turn is attached when
-    /// a turn-started event named one; after attaching mid-turn it is None
-    /// rather than invented. Mapping by variant:
+    /// Translates one ephemeral live frame. Streamed content becomes
+    /// identified transcript changes keyed by the stream's message id
+    /// (ADR-0007), so the committed entry replaces it in place:
     ///
     /// - activity: LiveActivity (None clears the line).
-    /// - stream.start: LiveStreamStarted.
-    /// - stream.reset: LiveStreamReset (discard blocks since the start).
-    /// - stream.delta with block type text: LiveTextDelta (answer).
-    /// - stream.delta with block type thinking: LiveTextDelta (reasoning).
-    /// - stream.delta with block type tool_use: LiveToolInputDelta, whose
-    ///   text is partial tool input; there is no live tool-finished frame,
-    ///   so the committed tool events settle the call.
-    /// - stream.delta with any other block type: Other. No neutral kind
-    ///   renders it; the adapter fold still tracks it and the committed
-    ///   assistant entry carries it canonically, so the content is not lost.
-    /// - tool.output: LiveToolOutput under its native tool call id.
+    /// - stream.start: opens the in-flight message; LiveStreamStarted.
+    /// - stream.reset: removes the in-flight parts; LiveStreamReset.
+    /// - stream.delta text / thinking: TextStarted then TextDelta, answer
+    ///   or reasoning, at part ordinal block_index.
+    /// - stream.delta tool_use: ToolInputStarted then ToolInputDelta.
+    /// - stream.delta with any other block type: Other. The committed
+    ///   assistant entry carries it canonically.
+    /// - tool.output: ToolOutputDelta under its tool call id, once the
+    ///   committed entry has named the tool.
     /// - task.activity: LiveTaskActivity (None clears the task line).
     /// - compaction.started / compaction.failed: the existing compaction
     ///   changes, settled by the committed compaction event.
     ///
-    /// No live variant carries usage, so there is no live usage update:
-    /// usage arrives only on the committed assistant entry.
-    pub(crate) fn translate_live(&self, session: &SessionKey, frame: LiveFrame) -> ServerEvent {
+    /// Changes beyond the first are queued behind this event.
+    pub(crate) fn translate_live(&mut self, session: &SessionKey, frame: LiveFrame) -> ServerEvent {
         let sid = session.session().clone();
         let turn = self.current_turn(session.session().as_str());
         let plain = |change: ServerChange| checked_server_event(None, change, None);
@@ -1748,45 +1811,55 @@ impl LiveTranslator {
                 turn,
                 text,
             }),
-            LiveFrame::StreamStart { .. } => {
+            LiveFrame::StreamStart { message_id } => {
+                if let Some((item, message)) = self.open_stream(session, message_id.as_deref()) {
+                    let removal = Self::stream_update(
+                        session,
+                        &message,
+                        ConversationChange::EntryRemoved(item),
+                    );
+                    self.pending.push_back(removal);
+                }
                 plain(ServerChange::LiveStreamStarted { session: sid, turn })
             }
-            LiveFrame::StreamReset => plain(ServerChange::LiveStreamReset { session: sid, turn }),
+            LiveFrame::StreamReset => {
+                if let Some(stream) = self.streams.remove(session.session().as_str()) {
+                    let removal = Self::stream_update(
+                        session,
+                        &stream.message,
+                        ConversationChange::EntryRemoved(stream.item),
+                    );
+                    self.pending.push_back(removal);
+                }
+                plain(ServerChange::LiveStreamReset { session: sid, turn })
+            }
             LiveFrame::StreamDelta {
                 block_index,
                 block_type,
                 text,
                 tool_name,
-            } => match block_type.as_str() {
-                "text" => plain(ServerChange::LiveTextDelta {
-                    session: sid,
-                    turn,
-                    block_index,
-                    kind: TextKind::Answer,
-                    delta: text,
-                }),
-                "thinking" => plain(ServerChange::LiveTextDelta {
-                    session: sid,
-                    turn,
-                    block_index,
-                    kind: TextKind::Reasoning,
-                    delta: text,
-                }),
-                "tool_use" => plain(ServerChange::LiveToolInputDelta {
-                    session: sid,
-                    turn,
-                    block_index,
-                    tool_name,
-                    delta: text,
-                }),
-                _ => plain(ServerChange::Other),
-            },
-            LiveFrame::ToolOutput { tool_call_id, data } => plain(ServerChange::LiveToolOutput {
-                session: sid,
-                turn,
-                tool_call_id,
-                delta: data,
-            }),
+                tool_call_id: _,
+            } => self.stream_delta(session, block_index, &block_type, text, tool_name),
+            LiveFrame::ToolOutput { tool_call_id, data } => {
+                let key = (session.session().as_str().to_owned(), tool_call_id.clone());
+                let Some(loc) = self.tools.get(&key) else {
+                    // The committed entry has not named this tool yet; the
+                    // committed tool events settle it, so no live change.
+                    return plain(ServerChange::Other);
+                };
+                let message = loc.message.clone();
+                let Ok(target) = Self::tool_target(loc, &tool_call_id) else {
+                    return plain(ServerChange::Other);
+                };
+                self.stream_changes(
+                    session,
+                    &message,
+                    vec![ConversationChange::ToolOutputDelta {
+                        target,
+                        delta: data,
+                    }],
+                )
+            }
             LiveFrame::TaskActivity { task, text } => plain(ServerChange::LiveTaskActivity {
                 session: sid,
                 turn,
@@ -1803,6 +1876,235 @@ impl LiveTranslator {
                 input: None,
             }),
         }
+    }
+
+    /// Opens the session's in-flight stream. Returns the ids of the stream
+    /// it replaces, when one was still open, so its parts can be removed.
+    fn open_stream(
+        &mut self,
+        session: &SessionKey,
+        message_id: Option<&str>,
+    ) -> Option<(ItemId, MessageId)> {
+        let identity = stream_identity(session, message_id, self.provisional_streams);
+        let native = match identity {
+            StreamIdentity::Declared(native) => native,
+            StreamIdentity::Provisional(native) => {
+                self.provisional_streams += 1;
+                native
+            }
+        };
+        let (item, message) =
+            assistant_ids(session, &native).expect("stream identity names a valid message");
+        self.streams
+            .insert(
+                session.session().as_str().to_owned(),
+                InFlight {
+                    item: item.clone(),
+                    message: message.clone(),
+                    opened: HashSet::new(),
+                    part_ordinals: HashMap::new(),
+                    kind_counts: [0; 2],
+                },
+            )
+            .map(|previous| (previous.item, previous.message))
+    }
+
+    /// Folds one streamed block delta into the in-flight message's part.
+    /// A delta with no open stream opens an unannounced one.
+    fn stream_delta(
+        &mut self,
+        session: &SessionKey,
+        block_index: u32,
+        block_type: &str,
+        text: String,
+        tool_name: Option<String>,
+    ) -> ServerEvent {
+        let key = session.session().as_str().to_owned();
+        if !self.streams.contains_key(&key) {
+            self.open_stream(session, None);
+        }
+        let Some(stream) = self.streams.get_mut(&key) else {
+            return checked_server_event(None, ServerChange::Other, None);
+        };
+        let first = stream.opened.insert(block_index);
+        let (item, message) = (stream.item.clone(), stream.message.clone());
+        let changes = match block_type {
+            "text" | "thinking" => {
+                let kind = if block_type == "text" {
+                    TextKind::Answer
+                } else {
+                    TextKind::Reasoning
+                };
+                let ordinal = stream.part_ordinal(block_index, kind == TextKind::Reasoning);
+                let Ok(target) = PartTarget::new(item, Some(message.clone()), ordinal) else {
+                    return checked_server_event(None, ServerChange::Other, None);
+                };
+                let mut changes = Vec::new();
+                if first {
+                    changes.push(ConversationChange::TextStarted {
+                        target: target.clone(),
+                        kind,
+                    });
+                }
+                changes.push(ConversationChange::TextDelta {
+                    target,
+                    kind,
+                    delta: text,
+                });
+                changes
+            }
+            "tool_use" => {
+                let name = tool_name.unwrap_or_default();
+                // The wire delta names no tool call id, so the streamed tool
+                // is keyed by its block; the committed entry replaces it.
+                let Ok(target) =
+                    ToolTarget::new(item, message.clone(), format!("stream-tool-{block_index}"))
+                else {
+                    return checked_server_event(None, ServerChange::Other, None);
+                };
+                let mut changes = Vec::new();
+                if first {
+                    changes.push(ConversationChange::ToolInputStarted {
+                        target: target.clone(),
+                        name: canonical_name(&name),
+                        kind: tool_kind(&name),
+                    });
+                }
+                changes.push(ConversationChange::ToolInputDelta {
+                    target,
+                    delta: text,
+                });
+                changes
+            }
+            _ => return checked_server_event(None, ServerChange::Other, None),
+        };
+        self.stream_changes(session, &message, changes)
+    }
+
+    /// Turns streamed changes into one event, queueing the rest in order.
+    fn stream_changes(
+        &mut self,
+        session: &SessionKey,
+        message: &MessageId,
+        changes: Vec<ConversationChange>,
+    ) -> ServerEvent {
+        let mut events = changes
+            .into_iter()
+            .map(|change| Self::stream_update(session, message, change));
+        let first = events
+            .next()
+            .unwrap_or_else(|| checked_server_event(None, ServerChange::Other, None));
+        self.pending.extend(events);
+        first
+    }
+
+    /// One streamed content change, which changes no usage figure and has no
+    /// event sequence to dedupe on: live frames carry none.
+    fn stream_update(
+        session: &SessionKey,
+        message: &MessageId,
+        change: ConversationChange,
+    ) -> ServerEvent {
+        let message = identity::MessageId::try_new(message.native()).unwrap_or_else(|_| {
+            identity::MessageId::try_new("event").expect("fallback id is valid")
+        });
+        let outcome = ConversationEvent::new(None, change)
+            .map(Some)
+            .map_err(|error| ContentUpdateError::new(error.to_string()));
+        let update = checked_content_update(session.session().clone(), message, true, outcome);
+        checked_server_event(None, ServerChange::Other, Some(update))
+    }
+
+    /// Closes the session's in-flight stream at its committed entry. Returns
+    /// the stream's ids only when they differ from the committed item: the
+    /// commit replaces the stream's parts in place when the ids match, and
+    /// otherwise its provisional parts must be removed.
+    fn close_stream_at_commit(
+        &mut self,
+        session: &SessionKey,
+        committed: &ItemId,
+    ) -> Option<(ItemId, MessageId)> {
+        let stream = self.streams.remove(session.session().as_str())?;
+        (stream.item != *committed).then_some((stream.item, stream.message))
+    }
+
+    /// Seeds in-flight parts from an attach snapshot's live state, for a
+    /// stream this translator never saw start (attach mid-stream). The
+    /// snapshot's blocks are whole text, so they land as finalized parts,
+    /// which replace rather than append: seeding is idempotent. Nothing is
+    /// seeded over a stream already open for the session.
+    pub(crate) fn seed_stream(
+        &mut self,
+        session: &SessionKey,
+        live: &amaretto_proto::live::LiveState,
+    ) -> Vec<ServerEvent> {
+        let key = session.session().as_str().to_owned();
+        if self.streams.contains_key(&key) || (live.message_id.is_none() && live.blocks.is_empty())
+        {
+            return Vec::new();
+        }
+        self.open_stream(session, live.message_id.as_deref());
+        let Some(stream) = self.streams.get_mut(&key) else {
+            return Vec::new();
+        };
+        let (item, message) = (stream.item.clone(), stream.message.clone());
+        let mut changes = Vec::new();
+        let mut opened = HashSet::new();
+        for block in &live.blocks {
+            match block.block_type.as_str() {
+                "text" | "thinking" => {
+                    let kind = if block.block_type == "text" {
+                        TextKind::Answer
+                    } else {
+                        TextKind::Reasoning
+                    };
+                    let ordinal =
+                        stream.part_ordinal(block.block_index, kind == TextKind::Reasoning);
+                    let Ok(target) = PartTarget::new(item.clone(), Some(message.clone()), ordinal)
+                    else {
+                        continue;
+                    };
+                    changes.push(ConversationChange::TextStarted {
+                        target: target.clone(),
+                        kind,
+                    });
+                    changes.push(ConversationChange::TextFinalized {
+                        target,
+                        kind,
+                        text: block.text.clone(),
+                    });
+                    opened.insert(block.block_index);
+                }
+                "tool_use" => {
+                    let name = block.tool_name.clone().unwrap_or_default();
+                    let Ok(target) = ToolTarget::new(
+                        item.clone(),
+                        message.clone(),
+                        format!("stream-tool-{}", block.block_index),
+                    ) else {
+                        continue;
+                    };
+                    changes.push(ConversationChange::ToolInputStarted {
+                        target: target.clone(),
+                        name: canonical_name(&name),
+                        kind: tool_kind(&name),
+                    });
+                    changes.push(ConversationChange::ToolInputFinalized {
+                        target,
+                        text: block.text.clone(),
+                    });
+                    opened.insert(block.block_index);
+                }
+                _ => {}
+            }
+        }
+        if let Some(stream) = self.streams.get_mut(&key) {
+            stream.opened.extend(opened);
+        }
+        changes
+            .into_iter()
+            .map(|change| Self::stream_update(session, &message, change))
+            .collect()
     }
 
     /// Translates one view frame (the renderable output of a core command).
@@ -1902,6 +2204,18 @@ impl LiveTranslator {
         event: &Event,
         entry: ConversationEntry,
     ) -> ContentUpdate {
+        self.entry_update_with(session, event, entry, ConversationChange::EntryStarted)
+    }
+
+    /// Wraps a whole entry in the change `wrap` names: EntryStarted for a
+    /// new entry, EntryReplaced for one that streamed parts already occupy.
+    fn entry_update_with(
+        &self,
+        session: &SessionKey,
+        event: &Event,
+        entry: ConversationEntry,
+        wrap: fn(ConversationEntry) -> ConversationChange,
+    ) -> ContentUpdate {
         let message = entry.message().cloned().unwrap_or_else(|| {
             MessageId::from_upstream(
                 session.clone(),
@@ -1909,12 +2223,7 @@ impl LiveTranslator {
                     .expect("fallback id is valid"),
             )
         });
-        Self::content_update(
-            session,
-            event,
-            message,
-            ConversationChange::EntryStarted(entry),
-        )
+        Self::content_update(session, event, message, wrap(entry))
     }
 
     fn tool_target(loc: &ToolLoc, native: &str) -> Result<ToolTarget, String> {
@@ -1994,7 +2303,26 @@ impl LiveTranslator {
                 };
                 let entry = assistant_entry(session, event, &payload);
                 self.register_assistant(session, &entry);
-                let update = self.entry_update(session, event, entry);
+                let superseded = self.close_stream_at_commit(session, entry.item());
+                let update = self.entry_update_with(
+                    session,
+                    event,
+                    entry,
+                    ConversationChange::EntryReplaced,
+                );
+                if let Some((item, message)) = superseded {
+                    let removal = Self::content_update(
+                        session,
+                        event,
+                        message,
+                        ConversationChange::EntryRemoved(item),
+                    );
+                    self.pending.push_back(checked_server_event(
+                        None,
+                        ServerChange::Other,
+                        Some(removal),
+                    ));
+                }
                 checked_server_event(created, ServerChange::Other, Some(update))
             }
             amaretto_proto::events::TOOL_STARTED => {
@@ -3630,6 +3958,7 @@ mod identified_streaming_tests {
             block_type: block_type.to_owned(),
             text: text.to_owned(),
             tool_name: tool.map(str::to_owned),
+            tool_call_id: None,
         }
     }
 
@@ -3683,56 +4012,97 @@ mod identified_streaming_tests {
     }
 
     #[test]
-    #[ignore = "B1: pending implementation"]
     fn thinking_and_text_deltas_become_identified_parts() {
         let session = session();
-        let item = item_of(&session, "msg_1");
-        let message = message_of(&session, "msg_1");
         let mut translator = LiveTranslator::default();
         let start = translator.translate_live(&session, stream_start(Some("msg_1")));
         assert!(drained(&mut translator, start).is_empty());
 
-        let thinking = translator.translate_live(&session, delta(0, "thinking", "why", None));
+        // The store numbers answer and reasoning parts separately, so a part's
+        // ordinal is its position among blocks of its own kind in block order.
+        let mut streamed = Vec::new();
+        for frame in [
+            delta(0, "text", "Hel", None),
+            delta(1, "thinking", "why", None),
+            delta(3, "text", "lo", None),
+        ] {
+            let event = translator.translate_live(&session, frame);
+            streamed.extend(started_parts(drained(&mut translator, event)));
+        }
         assert_eq!(
-            drained(&mut translator, thinking),
+            streamed,
             vec![
-                ConversationChange::TextStarted {
-                    target: harness_api::PartTarget::new(item.clone(), Some(message.clone()), 0)
-                        .expect("same session"),
-                    kind: harness_api::TextKind::Reasoning,
-                },
-                ConversationChange::TextDelta {
-                    target: harness_api::PartTarget::new(item.clone(), Some(message.clone()), 0)
-                        .expect("same session"),
-                    kind: harness_api::TextKind::Reasoning,
-                    delta: "why".to_owned(),
-                },
+                (TextKind::Answer, 0),
+                (TextKind::Reasoning, 0),
+                (TextKind::Answer, 1),
             ],
-            "a thinking block is a reasoning part keyed by (message, block_index)"
+            "per-kind ordinals follow block order, not block index"
         );
 
-        let text = translator.translate_live(&session, delta(1, "text", "Hel", None));
+        let commit = translator.translate(
+            &session,
+            &committed(
+                5,
+                "msg_1",
+                vec![
+                    IrBlock::Text {
+                        text: "Hel".to_owned(),
+                    },
+                    IrBlock::Reasoning {
+                        text: "why".to_owned(),
+                        opaque: amaretto_proto::events::ReasoningOpaque {
+                            provider: "p".to_owned(),
+                            data: serde_json::json!({}),
+                        },
+                    },
+                    IrBlock::Text {
+                        text: "lo".to_owned(),
+                    },
+                ],
+            ),
+        );
+        let changes = drained(&mut translator, commit);
+        let entry = match changes.as_slice() {
+            [ConversationChange::EntryReplaced(entry)] => entry,
+            other => panic!("expected one EntryReplaced, got {other:?}"),
+        };
+        let EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("expected assistant entry");
+        };
+        let (mut answers, mut reasoning) = (0_u64, 0_u64);
+        let committed_parts: Vec<(TextKind, u64)> = assistant
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text(_) => {
+                    answers += 1;
+                    Some((TextKind::Answer, answers - 1))
+                }
+                ContentPart::Reasoning { .. } => {
+                    reasoning += 1;
+                    Some((TextKind::Reasoning, reasoning - 1))
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            drained(&mut translator, text),
-            vec![
-                ConversationChange::TextStarted {
-                    target: harness_api::PartTarget::new(item.clone(), Some(message.clone()), 1)
-                        .expect("same session"),
-                    kind: harness_api::TextKind::Answer,
-                },
-                ConversationChange::TextDelta {
-                    target: harness_api::PartTarget::new(item, Some(message), 1)
-                        .expect("same session"),
-                    kind: harness_api::TextKind::Answer,
-                    delta: "Hel".to_owned(),
-                },
-            ],
-            "a text block is an answer part at its block index"
+            committed_parts, streamed,
+            "the committed message yields the same (kind, ordinal) per part"
         );
     }
 
+    /// The (kind, ordinal) of each text part started by these changes.
+    fn started_parts(changes: Vec<ConversationChange>) -> Vec<(TextKind, u64)> {
+        changes
+            .into_iter()
+            .filter_map(|change| match change {
+                ConversationChange::TextStarted { target, kind } => Some((kind, target.ordinal())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    #[ignore = "B1: pending implementation"]
     fn committed_message_replaces_streamed_parts_in_place() {
         let session = session();
         let item = item_of(&session, "msg_1");
@@ -3766,7 +4136,6 @@ mod identified_streaming_tests {
     }
 
     #[test]
-    #[ignore = "B1: pending implementation"]
     fn tool_use_deltas_commit_and_output_produce_one_typed_tool() {
         let session = session();
         let item = item_of(&session, "msg_1");
@@ -3831,7 +4200,30 @@ mod identified_streaming_tests {
     }
 
     #[test]
-    #[ignore = "B1: pending implementation"]
+    fn thinking_after_text_starts_its_own_kind_ordinal() {
+        let session = session();
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_1")));
+        let text = translator.translate_live(&session, delta(0, "text", "Hel", None));
+        drained(&mut translator, text);
+
+        let thinking = translator.translate_live(&session, delta(1, "thinking", "rea", None));
+        let changes = drained(&mut translator, thinking);
+        let ordinal = changes.iter().find_map(|change| match change {
+            ConversationChange::TextStarted {
+                target,
+                kind: TextKind::Reasoning,
+            } => Some(target.ordinal()),
+            _ => None,
+        });
+        assert_eq!(
+            ordinal,
+            Some(0),
+            "the first reasoning part is ordinal 0, not a gap after the text: {changes:?}"
+        );
+    }
+
+    #[test]
     fn stream_reset_removes_in_flight_parts() {
         let session = session();
         let item = item_of(&session, "msg_1");
@@ -3849,7 +4241,6 @@ mod identified_streaming_tests {
     }
 
     #[test]
-    #[ignore = "B1: pending implementation"]
     fn old_core_stream_without_message_id_uses_the_fallback() {
         let session = session();
         let mut translator = LiveTranslator::default();
@@ -3886,5 +4277,103 @@ mod identified_streaming_tests {
             )),
             "the committed message lands under its own id"
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_identity_tests {
+    use super::*;
+
+    fn session() -> SessionKey {
+        SessionKey::new(
+            identity::ServerId::new(),
+            SessionId::try_new("ses_test").expect("valid session id"),
+        )
+    }
+
+    #[test]
+    fn a_declared_message_id_is_the_stream_identity() {
+        assert_eq!(
+            stream_identity(&session(), Some("msg_1"), 0),
+            StreamIdentity::Declared("msg_1".to_owned()),
+        );
+    }
+
+    #[test]
+    fn an_unannounced_stream_gets_the_provisional_fallback() {
+        assert_eq!(
+            stream_identity(&session(), None, 3),
+            StreamIdentity::Provisional("stream-3".to_owned()),
+        );
+    }
+
+    #[test]
+    fn an_invalid_message_id_falls_back_to_provisional() {
+        assert_eq!(
+            stream_identity(&session(), Some(""), 4),
+            StreamIdentity::Provisional("stream-4".to_owned()),
+        );
+    }
+
+    #[test]
+    fn attach_mid_stream_seeds_parts_and_later_deltas_append() {
+        let session = session();
+        let item = ItemId::try_new(session.clone(), None, "msg_1").expect("item");
+        let message = MessageId::try_new(session.clone(), "msg_1").expect("message");
+        let live = amaretto_proto::live::LiveState {
+            message_id: Some("msg_1".to_owned()),
+            blocks: vec![amaretto_proto::live::LiveBlock {
+                block_index: 0,
+                block_type: "text".to_owned(),
+                text: "Hel".to_owned(),
+                tool_name: None,
+                tool_call_id: None,
+            }],
+            ..Default::default()
+        };
+        let mut translator = LiveTranslator::default();
+        let seeded: Vec<ConversationChange> = translator
+            .seed_stream(&session, &live)
+            .iter()
+            .filter_map(|event| event.content.as_ref())
+            .filter_map(|update| update.event.as_ref().ok())
+            .filter_map(|event| event.as_ref())
+            .map(|event| event.change().clone())
+            .collect();
+        assert_eq!(
+            seeded,
+            vec![
+                ConversationChange::TextStarted {
+                    target: PartTarget::new(item.clone(), Some(message.clone()), 0)
+                        .expect("same session"),
+                    kind: harness_api::TextKind::Answer,
+                },
+                ConversationChange::TextFinalized {
+                    target: PartTarget::new(item.clone(), Some(message.clone()), 0)
+                        .expect("same session"),
+                    kind: harness_api::TextKind::Answer,
+                    text: "Hel".to_owned(),
+                },
+            ],
+        );
+
+        let delta = translator.translate_live(
+            &session,
+            LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "text".to_owned(),
+                text: "lo".to_owned(),
+                tool_name: None,
+                tool_call_id: None,
+            },
+        );
+        let update = delta.content.expect("a delta carries content");
+        match update.event.expect("no error").expect("change").change() {
+            ConversationChange::TextDelta { target, delta, .. } => {
+                assert_eq!(target.item(), &item);
+                assert_eq!(delta, "lo", "the seeded text is not repeated");
+            }
+            other => panic!("expected TextDelta, got {other:?}"),
+        }
     }
 }

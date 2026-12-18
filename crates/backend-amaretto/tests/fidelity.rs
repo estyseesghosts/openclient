@@ -505,18 +505,16 @@ async fn live_diff_view_maps_to_turn_diff_and_unscripted_diff_is_unavailable() {
             block_type: "text".to_owned(),
             text: "Hello".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     let event = next_event(&mut source).await;
-    assert_eq!(
-        event.change,
-        ServerChange::LiveTextDelta {
-            session: SessionId::try_new(PARENT).expect("parent sid"),
-            turn: Some("t-live".to_owned()),
-            block_index: 0,
-            kind: harness_api::TextKind::Answer,
-            delta: "Hello".to_owned(),
-        }
+    // Streamed text is transcript content now: the change is Other and the
+    // identified TextDelta rides in the event's content update.
+    assert_eq!(event.change, ServerChange::Other);
+    assert!(
+        event.content.is_some(),
+        "streamed text carries a content update"
     );
 
     // With no scripted diff the daemon answers unavailable, and

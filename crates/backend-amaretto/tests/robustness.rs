@@ -126,6 +126,7 @@ async fn reconnect_bumps_epoch_reattaches_and_replays_missed_events() {
             block_type: "text".to_owned(),
             text: "partial".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.drop_client_connections();
@@ -499,6 +500,7 @@ async fn stream_reset_and_oversized_live_do_not_break_the_connection() {
             block_type: "text".to_owned(),
             text: "attempt one".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(SID, &amaretto_proto::live::LiveFrame::StreamReset);
@@ -509,6 +511,7 @@ async fn stream_reset_and_oversized_live_do_not_break_the_connection() {
             block_type: "text".to_owned(),
             text: "x".repeat(300 * 1024),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     // The reset replaced the folded state: the pre-reset block

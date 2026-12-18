@@ -104,6 +104,7 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
             block_type: "text".to_owned(),
             text: "Hel".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -113,6 +114,7 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
             block_type: "thinking".to_owned(),
             text: "rea".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -122,6 +124,7 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
             block_type: "tool_use".to_owned(),
             text: "{\"pa".to_owned(),
             tool_name: Some("read_file".to_owned()),
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -131,6 +134,7 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
             block_type: "text".to_owned(),
             text: "lo".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     daemon.broadcast_live(
@@ -218,6 +222,7 @@ async fn live_frames_reach_both_snapshots_in_order_and_clear_at_turn_end() {
             block_type: "text".to_owned(),
             text: "retry".to_owned(),
             tool_name: None,
+            tool_call_id: None,
         },
     );
     let snapshot = wait_snapshot(&mut updates, |snapshot| {
