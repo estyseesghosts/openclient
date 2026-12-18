@@ -641,7 +641,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         ],
     );
     ToolCall {
-        title: None,
+        title: Some(payload.ui.title.clone()).filter(|value| !value.is_empty()),
         summary: None,
         kind: tool_kind(&payload.name),
         id: synthetic.to_owned(),
@@ -1272,9 +1272,10 @@ impl<'a> Projector<'a> {
                     ],
                 );
                 let part = tool_part(synthetic.clone(), &payload.name, input, metadata);
-                let ContentPart::Tool(tool) = part else {
+                let ContentPart::Tool(mut tool) = part else {
                     return;
                 };
+                tool.title = Some(payload.ui.title.clone()).filter(|value| !value.is_empty());
                 if self.append_child_tool(parent_index, &payload.parent_call_id, *tool) {
                     self.scripts.insert(
                         synthetic.clone(),
@@ -3926,6 +3927,33 @@ mod tests {
             panic!("a result without ui.diff settles directly");
         };
         assert_eq!(summary.as_deref(), Some("wrote a.txt"));
+    }
+
+    #[test]
+    fn script_children_take_their_title_from_the_started_record() {
+        let key = session();
+        let started = script_started(7, "c-1", "read_file", "a.rs");
+        let payload = payload_of::<ScriptCallStartedPayload>(&started)
+            .expect("fixture is a script-call-started payload");
+        let live = script_started_child(&payload, "call_1/s-1/c-1");
+        assert_eq!(live.title.as_deref(), Some("Read"));
+
+        let mut projector = Projector {
+            session: &key,
+            records: Vec::new(),
+            tools: HashMap::new(),
+            scripts: HashMap::new(),
+            script_settled: HashSet::new(),
+            script_open_by_parent: HashMap::new(),
+        };
+        projector.project(&assistant_with_execute());
+        projector.project(&started);
+        let parents = assistant_parts(&projector.records);
+        let child = parents
+            .first()
+            .and_then(|parent| parent.children.first())
+            .expect("the script child is nested under its parent");
+        assert_eq!(child.title.as_deref(), Some("Read"));
     }
 
     fn content_change(event: &ServerEvent) -> &ConversationChange {
