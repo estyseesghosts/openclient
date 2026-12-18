@@ -7,7 +7,7 @@
 > repository: they name tests of the Sandcat desktop application, which lives
 > in the sandcat repository. The opt-in live gate
 > is `SANDCAT_LIVE=1` (`crates/runtime/tests/live_service.rs`). Current test and
-> build commands are in [user-guide.md](../../sandcat/docs/user-guide.md).
+> build commands are in [user-guide.md](../../sandcat/sandcat/docs/user-guide.md).
 
 **Extra document 2.** The application is correct only when (a) no action reaches the wrong server/session, (b) the transcript does not jump or corrupt output, (c) unsupported/offline state is honest, and (d) measured work remains bounded as history and servers scale. Sources: [Tokio testing](https://tokio.rs/tokio/topics/testing), [OpenCode v2 API](https://opencode.ai/docs/api), [Margarita performance harness](https://github.com/estyseesghosts/margarita/blob/main/docs/27-performance.md), [Makepad regression test example](https://github.com/makepad/makepad/tree/main/examples/portallist_hit), [Silvestris source-list tests](https://github.com/estyseesghosts/silvestris/blob/source-list-shell/docs/source-list.md).
 
