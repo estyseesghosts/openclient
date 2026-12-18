@@ -1655,6 +1655,15 @@ fn mcp_status(payload: &McpServerStatePayload) -> McpStatus {
     }
 }
 
+/// The native id a streamed `tool_use` block is keyed by. The core sends the
+/// committed call's id on the wire, so the streamed tool and the committed
+/// entry share one identity and the commit replaces it in place. Cores that
+/// predate the field send no id; their streamed tool keeps a block-scoped
+/// placeholder, which the committed entry replaces by identity.
+fn streamed_tool_native(tool_call_id: Option<&str>, block_index: u32) -> String {
+    tool_call_id.map_or_else(|| format!("stream-tool-{block_index}"), str::to_owned)
+}
+
 /// Stateful translator for live committed events on one connection.
 #[derive(Default)]
 pub(crate) struct LiveTranslator {
@@ -1838,8 +1847,15 @@ impl LiveTranslator {
                 block_type,
                 text,
                 tool_name,
-                tool_call_id: _,
-            } => self.stream_delta(session, block_index, &block_type, text, tool_name),
+                tool_call_id,
+            } => self.stream_delta(
+                session,
+                block_index,
+                &block_type,
+                text,
+                tool_name,
+                tool_call_id,
+            ),
             LiveFrame::ToolOutput { tool_call_id, data } => {
                 let key = (session.session().as_str().to_owned(), tool_call_id.clone());
                 let Some(loc) = self.tools.get(&key) else {
@@ -1910,7 +1926,9 @@ impl LiveTranslator {
     }
 
     /// Folds one streamed block delta into the in-flight message's part.
-    /// A delta with no open stream opens an unannounced one.
+    /// A delta with no open stream opens an unannounced one. A `tool_use`
+    /// delta carrying `tool_call_id` is keyed by that call id, so its
+    /// tool output and committed entry share one identity.
     fn stream_delta(
         &mut self,
         session: &SessionKey,
@@ -1918,6 +1936,7 @@ impl LiveTranslator {
         block_type: &str,
         text: String,
         tool_name: Option<String>,
+        tool_call_id: Option<String>,
     ) -> ServerEvent {
         let key = session.session().as_str().to_owned();
         if !self.streams.contains_key(&key) {
@@ -1955,11 +1974,17 @@ impl LiveTranslator {
             }
             "tool_use" => {
                 let name = tool_name.unwrap_or_default();
-                // The wire delta names no tool call id, so the streamed tool
-                // is keyed by its block; the committed entry replaces it.
-                let Ok(target) =
-                    ToolTarget::new(item, message.clone(), format!("stream-tool-{block_index}"))
-                else {
+                let native = streamed_tool_native(tool_call_id.as_deref(), block_index);
+                if let Some(call_id) = tool_call_id.as_deref() {
+                    Self::register_streamed_tool(
+                        &mut self.tools,
+                        session,
+                        call_id,
+                        &item,
+                        &message,
+                    );
+                }
+                let Ok(target) = ToolTarget::new(item, message.clone(), native) else {
                     return checked_server_event(None, ServerChange::Other, None);
                 };
                 let mut changes = Vec::new();
@@ -2077,11 +2102,18 @@ impl LiveTranslator {
                 }
                 "tool_use" => {
                     let name = block.tool_name.clone().unwrap_or_default();
-                    let Ok(target) = ToolTarget::new(
-                        item.clone(),
-                        message.clone(),
-                        format!("stream-tool-{}", block.block_index),
-                    ) else {
+                    let native =
+                        streamed_tool_native(block.tool_call_id.as_deref(), block.block_index);
+                    if let Some(call_id) = block.tool_call_id.as_deref() {
+                        Self::register_streamed_tool(
+                            &mut self.tools,
+                            session,
+                            call_id,
+                            &item,
+                            &message,
+                        );
+                    }
+                    let Ok(target) = ToolTarget::new(item.clone(), message.clone(), native) else {
                         continue;
                     };
                     changes.push(ConversationChange::ToolInputStarted {
@@ -2229,6 +2261,26 @@ impl LiveTranslator {
     fn tool_target(loc: &ToolLoc, native: &str) -> Result<ToolTarget, String> {
         ToolTarget::new(loc.item.clone(), loc.message.clone(), native.to_owned())
             .map_err(|error| error.to_string())
+    }
+
+    /// Makes a streamed tool reachable by its call id before the committed
+    /// entry names it, so running output lands on the streamed tool. The
+    /// committed `assistant-message` overwrites this location.
+    fn register_streamed_tool(
+        tools: &mut HashMap<(String, String), ToolLoc>,
+        session: &SessionKey,
+        call_id: &str,
+        item: &ItemId,
+        message: &MessageId,
+    ) {
+        tools.insert(
+            (session.session().as_str().to_owned(), call_id.to_owned()),
+            ToolLoc {
+                item: item.clone(),
+                message: message.clone(),
+                input: DataValue::Null,
+            },
+        );
     }
 
     fn register_assistant(&mut self, session: &SessionKey, entry: &ConversationEntry) {
@@ -4221,6 +4273,76 @@ mod identified_streaming_tests {
             Some(0),
             "the first reasoning part is ordinal 0, not a gap after the text: {changes:?}"
         );
+    }
+
+    #[test]
+    fn tool_call_id_on_the_delta_is_the_committed_tool_identity() {
+        let session = session();
+        let item = item_of(&session, "msg_1");
+        let mut translator = LiveTranslator::default();
+        translator.translate_live(&session, stream_start(Some("msg_1")));
+
+        let input = translator.translate_live(
+            &session,
+            LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "tool_use".to_owned(),
+                text: "{\"pa".to_owned(),
+                tool_name: Some("read_file".to_owned()),
+                tool_call_id: Some("toolu_1".to_owned()),
+            },
+        );
+        let streamed = drained(&mut translator, input);
+        assert!(
+            matches!(
+                streamed.first(),
+                Some(ConversationChange::ToolInputStarted { target, .. })
+                    if target.native() == "toolu_1"
+            ),
+            "the streamed tool is keyed by the wire call id: {streamed:?}"
+        );
+
+        let output = translator.translate_live(
+            &session,
+            LiveFrame::ToolOutput {
+                tool_call_id: "toolu_1".to_owned(),
+                data: "line\n".to_owned(),
+            },
+        );
+        let output = drained(&mut translator, output);
+        assert!(
+            matches!(
+                output.as_slice(),
+                [ConversationChange::ToolOutputDelta { target, delta }]
+                    if target.native() == "toolu_1" && target.item() == &item && delta == "line\n"
+            ),
+            "running output lands on the streamed tool: {output:?}"
+        );
+
+        let commit = translator.translate(
+            &session,
+            &committed(
+                5,
+                "msg_1",
+                vec![IrBlock::ToolCall {
+                    id: "toolu_1".to_owned(),
+                    name: "read_file".to_owned(),
+                    input: serde_json::json!({"path": "a.rs"}),
+                    input_raw: None,
+                }],
+            ),
+        );
+        let changes = drained(&mut translator, commit);
+        match changes.as_slice() {
+            [ConversationChange::EntryReplaced(entry)] => {
+                assert_eq!(
+                    entry.item(),
+                    &item,
+                    "the commit replaces the streamed entry"
+                );
+            }
+            other => panic!("expected one EntryReplaced and no removal, got {other:?}"),
+        }
     }
 
     #[test]
