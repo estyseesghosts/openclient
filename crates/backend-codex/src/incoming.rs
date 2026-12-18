@@ -14,7 +14,6 @@ use harness_api::FormField;
 use harness_api::FormInfo;
 use harness_api::FormOption;
 use harness_api::HistoryRecord;
-use harness_api::PartTarget;
 use harness_api::PermissionReply;
 use harness_api::PermissionRequest;
 use harness_api::PlanStep;
@@ -25,6 +24,7 @@ use harness_api::SessionStatus;
 use harness_api::TextKind;
 use harness_api::ToolTarget;
 use harness_api::Usage;
+use harness_api::{PartId, PartTarget};
 use identity::FormId;
 use identity::PermissionId;
 use identity::SessionId;
@@ -178,7 +178,13 @@ fn text_delta(key: &SessionKey, params: &Value, kind: TextKind) -> Option<Server
         .get("summaryIndex")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let target = PartTarget::new(place.item.clone(), Some(place.message.clone()), ordinal).ok()?;
+    let target = PartTarget::new(
+        place.item.clone(),
+        Some(place.message.clone()),
+        ordinal_part(ordinal),
+        ordinal,
+    )
+    .ok()?;
     let delta = string(params, "delta")?.to_owned();
     content(
         key,
@@ -862,6 +868,11 @@ impl Handler for Incoming {
             .close(BackendError::new(ErrorKind::Transport, reason));
         self.0.turns.send_modify(|count| *count += 1);
     }
+}
+
+/// Temporary until the Codex item id is threaded through (commit 4).
+fn ordinal_part(ordinal: u64) -> PartId {
+    PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
 }
 
 #[cfg(test)]

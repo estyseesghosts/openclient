@@ -1,8 +1,8 @@
 use super::*;
 use harness_api::{
     AssistantContent, ContentPart, ConversationChange, ConversationEntry, ConversationEvent,
-    ConversationTime, DataValue, EntryContent, ItemId, MessageId, NativeEventId, PartTarget,
-    TextKind, ToolContent, ToolState, ToolTarget,
+    ConversationTime, DataValue, EntryContent, ItemId, MessageId, NativeEventId, PartId,
+    PartTarget, TextKind, ToolContent, ToolState, ToolTarget,
 };
 use identity::{ServerId, SessionId, SessionKey};
 
@@ -53,10 +53,15 @@ fn assistant(session: &SessionKey, id: &str, text: &str) -> ConversationEntry {
         })),
     )
 }
+fn ordinal_part(ordinal: u64) -> PartId {
+    PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
+}
+
 fn target(session: &SessionKey, ordinal: u64) -> PartTarget {
     PartTarget::new(
         item(session, "msg_1"),
         Some(message(session, "msg_1")),
+        ordinal_part(ordinal),
         ordinal,
     )
     .unwrap()
@@ -767,8 +772,8 @@ fn independently_identified_items_in_one_turn_do_not_collide() {
     let turn = harness_api::TurnId::try_new(s.clone(), "turn").unwrap();
     let first = ItemId::try_new(s.clone(), Some(turn.clone()), "a").unwrap();
     let second = ItemId::try_new(s.clone(), Some(turn), "b").unwrap();
-    let first_target = PartTarget::new(first.clone(), None, 0).unwrap();
-    let second_target = PartTarget::new(second.clone(), None, 0).unwrap();
+    let first_target = PartTarget::new(first.clone(), None, ordinal_part(0), 0).unwrap();
+    let second_target = PartTarget::new(second.clone(), None, ordinal_part(0), 0).unwrap();
     store
         .apply_event(&event(
             &s,
@@ -1433,7 +1438,13 @@ fn snapshot_reconciles_only_entries_it_carried_after_seen_overflow() {
         Err(ConversationError::SeenHistoryOverflow),
         "msg_1 was not carried by the page and stays blocked"
     );
-    let target2 = PartTarget::new(item(&s, "msg_2"), Some(message(&s, "msg_2")), 0).unwrap();
+    let target2 = PartTarget::new(
+        item(&s, "msg_2"),
+        Some(message(&s, "msg_2")),
+        ordinal_part(0),
+        0,
+    )
+    .unwrap();
     store
         .apply_event(&event(
             &s,

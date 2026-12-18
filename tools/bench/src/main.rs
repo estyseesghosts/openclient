@@ -230,7 +230,13 @@ fn text_delta(event: String, delta: String) -> ConversationEvent {
     ConversationEvent::new(
         Some(NativeEventId::try_new(session(), event).expect("generated event id")),
         ConversationChange::TextDelta {
-            target: PartTarget::new(item, Some(message), 0).expect("same session"),
+            target: PartTarget::new(
+                item,
+                Some(message),
+                harness_api::PartId::try_new("ordinal:0").expect("constant part id"),
+                0,
+            )
+            .expect("same session"),
             kind: TextKind::Answer,
             delta,
         },

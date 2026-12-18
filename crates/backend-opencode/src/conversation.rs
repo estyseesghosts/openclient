@@ -704,6 +704,10 @@ pub fn decode_history(
         .collect()
 }
 
+fn ordinal_part(ordinal: u64) -> domain::PartId {
+    domain::PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
+}
+
 fn part_target(
     server: ServerId,
     session: &SessionId,
@@ -713,7 +717,7 @@ fn part_target(
     let message =
         domain::MessageId::from_upstream(SessionKey::new(server, session.clone()), message);
     let item = domain::ItemId::from_message(&message);
-    domain::PartTarget::new(item, Some(message), ordinal)
+    domain::PartTarget::new(item, Some(message), ordinal_part(ordinal), ordinal)
         .map_err(|error| TranslationError::Identity(error.to_string()))
 }
 

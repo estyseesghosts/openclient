@@ -539,11 +539,52 @@ impl<'de> Deserialize<'de> for ConversationEntry {
     }
 }
 
+/// Opaque identity of one part within its item. Backends mint it from their
+/// own native identity; consumers compare it and never parse it. Validated
+/// like the other native ids: non-empty, at most 512 bytes, no control
+/// characters.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct PartId(String);
+
+impl PartId {
+    /// Validates a backend-minted part identity without changing its spelling.
+    pub fn try_new(native: impl Into<String>) -> Result<Self, identity::IdentityError> {
+        let native = native.into();
+        if native.is_empty() {
+            return Err(identity::IdentityError::Empty { kind: "part" });
+        }
+        if native.len() > 512 {
+            return Err(identity::IdentityError::TooLong {
+                kind: "part",
+                max: 512,
+            });
+        }
+        if native.chars().any(char::is_control) {
+            return Err(identity::IdentityError::ControlCharacter { kind: "part" });
+        }
+        Ok(Self(native))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for PartId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let native = String::deserialize(deserializer)?;
+        Self::try_new(native).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A native part position belongs to the named item, not to a global transcript.
+/// The part identity is the key; the ordinal is an ordering hint only.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PartTarget {
     item: ItemId,
     message: Option<MessageId>,
+    part: PartId,
     ordinal: u64,
 }
 
@@ -551,6 +592,7 @@ impl PartTarget {
     pub fn new(
         item: ItemId,
         message: Option<MessageId>,
+        part: PartId,
         ordinal: u64,
     ) -> Result<Self, ForeignMessage> {
         if message
@@ -562,6 +604,7 @@ impl PartTarget {
         Ok(Self {
             item,
             message,
+            part,
             ordinal,
         })
     }
@@ -572,6 +615,10 @@ impl PartTarget {
     #[must_use]
     pub const fn message(&self) -> Option<&MessageId> {
         self.message.as_ref()
+    }
+    #[must_use]
+    pub const fn part(&self) -> &PartId {
+        &self.part
     }
     #[must_use]
     pub const fn ordinal(&self) -> u64 {
@@ -585,10 +632,12 @@ impl<'de> Deserialize<'de> for PartTarget {
         struct Fields {
             item: ItemId,
             message: Option<MessageId>,
+            part: PartId,
             ordinal: u64,
         }
         let fields = Fields::deserialize(deserializer)?;
-        Self::new(fields.item, fields.message, fields.ordinal).map_err(serde::de::Error::custom)
+        Self::new(fields.item, fields.message, fields.part, fields.ordinal)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1068,5 +1117,38 @@ mod tests {
         ]);
         let encoded = serde_json::to_string(&value).unwrap();
         assert_eq!(serde_json::from_str::<DataValue>(&encoded).unwrap(), value);
+    }
+
+    #[test]
+    fn part_ids_are_validated_and_opaque() {
+        assert_eq!(
+            PartId::try_new(""),
+            Err(identity::IdentityError::Empty { kind: "part" })
+        );
+        assert!(PartId::try_new("bad\nid").is_err());
+        assert!(PartId::try_new("x".repeat(513)).is_err());
+        let id = PartId::try_new("prt_native:0/text").expect("valid part id");
+        assert_eq!(id.as_str(), "prt_native:0/text");
+    }
+
+    #[test]
+    fn part_target_keeps_its_part_identity_through_serialization() {
+        let shared = session();
+        let item = ItemId::try_new(shared.clone(), None, "msg_1").expect("valid item");
+        let message = MessageId::try_new(shared, "msg_1").expect("valid message");
+        let target = PartTarget::new(
+            item,
+            Some(message),
+            PartId::try_new("prt_a").expect("valid part id"),
+            3,
+        )
+        .expect("same session");
+        let encoded = serde_json::to_value(&target).expect("serializes");
+        let decoded: PartTarget = serde_json::from_value(encoded.clone()).expect("round trips");
+        assert_eq!(decoded.part().as_str(), "prt_a");
+        assert_eq!(decoded.ordinal(), 3);
+        let mut without_part = encoded;
+        without_part.as_object_mut().expect("object").remove("part");
+        assert!(serde_json::from_value::<PartTarget>(without_part).is_err());
     }
 }

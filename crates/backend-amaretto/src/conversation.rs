@@ -68,7 +68,6 @@ use harness_api::MessageId;
 use harness_api::NativeEventId;
 use harness_api::NoticeSeverity;
 use harness_api::ObservedModel;
-use harness_api::PartTarget;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionStatus;
@@ -81,6 +80,7 @@ use harness_api::ToolState;
 use harness_api::ToolTarget;
 use harness_api::TurnOutcome;
 use harness_api::Usage;
+use harness_api::{PartId, PartTarget};
 use identity::SessionId;
 use identity::SessionKey;
 use serde_json::Value;
@@ -1759,6 +1759,10 @@ fn mcp_status(payload: &McpServerStatePayload) -> McpStatus {
 /// entry share one identity and the commit replaces it in place. Cores that
 /// predate the field send no id; their streamed tool keeps a block-scoped
 /// placeholder, which the committed entry replaces by identity.
+fn ordinal_part(ordinal: u64) -> PartId {
+    PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
+}
+
 fn streamed_tool_native(tool_call_id: Option<&str>, block_index: u32) -> String {
     tool_call_id.map_or_else(|| format!("stream-tool-{block_index}"), str::to_owned)
 }
@@ -2150,7 +2154,9 @@ impl LiveTranslator {
                     TextKind::Reasoning
                 };
                 let ordinal = stream.part_ordinal(block_index, kind == TextKind::Reasoning);
-                let Ok(target) = PartTarget::new(item, Some(message.clone()), ordinal) else {
+                let Ok(target) =
+                    PartTarget::new(item, Some(message.clone()), ordinal_part(ordinal), ordinal)
+                else {
                     return checked_server_event(None, ServerChange::Other, None);
                 };
                 let mut changes = Vec::new();
@@ -2295,8 +2301,12 @@ impl LiveTranslator {
                     };
                     let ordinal =
                         stream.part_ordinal(block.block_index, kind == TextKind::Reasoning);
-                    let Ok(target) = PartTarget::new(item.clone(), Some(message.clone()), ordinal)
-                    else {
+                    let Ok(target) = PartTarget::new(
+                        item.clone(),
+                        Some(message.clone()),
+                        ordinal_part(ordinal),
+                        ordinal,
+                    ) else {
                         continue;
                     };
                     changes.push(ConversationChange::TextStarted {
@@ -5304,13 +5314,23 @@ mod stream_identity_tests {
             seeded,
             vec![
                 ConversationChange::TextStarted {
-                    target: PartTarget::new(item.clone(), Some(message.clone()), 0)
-                        .expect("same session"),
+                    target: PartTarget::new(
+                        item.clone(),
+                        Some(message.clone()),
+                        ordinal_part(0),
+                        0
+                    )
+                    .expect("same session"),
                     kind: harness_api::TextKind::Answer,
                 },
                 ConversationChange::TextFinalized {
-                    target: PartTarget::new(item.clone(), Some(message.clone()), 0)
-                        .expect("same session"),
+                    target: PartTarget::new(
+                        item.clone(),
+                        Some(message.clone()),
+                        ordinal_part(0),
+                        0
+                    )
+                    .expect("same session"),
                     kind: harness_api::TextKind::Answer,
                     text: "Hel".to_owned(),
                 },
