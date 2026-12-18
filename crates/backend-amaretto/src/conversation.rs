@@ -1654,9 +1654,29 @@ struct ToolLoc {
     input: DataValue,
 }
 
-/// `kind` of a `resource-started`/`resource-ended` payload that names a
-/// child (subagent) session.
+/// Wire `kind` of a `resource-started`/`resource-ended` payload that names a
+/// child (subagent) session. Read only by [`ResourceKind::from_wire`].
 const SUBAGENT_RESOURCE_KIND: &str = "child";
+
+/// The kind of resource a resource event names, parsed once where the wire
+/// payload is decoded. The adapter matches this value, never the raw string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResourceKind {
+    /// A child (subagent) session.
+    Subagent,
+    /// Any other kind, carried through as the wire word.
+    Other(String),
+}
+
+impl ResourceKind {
+    fn from_wire(kind: String) -> Self {
+        if kind == SUBAGENT_RESOURCE_KIND {
+            Self::Subagent
+        } else {
+            Self::Other(kind)
+        }
+    }
+}
 
 /// The neutral state word for one MCP state payload, by the
 /// same state-word mapping the MCP catalog uses: ready is
@@ -2714,31 +2734,33 @@ impl LiveTranslator {
             // job change here.
             amaretto_proto::events::RESOURCE_STARTED => {
                 match payload_of::<ResourceStartedPayload>(event) {
-                    Some(payload) if payload.kind == SUBAGENT_RESOURCE_KIND => {
-                        plain(ServerChange::ToolCalled { session: sid })
-                    }
-                    Some(payload) => plain(ServerChange::ResourceChanged {
-                        session: sid,
-                        kind: payload.kind,
-                        id: payload.id,
-                        name: Some(payload.name),
-                        outcome: None,
-                    }),
+                    Some(payload) => match ResourceKind::from_wire(payload.kind) {
+                        ResourceKind::Subagent => plain(ServerChange::ToolCalled { session: sid }),
+                        ResourceKind::Other(kind) => plain(ServerChange::ResourceChanged {
+                            session: sid,
+                            kind,
+                            id: payload.id,
+                            name: Some(payload.name),
+                            outcome: None,
+                        }),
+                    },
                     None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
             }
             amaretto_proto::events::RESOURCE_ENDED => {
                 match payload_of::<ResourceEndedPayload>(event) {
-                    Some(payload) if payload.kind == SUBAGENT_RESOURCE_KIND => {
-                        plain(ServerChange::ToolFinished { session: sid })
-                    }
-                    Some(payload) => plain(ServerChange::ResourceChanged {
-                        session: sid,
-                        kind: payload.kind,
-                        id: payload.id,
-                        name: None,
-                        outcome: Some(payload.outcome),
-                    }),
+                    Some(payload) => match ResourceKind::from_wire(payload.kind) {
+                        ResourceKind::Subagent => {
+                            plain(ServerChange::ToolFinished { session: sid })
+                        }
+                        ResourceKind::Other(kind) => plain(ServerChange::ResourceChanged {
+                            session: sid,
+                            kind,
+                            id: payload.id,
+                            name: None,
+                            outcome: Some(payload.outcome),
+                        }),
+                    },
                     None => plain(ServerChange::Undecodable(event.kind.clone())),
                 }
             }
@@ -3543,6 +3565,55 @@ mod tests {
                 request_blob: None,
             },
         )
+    }
+
+    #[test]
+    fn resource_kind_is_parsed_once_and_only_child_is_a_subagent() {
+        assert_eq!(
+            ResourceKind::from_wire("child".to_owned()),
+            ResourceKind::Subagent
+        );
+        assert_eq!(
+            ResourceKind::from_wire("child-error".to_owned()),
+            ResourceKind::Other("child-error".to_owned()),
+            "a kind that merely contains the word is not a child"
+        );
+        assert_eq!(
+            ResourceKind::from_wire(String::new()),
+            ResourceKind::Other(String::new())
+        );
+    }
+
+    #[test]
+    fn child_resource_start_is_a_tool_call_and_other_kinds_are_resource_changes() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let child = translator.translate(
+            &key,
+            &event(
+                5,
+                amaretto_proto::events::RESOURCE_STARTED,
+                serde_json::json!({"kind": "child", "id": "child-1", "name": "scout"}),
+            ),
+        );
+        assert!(
+            matches!(child.change, ServerChange::ToolCalled { .. }),
+            "{:?}",
+            child.change
+        );
+        let other = translator.translate(
+            &key,
+            &event(
+                6,
+                amaretto_proto::events::RESOURCE_STARTED,
+                serde_json::json!({"kind": "child-error", "id": "x-1", "name": "watch"}),
+            ),
+        );
+        assert!(
+            matches!(&other.change, ServerChange::ResourceChanged { kind, .. } if kind == "child-error"),
+            "{:?}",
+            other.change
+        );
     }
 
     #[test]
