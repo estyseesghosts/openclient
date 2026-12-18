@@ -54,15 +54,15 @@ fn assistant(session: &SessionKey, id: &str, text: &str) -> ConversationEntry {
         })),
     )
 }
-fn ordinal_part(ordinal: u64) -> PartId {
-    PartId::try_new(format!("ordinal:{ordinal}")).expect("ordinal part ids are valid")
+fn part_id(native: &str) -> PartId {
+    PartId::try_new(native).expect("valid test part id")
 }
 
-fn target(session: &SessionKey, ordinal: u64) -> PartTarget {
+fn target(session: &SessionKey, kind: &str, ordinal: u64) -> PartTarget {
     PartTarget::new(
         item(session, "msg_1"),
         Some(message(session, "msg_1")),
-        ordinal_part(ordinal),
+        part_id(&format!("msg_1/{kind}/{ordinal}")),
         ordinal,
     )
     .unwrap()
@@ -79,12 +79,115 @@ fn delta(session: &SessionKey, id: &str, ordinal: u64, value: &str) -> Conversat
         session,
         id,
         ConversationChange::TextDelta {
-            target: target(session, ordinal),
+            target: target(session, "text", ordinal),
             kind: TextKind::Answer,
             delta: value.into(),
         },
     )
 }
+fn streamed_text(session: &SessionKey, evt: &str, part: &str, value: &str) -> ConversationEvent {
+    event(
+        session,
+        evt,
+        ConversationChange::TextDelta {
+            target: PartTarget::new(
+                item(session, "msg_1"),
+                Some(message(session, "msg_1")),
+                part_id(part),
+                0,
+            )
+            .unwrap(),
+            kind: TextKind::Answer,
+            delta: value.into(),
+        },
+    )
+}
+
+fn committed_text(session: &SessionKey, text: &str, part_ids: &[&str]) -> ConversationEntry {
+    entry(
+        session,
+        "msg_1",
+        EntryContent::Assistant(Box::new(AssistantContent {
+            part_ids: part_ids.iter().map(|id| part_id(id)).collect(),
+            agent: None,
+            model: None,
+            parts: vec![ContentPart::Text(text.into())],
+            finish: None,
+            raw_finish: None,
+            error: None,
+            cost: None,
+            usage: None,
+        })),
+    )
+}
+
+#[test]
+fn a_streamed_part_keeps_its_item_and_identity_when_its_message_commits() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&streamed_text(&s, "evt_1", "msg_1/block/0", "Hel"))
+        .unwrap();
+    store
+        .apply_event(&event(
+            &s,
+            "evt_2",
+            ConversationChange::EntryReplaced(committed_text(&s, "Hello", &["msg_1/block/0"])),
+        ))
+        .unwrap();
+    let item = item(&s, "msg_1");
+    let EntryContent::Assistant(content) = &store.message(&item).unwrap().content else {
+        panic!("expected assistant content")
+    };
+    assert_eq!(
+        content.parts.len(),
+        1,
+        "the commit replaces the streamed part in place"
+    );
+    assert_eq!(
+        store.part_slots[&item][&part_id("msg_1/block/0")],
+        0,
+        "the committed part keeps the streamed identity"
+    );
+    store
+        .apply_event(&streamed_text(&s, "evt_3", "msg_1/block/0", "!"))
+        .unwrap();
+    let EntryContent::Assistant(content) = &store.message(&item).unwrap().content else {
+        panic!("expected assistant content")
+    };
+    assert_eq!(
+        content.parts.len(),
+        1,
+        "a late fragment extends the same part"
+    );
+}
+
+#[test]
+fn committed_content_without_part_ids_still_resolves_streamed_fragments() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store
+        .apply_event(&event(
+            &s,
+            "evt_1",
+            ConversationChange::EntryReplaced(committed_text(&s, "Hello", &[])),
+        ))
+        .unwrap();
+    store
+        .apply_event(&streamed_text(&s, "evt_2", "msg_1/text/0", " there"))
+        .unwrap();
+    let item = item(&s, "msg_1");
+    let EntryContent::Assistant(content) = &store.message(&item).unwrap().content else {
+        panic!("expected assistant content")
+    };
+    assert_eq!(
+        content.parts.len(),
+        1,
+        "old data derives msg_1/text/0 for its first text part"
+    );
+    assert!(matches!(&content.parts[0], ContentPart::Text(text) if text == "Hello there"));
+}
+
 fn assistant_text(store: &ConversationStore) -> Option<&str> {
     let EntryContent::Assistant(assistant) =
         &store.message(&item(store.session(), "msg_1"))?.content
@@ -323,7 +426,7 @@ fn authoritative_end_replaces_partial_text() {
         &s,
         "end",
         ConversationChange::TextFinalized {
-            target: target(&s, 0),
+            target: target(&s, "text", 0),
             kind: TextKind::Answer,
             text: "authoritative".into(),
         },
@@ -773,8 +876,8 @@ fn independently_identified_items_in_one_turn_do_not_collide() {
     let turn = harness_api::TurnId::try_new(s.clone(), "turn").unwrap();
     let first = ItemId::try_new(s.clone(), Some(turn.clone()), "a").unwrap();
     let second = ItemId::try_new(s.clone(), Some(turn), "b").unwrap();
-    let first_target = PartTarget::new(first.clone(), None, ordinal_part(0), 0).unwrap();
-    let second_target = PartTarget::new(second.clone(), None, ordinal_part(0), 0).unwrap();
+    let first_target = PartTarget::new(first.clone(), None, part_id("first/text/0"), 0).unwrap();
+    let second_target = PartTarget::new(second.clone(), None, part_id("second/text/0"), 0).unwrap();
     store
         .apply_event(&event(
             &s,
@@ -924,7 +1027,7 @@ fn reasoning_delta(session: &SessionKey, id: &str, ordinal: u64, value: &str) ->
         session,
         id,
         ConversationChange::TextDelta {
-            target: target(session, ordinal),
+            target: target(session, "reasoning", ordinal),
             kind: TextKind::Reasoning,
             delta: value.into(),
         },
@@ -936,7 +1039,7 @@ fn reasoning_final(session: &SessionKey, id: &str, ordinal: u64, value: &str) ->
         session,
         id,
         ConversationChange::TextFinalized {
-            target: target(session, ordinal),
+            target: target(session, "reasoning", ordinal),
             kind: TextKind::Reasoning,
             text: value.into(),
         },
@@ -958,7 +1061,7 @@ fn per_kind_ordinals_interleave_without_rejection() {
             &s,
             "r-start",
             ConversationChange::TextStarted {
-                target: target(&s, 0),
+                target: target(&s, "reasoning", 0),
                 kind: TextKind::Reasoning,
             },
         ),
@@ -967,7 +1070,7 @@ fn per_kind_ordinals_interleave_without_rejection() {
             &s,
             "t-start",
             ConversationChange::TextStarted {
-                target: target(&s, 0),
+                target: target(&s, "text", 0),
                 kind: TextKind::Answer,
             },
         ),
@@ -979,7 +1082,7 @@ fn per_kind_ordinals_interleave_without_rejection() {
             &s,
             "t-end",
             ConversationChange::TextFinalized {
-                target: target(&s, 0),
+                target: target(&s, "text", 0),
                 kind: TextKind::Answer,
                 text: "answer text".into(),
             },
@@ -1020,7 +1123,7 @@ fn second_text_fragment_appends_after_reasoning() {
             &s,
             "t2",
             ConversationChange::TextDelta {
-                target: target(&s, 1),
+                target: target(&s, "text", 1),
                 kind: TextKind::Answer,
                 delta: "two".into(),
             },
@@ -1443,7 +1546,7 @@ fn snapshot_reconciles_only_entries_it_carried_after_seen_overflow() {
     let target2 = PartTarget::new(
         item(&s, "msg_2"),
         Some(message(&s, "msg_2")),
-        ordinal_part(0),
+        part_id("msg_2/text/0"),
         0,
     )
     .unwrap();

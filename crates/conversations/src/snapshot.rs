@@ -171,7 +171,7 @@ impl ConversationStore {
             .map(|entry| entry.message.item().clone())
             .collect();
         for id in &ordinal_items {
-            self.rebuild_part_ordinals(id);
+            self.rebuild_part_slots(id);
         }
         // Only entries this page actually carried are reconciled against
         // server state; entries outside the page keep fail-closed append
@@ -256,7 +256,7 @@ impl ConversationStore {
                 .map(|entry| entry.message.item().clone())
                 .collect();
             for id in &ordinal_items {
-                self.rebuild_part_ordinals(id);
+                self.rebuild_part_slots(id);
             }
         }
         Ok(added)
@@ -306,7 +306,7 @@ impl ConversationStore {
                 entry.message = message;
                 entry.content_rev = self.revision;
             }
-            self.rebuild_part_ordinals(&id);
+            self.rebuild_part_slots(&id);
             self.record_updated(&id);
             self.reconcile_seen_overflow([id]);
             return Ok(true);
@@ -331,7 +331,7 @@ impl ConversationStore {
             self.record_moved(&id);
         }
         self.rebuild_index();
-        self.rebuild_part_ordinals(&id);
+        self.rebuild_part_slots(&id);
         self.reconcile_seen_overflow([id]);
         Ok(true)
     }

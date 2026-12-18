@@ -233,7 +233,7 @@ fn text_delta(event: String, delta: String) -> ConversationEvent {
             target: PartTarget::new(
                 item,
                 Some(message),
-                harness_api::PartId::try_new("ordinal:0").expect("constant part id"),
+                harness_api::PartId::try_new("msg_9999/text/0").expect("constant part id"),
                 0,
             )
             .expect("same session"),

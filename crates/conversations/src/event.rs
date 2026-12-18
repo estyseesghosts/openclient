@@ -7,6 +7,7 @@ use harness_api::ConversationTime;
 use harness_api::EntryContent;
 use harness_api::ItemId;
 use harness_api::MessageId;
+use harness_api::PartId;
 use harness_api::PartTarget;
 use harness_api::TextKind;
 use harness_api::ToolCall;
@@ -180,6 +181,7 @@ impl ConversationStore {
             self.part_ordinals.get(&(id.clone(), false)).cloned(),
             self.part_ordinals.get(&(id.clone(), true)).cloned(),
         ];
+        let prior_slots = self.part_slots.get(id).cloned();
         let prior_changes = self.changes.clone();
         let changed_result = {
             let mut apply_change = || -> Result<bool, ConversationError> {
@@ -194,7 +196,7 @@ impl ConversationStore {
                                 content_rev: self.revision,
                             });
                             self.rebuild_index();
-                            self.rebuild_part_ordinals(entry.item());
+                            self.rebuild_part_slots(entry.item());
                             true
                         }
                     }
@@ -204,7 +206,7 @@ impl ConversationStore {
                                 false
                             } else {
                                 self.entries[index].message = entry.clone();
-                                self.rebuild_part_ordinals(entry.item());
+                                self.rebuild_part_slots(entry.item());
                                 true
                             }
                         } else {
@@ -214,7 +216,7 @@ impl ConversationStore {
                                 content_rev: self.revision,
                             });
                             self.rebuild_index();
-                            self.rebuild_part_ordinals(entry.item());
+                            self.rebuild_part_slots(entry.item());
                             true
                         }
                     }
@@ -226,6 +228,7 @@ impl ConversationStore {
                             self.seen_overflow_reconciled.remove(item);
                             self.entries.remove(index);
                             self.rebuild_index();
+                            self.part_slots.remove(item);
                             self.part_ordinals
                                 .retain(|(part_item, _), _| part_item != item);
                             self.record_full_rebuild();
@@ -382,6 +385,15 @@ impl ConversationStore {
                         self.rebuild_index();
                     }
                     self.part_ordinals.retain(|(item, _), _| *item != *id);
+                    self.part_slots.remove(id);
+                }
+                match prior_slots {
+                    Some(slots) => {
+                        self.part_slots.insert(id.clone(), slots);
+                    }
+                    None => {
+                        self.part_slots.remove(id);
+                    }
                 }
                 self.changes = prior_changes;
                 match removed_before {
@@ -492,51 +504,49 @@ impl ConversationStore {
             _ => Err(ConversationError::NotAssistant(Box::new(item.clone()))),
         }
     }
-    /// Resolves one streamed fragment to its slot in the parts vector.
-    ///
-    /// Some servers (OpenCode's stream publisher) number text and reasoning
-    /// fragments with independent counters, so ordinal 0 legitimately names
-    /// one part of each kind in the same message, interleaved in arrival
-    /// order. Turn-qualified items (Codex) share one counter across kinds,
-    /// so their ordinal names the slot directly. Both readings are resolved
-    /// without overwriting a part the reader may already have seen.
+    /// Resolves one streamed fragment to its slot in the parts vector, by its
+    /// part identity. A known identity names its existing slot. A new identity
+    /// appends a part: turn-qualified items (Codex) place it at the ordinal the
+    /// server numbers it by, and message items append it in arrival order. The
+    /// ordinal is a bound and a gap hint only; it never picks an existing slot.
     fn part_slot(
         &self,
         item: &ItemId,
         kind: TextKind,
         ordinal: usize,
-        parts_len: usize,
+        part: &PartId,
     ) -> Result<PartSlot, ConversationError> {
+        if let Some(index) = self.part_slots.get(item).and_then(|slots| slots.get(part)) {
+            return Ok(PartSlot::Existing(*index));
+        }
         if item.turn().is_some() {
             return Ok(PartSlot::Shared(ordinal));
         }
         // A bounded gap within one counter is tolerated exactly as the
         // shared-counter path tolerates it: the missing slots are recorded
         // as unknown parts by the caller. The gap is measured against the
-        // parts vector, which is the hostile-ordinal bound.
+        // per-kind positions, which is the hostile-ordinal bound.
         let known = self
             .part_ordinals
             .get(&(item.clone(), kind == TextKind::Reasoning))
             .map_or(0, Vec::len);
-        if ordinal < known {
-            let slots = self
-                .part_ordinals
-                .get(&(item.clone(), kind == TextKind::Reasoning))
-                .expect("known slot count");
-            return Ok(PartSlot::Existing(slots[ordinal]));
-        }
         if ordinal > known.saturating_add(MAX_PART_GAP) {
             return Err(ConversationError::SparsePartGap {
                 ordinal,
                 current: known,
             });
         }
-        let _ = parts_len;
-        Ok(if ordinal == known {
-            PartSlot::Append
-        } else {
+        Ok(if ordinal > known {
             PartSlot::Gap
+        } else {
+            PartSlot::Append
         })
+    }
+    fn record_part(&mut self, item: &ItemId, part: PartId, index: usize) {
+        self.part_slots
+            .entry(item.clone())
+            .or_default()
+            .insert(part, index);
     }
     fn ensure_part(
         &mut self,
@@ -556,12 +566,10 @@ impl ConversationStore {
         }
         self.ensure_assistant(target.item(), target.message())?;
         let item = target.item().clone();
-        let parts_len = {
-            let assistant = self.assistant_mut(&item)?;
-            assistant.parts.len()
-        };
-        match self.part_slot(&item, kind, ordinal, parts_len)? {
+        let part = target.part().clone();
+        match self.part_slot(&item, kind, ordinal, &part)? {
             PartSlot::Shared(index) => {
+                self.record_part(&item, part, index);
                 let assistant = self.assistant_mut(&item)?;
                 if index > assistant.parts.len().saturating_add(MAX_PART_GAP) {
                     return Err(ConversationError::SparsePartGap {
@@ -624,7 +632,7 @@ impl ConversationStore {
                         completed: None,
                     },
                 };
-                self.append_part(item, kind, ordinal, desired)
+                self.append_part(item, kind, ordinal, part, desired)
             }
         }
     }
@@ -633,10 +641,12 @@ impl ConversationStore {
         item: ItemId,
         kind: TextKind,
         ordinal: usize,
+        part: PartId,
         desired: ContentPart,
     ) -> Result<bool, ConversationError> {
         // For a within-bound gap, earlier lost fragments of this kind occupy
-        // unknown slots so later ordinals stay aligned.
+        // unknown slots so later ordinals stay aligned. Those pads have no
+        // identity, so no later fragment resolves to them.
         let known = self
             .part_ordinals
             .get(&(item.clone(), kind == TextKind::Reasoning))
@@ -667,6 +677,7 @@ impl ConversationStore {
             assistant.parts.push(desired);
             index
         };
+        self.record_part(&item, part, index);
         self.part_ordinals
             .entry((item, kind == TextKind::Reasoning))
             .or_default()
@@ -686,16 +697,12 @@ impl ConversationStore {
         // The slot is now recorded (or already existed); resolve it again
         // against the parts the ensure step left behind.
         let item = target.item().clone();
-        let index = match self.part_slot(&item, kind, ordinal, 0)? {
-            PartSlot::Shared(index) | PartSlot::Existing(index) => index,
-            PartSlot::Append | PartSlot::Gap => {
-                let slots = self
-                    .part_ordinals
-                    .get(&(item.clone(), kind == TextKind::Reasoning))
-                    .expect("ensure recorded the slot");
-                *slots.last().expect("recorded slot")
-            }
-        };
+        let index = self
+            .part_slots
+            .get(&item)
+            .and_then(|slots| slots.get(target.part()))
+            .copied()
+            .expect("ensure recorded the part");
         let entry_total = {
             let assistant = self.assistant_mut(&item)?;
             streamed_entry_bytes(&assistant.parts)

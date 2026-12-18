@@ -11,7 +11,9 @@ use harness_api::ConversationEntry;
 use harness_api::Diagnostic;
 use harness_api::EntryContent;
 use harness_api::ItemId;
+use harness_api::MessageId;
 use harness_api::NativeEventId;
+use harness_api::PartId;
 use identity::SessionKey;
 
 use crate::error::ConversationError;
@@ -61,6 +63,9 @@ pub struct ConversationStore {
     /// Rebuilt from the parts themselves whenever a snapshot replaces an
     /// entry wholesale.
     pub(crate) part_ordinals: HashMap<(ItemId, bool), Vec<usize>>,
+    /// Part identity -> index into the entry's parts, per item. A streamed
+    /// fragment resolves here first; only a new identity appends a part.
+    pub(crate) part_slots: HashMap<ItemId, HashMap<PartId, usize>>,
     pub(crate) changes: StoreChanges,
     estimated_payloads: RefCell<HashMap<ItemId, usize>>,
     dirty_payload_ids: RefCell<HashSet<ItemId>>,
@@ -87,6 +92,7 @@ impl ConversationStore {
             oldest_safe_ticket: ConversationRevision::INITIAL,
             requires_reconciliation: false,
             part_ordinals: HashMap::new(),
+            part_slots: HashMap::new(),
             changes: StoreChanges::default(),
             estimated_payloads: RefCell::new(HashMap::new()),
             dirty_payload_ids: RefCell::new(HashSet::new()),
@@ -261,6 +267,13 @@ impl ConversationStore {
                 .saturating_add(diagnostic.kind().len())
                 .saturating_add(diagnostic.excerpt().len());
         }
+        for (id, slots) in &self.part_slots {
+            bytes = bytes.saturating_add(item_heap_bytes(id)).saturating_add(
+                slots
+                    .capacity()
+                    .saturating_mul(size_of::<(PartId, usize)>()),
+            );
+        }
         for ((id, _), slots) in &self.part_ordinals {
             bytes = bytes
                 .saturating_add(item_heap_bytes(id))
@@ -367,34 +380,46 @@ impl ConversationStore {
             }
         }
     }
-    /// Rebuilds one entry's per-kind ordinal slots from its canonical parts.
+    /// Rebuilds one entry's part identities from its canonical parts.
     ///
-    /// Snapshot parts carry no per-kind counters, so the k-th part of a kind
-    /// in vector order owns that kind's ordinal k. Live events arriving
-    /// after the snapshot extend the same numbering in arrival order.
-    pub(crate) fn rebuild_part_ordinals(&mut self, item: &ItemId) {
+    /// Committed content names its parts with `part_ids` when the backend
+    /// supplied them; otherwise [`derived_part_ids`] names them. Live
+    /// fragments arriving after the snapshot resolve against these
+    /// identities. The per-kind positions are rebuilt alongside them, for
+    /// the ordinal gap bookkeeping.
+    pub(crate) fn rebuild_part_slots(&mut self, item: &ItemId) {
         self.part_ordinals.remove(&(item.clone(), false));
         self.part_ordinals.remove(&(item.clone(), true));
-        let Some(entry) = self.message(item) else {
-            return;
-        };
-        let EntryContent::Assistant(assistant) = &entry.content else {
-            return;
-        };
-        let mut slots: Vec<(bool, usize)> = Vec::new();
-        for (index, part) in assistant.parts.iter().enumerate() {
-            let reasoning = match part {
-                ContentPart::Text(_) => false,
-                ContentPart::Reasoning { .. } => true,
-                _ => continue,
-            };
-            slots.push((reasoning, index));
+        self.part_slots.remove(item);
+        let mut positions: Vec<(usize, bool, PartId)> = Vec::new();
+        if let Some(entry) = self.message(item) {
+            if let EntryContent::Assistant(assistant) = &entry.content {
+                let ids = committed_part_ids(
+                    item,
+                    entry.message(),
+                    &assistant.parts,
+                    &assistant.part_ids,
+                );
+                for (index, (part, id)) in assistant.parts.iter().zip(ids).enumerate() {
+                    let reasoning = match part {
+                        ContentPart::Text(_) => false,
+                        ContentPart::Reasoning { .. } => true,
+                        _ => continue,
+                    };
+                    positions.push((index, reasoning, id));
+                }
+            }
         }
-        for (reasoning, index) in slots {
+        let mut slots = HashMap::new();
+        for (index, reasoning, id) in positions {
             self.part_ordinals
                 .entry((item.clone(), reasoning))
                 .or_default()
                 .push(index);
+            slots.insert(id, index);
+        }
+        if !slots.is_empty() {
+            self.part_slots.insert(item.clone(), slots);
         }
     }
     /// Marks entries an authoritative page carried as safe for streamed
@@ -469,4 +494,58 @@ impl Write for ByteCounter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Names the parts of committed content. The backend's ids are used when they
+/// cover every part; otherwise the ids are derived from kind and position.
+pub(crate) fn committed_part_ids(
+    item: &ItemId,
+    message: Option<&MessageId>,
+    parts: &[ContentPart],
+    explicit: &[PartId],
+) -> Vec<PartId> {
+    if !explicit.is_empty() && explicit.len() == parts.len() {
+        return explicit.to_vec();
+    }
+    derived_part_ids(item, message, parts)
+}
+
+/// The one derivation of part identity for committed content that carries no
+/// ids: data written before `part_ids` existed, or a backend that cannot supply
+/// them. Text and reasoning are named `{message}/{kind}/{k}`, where k is the
+/// part's position among parts of its own kind, which is how opencode numbers
+/// its streams. Tool and unknown parts are named by their position. The
+/// message is its native id, or the item's native id when it has none.
+pub(crate) fn derived_part_ids(
+    item: &ItemId,
+    message: Option<&MessageId>,
+    parts: &[ContentPart],
+) -> Vec<PartId> {
+    let owner = message.map_or_else(
+        || item.native().to_owned(),
+        |message| message.native().to_owned(),
+    );
+    let mut texts = 0_usize;
+    let mut reasonings = 0_usize;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let native = match part {
+                ContentPart::Text(_) => {
+                    texts += 1;
+                    format!("{owner}/text/{}", texts - 1)
+                }
+                ContentPart::Reasoning { .. } => {
+                    reasonings += 1;
+                    format!("{owner}/reasoning/{}", reasonings - 1)
+                }
+                ContentPart::Tool(_) => format!("{owner}/tool/{index}"),
+                ContentPart::Unknown(_) => format!("{owner}/unknown/{index}"),
+            };
+            PartId::try_new(native)
+                .or_else(|_| PartId::try_new(format!("part/{index}")))
+                .expect("a short fixed part id is valid")
+        })
+        .collect()
 }
