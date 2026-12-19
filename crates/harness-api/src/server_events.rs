@@ -206,7 +206,9 @@ pub enum CatalogChangeKind {
     Agents,
     /// The named-command catalog.
     Commands,
-    /// The MCP server catalog.
+    /// The MCP server catalog. `mcp.resources.changed` shares this kind
+    /// today: the runtime caches MCP server status but no per-location
+    /// resource catalog, so a distinct kind would have no consumer yet.
     Mcp,
     /// A catalog-shaped event this build does not refresh. The string is the
     /// server's event kind, retained for diagnostics.

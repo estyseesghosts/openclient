@@ -196,6 +196,50 @@ pub struct McpServerInfo {
     pub integration_id: Option<String>,
 }
 
+/// One addressable MCP resource. It is not a URI template: a template
+/// describes a family of URIs and cannot be read as a single resource.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct McpResource {
+    /// Owning MCP server name.
+    pub server: String,
+    /// Resource name as reported.
+    pub name: String,
+    /// Addressable resource URI.
+    pub uri: String,
+}
+
+/// One MCP URI template. It names a family of resources, so it is kept
+/// apart from the addressable resources instead of being promoted to one.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct McpResourceTemplate {
+    /// Owning MCP server name.
+    pub server: String,
+    /// Template name as reported.
+    pub name: String,
+    /// URI template with its placeholders intact.
+    pub uri_template: String,
+}
+
+/// Read-only MCP resource metadata for one location. An empty catalog is a
+/// real answer: the location reported no resources. It is distinct from an
+/// adapter that does not support resource discovery at all, which fails the
+/// read instead of returning this value.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct McpResourceCatalog {
+    /// Addressable resources.
+    pub resources: Vec<McpResource>,
+    /// URI templates, never merged into `resources`.
+    pub templates: Vec<McpResourceTemplate>,
+}
+
+impl McpResourceCatalog {
+    /// Whether the location reported neither a resource nor a template.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.resources.is_empty() && self.templates.is_empty()
+    }
+}
+
 /// Tool server connection state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum McpStatus {
@@ -233,6 +277,9 @@ mod tests {
     use super::check_model;
     use super::AgentInfo;
     use super::AgentMode;
+    use super::McpResource;
+    use super::McpResourceCatalog;
+    use super::McpResourceTemplate;
     use super::McpServerInfo;
     use super::McpStatus;
     use super::ModelInfo;
@@ -280,6 +327,27 @@ mod tests {
     fn a_named_enabled_model_still_passes() {
         let catalog = vec![entry("m1", "prov")];
         assert_eq!(check_model(&model("m1", "prov"), Some(&catalog)), Ok(()));
+    }
+
+    #[test]
+    fn a_resource_and_a_template_roundtrip_without_collapsing() {
+        let catalog = McpResourceCatalog {
+            resources: vec![McpResource {
+                server: "files".into(),
+                name: "readme".into(),
+                uri: "file:///readme".into(),
+            }],
+            templates: vec![McpResourceTemplate {
+                server: "files".into(),
+                name: "by-id".into(),
+                uri_template: "file:///{id}".into(),
+            }],
+        };
+        let json = serde_json::to_string(&catalog).expect("encode");
+        let decoded: McpResourceCatalog = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, catalog);
+        assert!(!decoded.is_empty());
+        assert!(McpResourceCatalog::default().is_empty());
     }
 
     #[test]

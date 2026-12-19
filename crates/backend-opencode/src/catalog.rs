@@ -75,6 +75,35 @@ pub fn command_info(value: &wire::CommandInfo) -> domain::CommandInfo {
     }
 }
 
+/// Translates one addressable MCP resource.
+#[must_use]
+pub fn mcp_resource(value: &wire::McpResource) -> domain::McpResource {
+    domain::McpResource {
+        server: value.server.clone(),
+        name: value.name.clone(),
+        uri: value.uri.clone(),
+    }
+}
+
+/// Translates one MCP URI template without promoting it to a resource.
+#[must_use]
+pub fn mcp_resource_template(value: &wire::McpResourceTemplate) -> domain::McpResourceTemplate {
+    domain::McpResourceTemplate {
+        server: value.server.clone(),
+        name: value.name.clone(),
+        uri_template: value.uri_template.clone(),
+    }
+}
+
+/// Translates the resource catalog, keeping resources and templates apart.
+#[must_use]
+pub fn mcp_resource_catalog(value: &wire::McpResourceCatalog) -> domain::McpResourceCatalog {
+    domain::McpResourceCatalog {
+        resources: value.resources.iter().map(mcp_resource).collect(),
+        templates: value.templates.iter().map(mcp_resource_template).collect(),
+    }
+}
+
 /// Translates one listed tool server.
 #[must_use]
 pub fn mcp_server(value: &wire::McpServerInfo) -> domain::McpServerInfo {
@@ -94,5 +123,37 @@ pub fn mcp_server(value: &wire::McpServerInfo) -> domain::McpServerInfo {
         },
         title: value.title.clone(),
         integration_id: value.integration_id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mcp_resource_catalog;
+
+    #[test]
+    fn a_template_is_not_a_resource_and_an_empty_catalog_stays_empty() {
+        let wire = protocol_v2::McpResourceCatalog {
+            resources: vec![protocol_v2::McpResource {
+                server: "files".into(),
+                name: "readme".into(),
+                uri: "file:///readme".into(),
+            }],
+            templates: vec![protocol_v2::McpResourceTemplate {
+                server: "files".into(),
+                name: "by-id".into(),
+                uri_template: "file:///{id}".into(),
+            }],
+        };
+        let catalog = mcp_resource_catalog(&wire);
+        assert_eq!(catalog.resources.len(), 1);
+        assert_eq!(catalog.resources[0].uri, "file:///readme");
+        assert_eq!(catalog.templates.len(), 1);
+        assert_eq!(catalog.templates[0].uri_template, "file:///{id}");
+        assert!(!catalog.is_empty());
+
+        let empty = mcp_resource_catalog(&protocol_v2::McpResourceCatalog::default());
+        assert!(empty.is_empty());
+        assert!(empty.resources.is_empty());
+        assert!(empty.templates.is_empty());
     }
 }

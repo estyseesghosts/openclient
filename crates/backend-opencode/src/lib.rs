@@ -11,6 +11,9 @@ mod session_values;
 
 pub use catalog::agent_info;
 pub use catalog::command_info;
+pub use catalog::mcp_resource;
+pub use catalog::mcp_resource_catalog;
+pub use catalog::mcp_resource_template;
 pub use catalog::mcp_server;
 pub use catalog::model_info;
 pub use catalog::model_ref;

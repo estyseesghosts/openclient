@@ -35,6 +35,7 @@ use crate::interactions::PermissionReply;
 use crate::interactions::PermissionRequest;
 use crate::models::AgentInfo;
 use crate::models::CommandInfo;
+use crate::models::McpResourceCatalog;
 use crate::models::McpServerInfo;
 use crate::models::ModelInfo;
 use crate::models::ModelRef;
@@ -677,6 +678,11 @@ pub trait CatalogBackend: Send + Sync {
     fn mcp_servers<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<McpServerInfo>> {
         unsupported("MCP status")
     }
+    /// MCP resources and URI templates, kept distinct. An empty catalog is a
+    /// real answer; an adapter without this capability fails instead.
+    fn mcp_resources<'a>(&'a self, _directory: &'a str) -> Pending<'a, McpResourceCatalog> {
+        unsupported("MCP resources")
+    }
 }
 
 /// Pending permissions and forms. Replies are authoritative only once listed.
@@ -1062,7 +1068,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 33] = [
+pub const FEATURES: [Feature; 34] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1096,6 +1102,7 @@ pub const FEATURES: [Feature; 33] = [
     Feature::PermissionMode,
     Feature::PermissionRules,
     Feature::Projects,
+    Feature::McpResources,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1117,6 +1124,9 @@ pub enum Feature {
     Commands,
     /// MCP server status.
     Mcp,
+    /// MCP resource and URI-template metadata, as reported by
+    /// CatalogBackend::mcp_resources.
+    McpResources,
     /// Transient side questions.
     SideQuestions,
     /// Marking a session viewed.
@@ -1393,7 +1403,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 29] = [
+        let backed: [(Feature, bool); 30] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1408,6 +1418,7 @@ pub trait Connection: SessionBackend {
             (Feature::Models, catalogs),
             (Feature::Agents, catalogs),
             (Feature::Mcp, catalogs),
+            (Feature::McpResources, catalogs),
             (Feature::Commands, catalogs),
             (Feature::Interactions, interactions),
             (Feature::LocationForms, interactions),
@@ -1498,11 +1509,13 @@ pub trait Connection: SessionBackend {
 mod tests {
     use super::AttachmentKind;
     use super::BackendError;
+    use super::CatalogBackend;
     use super::ErrorKind;
     use super::Feature;
     use super::GoalModel;
     use super::InspectionBackend;
     use super::JobBackend;
+    use super::McpResourceCatalog;
     use super::MentionDialect;
     use super::MessageId;
     use super::MessageKey;
@@ -1537,6 +1550,29 @@ mod tests {
             .permission_rules("dir")
             .await
             .expect("an empty ruleset is still an answer");
+        assert!(empty.is_empty());
+    }
+
+    /// A harness that can report MCP resources and currently has none.
+    struct EmptyCatalogs;
+
+    impl CatalogBackend for EmptyCatalogs {
+        fn mcp_resources<'a>(&'a self, _directory: &'a str) -> Pending<'a, McpResourceCatalog> {
+            Box::pin(async { Ok(McpResourceCatalog::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_resource_capability_is_distinct_from_an_empty_catalog() {
+        let absent = super::Unsupported
+            .mcp_resources("dir")
+            .await
+            .expect_err("the default has no resource capability");
+        assert_eq!(absent.kind, ErrorKind::Incompatible);
+        let empty = EmptyCatalogs
+            .mcp_resources("dir")
+            .await
+            .expect("an empty catalog is still an answer");
         assert!(empty.is_empty());
     }
 
@@ -2048,7 +2084,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::FileList));
         assert!(super::FEATURES.contains(&Feature::FileRead));
         assert!(super::FEATURES.contains(&Feature::Projects));
-        assert_eq!(super::FEATURES.len(), 33);
+        assert!(super::FEATURES.contains(&Feature::McpResources));
+        assert_eq!(super::FEATURES.len(), 34);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2091,6 +2128,7 @@ mod tests {
             Feature::PermissionMode,
             Feature::PermissionRules,
             Feature::Projects,
+            Feature::McpResources,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

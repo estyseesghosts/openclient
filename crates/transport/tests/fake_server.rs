@@ -412,7 +412,17 @@ async fn discovery_catalogs_are_location_scoped_and_display_safe() {
         .await
         .expect("mcp resources");
     assert_eq!(catalog.resources.len(), 1);
+    assert_eq!(catalog.resources[0].server, "s");
+    assert_eq!(catalog.resources[0].uri, "file:///r");
     assert_eq!(catalog.templates.len(), 1);
+    assert_eq!(catalog.templates[0].uri_template, "file:///{id}");
+    assert!(
+        catalog
+            .resources
+            .iter()
+            .all(|resource| resource.uri != catalog.templates[0].uri_template),
+        "a URI template must not be promoted to an addressable resource"
+    );
 
     let skills = client.list_skills(directory).await.expect("skills");
     assert_eq!(skills[0].name, "review");

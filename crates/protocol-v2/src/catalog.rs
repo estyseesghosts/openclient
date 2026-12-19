@@ -252,7 +252,9 @@ mod tests {
         let envelope: LocationEnvelope<McpResourceCatalog> =
             serde_json::from_slice(raw).expect("mcp envelope");
         assert_eq!(envelope.data.resources.len(), 1);
+        assert_eq!(envelope.data.resources[0].uri, "file:///r");
         assert_eq!(envelope.data.templates.len(), 1);
+        assert_eq!(envelope.data.templates[0].uri_template, "file:///{id}");
     }
 
     #[test]

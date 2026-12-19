@@ -740,6 +740,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Agents
             | domain::Feature::Commands
             | domain::Feature::Mcp
+            | domain::Feature::McpResources
             | domain::Feature::SideQuestions
             | domain::Feature::ReadReceipts
             | domain::Feature::Interactions
@@ -920,6 +921,11 @@ impl domain::CatalogBackend for OpenCodeConnection {
     fn mcp_servers<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::McpServerInfo>> {
         call(self.client.list_mcp_servers(directory), |values| {
             Ok(values.iter().map(catalog::mcp_server).collect())
+        })
+    }
+    fn mcp_resources<'a>(&'a self, directory: &'a str) -> Pending<'a, domain::McpResourceCatalog> {
+        call(self.client.mcp_resource_catalog(directory), |value| {
+            Ok(catalog::mcp_resource_catalog(&value))
         })
     }
 }
