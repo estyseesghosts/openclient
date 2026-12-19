@@ -121,6 +121,9 @@ pub struct FakeConfig {
     pub vcs_diff: Vec<Value>,
     /// If set, every VCS read answers with this HTTP status.
     pub vcs_failure: Option<u16>,
+    /// If set, a session move is recorded and then answers with this HTTP
+    /// status, imitating an acknowledgement lost to a server failure.
+    pub move_failure: Option<u16>,
     /// Named command catalog returned by `GET /api/command`.
     pub commands: Vec<Value>,
     /// Retained shell output keyed by server shell id.
@@ -293,6 +296,7 @@ impl Default for FakeConfig {
                 "status": "modified"
             })],
             vcs_failure: None,
+            move_failure: None,
             commands: Vec::new(),
             shell_outputs: HashMap::new(),
             shell_truncated: Vec::new(),
@@ -829,6 +833,8 @@ pub struct StateData {
     pub shell_output_reads: usize,
     /// Session-move requests the server received.
     pub session_moves: usize,
+    /// Every session move, as (destination directory, delivery).
+    pub session_move_requests: Vec<(String, Option<String>)>,
     /// Automation pause/resume transitions the server received.
     pub automation_transitions: usize,
     /// Automation deletions the server received.
@@ -1029,6 +1035,7 @@ impl FakeServer {
                 job_cancels: 0,
                 shell_output_reads: 0,
                 session_moves: 0,
+                session_move_requests: Vec::new(),
                 automation_transitions: 0,
                 automation_deletes: 0,
                 last_view_idle: None,
@@ -2525,6 +2532,18 @@ async fn move_session_route(
         return StatusCode::BAD_REQUEST.into_response();
     }
     state.session_moves += 1;
+    let delivery = body
+        .get("delivery")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    state
+        .session_move_requests
+        .push((directory.to_owned(), delivery));
+    if let Some(status) = state.config.move_failure {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
     StatusCode::OK.into_response()
 }
 

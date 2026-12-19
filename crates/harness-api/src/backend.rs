@@ -578,6 +578,19 @@ pub trait ManagementBackend: Send + Sync {
     ) -> Pending<'a, SessionRecord> {
         unsupported("forking")
     }
+    /// Moves a session to another project directory.
+    ///
+    /// `delivery` selects the boundary: `None` applies the move now, while
+    /// `Some(Delivery::Queue)` lets the server deliver it at the next step
+    /// boundary. A move whose acknowledgement was lost is never retried.
+    fn move_session<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _destination: &'a LocationKey,
+        _delivery: Option<Delivery>,
+    ) -> Pending<'a, ()> {
+        unsupported("moving sessions")
+    }
     /// Records that the idle state at `idle_ms` was seen.
     fn mark_viewed<'a>(&'a self, _target: &'a OperationTarget, _idle_ms: f64) -> Pending<'a, ()> {
         unsupported("read receipts")
@@ -1176,7 +1189,7 @@ pub const FEATURES: [Feature; 37] = [
 /// One optional behavior an adapter may offer beyond sessions and turns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Feature {
-    /// Renaming, archiving and deleting sessions.
+    /// Renaming, archiving, moving and deleting sessions.
     SessionEditing,
     /// Forking a session.
     Fork,

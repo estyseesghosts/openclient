@@ -1091,6 +1091,15 @@ pub enum ServerCommand {
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<SessionMutationOutcome>,
     },
+    /// Move one session to another project directory.
+    MoveSession {
+        /// Captured target.
+        target: OperationTarget,
+        /// Destination directory in the server's spelling.
+        destination: identity::LocationKey,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
     /// Move blocking foreground tools into background observation.
     BackgroundTools {
         /// Captured target.

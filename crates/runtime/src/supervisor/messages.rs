@@ -79,6 +79,7 @@ pub(super) enum SessionMutationKind {
     Archive,
     Delete,
     Fork,
+    Move,
     RevertHistory,
 }
 

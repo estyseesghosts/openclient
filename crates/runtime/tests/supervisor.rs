@@ -4474,6 +4474,203 @@ async fn session_lifecycle_mutations_reconcile_against_the_server() {
 }
 
 #[tokio::test]
+async fn a_move_from_an_idle_session_is_sent_immediately() {
+    let mut fake = fake_config();
+    fake.sessions[0]["time"] = json!({"created": 1.0, "updated": 2.0, "idle": 6.0});
+    fake.running_sessions = Some(Vec::new());
+    let server = FakeServer::start(fake).await.expect("fake server");
+    let server_id = ServerId::new();
+    let handle = runtime::spawn(config(&server, server_id, None));
+    let mut updates = handle.subscribe();
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 1
+    })
+    .await;
+    handle
+        .send(ServerCommand::OpenSession(key))
+        .await
+        .expect("open");
+    let loaded = wait_for(&mut updates, |snapshot| snapshot.active.is_some()).await;
+    let target = loaded.active.as_ref().expect("active").target.clone();
+    let activity = loaded
+        .sessions
+        .iter()
+        .find(|summary| summary.key == target.session().clone())
+        .map(|summary| summary.activity.clone());
+    assert_eq!(
+        activity,
+        Some(runtime::SessionActivity::Idle),
+        "idle fixture"
+    );
+
+    let destination = identity::LocationKey::try_new("/srv/moved").expect("location");
+    let outcome = handle
+        .move_session(target, destination)
+        .await
+        .expect("move");
+    assert_eq!(outcome, runtime::SessionMutationOutcome::Succeeded);
+    let state = server.state();
+    let state = state.lock().await;
+    assert_eq!(state.session_moves, 1);
+    assert_eq!(
+        state.session_move_requests,
+        vec![("/srv/moved".to_owned(), None)],
+        "an idle session must move now, not queue at a boundary"
+    );
+    drop(state);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn a_move_from_a_working_session_is_queued_for_a_step_boundary() {
+    let mut fake = fake_config();
+    fake.sessions[0]["time"] = json!({"created": 1.0, "updated": 2.0, "busy": 6.0});
+    let server = FakeServer::start(fake).await.expect("fake server");
+    let server_id = ServerId::new();
+    let handle = runtime::spawn(config(&server, server_id, None));
+    let mut updates = handle.subscribe();
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready
+            && snapshot.sessions.iter().any(|summary| summary.busy)
+    })
+    .await;
+    handle
+        .send(ServerCommand::OpenSession(key))
+        .await
+        .expect("open");
+    let loaded = wait_for(&mut updates, |snapshot| snapshot.active.is_some()).await;
+    let target = loaded.active.as_ref().expect("active").target.clone();
+
+    let destination = identity::LocationKey::try_new("/srv/moved").expect("location");
+    let outcome = handle
+        .move_session(target, destination)
+        .await
+        .expect("move");
+    assert_eq!(outcome, runtime::SessionMutationOutcome::Succeeded);
+    let state = server.state();
+    let state = state.lock().await;
+    assert_eq!(
+        state.session_move_requests,
+        vec![("/srv/moved".to_owned(), Some("queue".to_owned()))],
+        "a working session must get the move as a queued inbox item"
+    );
+    drop(state);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn a_move_from_a_stale_binding_is_refused_without_dispatch() {
+    let server = FakeServer::start(fake_config()).await.expect("fake server");
+    let server_id = ServerId::new();
+    let handle = runtime::spawn(config(&server, server_id, None));
+    let mut updates = handle.subscribe();
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 1
+    })
+    .await;
+    handle
+        .send(ServerCommand::OpenSession(key))
+        .await
+        .expect("open");
+    let loaded = wait_for(&mut updates, |snapshot| snapshot.active.is_some()).await;
+    let active = loaded.active.as_ref().expect("active");
+    let stale = OperationTarget::new(
+        active.key.clone(),
+        active
+            .target
+            .expected_binding()
+            .checked_next()
+            .expect("binding"),
+        active.target.expected_connection(),
+    );
+
+    let destination = identity::LocationKey::try_new("/srv/moved").expect("location");
+    let outcome = handle.move_session(stale, destination).await.expect("move");
+    assert!(
+        matches!(outcome, runtime::SessionMutationOutcome::Failed { .. }),
+        "an old binding must fail closed: {outcome:?}"
+    );
+    assert_eq!(
+        server.state().lock().await.session_moves,
+        0,
+        "a stale move target must not reach the wire"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn an_uncertain_move_is_reported_unknown_and_never_retried() {
+    let mut fake = fake_config();
+    fake.move_failure = Some(500);
+    let server = FakeServer::start(fake).await.expect("fake server");
+    let server_id = ServerId::new();
+    let handle = runtime::spawn(config(&server, server_id, None));
+    let mut updates = handle.subscribe();
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.sessions.len() == 1
+    })
+    .await;
+    handle
+        .send(ServerCommand::OpenSession(key))
+        .await
+        .expect("open");
+    let loaded = wait_for(&mut updates, |snapshot| snapshot.active.is_some()).await;
+    let target = loaded.active.as_ref().expect("active").target.clone();
+
+    let destination = identity::LocationKey::try_new("/srv/moved").expect("location");
+    let outcome = handle
+        .move_session(target, destination)
+        .await
+        .expect("move");
+    assert!(
+        matches!(outcome, runtime::SessionMutationOutcome::Unknown { .. }),
+        "a server failure may have applied the move: {outcome:?}"
+    );
+    assert_eq!(
+        server.state().lock().await.session_moves,
+        1,
+        "an uncertain move must be sent once, never retried"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    server.shutdown();
+}
+
+#[tokio::test]
 async fn named_commands_and_background_tools_are_explicit_actions() {
     let server = FakeServer::start(fake_config()).await.expect("fake server");
     let server_id = ServerId::new();

@@ -146,6 +146,11 @@ pub enum SessionMutation {
         /// The message before which to fork, or the full history.
         before: Option<MessageId>,
     },
+    /// Move the session to another project directory.
+    Move {
+        /// Destination directory in the server's spelling.
+        destination: LocationKey,
+    },
 }
 
 /// A lifecycle change with a qualified target and optional fork route.
@@ -207,6 +212,9 @@ impl PreparedSessionMutation {
             }
             SessionMutation::Delete => self.handle.delete_session(self.target).await,
             SessionMutation::Fork { before } => self.handle.fork_session(self.target, before).await,
+            SessionMutation::Move { destination } => {
+                self.handle.move_session(self.target, destination).await
+            }
         };
         OperationOutcome::new(
             self.operation,

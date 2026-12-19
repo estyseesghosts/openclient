@@ -893,6 +893,19 @@ impl domain::ManagementBackend for OpenCodeConnection {
         })
     }
 
+    fn move_session<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        destination: &'a LocationKey,
+        delivery: Option<domain::Delivery>,
+    ) -> Pending<'a, ()> {
+        unit(Box::pin(self.client.move_session(
+            target,
+            destination.as_str(),
+            delivery.map(session_values::wire_delivery),
+        )))
+    }
+
     fn mark_viewed<'a>(&'a self, target: &'a OperationTarget, idle_ms: f64) -> Pending<'a, ()> {
         unit(Box::pin(self.client.mark_viewed(target, idle_ms)))
     }

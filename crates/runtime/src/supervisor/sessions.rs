@@ -306,7 +306,9 @@ impl Actor {
                     .delete_session(&target)
                     .await
                     .map(|()| None),
-                SessionMutationKind::Fork | SessionMutationKind::RevertHistory => {
+                SessionMutationKind::Fork
+                | SessionMutationKind::Move
+                | SessionMutationKind::RevertHistory => {
                     Err(BackendError::decode("this action uses a dedicated command"))
                 }
             };
@@ -488,6 +490,80 @@ impl Actor {
                 result: Box::new(result),
             }
         });
+    }
+
+    /// Moves one session to another project directory.
+    ///
+    /// A session proved idle moves now. A working or unproven session queues
+    /// the move, so the server delivers it at the next step boundary instead
+    /// of changing the directory under a running turn.
+    pub(super) fn move_session(
+        &mut self,
+        target: OperationTarget,
+        destination: identity::LocationKey,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::SessionEditing) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed(block.message())));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the session was not moved")));
+            return;
+        };
+        let delivery = self.move_delivery(target.session());
+        let epoch = self.connection.epoch;
+        let session = target.session().clone();
+        let id = self.next_request();
+        let Some(slot) = self.admit_scenario() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SessionMutationOutcome::LocalOverload {
+                reason: "the local control queue is full; the session was not moved".into(),
+            }));
+            return;
+        };
+        let mut settle = CallerSettlement::new(
+            completion,
+            failed("the move was cancelled before dispatch"),
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the move was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client
+                .management()
+                .move_session(&target, &destination, delivery)
+                .await
+                .map(|()| None);
+            let completion = settle.take_sender();
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind: SessionMutationKind::Move,
+                completion,
+                result: Box::new(result),
+            }
+        });
+    }
+
+    /// The delivery boundary for a move: immediate only when the session is
+    /// proved idle; working or unknown sessions queue the move so it lands at
+    /// a step boundary.
+    fn move_delivery(&self, session: &SessionKey) -> Option<harness_api::Delivery> {
+        let idle = self.sessions.all.iter().any(|summary| {
+            &summary.key == session && summary.activity == crate::snapshot::SessionActivity::Idle
+        });
+        if idle {
+            None
+        } else {
+            Some(harness_api::Delivery::Queue)
+        }
     }
 
     /// Starts a session-list refresh off the actor.
@@ -950,7 +1026,9 @@ impl Actor {
                                 self.refresh_sessions();
                                 SessionMutationOutcome::Succeeded
                             }
-                            SessionMutationKind::Rename | SessionMutationKind::Archive => {
+                            SessionMutationKind::Rename
+                            | SessionMutationKind::Archive
+                            | SessionMutationKind::Move => {
                                 self.refresh_sessions();
                                 SessionMutationOutcome::Succeeded
                             }

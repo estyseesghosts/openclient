@@ -53,8 +53,9 @@ leave the last confirmed rows visible with `Stale` state and a readable reason.
 > `revision`; there is no `binding_revision` or `freshness` column. `session.moved`
 > updates the in-memory binding in `crates/runtime/src/supervisor/events.rs`;
 > the `session_by_project` index is rewritten later by `Store::upsert_session`.
-> `session.move` has transport (`OpenCodeClient::move_session`) but no adapter
-> method, runtime command or frontend command.
+> `session.move` has transport (`OpenCodeClient::move_session`), an adapter
+> method, a runtime command and a prepared client-core action; no frontend
+> command calls it yet.
 
 ## Deliverables
 

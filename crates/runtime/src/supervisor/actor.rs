@@ -1017,6 +1017,11 @@ impl Actor {
                 before,
                 completion,
             } => self.fork_session(target, before, completion),
+            ServerCommand::MoveSession {
+                target,
+                destination,
+                completion,
+            } => self.move_session(target, destination, completion),
             ServerCommand::BackgroundTools { target, completion } => {
                 self.background_tools(target, completion)
             }

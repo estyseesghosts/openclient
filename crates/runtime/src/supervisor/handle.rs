@@ -29,6 +29,7 @@ use harness_api::ModelRef;
 use harness_api::PermissionReply;
 use harness_api::PromptDraft;
 use identity::ConnectionEpoch;
+use identity::LocationKey;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::ServerId;
@@ -935,6 +936,30 @@ impl ServerHandle {
         self.send(ServerCommand::ForkSession {
             target,
             before,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Moves one session to another project directory.
+    ///
+    /// An idle session moves immediately; a working or unproven one is queued
+    /// for the next step boundary. The target carries the expected connection
+    /// and binding, so a moved or replaced session is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn move_session(
+        &self,
+        target: OperationTarget,
+        destination: LocationKey,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::MoveSession {
+            target,
+            destination,
             completion,
         })
         .await?;

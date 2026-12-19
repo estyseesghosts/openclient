@@ -386,6 +386,7 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::ArchiveSession { target, .. }
         | ServerCommand::DeleteSession { target, .. }
         | ServerCommand::ForkSession { target, .. }
+        | ServerCommand::MoveSession { target, .. }
         | ServerCommand::BackgroundTools { target, .. }
         | ServerCommand::RunCommand { target, .. } => Some(target),
         ServerCommand::OpenSession(_)
@@ -453,6 +454,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::ArchiveSession { .. }
         | ServerCommand::DeleteSession { .. }
         | ServerCommand::ForkSession { .. }
+        | ServerCommand::MoveSession { .. }
         | ServerCommand::BackgroundTools { .. }
         | ServerCommand::RunCommand { .. }
         | ServerCommand::CreateSession { .. }
