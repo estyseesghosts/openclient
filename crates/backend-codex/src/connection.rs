@@ -70,6 +70,11 @@ pub(crate) struct Live {
     pub(crate) rpc: Rpc,
     /// The release that answered.
     pub(crate) version: String,
+    /// Whether this connection resolved the native goal contract, from the
+    /// profile of a verified release or from a live probe otherwise.
+    pub(crate) native_goals: bool,
+    /// The same resolution for the native review contract.
+    pub(crate) native_review: bool,
     /// Dropping this stops our own child, or leaves the daemon.
     pub(crate) _held: Held,
 }
@@ -1072,8 +1077,8 @@ impl domain::Connection for CodexConnection {
     fn supports(&self, feature: Feature) -> bool {
         if matches!(feature, Feature::Goals | Feature::NativeReview) {
             return self.live.get().is_some_and(|live| match feature {
-                Feature::Goals => crate::supports_native_goals(&live.version),
-                Feature::NativeReview => crate::supports_native_review(&live.version),
+                Feature::Goals => live.native_goals,
+                Feature::NativeReview => live.native_review,
                 _ => false,
             });
         }

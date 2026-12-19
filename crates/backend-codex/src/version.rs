@@ -1,9 +1,11 @@
-//! Explicitly tested Codex releases and the native operations each one has.
+//! Verified Codex releases and the native operations each one has.
 //!
-//! A release is accepted only when it is named here. A version that merely
-//! looks close is rejected, and a preview build is listed separately from the
-//! stable release it precedes. Adding a profile requires a schema comparison
-//! and a fixture, not a pattern match.
+//! A release named here has been tested: it is accepted with exactly the
+//! flags below. A release that is not named is not rejected on sight; the
+//! connection verifies the essential contract live and probes the optional
+//! ones. A preview build is listed separately from the stable release it
+//! precedes. Adding a profile requires a schema comparison and a fixture,
+//! not a pattern match.
 
 /// One Codex release Sandcat has tested against.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,12 +19,13 @@ pub struct VersionProfile {
     pub native_review: bool,
 }
 
-/// Accepted releases.
+/// Verified releases.
 ///
 /// `0.173.0` is the stable release named by the upstream tag. The installed
 /// `0.173.0-alpha.4.1` preview is listed separately because it is a different
-/// build; its generated schema is recorded beside the 0.168.0 fixture.
-pub const PROFILES: [VersionProfile; 4] = [
+/// build; its generated schema is recorded beside the 0.168.0 fixture. The
+/// `0.179.0` comparison is recorded in `fixtures/codex/0.179.0.md`.
+pub const PROFILES: [VersionProfile; 5] = [
     VersionProfile {
         version: "0.166.0",
         native_goals: false,
@@ -43,14 +46,20 @@ pub const PROFILES: [VersionProfile; 4] = [
         native_goals: true,
         native_review: true,
     },
+    VersionProfile {
+        version: "0.179.0",
+        native_goals: true,
+        native_review: true,
+    },
 ];
 
-/// Accepted releases in the order diagnostics name them.
+/// Verified releases in the order diagnostics name them.
 pub const VERIFIED_VERSIONS: [&str; PROFILES.len()] = [
     PROFILES[0].version,
     PROFILES[1].version,
     PROFILES[2].version,
     PROFILES[3].version,
+    PROFILES[4].version,
 ];
 
 /// The exact profile for one reported release.
@@ -59,13 +68,19 @@ pub fn profile(version: &str) -> Option<&'static VersionProfile> {
     PROFILES.iter().find(|profile| profile.version == version)
 }
 
-/// Whether one reported release carries the native goal contract.
+/// Whether one verified release declares the native goal contract.
+///
+/// An unverified release is decided per connection by probing, so this
+/// returns `false` for it even when the probe later finds the contract.
 #[must_use]
 pub fn supports_native_goals(version: &str) -> bool {
     profile(version).is_some_and(|profile| profile.native_goals)
 }
 
-/// Whether one reported release carries the native review contract.
+/// Whether one verified release declares the native review contract.
+///
+/// An unverified release is decided per connection by probing, so this
+/// returns `false` for it even when the probe later finds the contract.
 #[must_use]
 pub fn supports_native_review(version: &str) -> bool {
     profile(version).is_some_and(|profile| profile.native_review)
@@ -79,12 +94,13 @@ mod tests {
     use super::PROFILES;
 
     #[test]
-    fn only_named_releases_are_accepted() {
-        assert_eq!(PROFILES.len(), 4);
+    fn only_named_releases_are_verified() {
+        assert_eq!(PROFILES.len(), 5);
         assert!(profile("0.166.0").is_some());
         assert!(profile("0.168.0").is_some());
         assert!(profile("0.173.0").is_some());
         assert!(profile("0.173.0-alpha.4.1").is_some());
+        assert!(profile("0.179.0").is_some());
         for version in [
             "0.173.0-alpha.1",
             "0.173.0-alpha.4.2",
@@ -100,7 +116,7 @@ mod tests {
     fn native_operations_are_declared_per_profile() {
         assert!(!supports_native_goals("0.166.0"));
         assert!(!supports_native_review("0.166.0"));
-        for version in ["0.168.0", "0.173.0", "0.173.0-alpha.4.1"] {
+        for version in ["0.168.0", "0.173.0", "0.173.0-alpha.4.1", "0.179.0"] {
             assert!(supports_native_goals(version), "{version}");
             assert!(supports_native_review(version), "{version}");
         }

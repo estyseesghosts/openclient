@@ -176,12 +176,13 @@ blob/machine operations beyond the 2.4.3 basis.
 - OpenCode v2: 2.3.0, 2.4.3 and 2.4.4 are the only accepted basis. The six
   experimental 2.4.4 blob/machine operations are excluded; provider login and
   remote credential setup stay upstream.
-- Codex app-server: `0.166.0`, `0.168.0`, `0.173.0` and the exact
-  `0.173.0-alpha.4.1` preview are accepted by the initialize product/version
-  check and by an explicit profile. Experimental 0.173 methods, authentication
-  flows, configuration writes, direct host access, client-implemented tools and
-  remote transports are excluded. `0.173.0-alpha.1`, `0.173.1` and `0.174.0`
-  are rejected rather than accepted by shape.
+- Codex app-server: `0.166.0`, `0.168.0`, `0.173.0`, the exact
+  `0.173.0-alpha.4.1` preview and `0.179.0` are verified by an explicit
+  profile. A release with no profile is admitted only after the connection
+  verifies initialize, `account/read` and `thread/list` live and probes the
+  optional goal and review contracts; it is never accepted by shape alone.
+  Experimental methods, authentication flows, configuration writes, direct
+  host access, client-implemented tools and remote transports are excluded.
 - Neither harness is ever inferred from an endpoint label, a provider name or a
   model name. A disconnected service is `Offline`; a signed-out account is
   `Unauthorized`; neither is reported as an incompatible protocol.

@@ -26,7 +26,6 @@ use crate::state::Shared;
 use crate::version::profile;
 use crate::wire;
 use crate::NEEDS_EXTERNAL_SETUP;
-use crate::VERIFIED_VERSIONS;
 
 /// How to start the Codex the person chose. Sandcat never searches for or
 /// downloads one while connecting.
@@ -159,24 +158,104 @@ pub(crate) async fn start(
     rpc.notify("initialized").await?;
     let account: wire::Account = decode(
         rpc.call("account/read", json!({ "refreshToken": false }), BUDGET)
-            .await?,
-    )?;
+            .await
+            .map_err(|error| essential(error, &version, "account read"))?,
+    )
+    .map_err(|error| essential(error, &version, "account read"))?;
     if account.requires_openai_auth && account.account.is_none() {
         return Err(BackendError::new(
             ErrorKind::Unauthorized,
             format!("{NEEDS_EXTERNAL_SETUP}: sign in with the Codex CLI, then reconnect"),
         ));
     }
+    // Every release must prove the listing contract, not only an unnamed one:
+    // it is the first request that exercises a whole page of the wire.
+    let threads: wire::Page<wire::Thread> = decode(
+        rpc.call("thread/list", json!({}), BUDGET)
+            .await
+            .map_err(|error| essential(error, &version, "thread list"))?,
+    )
+    .map_err(|error| essential(error, &version, "thread list"))?;
+    let (native_goals, native_review) = match profile(&version) {
+        Some(profile) => (profile.native_goals, profile.native_review),
+        None => probed(&rpc, &threads).await,
+    };
     // If another caller set the cell first, the value already stored stays.
     drop(shared.rpc.set(rpc.clone()));
     Ok(Live {
         rpc,
         version,
+        native_goals,
+        native_review,
         _held: held,
     })
 }
 
-fn handshake_version(result: serde_json::Value) -> Result<String, BackendError> {
+/// A thread id of the right shape for probing when the daemon lists none.
+const PROBE_THREAD: &str = "01900000-0000-7000-8000-000000000000";
+
+/// The contract failure that names the release and what it failed to answer.
+fn unusable(version: &str, expectation: &str) -> BackendError {
+    BackendError::new(
+        ErrorKind::Incompatible,
+        format!("Codex {version} did not answer a usable {expectation}"),
+    )
+}
+
+/// Keeps transport failures as they are; an answer the daemon gave that
+/// does not satisfy the contract becomes the version-named refusal.
+fn essential(error: BackendError, version: &str, expectation: &str) -> BackendError {
+    match error.kind {
+        ErrorKind::Incompatible
+        | ErrorKind::Decode
+        | ErrorKind::ServerFailure
+        | ErrorKind::InvalidRequest => unusable(version, expectation),
+        _ => error,
+    }
+}
+
+/// Probes the optional contracts of a release this build has not verified.
+///
+/// An answer that exists but cannot be read leaves the feature off: a
+/// capability is enabled only on evidence, never by optimism.
+async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool) {
+    let thread = threads
+        .data
+        .first()
+        .map_or(PROBE_THREAD, |thread| thread.id.as_str());
+    let goals = match rpc
+        .call("thread/goal/get", json!({ "threadId": thread }), BUDGET)
+        .await
+    {
+        Ok(answer) => crate::goals::decodes_goal_read(&answer),
+        Err(error) => answered(&error),
+    };
+    // An empty target fails parameter validation before a review can start,
+    // so this invocation is harmless even though review/start is effectful.
+    let review = match rpc
+        .call(
+            "review/start",
+            json!({ "threadId": thread, "delivery": "inline", "target": {} }),
+            BUDGET,
+        )
+        .await
+    {
+        Ok(answer) => crate::review::decodes_review_start(&answer),
+        Err(error) => answered(&error),
+    };
+    (goals, review)
+}
+
+/// Whether a probe error still proves the method exists. Only a method-not-
+/// found answer, or a stream that never answered, leaves the feature off.
+fn answered(error: &BackendError) -> bool {
+    !matches!(
+        error.kind,
+        ErrorKind::Incompatible | ErrorKind::Transport | ErrorKind::Timeout
+    )
+}
+
+pub(crate) fn handshake_version(result: serde_json::Value) -> Result<String, BackendError> {
     let initialized: wire::Initialized = serde_json::from_value(result).map_err(|_| {
         BackendError::new(
             ErrorKind::Incompatible,
@@ -184,20 +263,16 @@ fn handshake_version(result: serde_json::Value) -> Result<String, BackendError> 
         )
     })?;
     let agent = initialized.user_agent.split_whitespace().next();
-    let version = agent
+    agent
         .and_then(|agent| agent.split_once('/'))
         .filter(|(product, version)| !product.is_empty() && !version.is_empty())
-        .map(|(_, version)| version);
-    if let Some(version) = version.filter(|version| profile(version).is_some()) {
-        return Ok(version.to_owned());
-    }
-    Err(BackendError::new(
-        ErrorKind::Incompatible,
-        format!(
-            "Codex did not identify a supported release. This build accepts {}",
-            VERIFIED_VERSIONS.join(" and ")
-        ),
-    ))
+        .map(|(_, version)| version.to_owned())
+        .ok_or_else(|| {
+            BackendError::new(
+                ErrorKind::Incompatible,
+                "Codex did not identify its release",
+            )
+        })
 }
 
 #[cfg(test)]
@@ -208,7 +283,7 @@ mod tests {
     use super::handshake_version;
 
     #[test]
-    fn initialize_accepts_a_verified_release_with_platform_metadata() {
+    fn initialize_reports_the_release_from_the_agent_token() {
         for (agent, expected) in [
             ("sandcat/0.168.0 (Windows 10; x86_64)", "0.168.0"),
             ("sandcat/0.173.0 (Windows 10; x86_64)", "0.173.0"),
@@ -216,6 +291,12 @@ mod tests {
                 "sandcat/0.173.0-alpha.4.1 (Windows 10; x86_64)",
                 "0.173.0-alpha.4.1",
             ),
+            (
+                "codex-tui/0.179.0 (Fedora 45.0.0; x86_64) xterm-256color",
+                "0.179.0",
+            ),
+            // An unnamed release is admitted by the connection, not here.
+            ("sandcat/0.180.0-rc.1 (Windows 10; x86_64)", "0.180.0-rc.1"),
         ] {
             let response = json!({ "userAgent": agent });
             assert_eq!(handshake_version(response).unwrap(), expected);
@@ -229,9 +310,8 @@ mod tests {
             json!({"userAgent": 168}),
             json!({"userAgent": "/0.168.0"}),
             json!({"userAgent": "sandcat/ 0.168.0"}),
-            json!({"userAgent": "sandcat/0.173.0-alpha.1"}),
-            json!({"userAgent": "sandcat/0.173.1"}),
-            json!({"userAgent": "sandcat/0.174.0"}),
+            json!({"userAgent": "no-slash"}),
+            json!({"userAgent": ""}),
         ] {
             let error = handshake_version(response).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Incompatible);

@@ -352,6 +352,44 @@ fn recorded_traces_stream_to_their_history() {
     }
 }
 
+#[test]
+fn the_recorded_0179_handshake_decodes_with_the_committed_wire_types() {
+    let trace = include_str!("../../../fixtures/codex/traces/handshake-0.179.0.jsonl");
+    let (mut initialized, mut account, mut listed) = (false, false, false);
+    for line in trace.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        if line["from"] != "server" {
+            continue;
+        }
+        let message = &line["message"];
+        // The unprompted remote-control notification has no id and is skipped.
+        match message["id"].as_u64() {
+            Some(1) => {
+                let version = crate::process::handshake_version(message["result"].clone())
+                    .expect("the recorded initialize decodes");
+                assert_eq!(version, "0.179.0");
+                initialized = true;
+            }
+            Some(2) => {
+                let read: crate::wire::Account =
+                    serde_json::from_value(message["result"].clone()).expect("account");
+                assert!(!read.requires_openai_auth);
+                assert!(read.account.is_none());
+                account = true;
+            }
+            Some(3) => {
+                let page: crate::wire::Page<crate::wire::Thread> =
+                    serde_json::from_value(message["result"].clone()).expect("thread list");
+                assert!(!page.data.is_empty());
+                assert!(page.data.iter().all(|thread| !thread.cwd.is_empty()));
+                listed = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((initialized, account, listed), (true, true, true));
+}
+
 /// `cargo test -p backend-codex --release -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, not a check"]

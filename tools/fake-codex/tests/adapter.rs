@@ -503,12 +503,6 @@ async fn readiness_failures_are_typed() {
     assert!(error
         .message
         .starts_with(backend_codex::NEEDS_EXTERNAL_SETUP));
-
-    let (_, newer) = connect(&[("FAKE_CODEX_VERSION", "9.0.0")]);
-    assert_eq!(
-        newer.info().await.unwrap_err().kind,
-        ErrorKind::Incompatible
-    );
 }
 
 #[tokio::test]
@@ -569,17 +563,97 @@ async fn a_0173_release_keeps_the_tested_request_and_event_surface() {
 }
 
 #[tokio::test]
-async fn only_the_named_0173_preview_is_accepted() {
+async fn a_named_preview_is_accepted_and_an_unnamed_one_is_probed() {
     let fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.173.0-alpha.4.1")]).await;
     assert_eq!(
         fixture.connection.info().await.unwrap().version,
         "0.173.0-alpha.4.1"
     );
-    let (_, rejected) = connect(&[("FAKE_CODEX_VERSION", "0.173.0-alpha.1")]);
-    assert_eq!(
-        rejected.info().await.unwrap_err().kind,
-        ErrorKind::Incompatible
-    );
+    // Not in the profile table, so it attaches only after the live checks.
+    let (_, unverified) = connect(&[("FAKE_CODEX_VERSION", "0.173.0-alpha.1")]);
+    assert_eq!(unverified.info().await.unwrap().version, "0.173.0-alpha.1");
+}
+
+#[tokio::test]
+async fn a_0179_release_is_accepted_with_its_profile_flags() {
+    let mut fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.179.0")]).await;
+    assert_eq!(fixture.connection.info().await.unwrap().version, "0.179.0");
+    assert!(fixture.connection.supports(harness_api::Feature::Goals));
+    assert!(fixture
+        .connection
+        .supports(harness_api::Feature::NativeReview));
+
+    fixture.send("hello 0.179").await;
+    let events = fixture.idle().await;
+    assert!(answers(&streamed(&events)).contains("hello 0.179"));
+}
+
+#[tokio::test]
+async fn an_unverified_release_attaches_after_essentials_with_probed_capabilities() {
+    let mut fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.180.0")]).await;
+    assert_eq!(fixture.connection.info().await.unwrap().version, "0.180.0");
+    assert!(fixture.connection.supports(harness_api::Feature::Goals));
+    assert!(fixture
+        .connection
+        .supports(harness_api::Feature::NativeReview));
+
+    fixture.send("hello 0.180").await;
+    let events = fixture.idle().await;
+    assert!(answers(&streamed(&events)).contains("hello 0.180"));
+}
+
+#[tokio::test]
+async fn an_unverified_release_without_the_optional_contracts_keeps_them_off() {
+    let fixture = session_with_environment(&[
+        ("FAKE_CODEX_VERSION", "0.180.0"),
+        ("FAKE_CODEX_GOALS_UNSUPPORTED", "1"),
+        ("FAKE_CODEX_REVIEW_UNSUPPORTED", "1"),
+    ])
+    .await;
+    assert!(!fixture.connection.supports(harness_api::Feature::Goals));
+    assert!(!fixture
+        .connection
+        .supports(harness_api::Feature::NativeReview));
+
+    // A goal answer that exists but does not decode also leaves goals off.
+    let malformed = session_with_environment(&[
+        ("FAKE_CODEX_VERSION", "0.180.0"),
+        ("FAKE_CODEX_EXISTING_TURN", "1"),
+        ("FAKE_CODEX_GOAL_MALFORMED", "1"),
+    ])
+    .await;
+    assert!(!malformed.connection.supports(harness_api::Feature::Goals));
+    assert!(malformed
+        .connection
+        .supports(harness_api::Feature::NativeReview));
+}
+
+#[tokio::test]
+async fn broken_essentials_name_the_release_and_the_expectation() {
+    for (knob, expected) in [
+        ("FAKE_CODEX_INIT_MALFORMED", "malformed initialize response"),
+        (
+            "FAKE_CODEX_ACCOUNT_FAILS",
+            "0.180.0 did not answer a usable account read",
+        ),
+        (
+            "FAKE_CODEX_THREAD_LIST_FAILS",
+            "0.180.0 did not answer a usable thread list",
+        ),
+        (
+            "FAKE_CODEX_THREAD_LIST_MALFORMED",
+            "0.180.0 did not answer a usable thread list",
+        ),
+    ] {
+        let (_, connection) = connect(&[("FAKE_CODEX_VERSION", "0.180.0"), (knob, "1")]);
+        let error = connection.info().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Incompatible, "{knob}");
+        assert!(
+            error.message.contains(expected),
+            "{knob}: {}",
+            error.message
+        );
+    }
 }
 
 #[tokio::test]

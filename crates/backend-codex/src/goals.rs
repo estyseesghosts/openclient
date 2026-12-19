@@ -42,6 +42,11 @@ struct GoalRead {
     goal: Option<Goal>,
 }
 
+/// Whether a `thread/goal/get` answer has the shape this adapter reads.
+pub(crate) fn decodes_goal_read(value: &serde_json::Value) -> bool {
+    serde_json::from_value::<GoalRead>(value.clone()).is_ok()
+}
+
 impl Goal {
     fn for_thread(self, thread: &str) -> Result<NativeGoal, BackendError> {
         if self.thread_id != thread {
@@ -83,7 +88,7 @@ impl CodexConnection {
         &self,
         thread: &str,
     ) -> Result<Option<NativeGoal>, BackendError> {
-        if !crate::supports_native_goals(&self.live().await?.version) {
+        if !self.live().await?.native_goals {
             return Err(BackendError::unsupported("Codex native goals"));
         }
         let result: GoalRead = self
@@ -97,7 +102,7 @@ impl CodexConnection {
         thread: &str,
         action: &NativeGoalAction,
     ) -> Result<Option<NativeGoal>, BackendError> {
-        if !crate::supports_native_goals(&self.live().await?.version) {
+        if !self.live().await?.native_goals {
             return Err(BackendError::unsupported("Codex native goals"));
         }
         let mut params = json!({ "threadId": thread, "origin": "user" });

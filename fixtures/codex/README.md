@@ -18,13 +18,17 @@ pinned release; another release needs a new capture and review.
 Sandcat does not link, bundle or download Codex. The person installs it and
 chooses the executable.
 
-The traces and schema here are pinned to 0.168.0. The adapter accepts
-`0.166.0`, `0.168.0`, `0.173.0` and the exact `0.173.0-alpha.4.1` preview
-through the explicit profiles in `crates/backend-codex/src/version.rs`, and
-refuses every other release. Native goal mutations and review are declared per
-profile; `0.166.0` does not have them. The 0.173 comparison is recorded in
-[`0.173.0-alpha.4.1.md`](0.173.0-alpha.4.1.md). The Workstream 01 baseline
-detected 0.173.0-alpha.4.1 and collected no live trace for it.
+The traces and schema here are pinned to 0.168.0. The adapter verifies
+`0.166.0`, `0.168.0`, `0.173.0`, the exact `0.173.0-alpha.4.1` preview and
+`0.179.0` through the explicit profiles in
+`crates/backend-codex/src/version.rs`. Any other release is admitted only
+after the connection verifies initialize, `account/read` and `thread/list`
+live and probes the optional contracts. Native goal mutations and review are
+declared per verified profile; `0.166.0` does not have them. The 0.173
+comparison is recorded in [`0.173.0-alpha.4.1.md`](0.173.0-alpha.4.1.md) and
+the 0.179 comparison, with its captured handshake, in
+[`0.179.0.md`](0.179.0.md). The Workstream 01 baseline detected
+0.173.0-alpha.4.1 and collected no live trace for it.
 
 ## Schema
 

@@ -8,6 +8,13 @@
 //!
 //! `FAKE_CODEX_VERSION`, `FAKE_CODEX_SIGNED_OUT` and
 //! `FAKE_CODEX_CUSTOM_PROVIDER` change the handshake.
+//! `FAKE_CODEX_INIT_MALFORMED` empties the initialize result and
+//! `FAKE_CODEX_ACCOUNT_FAILS` refuses `account/read`.
+//! `FAKE_CODEX_THREAD_LIST_FAILS` refuses `thread/list` and
+//! `FAKE_CODEX_THREAD_LIST_MALFORMED` answers it with a thread missing its
+//! required fields.
+//! `FAKE_CODEX_GOALS_UNSUPPORTED`, `FAKE_CODEX_REVIEW_UNSUPPORTED` and
+//! `FAKE_CODEX_GOAL_MALFORMED` shape what the capability probes see.
 //! `FAKE_CODEX_TURNS_LIST_UNSUPPORTED` makes `thread/turns/list` refuse an
 //! empty thread with `-32601`, the legacy behavior some tests still pin.
 
@@ -275,11 +282,17 @@ impl Server {
         let missing = || json!({ "code": -32600, "message": "thread not found" });
         let result = match method {
             "initialize" => {
+                if std::env::var_os("FAKE_CODEX_INIT_MALFORMED").is_some() {
+                    return Ok(json!({}));
+                }
                 let version =
                     std::env::var("FAKE_CODEX_VERSION").unwrap_or_else(|_| "0.168.0".to_owned());
                 json!({ "userAgent": format!("sandcat/{version} (fake)") })
             }
             "account/read" => {
+                if std::env::var_os("FAKE_CODEX_ACCOUNT_FAILS").is_some() {
+                    return Err(json!({ "code": -32603, "message": "account read failed" }));
+                }
                 let signed_out = std::env::var_os("FAKE_CODEX_SIGNED_OUT").is_some();
                 let account = (!signed_out).then(|| json!({ "type": "apiKey" }));
                 let custom = std::env::var_os("FAKE_CODEX_CUSTOM_PROVIDER").is_some();
@@ -314,6 +327,13 @@ impl Server {
                 json!({ "thread": value })
             }
             "thread/list" => {
+                if std::env::var_os("FAKE_CODEX_THREAD_LIST_FAILS").is_some() {
+                    return Err(json!({ "code": -32603, "message": "thread list failed" }));
+                }
+                if std::env::var_os("FAKE_CODEX_THREAD_LIST_MALFORMED").is_some() {
+                    return Ok(json!({ "data": [{ "id": "thread-without-cwd" }],
+                        "nextCursor": null }));
+                }
                 let archived = params.get("archived") == Some(&json!(true));
                 if std::env::var_os("FAKE_CODEX_CHILD_CATALOG").is_some()
                     && params["sourceKinds"].is_array()
@@ -343,7 +363,14 @@ impl Server {
                 json!({ "thread": self.thread(&thread_id).ok_or_else(missing)?.value() })
             }
             "thread/goal/get" => {
+                if std::env::var_os("FAKE_CODEX_GOALS_UNSUPPORTED").is_some() {
+                    return Err(json!({ "code": -32601,
+                        "message": "thread/goal/get is not supported" }));
+                }
                 self.thread(&thread_id).ok_or_else(missing)?;
+                if std::env::var_os("FAKE_CODEX_GOAL_MALFORMED").is_some() {
+                    return Ok(json!({ "goal": { "threadId": thread_id } }));
+                }
                 json!({ "goal": self.goals.get(&thread_id) })
             }
             "thread/goal/set" | "thread/goal/clear" => {
@@ -478,6 +505,10 @@ impl Server {
                     "resetsAt": 1_700_000_000 },
                 "secondary": null } }),
             "review/start" => {
+                if std::env::var_os("FAKE_CODEX_REVIEW_UNSUPPORTED").is_some() {
+                    return Err(json!({ "code": -32601,
+                        "message": "review/start is not supported" }));
+                }
                 // Thread existence comes first: a missing thread with a bad
                 // target is thread-not-found, not invalid-target.
                 self.thread(&thread_id).ok_or_else(missing)?;
