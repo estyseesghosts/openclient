@@ -19,6 +19,8 @@
 //! empty thread with `-32601`, the legacy behavior some tests still pin.
 //! `FAKE_CODEX_TURNS_LIST_UNMATERIALIZED` refuses it with `-32600` instead,
 //! as Codex 0.179 does before a thread's first user message.
+//! `FAKE_CODEX_MCP_EMPTY`, `FAKE_CODEX_MCP_FAILED`, `FAKE_CODEX_MCP_PAGED`
+//! and `FAKE_CODEX_MCP_UNSUPPORTED` shape `mcpServerStatus/list`.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -592,6 +594,58 @@ impl Server {
                 };
                 thread.turns.truncate(at);
                 json!({})
+            }
+            "mcpServerStatus/list" => {
+                if std::env::var_os("FAKE_CODEX_MCP_UNSUPPORTED").is_some() {
+                    return Err(json!({ "code": -32601,
+                        "message": "mcpServerStatus/list is not supported" }));
+                }
+                if std::env::var_os("FAKE_CODEX_MCP_EMPTY").is_some() {
+                    return Ok(json!({ "data": [], "nextCursor": null }));
+                }
+                if std::env::var_os("FAKE_CODEX_MCP_FAILED").is_some() {
+                    return Ok(json!({ "data": [{
+                        "name": "broken", "authStatus": "unknown",
+                        "runtimeStatus": "failed", "serverInfo": null,
+                        "pluginId": null, "resources": [], "resourceTemplates": [],
+                        "tools": {}, "toolsError": "the server crashed on startup"
+                    }], "nextCursor": null }));
+                }
+                if std::env::var_os("FAKE_CODEX_MCP_PAGED").is_some() {
+                    return Ok(match text(&params, "cursor") {
+                        "" => json!({ "data": [{
+                            "name": "first", "authStatus": "unsupported",
+                            "runtimeStatus": "connected",
+                            "serverInfo": { "name": "first", "version": "1" },
+                            "resources": [], "resourceTemplates": [], "tools": {}
+                        }], "nextCursor": "page-2" }),
+                        "page-2" => json!({ "data": [{
+                            "name": "second", "authStatus": "unsupported",
+                            "runtimeStatus": "disabled", "serverInfo": null,
+                            "resources": [], "resourceTemplates": [], "tools": {}
+                        }], "nextCursor": null }),
+                        _ => json!({ "data": [], "nextCursor": null }),
+                    });
+                }
+                json!({ "data": [
+                    {
+                        "name": "files", "authStatus": "unsupported",
+                        "runtimeStatus": "connected",
+                        "serverInfo": { "name": "files", "title": "Files", "version": "1" },
+                        "pluginId": "plugin-files",
+                        "resources": [{ "name": "readme", "uri": "file:///readme" }],
+                        "resourceTemplates": [
+                            { "name": "by-id", "uriTemplate": "file:///{id}" }
+                        ],
+                        "tools": {}
+                    },
+                    {
+                        "name": "github", "authStatus": "notLoggedIn",
+                        "runtimeStatus": "authenticationRequired",
+                        "serverInfo": null, "resources": [], "resourceTemplates": [],
+                        "tools": {}
+                    }
+                ], "nextCursor": null })
             }
             "account/rateLimits/read" => json!({ "rateLimits": {
                 "primary": { "usedPercent": 41.6, "windowDurationMins": 300,

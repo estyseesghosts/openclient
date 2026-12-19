@@ -16,6 +16,7 @@ mod file_uri;
 mod goals;
 mod incoming;
 mod items;
+mod mcp;
 mod needs_external_setup;
 mod process;
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub use needs_external_setup::NEEDS_EXTERNAL_SETUP;
 pub use process::CodexSettings;
 pub use socket::daemon_listening;
 pub use version::profile;
+pub use version::supports_mcp_inventory;
 pub use version::supports_native_goals;
 pub use version::supports_native_review;
 pub use version::VersionProfile;

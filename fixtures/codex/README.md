@@ -83,7 +83,12 @@ answered with a method-not-found error and never with an approval.
 `thread/turns/list`, `thread/fork`, `thread/archive`, `thread/unarchive`,
 `thread/delete`, `thread/name/set`, `thread/revert`, `thread/compact/start`,
 `turn/start`, `turn/steer`, `turn/interrupt`, `fuzzyFileSearch`,
-`account/rateLimits/read`.
+`account/rateLimits/read`, `mcpServerStatus/list`.
+
+`mcpServerStatus/list` is sent only on a profile that declares it. The
+committed 0.168.0 schema declares it; the 0.173 and 0.179 comparisons followed
+the requests the adapter already sent, so they record nothing about MCP and
+the adapter refuses it there instead of guessing.
 
 ### Declared by the pinned schema but not sent
 
@@ -91,6 +96,12 @@ answered with a method-not-found error and never with an approval.
 production path calls them. Items are read through `thread/turns/list`, and
 usage limits through `account/rateLimits/read`. They are listed here so a future
 change does not mistake schema presence for wired behavior.
+
+The MCP writes and the OAuth flow are declared too and deliberately not sent:
+`mcpServer/tool/call`, `config/mcpServer/reload`, `mcpServer/oauth/login`.
+`mcpServer/resource/read` returns one resource's contents, which the neutral
+contract has no slot for; resource metadata is already in
+`mcpServerStatus/list`.
 
 The 0.168.0 adapter also calls `thread/goal/get`, `thread/goal/set` and
 `thread/goal/clear`, and consumes `thread/goal/updated` and

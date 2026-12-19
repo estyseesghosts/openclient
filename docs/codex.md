@@ -151,14 +151,42 @@ The target can be the working tree, a base branch or a commit. Successful
 admission starts an inline review turn. Observe completion through execution
 events. Live review has yet to be verified.
 
+## MCP status and resources
+
+Codex 0.168.0 answers `mcpServerStatus/list`, so `Feature::Mcp` and
+`Feature::McpResources` are advertised there. One answer carries each
+server's state and the resources and URI templates it exposes. The states map
+without renaming their meaning: a connected server is connected, a starting or
+not yet started one is pending, a configured but disabled one is disabled, and
+a failed one keeps Codex's own failure text when it reports any. A server that
+says it is not logged in, or whose runtime state is authentication required,
+is `NeedsAuth` with that text, even when a stale state says connected. A state
+word this build does not know is unknown, never connected.
+
+`McpResourceCatalog` comes from the same answer: addressable resources and URI
+templates stay apart, each tagged with its server. An empty list is a real
+answer, no servers configured, and reads as an empty catalog. A release without
+the method refuses both reads instead of returning that empty value.
+
+`mcpServer/resource/read` also exists in the pinned schema, but it returns the
+contents of one resource, which has no neutral slot, so this adapter does not
+read it. No login, refresh or reconfiguration is offered either:
+`mcpServer/oauth/login`, `mcpServer/oauthLogin/completed` and the startup
+status notification are outside this contract, and a server needing
+authentication is reported, never authenticated.
+
+Only the 0.168.0 profile declares the method in committed evidence. The 0.173
+and 0.179 comparisons followed the requests the adapter already sent, so they
+record nothing about MCP either way, and those profiles refuse it rather than
+guess. An unverified release is not probed for it yet.
+
 ## Not offered
 
 This adapter does not map agents, server commands, shell, staged rewind,
-session diffs, background jobs, MCP status, read receipts, side questions or
-location forms. Some of these exist in Codex's protocol, for example shell as
-`thread/shellCommand` and `command/exec`, and MCP status as
-`mcpServerStatus/list`; they are simply not wired here. Commands that need one
-are refused and keep the draft.
+session diffs, background jobs, MCP mutation or connection, read receipts,
+side questions or location forms. Some of these exist in Codex's protocol,
+for example shell as `thread/shellCommand` and `command/exec`; they are simply
+not wired here. Commands that need one are refused and keep the draft.
 
 Moving a session to another project directory is refused too. Codex has no
 move route, so the `SessionEditing` feature covers only renaming, archiving

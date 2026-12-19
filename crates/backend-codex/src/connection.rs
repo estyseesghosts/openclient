@@ -90,6 +90,9 @@ pub(crate) struct Live {
     pub(crate) native_goals: bool,
     /// The same resolution for the native review contract.
     pub(crate) native_review: bool,
+    /// Whether the MCP inventory contract is present, from the profile of a
+    /// verified release. No probe resolves it for an unverified one.
+    pub(crate) mcp_inventory: bool,
     /// Dropping this stops our own child, or leaves the daemon.
     pub(crate) _held: Held,
 }
@@ -1038,6 +1041,14 @@ impl domain::CatalogBackend for CodexConnection {
                 .map(model_info))
         })
     }
+
+    fn mcp_servers<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<domain::McpServerInfo>> {
+        Box::pin(self.read_mcp_servers())
+    }
+
+    fn mcp_resources<'a>(&'a self, _directory: &'a str) -> Pending<'a, domain::McpResourceCatalog> {
+        Box::pin(self.read_mcp_resource_catalog())
+    }
 }
 
 fn model_info(model: wire::Model) -> domain::ModelInfo {
@@ -1184,6 +1195,11 @@ impl domain::Connection for CodexConnection {
                 Feature::NativeReview => live.native_review,
                 _ => false,
             });
+        }
+        // MCP status and resources come from one profile-gated method.
+        // Only a profile whose schema declares it advertises either.
+        if matches!(feature, Feature::Mcp | Feature::McpResources) {
+            return self.live.get().is_some_and(|live| live.mcp_inventory);
         }
         // MCP mutation, MCP connection and single-form reads are not
         // mapped by this adapter. Codex exposes MCP status, resource reads

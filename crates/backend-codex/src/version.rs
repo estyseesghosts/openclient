@@ -17,6 +17,10 @@ pub struct VersionProfile {
     pub native_goals: bool,
     /// Whether the non-experimental `review/start` contract is present.
     pub native_review: bool,
+    /// Whether the non-experimental `mcpServerStatus/list` contract is
+    /// present. One answer carries each server's status and its resource and
+    /// template inventory.
+    pub mcp_inventory: bool,
 }
 
 /// Verified releases.
@@ -30,26 +34,35 @@ pub const PROFILES: [VersionProfile; 5] = [
         version: "0.166.0",
         native_goals: false,
         native_review: false,
+        mcp_inventory: false,
     },
     VersionProfile {
         version: "0.168.0",
         native_goals: true,
         native_review: true,
+        // The only profile with a committed schema that declares
+        // `mcpServerStatus/list`. The 0.173 and 0.179 comparisons followed
+        // only the requests the adapter already sent, so they do not prove
+        // the MCP methods either way.
+        mcp_inventory: true,
     },
     VersionProfile {
         version: "0.173.0",
         native_goals: true,
         native_review: true,
+        mcp_inventory: false,
     },
     VersionProfile {
         version: "0.173.0-alpha.4.1",
         native_goals: true,
         native_review: true,
+        mcp_inventory: false,
     },
     VersionProfile {
         version: "0.179.0",
         native_goals: true,
         native_review: true,
+        mcp_inventory: false,
     },
 ];
 
@@ -86,9 +99,19 @@ pub fn supports_native_review(version: &str) -> bool {
     profile(version).is_some_and(|profile| profile.native_review)
 }
 
+/// Whether one verified release declares the MCP inventory contract.
+///
+/// An unverified release is not probed for this contract yet, so it stays
+/// off there until a probe is added.
+#[must_use]
+pub fn supports_mcp_inventory(version: &str) -> bool {
+    profile(version).is_some_and(|profile| profile.mcp_inventory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::profile;
+    use super::supports_mcp_inventory;
     use super::supports_native_goals;
     use super::supports_native_review;
     use super::PROFILES;
@@ -122,5 +145,17 @@ mod tests {
         }
         assert!(!supports_native_goals("9.0.0"));
         assert!(!supports_native_review("9.0.0"));
+    }
+
+    #[test]
+    fn the_mcp_inventory_is_declared_only_by_the_profile_that_proves_it() {
+        // Only the committed 0.168.0 schema declares
+        // `mcpServerStatus/list`; the other profiles were compared along
+        // other requests only, so they must not claim it.
+        assert!(supports_mcp_inventory("0.168.0"));
+        for version in ["0.166.0", "0.173.0", "0.173.0-alpha.4.1", "0.179.0"] {
+            assert!(!supports_mcp_inventory(version), "{version}");
+        }
+        assert!(!supports_mcp_inventory("9.0.0"));
     }
 }

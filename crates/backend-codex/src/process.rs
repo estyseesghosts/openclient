@@ -176,9 +176,18 @@ pub(crate) async fn start(
             .map_err(|error| essential(error, &version, "thread list"))?,
     )
     .map_err(|error| essential(error, &version, "thread list"))?;
-    let (native_goals, native_review) = match profile(&version) {
-        Some(profile) => (profile.native_goals, profile.native_review),
-        None => probed(&rpc, &threads).await,
+    let (native_goals, native_review, mcp_inventory) = match profile(&version) {
+        Some(profile) => (
+            profile.native_goals,
+            profile.native_review,
+            profile.mcp_inventory,
+        ),
+        // No probe resolves the MCP inventory for an unverified release, so
+        // it stays off there rather than being assumed present.
+        None => {
+            let (goals, review) = probed(&rpc, &threads).await;
+            (goals, review, false)
+        }
     };
     // If another caller set the cell first, the value already stored stays.
     drop(shared.rpc.set(rpc.clone()));
@@ -187,6 +196,7 @@ pub(crate) async fn start(
         version,
         native_goals,
         native_review,
+        mcp_inventory,
         _held: held,
     })
 }
