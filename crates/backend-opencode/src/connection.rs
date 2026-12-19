@@ -977,7 +977,12 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::SessionImport
             | domain::Feature::SessionLog
             | domain::Feature::SessionStats => true,
-            domain::Feature::NativeReview
+            // Skill configuration writes and extra roots are Codex
+            // surfaces this adapter does not implement; skill file reads
+            // are supported above.
+            domain::Feature::SkillConfigWrite
+            | domain::Feature::SkillExtraRoots
+            | domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
             | domain::Feature::FileUndo

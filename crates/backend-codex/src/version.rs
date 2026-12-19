@@ -21,6 +21,10 @@ pub struct VersionProfile {
     /// present. One answer carries each server's status and its resource and
     /// template inventory.
     pub mcp_inventory: bool,
+    /// Whether the `skills/list` contract is present. The rest of the skills
+    /// surface (configuration writes, extra roots, the changed notification)
+    /// ships with it in every verified release.
+    pub native_skills: bool,
 }
 
 /// Verified releases.
@@ -35,6 +39,7 @@ pub const PROFILES: [VersionProfile; 5] = [
         native_goals: false,
         native_review: false,
         mcp_inventory: false,
+        native_skills: true,
     },
     VersionProfile {
         version: "0.168.0",
@@ -45,24 +50,28 @@ pub const PROFILES: [VersionProfile; 5] = [
         // only the requests the adapter already sent, so they do not prove
         // the MCP methods either way.
         mcp_inventory: true,
+        native_skills: true,
     },
     VersionProfile {
         version: "0.173.0",
         native_goals: true,
         native_review: true,
         mcp_inventory: false,
+        native_skills: true,
     },
     VersionProfile {
         version: "0.173.0-alpha.4.1",
         native_goals: true,
         native_review: true,
         mcp_inventory: false,
+        native_skills: true,
     },
     VersionProfile {
         version: "0.179.0",
         native_goals: true,
         native_review: true,
         mcp_inventory: false,
+        native_skills: true,
     },
 ];
 
@@ -139,10 +148,21 @@ mod tests {
     fn native_operations_are_declared_per_profile() {
         assert!(!supports_native_goals("0.166.0"));
         assert!(!supports_native_review("0.166.0"));
-        for version in ["0.168.0", "0.173.0", "0.173.0-alpha.4.1", "0.179.0"] {
-            assert!(supports_native_goals(version), "{version}");
-            assert!(supports_native_review(version), "{version}");
+        // The skills surface predates the goal and review contracts: even the
+        // oldest accepted release declares it.
+        for version in [
+            "0.166.0",
+            "0.168.0",
+            "0.173.0",
+            "0.173.0-alpha.4.1",
+            "0.179.0",
+        ] {
+            assert!(
+                profile(version).is_some_and(|profile| profile.native_skills),
+                "{version}"
+            );
         }
+        assert!(profile("9.0.0").is_none());
         assert!(!supports_native_goals("9.0.0"));
         assert!(!supports_native_review("9.0.0"));
     }

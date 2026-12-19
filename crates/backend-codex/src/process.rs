@@ -176,17 +176,18 @@ pub(crate) async fn start(
             .map_err(|error| essential(error, &version, "thread list"))?,
     )
     .map_err(|error| essential(error, &version, "thread list"))?;
-    let (native_goals, native_review, mcp_inventory) = match profile(&version) {
+    let (native_goals, native_review, mcp_inventory, native_skills) = match profile(&version) {
         Some(profile) => (
             profile.native_goals,
             profile.native_review,
             profile.mcp_inventory,
+            profile.native_skills,
         ),
         // No probe resolves the MCP inventory for an unverified release, so
         // it stays off there rather than being assumed present.
         None => {
-            let (goals, review) = probed(&rpc, &threads).await;
-            (goals, review, false)
+            let (goals, review, skills) = probed(&rpc, &threads).await;
+            (goals, review, false, skills)
         }
     };
     // If another caller set the cell first, the value already stored stays.
@@ -197,6 +198,7 @@ pub(crate) async fn start(
         native_goals,
         native_review,
         mcp_inventory,
+        native_skills,
         _held: held,
     })
 }
@@ -228,7 +230,7 @@ fn essential(error: BackendError, version: &str, expectation: &str) -> BackendEr
 ///
 /// An answer that exists but cannot be read leaves the feature off: a
 /// capability is enabled only on evidence, never by optimism.
-async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool) {
+async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool, bool) {
     let thread = threads
         .data
         .first()
@@ -253,7 +255,14 @@ async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool) {
         Ok(answer) => crate::review::decodes_review_start(&answer),
         Err(error) => answered(&error),
     };
-    (goals, review)
+    // The listing is a read, so probing it has no side effect. Configuration
+    // writes and extra roots share this release surface and are advertised
+    // with it, never separately guessed.
+    let skills = match rpc.call("skills/list", json!({}), BUDGET).await {
+        Ok(answer) => serde_json::from_value::<crate::wire::SkillsListResponse>(answer).is_ok(),
+        Err(error) => answered(&error),
+    };
+    (goals, review, skills)
 }
 
 /// Whether a probe error still proves the method exists. Only a method-not-

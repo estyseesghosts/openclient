@@ -40,6 +40,8 @@ use crate::models::McpServerConfig;
 use crate::models::McpServerInfo;
 use crate::models::ModelInfo;
 use crate::models::ModelRef;
+use crate::models::SkillConfigOutcome;
+use crate::models::SkillSelector;
 use crate::models::SkillSummary;
 use crate::permission_rules::PermissionRuleset;
 use crate::policy::PermissionPolicy;
@@ -791,6 +793,30 @@ pub trait CatalogBackend: Send + Sync {
     ) -> Pending<'a, FsFileContent> {
         unsupported("skill files")
     }
+    /// Enables or disables one published skill.
+    ///
+    /// The selector names exactly one skill, by its published name or its
+    /// server path. The answer reports the effective state, which can differ
+    /// from the request when a policy overrides it.
+    fn set_skill_enabled<'a>(
+        &'a self,
+        _directory: &'a str,
+        _selector: &'a SkillSelector,
+        _enabled: bool,
+    ) -> Pending<'a, SkillConfigOutcome> {
+        unsupported("skill configuration writes")
+    }
+    /// Replaces the extra roots searched for skills.
+    ///
+    /// The list is authoritative: a root left out is removed, and an empty
+    /// list clears them.
+    fn set_skill_extra_roots<'a>(
+        &'a self,
+        _directory: &'a str,
+        _roots: &'a [String],
+    ) -> Pending<'a, ()> {
+        unsupported("skill extra roots")
+    }
 }
 
 /// Pending permissions and forms. Replies are authoritative only once listed.
@@ -1332,7 +1358,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 49] = [
+pub const FEATURES: [Feature; 51] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1342,6 +1368,9 @@ pub const FEATURES: [Feature; 49] = [
     Feature::Commands,
     Feature::Mcp,
     Feature::Skills,
+    Feature::SkillFiles,
+    Feature::SkillConfigWrite,
+    Feature::SkillExtraRoots,
     Feature::SideQuestions,
     Feature::ReadReceipts,
     Feature::Interactions,
@@ -1380,7 +1409,6 @@ pub const FEATURES: [Feature; 49] = [
     Feature::SessionLog,
     Feature::SessionStats,
     Feature::McpConnection,
-    Feature::SkillFiles,
     Feature::SkillActivation,
 ];
 
@@ -1409,6 +1437,15 @@ pub enum Feature {
     McpResources,
     /// Published skills, as reported by CatalogBackend::skills.
     Skills,
+    /// Reading one file of a published skill, as done by
+    /// CatalogBackend::skill_file.
+    SkillFiles,
+    /// Enabling or disabling a published skill, as done by
+    /// CatalogBackend::set_skill_enabled.
+    SkillConfigWrite,
+    /// Replacing the extra skill roots, as done by
+    /// CatalogBackend::set_skill_extra_roots.
+    SkillExtraRoots,
     /// Transient side questions.
     SideQuestions,
     /// Marking a session viewed.
@@ -1495,9 +1532,6 @@ pub enum Feature {
     /// CatalogBackend::connect_mcp_server and
     /// CatalogBackend::disconnect_mcp_server.
     McpConnection,
-    /// Reading one file of a published skill, as done by
-    /// CatalogBackend::skill_file.
-    SkillFiles,
     /// Activating a published skill in a session, as done by
     /// ManagementBackend::activate_skill.
     SkillActivation,
@@ -1711,7 +1745,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 47 features in FEATURES names its backing sub-backend
+    /// the 51 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1724,7 +1758,7 @@ pub trait Connection: SessionBackend {
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
         let service = !ptr_eq(self.service(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 43] = [
+        let backed: [(Feature, bool); 45] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1741,6 +1775,9 @@ pub trait Connection: SessionBackend {
             (Feature::Mcp, catalogs),
             (Feature::McpResources, catalogs),
             (Feature::Skills, catalogs),
+            (Feature::SkillFiles, catalogs),
+            (Feature::SkillConfigWrite, catalogs),
+            (Feature::SkillExtraRoots, catalogs),
             (Feature::Commands, catalogs),
             (Feature::Interactions, interactions),
             (Feature::LocationForms, interactions),
@@ -1766,7 +1803,6 @@ pub trait Connection: SessionBackend {
             (Feature::SessionLog, inspection),
             (Feature::SessionStats, inspection),
             (Feature::McpConnection, catalogs),
-            (Feature::SkillFiles, catalogs),
             (Feature::SkillActivation, management),
         ];
         let mut violations: Vec<Feature> = backed
@@ -2428,6 +2464,9 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::Worktrees));
         assert!(super::FEATURES.contains(&Feature::McpResources));
         assert!(super::FEATURES.contains(&Feature::Skills));
+        assert!(super::FEATURES.contains(&Feature::SkillFiles));
+        assert!(super::FEATURES.contains(&Feature::SkillConfigWrite));
+        assert!(super::FEATURES.contains(&Feature::SkillExtraRoots));
         assert!(super::FEATURES.contains(&Feature::ShellInventory));
         assert!(super::FEATURES.contains(&Feature::VcsRead));
         assert!(super::FEATURES.contains(&Feature::McpMutation));
@@ -2439,9 +2478,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::SessionLog));
         assert!(super::FEATURES.contains(&Feature::SessionStats));
         assert!(super::FEATURES.contains(&Feature::McpConnection));
-        assert!(super::FEATURES.contains(&Feature::SkillFiles));
         assert!(super::FEATURES.contains(&Feature::SkillActivation));
-        assert_eq!(super::FEATURES.len(), 49);
+        assert_eq!(super::FEATURES.len(), 51);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2496,6 +2534,9 @@ mod tests {
             Feature::Commands,
             Feature::Mcp,
             Feature::Skills,
+            Feature::SkillFiles,
+            Feature::SkillConfigWrite,
+            Feature::SkillExtraRoots,
             Feature::SideQuestions,
             Feature::ReadReceipts,
             Feature::Interactions,
@@ -2534,7 +2575,6 @@ mod tests {
             Feature::SessionLog,
             Feature::SessionStats,
             Feature::McpConnection,
-            Feature::SkillFiles,
             Feature::SkillActivation,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());

@@ -3,6 +3,8 @@
 //! Unknown members are ignored, optional members may be absent and an unknown
 //! item type decodes as [`Item::Unknown`].
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -115,6 +117,47 @@ pub(crate) enum TurnStatus {
 #[derive(Debug, Deserialize)]
 pub(crate) struct TurnError {
     pub message: String,
+}
+
+/// The answer to one skills listing.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SkillsListResponse {
+    #[serde(default)]
+    pub data: Vec<SkillsListEntry>,
+}
+
+/// One location's skill listing. Entry fields the neutral model does not
+/// carry (the cwd, per-path load errors, future members) are ignored.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SkillsListEntry {
+    #[serde(default)]
+    pub skills: Vec<SkillMetadata>,
+}
+
+/// One published skill's metadata, without its body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillMetadata {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Required by the pinned schema, but kept optional so an absent field is
+    /// unknown rather than a guessed `false`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// The answer to one skill configuration write.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SkillsConfigWriteResponse {
+    pub effective_enabled: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]

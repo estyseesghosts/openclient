@@ -1,9 +1,11 @@
 //! Notifications and server requests, translated in wire order.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use harness_api::BackendError;
+use harness_api::CatalogChangeKind;
 use harness_api::ContentUpdateError;
 use harness_api::ConversationChange;
 use harness_api::ConversationEvent;
@@ -465,6 +467,18 @@ impl Shared {
     }
 
     fn apply(&self, method: &str, params: &Value) {
+        // A skill catalog change names no session. It invalidates the
+        // adapter's listing cache and is published as a catalog change, so an
+        // owner that caches skills can re-read them.
+        if method == "skills/changed" {
+            self.skills_stale.store(true, Ordering::Release);
+            let mut inner = self.lock();
+            inner.emit(change(ServerChange::CatalogChanged {
+                kind: CatalogChangeKind::Skills,
+                server: None,
+            }));
+            return;
+        }
         let mut inner = self.lock();
         let inner = &mut *inner;
         if method == "serverRequest/resolved" {

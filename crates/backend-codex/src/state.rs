@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
@@ -143,6 +144,9 @@ pub(crate) struct Inner {
 pub(crate) struct Shared {
     pub server: ServerId,
     pub epoch: ConnectionEpoch,
+    /// A `skills/changed` notification arrived, so the next listing must
+    /// bypass Codex's own skills cache.
+    pub skills_stale: AtomicBool,
     inner: Mutex<Inner>,
     /// Bumped whenever a turn starts or ends.
     pub turns: watch::Sender<u64>,
@@ -162,6 +166,7 @@ impl Shared {
         let shared = Self {
             server,
             epoch,
+            skills_stale: AtomicBool::new(false),
             inner: Mutex::new(inner),
             turns: watch::Sender::new(0),
             rpc: OnceLock::new(),

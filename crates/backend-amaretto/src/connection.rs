@@ -2454,6 +2454,14 @@ impl Connection for AmarettoConnection {
         if matches!(feature, Feature::SkillFiles | Feature::SkillActivation) {
             return false;
         }
+        // Skill files, configuration writes and extra roots are Codex
+        // surfaces amaretto does not expose, so they stay unadvertised.
+        if matches!(
+            feature,
+            Feature::SkillFiles | Feature::SkillConfigWrite | Feature::SkillExtraRoots
+        ) {
+            return false;
+        }
         // ServiceReload and ServiceRestart stay false: the daemon protocol
         // documents no configuration reload or restart route, and the
         // daemon is an external process this client does not own.

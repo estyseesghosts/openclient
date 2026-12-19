@@ -4,6 +4,7 @@
 //! is dropped. Each mutation is sent once; a lost answer stays unknown.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -96,6 +97,8 @@ pub(crate) struct Live {
     /// Whether the MCP inventory contract is present, from the profile of a
     /// verified release. No probe resolves it for an unverified one.
     pub(crate) mcp_inventory: bool,
+    /// The same resolution for the skills contract.
+    pub(crate) native_skills: bool,
     /// Dropping this stops our own child, or leaves the daemon.
     pub(crate) _held: Held,
 }
@@ -1097,6 +1100,99 @@ impl domain::CatalogBackend for CodexConnection {
     fn mcp_resources<'a>(&'a self, _directory: &'a str) -> Pending<'a, domain::McpResourceCatalog> {
         Box::pin(self.read_mcp_resource_catalog())
     }
+
+    fn skills<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::SkillSummary>> {
+        Box::pin(async move {
+            // A changed notification invalidates Codex's own cache. The flag
+            // is taken before the call and restored on failure, so a change
+            // that arrives while this read is in flight is not lost.
+            let force_reload = self.shared.skills_stale.swap(false, Ordering::AcqRel);
+            let answer: wire::SkillsListResponse = match self
+                .ask(
+                    "skills/list",
+                    json!({ "cwds": [directory], "forceReload": force_reload }),
+                )
+                .await
+            {
+                Ok(answer) => answer,
+                Err(error) => {
+                    if force_reload {
+                        self.shared.skills_stale.store(true, Ordering::Release);
+                    }
+                    return Err(error);
+                }
+            };
+            Ok(answer
+                .data
+                .iter()
+                .flat_map(|entry| entry.skills.iter())
+                .map(skill_summary)
+                .collect())
+        })
+    }
+
+    fn set_skill_enabled<'a>(
+        &'a self,
+        _directory: &'a str,
+        selector: &'a domain::SkillSelector,
+        enabled: bool,
+    ) -> Pending<'a, domain::SkillConfigOutcome> {
+        Box::pin(async move {
+            // Exactly the chosen selector is sent. The other key stays
+            // absent, never null or empty.
+            let mut params = json!({ "enabled": enabled });
+            match selector {
+                domain::SkillSelector::Name(name) => params["name"] = json!(name),
+                domain::SkillSelector::Path(path) => params["path"] = json!(path),
+                _ => return Err(refuse("a skill selector this build does not interpret")),
+            }
+            let answer: wire::SkillsConfigWriteResponse =
+                self.ask("skills/config/write", params).await?;
+            Ok(domain::SkillConfigOutcome {
+                effective_enabled: answer.effective_enabled,
+                extra: answer.extra,
+            })
+        })
+    }
+
+    fn set_skill_extra_roots<'a>(
+        &'a self,
+        _directory: &'a str,
+        roots: &'a [String],
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.call("skills/extraRoots/set", json!({ "extraRoots": roots }))
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// Translates one Codex skill. Codex has no separate skill id, so its name
+/// is the identifier every other operation already uses. Fields the neutral
+/// model does not name stay in `extra` as reported.
+fn skill_summary(skill: &wire::SkillMetadata) -> domain::SkillSummary {
+    domain::SkillSummary {
+        id: skill.name.clone(),
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        // Codex decides invocation itself and reports no such flag.
+        autoinvoke: false,
+        enabled: skill.enabled,
+        scope: skill.scope.as_deref().map(skill_scope),
+        extra: skill.extra.clone(),
+    }
+}
+
+/// A reported scope. One this build does not interpret stays Unknown.
+fn skill_scope(value: &str) -> domain::SkillScope {
+    match value {
+        "user" => domain::SkillScope::User,
+        "repo" => domain::SkillScope::Repo,
+        "system" => domain::SkillScope::System,
+        "admin" => domain::SkillScope::Admin,
+        _ => domain::SkillScope::Unknown,
+    }
 }
 
 fn model_info(model: wire::Model) -> domain::ModelInfo {
@@ -1277,6 +1373,15 @@ impl domain::Connection for CodexConnection {
         if matches!(feature, Feature::Mcp | Feature::McpResources) {
             return self.live.get().is_some_and(|live| live.mcp_inventory);
         }
+        // The skills surface is declared by every verified release and
+        // probed for an unverified one. Configuration writes and extra
+        // roots ship with the listing, so one resolution gates them all.
+        if matches!(
+            feature,
+            Feature::Skills | Feature::SkillConfigWrite | Feature::SkillExtraRoots
+        ) {
+            return self.live.get().is_some_and(|live| live.native_skills);
+        }
         // MCP mutation, MCP connection and single-form reads are not
         // mapped by this adapter. Codex exposes MCP status, resource reads
         // and an OAuth login, but no route to add, remove or connect a
@@ -1288,16 +1393,14 @@ impl domain::Connection for CodexConnection {
         ) {
             return false;
         }
-        // Skill files and activation are OpenCode-only capabilities: Codex
-        // exposes a different skills protocol this adapter does not
-        // implement, so they stay unadvertised.
+        // Skill files and activation stay unadvertised. The only skill file
+        // read is `plugin/skill/read`, a remote-plugin lookup needing a
+        // marketplace and remote plugin id the catalog does not report, so
+        // mapping it would guess an identity. Activation is an OpenCode
+        // operation Codex does not expose.
         if matches!(feature, Feature::SkillFiles | Feature::SkillActivation) {
             return false;
         }
-        // SessionEditing covers the Codex thread operations this adapter
-        // maps: renaming, archiving and unarchiving, and deleting. Codex has
-        // no route to move a thread to another project directory, so
-        // move_session stays unsupported even while the feature is on.
         matches!(
             feature,
             Feature::SessionEditing

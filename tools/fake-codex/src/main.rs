@@ -114,6 +114,36 @@ struct Server {
     /// later loop turn so a message queued on stdin (an interrupt, say)
     /// is handled first.
     pending_review: Vec<String>,
+    /// The skill catalog, as `SkillMetadata` objects.
+    skills: Vec<Value>,
+    /// Extra roots the client set, reported back as one skill each.
+    extra_roots: Vec<String>,
+    /// How many listings asked to bypass the cache.
+    skill_reloads: u32,
+}
+
+/// The catalog a fresh fake reports. One skill is enabled and one is not, and
+/// each carries a field the adapter's neutral model does not name.
+fn default_skills() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "review",
+            "description": "Review the diff",
+            "path": "/work/.codex/skills/review/SKILL.md",
+            "scope": "repo",
+            "enabled": true,
+            "shortDescription": "Review",
+            "pluginId": "guard@market",
+            "futureSkillField": { "nested": true },
+        }),
+        json!({
+            "name": "deploy",
+            "description": "Ship the release",
+            "path": "/work/.codex/skills/deploy/SKILL.md",
+            "scope": "user",
+            "enabled": false,
+        }),
+    ]
 }
 
 fn send(message: &Value) {
@@ -717,6 +747,98 @@ impl Server {
                 }
                 Value::Null
             }
+            "skills/list" => {
+                if std::env::var_os("FAKE_CODEX_SKILLS_UNSUPPORTED").is_some() {
+                    return Err(json!({ "code": -32601,
+                        "message": "skills/list is not supported" }));
+                }
+                let cwd = params
+                    .get("cwds")
+                    .and_then(Value::as_array)
+                    .and_then(|cwds| cwds.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("/work");
+                let force = params.get("forceReload").and_then(Value::as_bool) == Some(true);
+                let mut skills = self.skills.clone();
+                if force {
+                    // A marker the test can see, proving the request bypassed
+                    // the cache instead of silently reusing it.
+                    self.skill_reloads += 1;
+                    skills.push(json!({
+                        "name": format!("reload-marker-{}", self.skill_reloads),
+                        "description": "forceReload reached the wire",
+                        "enabled": true,
+                    }));
+                }
+                for root in &self.extra_roots {
+                    skills.push(json!({
+                        "name": format!("root:{root}"),
+                        "description": "from an extra root",
+                        "path": format!("{root}/SKILL.md"),
+                        "scope": "system",
+                        "enabled": true,
+                    }));
+                }
+                json!({ "data": [{
+                    "cwd": cwd,
+                    "skills": skills,
+                    "errors": [{ "path": "/work/bad", "message": "unreadable" }],
+                    "futureEntryField": 7,
+                }] })
+            }
+            "skills/config/write" => {
+                let enabled = params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        json!({ "code": -32602,
+                        "message": "enabled is required" })
+                    })?;
+                let name = params.get("name").and_then(Value::as_str);
+                let path = params.get("path").and_then(Value::as_str);
+                if name.is_some() == path.is_some() {
+                    return Err(json!({ "code": -32602,
+                        "message": "exactly one of name or path is required" }));
+                }
+                let mut found = false;
+                for skill in &mut self.skills {
+                    let matches = match (name, path) {
+                        (Some(name), None) => skill["name"] == json!(name),
+                        (None, Some(path)) => skill["path"] == json!(path),
+                        _ => false,
+                    };
+                    if matches {
+                        skill["enabled"] = json!(enabled);
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(json!({ "code": -32600, "message": "no such skill" }));
+                }
+                // The real watcher notices the configuration change.
+                notify("skills/changed", &json!({}));
+                json!({ "effectiveEnabled": enabled, "futureField": { "nested": true } })
+            }
+            "skills/extraRoots/set" => {
+                let roots = params
+                    .get("extraRoots")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        json!({ "code": -32602,
+                        "message": "extraRoots is required" })
+                    })?;
+                let mut values = Vec::new();
+                for root in roots {
+                    let Some(root) = root.as_str() else {
+                        return Err(json!({ "code": -32602,
+                            "message": "extraRoots must be strings" }));
+                    };
+                    values.push(root.to_owned());
+                }
+                self.extra_roots = values;
+                notify("skills/changed", &json!({}));
+                json!({})
+            }
             "turn/interrupt" => {
                 let target = text(&params, "turnId");
                 let matches = self
@@ -750,7 +872,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() != Some("app-server") {
         std::process::exit(2);
     }
-    let mut server = Server::default();
+    let mut server = Server {
+        skills: default_skills(),
+        ..Server::default()
+    };
     if std::env::var_os("FAKE_CODEX_EXISTING_TURN").is_some() {
         server.threads.push(Thread {
             id: "existing-thread".into(),

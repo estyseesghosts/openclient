@@ -115,6 +115,11 @@ pub(crate) fn skill_summary(value: &wire::SkillSummary) -> domain::SkillSummary 
         name: value.name.clone(),
         description: value.description.clone(),
         autoinvoke: value.autoinvoke,
+        // The OpenCode skill route reports neither an enabled state nor a
+        // scope, and its pinned schema has no field this model drops.
+        enabled: None,
+        scope: None,
+        extra: std::collections::BTreeMap::new(),
     }
 }
 /// Translates one listed tool server.

@@ -26,6 +26,8 @@ use harness_api::PromptDraft;
 use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionFilter;
+use harness_api::SkillScope;
+use harness_api::SkillSelector;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::LocationKey;
@@ -1073,6 +1075,206 @@ async fn an_empty_thread_history_survives_the_legacy_turns_refusal() {
     // the backend falls back to reading the whole thread, as it did before.
     let fixture = session_with_environment(&[("FAKE_CODEX_TURNS_LIST_UNSUPPORTED", "1")]).await;
     assert!(fixture.history().await.is_empty());
+}
+
+#[tokio::test]
+async fn every_verified_profile_declares_the_same_skills_surface() {
+    for version in [
+        "0.166.0",
+        "0.168.0",
+        "0.173.0",
+        "0.173.0-alpha.4.1",
+        "0.179.0",
+    ] {
+        let fixture = session_with_environment(&[("FAKE_CODEX_VERSION", version)]).await;
+        assert!(
+            fixture.connection.supports(harness_api::Feature::Skills),
+            "{version}"
+        );
+        assert!(
+            fixture
+                .connection
+                .supports(harness_api::Feature::SkillConfigWrite),
+            "{version}"
+        );
+        assert!(
+            fixture
+                .connection
+                .supports(harness_api::Feature::SkillExtraRoots),
+            "{version}"
+        );
+        // The only read route is a remote-plugin lookup the catalog cannot
+        // identify, so no profile advertises it.
+        assert!(
+            !fixture
+                .connection
+                .supports(harness_api::Feature::SkillFiles),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unverified_release_probes_the_skills_contract() {
+    let probed = session_with_environment(&[("FAKE_CODEX_VERSION", "0.180.0")]).await;
+    assert!(probed.connection.supports(harness_api::Feature::Skills));
+
+    let refused = session_with_environment(&[
+        ("FAKE_CODEX_VERSION", "0.180.0"),
+        ("FAKE_CODEX_SKILLS_UNSUPPORTED", "1"),
+    ])
+    .await;
+    assert!(!refused.connection.supports(harness_api::Feature::Skills));
+    assert!(!refused
+        .connection
+        .supports(harness_api::Feature::SkillConfigWrite));
+    assert!(!refused
+        .connection
+        .supports(harness_api::Feature::SkillExtraRoots));
+}
+
+#[tokio::test]
+async fn a_skill_listing_keeps_reported_state_and_unknown_fields() {
+    let fixture = session().await;
+    let skills = fixture
+        .connection
+        .catalogs()
+        .skills("/work")
+        .await
+        .expect("skills are listed");
+    assert_eq!(skills.len(), 2, "{skills:?}");
+
+    let review = &skills[0];
+    assert_eq!(review.id, "review");
+    assert_eq!(review.name, "review");
+    assert_eq!(review.description.as_deref(), Some("Review the diff"));
+    assert_eq!(review.enabled, Some(true));
+    assert_eq!(review.scope, Some(SkillScope::Repo));
+    assert!(!review.autoinvoke);
+    assert_eq!(
+        review.extra.get("futureSkillField"),
+        Some(&serde_json::json!({ "nested": true })),
+        "an unnamed field must survive as reported"
+    );
+    assert_eq!(
+        review
+            .extra
+            .get("shortDescription")
+            .and_then(|v| v.as_str()),
+        Some("Review")
+    );
+
+    let deploy = &skills[1];
+    assert_eq!(
+        deploy.enabled,
+        Some(false),
+        "a reported false is not absent"
+    );
+    assert_eq!(deploy.scope, Some(SkillScope::User));
+}
+
+#[tokio::test]
+async fn a_skill_file_read_is_refused_rather_than_guessed() {
+    let fixture = session().await;
+    let error = fixture
+        .connection
+        .catalogs()
+        .skill_file("/work", "review", "SKILL.md", 4096)
+        .await
+        .expect_err("the read route is not mapped");
+    assert_eq!(error.kind, ErrorKind::Incompatible, "{error}");
+}
+
+#[tokio::test]
+async fn a_skill_config_write_sends_one_selector_and_keeps_the_answer() {
+    let fixture = session().await;
+    let outcome = fixture
+        .connection
+        .catalogs()
+        .set_skill_enabled("/work", &SkillSelector::Name("deploy".into()), true)
+        .await
+        .expect("a name write");
+    assert!(outcome.effective_enabled);
+    assert_eq!(
+        outcome.extra.get("futureField"),
+        Some(&serde_json::json!({ "nested": true })),
+        "the answer's unnamed fields are preserved"
+    );
+
+    let skills = fixture
+        .connection
+        .catalogs()
+        .skills("/work")
+        .await
+        .expect("skills are listed");
+    let deploy = skills
+        .iter()
+        .find(|skill| skill.name == "deploy")
+        .expect("deploy");
+    assert_eq!(deploy.enabled, Some(true));
+
+    // A path selector is a different identity, sent alone.
+    fixture
+        .connection
+        .catalogs()
+        .set_skill_enabled(
+            "/work",
+            &SkillSelector::Path("/work/.codex/skills/review/SKILL.md".into()),
+            false,
+        )
+        .await
+        .expect("a path write");
+}
+
+#[tokio::test]
+async fn a_skills_changed_notification_forces_the_next_listing_to_reload() {
+    let mut fixture = session().await;
+    let before = fixture
+        .connection
+        .catalogs()
+        .skills("/work")
+        .await
+        .expect("skills are listed");
+    assert!(
+        before
+            .iter()
+            .all(|skill| !skill.name.starts_with("reload-marker")),
+        "the first listing did not ask for a reload"
+    );
+
+    fixture
+        .connection
+        .catalogs()
+        .set_skill_extra_roots("/work", &["/opt/skills".to_owned()])
+        .await
+        .expect("extra roots are set");
+
+    fixture
+        .until(|change| {
+            matches!(
+                change,
+                ServerChange::CatalogChanged {
+                    kind: harness_api::CatalogChangeKind::Skills,
+                    ..
+                }
+            )
+        })
+        .await;
+
+    let after = fixture
+        .connection
+        .catalogs()
+        .skills("/work")
+        .await
+        .expect("skills are listed");
+    assert!(
+        after.iter().any(|skill| skill.name == "reload-marker-1"),
+        "skills/changed must make the next listing bypass the cache: {after:?}"
+    );
+    assert!(
+        after.iter().any(|skill| skill.name == "root:/opt/skills"),
+        "the extra root reached the wire: {after:?}"
+    );
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 /// A selected model.
 ///
@@ -259,6 +260,60 @@ pub struct SkillSummary {
     /// Whether the server invokes it automatically.
     #[serde(default)]
     pub autoinvoke: bool,
+    /// Whether the server currently enables the skill, when it says so.
+    /// An unreported state stays `None`, distinct from a reported `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Where the skill comes from, when the server says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SkillScope>,
+    /// Fields the neutral model does not name, preserved as reported.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Where a published skill comes from.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum SkillScope {
+    /// Installed for the person.
+    User,
+    /// Part of the repository.
+    Repo,
+    /// Shipped with the harness.
+    System,
+    /// Installed by an administrator.
+    Admin,
+    /// A scope this build does not interpret.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which published skill a configuration write selects.
+///
+/// Exactly one selector is used. A name and a path are different identities,
+/// so this is an enum rather than two optional fields that could both be set
+/// or both be absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SkillSelector {
+    /// The skill's published name.
+    Name(String),
+    /// The skill's server path.
+    Path(String),
+}
+
+/// The server's answer to a skill configuration write.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SkillConfigOutcome {
+    /// Whether the skill is enabled after the write, as the server reports.
+    /// A policy can override the request, so this is authoritative.
+    pub effective_enabled: bool,
+    /// Fields the neutral model does not name, preserved as reported.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 /// Tool server connection state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -153,6 +153,53 @@ time and the server-reported lifecycle state. A newer notification takes
 precedence over an older read or action reply for that session. The fake
 app-server exercises these exchanges. Live goal mutations have yet to be verified.
 
+## Skills
+
+All five accepted releases declare the same skills surface. Nothing is gated
+per release, and the adapter advertises the list, the configuration write and
+the extra roots.
+
+| Surface | 0.166.0 | 0.168.0 | 0.173.0 | 0.173.0-alpha.4.1 | 0.179.0 |
+|---|---|---|---|---|---|
+| `skills/list` | present | present | present | present | present |
+| `skills/config/write` | present | present | present | present | present |
+| `skills/extraRoots/set` | present | present | present | present | present |
+| `plugin/skill/read` | present | present | present | present | present |
+| `skills/changed` | present | present | present | present | present |
+| `SkillMetadata`, `SkillSummary` and the other skill DTOs | same | same | same | same | same |
+
+The 0.168.0 fixture is the committed schema. For the other four I followed
+the protocol source at their tags (`codex-rs/app-server-protocol`): every
+skill method variant and every `Skill*`/`PluginSkill*` struct is identical.
+An unverified release is admitted only after a `skills/list` probe, and that
+probe decides the three advertised features together, the way the goals probe
+decides the goal methods. A release without the listing keeps all of them off.
+
+`skills/list` answers one entry per requested cwd, with the skills and the
+paths it could not load. `CatalogBackend::skills` flattens the entries into
+neutral `SkillSummary` values. The name is the identifier. Description,
+enabled, scope and unknown fields survive; an absent enabled stays `None`,
+distinct from a reported `false`. Entry-level errors and the local path are
+dropped: the summary is catalog state, not a file handle.
+
+`skills/config/write` takes exactly one selector, a name or a path, plus the
+wanted state. `CatalogBackend::set_skill_enabled` sends only the chosen
+selector; the other key is absent, never null or empty. The answer's
+`effectiveEnabled` is authoritative, and its unknown fields are preserved.
+
+`skills/extraRoots/set` replaces the extra roots. `CatalogBackend::set_skill_extra_roots`
+sends the list as given, and an empty list clears it.
+
+`skills/changed` names no session. The adapter marks its listing stale and
+publishes `CatalogChangeKind::Skills`, so the next `skills/list` carries
+`forceReload: true` and bypasses Codex's cache.
+
+The file read is not offered. `plugin/skill/read` is a remote-plugin lookup:
+it requires a remote marketplace name and a remote plugin id, and the skills
+catalog reports neither. Reading local skill bytes would need `fs/*`, which
+this adapter deliberately does not expose. Mapping the neutral file read would
+mean guessing an identity, so `Feature::SkillFiles` stays off.
+
 ## Revert and usage
 
 `ServerHandle::revert_history` drops one turn and all later ones. Files are not

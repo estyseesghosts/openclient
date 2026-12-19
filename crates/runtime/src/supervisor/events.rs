@@ -674,6 +674,9 @@ impl Actor {
                     harness_api::CatalogChangeKind::Agents => Some(CatalogKind::Agents),
                     harness_api::CatalogChangeKind::Commands => Some(CatalogKind::Commands),
                     harness_api::CatalogChangeKind::Mcp => Some(CatalogKind::Mcp),
+                    // The skill catalog is cached, so a change refreshes
+                    // it. The Codex adapter also invalidates its own
+                    // listing cache.
                     harness_api::CatalogChangeKind::Skills => Some(CatalogKind::Skills),
                     harness_api::CatalogChangeKind::Other(_) => None,
                 };

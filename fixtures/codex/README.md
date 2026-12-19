@@ -83,7 +83,10 @@ answered with a method-not-found error and never with an approval.
 `thread/turns/list`, `thread/fork`, `thread/archive`, `thread/unarchive`,
 `thread/delete`, `thread/name/set`, `thread/revert`, `thread/compact/start`,
 `turn/start`, `turn/steer`, `turn/interrupt`, `fuzzyFileSearch`,
-`account/rateLimits/read`, `mcpServerStatus/list`.
+`account/rateLimits/read`, `mcpServerStatus/list`, `skills/list`,
+`skills/config/write` and `skills/extraRoots/set`. The adapter also consumes
+the `skills/changed` notification to bypass the skills cache on its next
+listing.
 
 `mcpServerStatus/list` is sent only on a profile that declares it. The
 committed 0.168.0 schema declares it; the 0.173 and 0.179 comparisons followed
@@ -122,8 +125,10 @@ Free-form review instructions are outside the typed review operation.
 
 - Authentication and credentials: `account/login/*`, `account/logout`,
   `account/chatgptAuthTokens/refresh`, `attestation/generate`.
-- Configuration, plugin, marketplace and skill writes. `config/read` is read
-  only and is used solely for the reported approval policy and sandbox mode.
+- Configuration, plugin and marketplace writes, and plugin skill-file
+  reads. `config/read` is read only and is used solely for the reported
+  approval policy and sandbox mode. Enabling or disabling a published skill
+  and setting extra skill roots are sent, as listed above.
 - Direct host access: `fs/*`, `command/exec*`.
 - Client-implemented tools: `item/tool/call`.
 - Superseded approval requests: `applyPatchApproval`, `execCommandApproval`.
