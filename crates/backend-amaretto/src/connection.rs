@@ -2471,6 +2471,7 @@ impl Connection for AmarettoConnection {
                 | Feature::PermissionPolicy
                 | Feature::FileUndo
                 | Feature::PermissionMode
+                | Feature::SessionExport
         )
     }
 

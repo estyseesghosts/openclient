@@ -60,6 +60,11 @@ use crate::session_values::PromptFileAttachment;
 use crate::session_values::RevertState;
 use crate::session_values::SessionOutcome;
 use crate::session_values::ShellRecord;
+use crate::transfer::ExportRedaction;
+use crate::transfer::SessionExport;
+use crate::transfer::SessionLogSource;
+use crate::transfer::SessionStats;
+use crate::transfer::StatsQuery;
 
 /// One request's eventual result.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
@@ -671,6 +676,30 @@ pub trait ManagementBackend: Send + Sync {
     ) -> Pending<'a, Generated> {
         unsupported("side questions")
     }
+    /// Exports one session.
+    ///
+    /// A server export preserves the harness's own document for import. A
+    /// harness without one may build a client-side export from neutral
+    /// history; [`SessionExport::source`] always says which, and a client
+    /// export never claims to be a server document.
+    fn export_session<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _redaction: ExportRedaction,
+    ) -> Pending<'a, SessionExport> {
+        unsupported("session export")
+    }
+    /// Imports one previously exported session.
+    ///
+    /// Only a server export can be imported. `location` overrides the target
+    /// directory when set; `None` leaves the document's own location.
+    fn import_session<'a>(
+        &'a self,
+        _export: &'a SessionExport,
+        _location: Option<&'a LocationKey>,
+    ) -> Pending<'a, SessionRecord> {
+        unsupported("session import")
+    }
 }
 
 /// What a location offers.
@@ -1158,6 +1187,27 @@ pub trait InspectionBackend: Send + Sync {
     ) -> Pending<'a, Option<crate::NativeGoal>> {
         unsupported("native goal changes")
     }
+
+    /// Reads a session's durable event log.
+    ///
+    /// `after` is an exclusive sequence; `None` starts at the beginning.
+    /// `follow` keeps the stream open for live items after the stored ones.
+    fn session_log<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        _after: Option<u64>,
+        _follow: bool,
+    ) -> Pending<'a, Box<dyn SessionLogSource>> {
+        unsupported("session log")
+    }
+
+    /// Reads aggregate session activity for an optional range.
+    ///
+    /// An answer with zero counts is a real, empty range; a harness without
+    /// the route reports unsupported instead.
+    fn session_stats<'a>(&'a self, _query: &'a StatsQuery) -> Pending<'a, SessionStats> {
+        unsupported("session stats")
+    }
 }
 
 /// One operation against the backend service itself.
@@ -1240,7 +1290,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 42] = [
+pub const FEATURES: [Feature; 46] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1283,6 +1333,10 @@ pub const FEATURES: [Feature; 42] = [
     Feature::FormGet,
     Feature::ServiceReload,
     Feature::ServiceRestart,
+    Feature::SessionExport,
+    Feature::SessionImport,
+    Feature::SessionLog,
+    Feature::SessionStats,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1383,6 +1437,14 @@ pub enum Feature {
     /// Restarting the backend service's process, as done by
     /// ServiceBackend::restart_service.
     ServiceRestart,
+    /// Exporting one session, from the harness or from neutral history.
+    SessionExport,
+    /// Importing one previously exported session.
+    SessionImport,
+    /// A session's durable event log.
+    SessionLog,
+    /// Aggregate session activity.
+    SessionStats,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1593,7 +1655,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 40 features in FEATURES names its backing sub-backend
+    /// the 46 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1606,7 +1668,7 @@ pub trait Connection: SessionBackend {
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
         let service = !ptr_eq(self.service(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 36] = [
+        let backed: [(Feature, bool); 40] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1643,6 +1705,10 @@ pub trait Connection: SessionBackend {
             (Feature::VcsRead, inspection),
             (Feature::McpMutation, catalogs),
             (Feature::FormGet, interactions),
+            (Feature::SessionExport, management),
+            (Feature::SessionImport, management),
+            (Feature::SessionLog, inspection),
+            (Feature::SessionStats, inspection),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2309,11 +2375,51 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::FormGet));
         assert!(super::FEATURES.contains(&Feature::ServiceReload));
         assert!(super::FEATURES.contains(&Feature::ServiceRestart));
-        assert_eq!(super::FEATURES.len(), 42);
+        assert!(super::FEATURES.contains(&Feature::SessionExport));
+        assert!(super::FEATURES.contains(&Feature::SessionImport));
+        assert!(super::FEATURES.contains(&Feature::SessionLog));
+        assert!(super::FEATURES.contains(&Feature::SessionStats));
+        assert_eq!(super::FEATURES.len(), 46);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
         assert_eq!(listed.len(), super::FEATURES.len());
+    }
+
+    #[tokio::test]
+    async fn transfer_defaults_report_unsupported_instead_of_an_empty_answer() {
+        use identity::ServerId;
+        use identity::SessionId;
+        use identity::SessionKey;
+
+        use crate::ErrorKind;
+        use crate::InspectionBackend;
+        use crate::ManagementBackend;
+        use crate::StatsQuery;
+        use crate::Unsupported;
+
+        let unsupported = Unsupported;
+        let session = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_default").expect("session id"),
+        );
+        let export = unsupported
+            .export_session(&session, crate::ExportRedaction::Complete)
+            .await
+            .expect_err("no export");
+        assert_eq!(export.kind, ErrorKind::Incompatible);
+        let log = unsupported
+            .session_log(&session, None, false)
+            .await
+            .err()
+            .expect("no log");
+        assert_eq!(log.kind, ErrorKind::Incompatible);
+        let stats = unsupported
+            .session_stats(&StatsQuery::default())
+            .await
+            .expect_err("no stats");
+        assert_eq!(stats.kind, ErrorKind::Incompatible);
+        assert!(stats.message.contains("stats"), "{stats}");
     }
 
     #[test]
@@ -2361,6 +2467,10 @@ mod tests {
             Feature::FormGet,
             Feature::ServiceReload,
             Feature::ServiceRestart,
+            Feature::SessionExport,
+            Feature::SessionImport,
+            Feature::SessionLog,
+            Feature::SessionStats,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

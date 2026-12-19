@@ -1659,3 +1659,117 @@ async fn vcs_reads_use_the_declared_routes_and_keep_unknown_fields() {
     drop(locked);
     server.shutdown();
 }
+
+#[tokio::test]
+async fn session_transfer_log_and_stats_read_the_documented_routes() {
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let mut configured = config();
+    let mut info = session_payload();
+    info["futureInfoField"] = json!(1);
+    configured.session_exports.insert(
+        "ses_shared".into(),
+        json!({
+            "info": info,
+            "messages": [{"type": "user", "futureMessageField": true}],
+            "futureTransferField": "kept"
+        }),
+    );
+    configured.session_stats = Some(json!({
+        "range": {"from": 1.0, "to": 2.0},
+        "sessions": 1, "subagents": 0, "prompts": 2, "steps": 3,
+        "tokens": {"input": 1, "output": 2, "reasoning": 0,
+            "cache": {"read": 0, "write": 0}},
+        "cost": 0.5,
+        "tools": {"mode": "detail",
+            "totals": {"calls": 2, "succeeded": 1, "failed": 0, "unfinished": 1},
+            "usage": [{"name": "bash", "calls": 2, "succeeded": 1, "failed": 0,
+                "unfinished": 1}]},
+        "activeDays": 1, "streak": 1,
+        "activity": [{"date": "2026-12-19", "steps": 3}],
+        "models": [{"model": {"id": "model", "providerID": "provider"}, "steps": 3,
+            "tokens": {"input": 1, "output": 2, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}},
+            "cost": 0.5}],
+        "futureStatsField": true
+    }));
+    let server = FakeServer::start(configured).await.expect("fake server");
+    let client = client_for(&server, server_id, epoch);
+
+    let export = client.export_session(&key, None).await.expect("export");
+    assert_eq!(export.messages.len(), 1);
+    assert_eq!(export.extra["futureTransferField"], json!("kept"));
+    assert_eq!(export.info["futureInfoField"], json!(1));
+    let sanitized = client
+        .export_session(&key, Some(true))
+        .await
+        .expect("sanitized export");
+    assert_eq!(sanitized.extra["sanitized"], json!(true));
+
+    let imported = client
+        .import_session(&export.info, &export.messages, None)
+        .await
+        .expect("import");
+    assert_eq!(imported.id.as_str(), "ses_shared");
+    {
+        let state = server.state();
+        let locked = state.lock().await;
+        assert_eq!(
+            locked.session_export_reads,
+            vec!["ses_shared", "ses_shared"]
+        );
+        assert_eq!(locked.session_imports.len(), 1);
+        assert!(
+            locked.session_imports[0].get("location").is_none(),
+            "an absent location is omitted, never sent as null"
+        );
+        assert_eq!(
+            locked.session_imports[0]["messages"][0]["futureMessageField"],
+            json!(true),
+            "the exported rows are imported unchanged"
+        );
+    }
+
+    let stats = client
+        .session_stats(&transport::StatsQuery {
+            from_ms: Some(1.0),
+            tools: Some(protocol_v2::SessionStatsToolMode::Detail),
+            ..transport::StatsQuery::default()
+        })
+        .await
+        .expect("stats");
+    assert_eq!(stats.sessions, 1);
+    assert_eq!(stats.models[0].model.id, "model");
+    assert_eq!(stats.extra["futureStatsField"], json!(true));
+    let protocol_v2::SessionStatsTools::Detail { usage, .. } = stats.tools else {
+        panic!("detail mode");
+    };
+    assert_eq!(usage[0].duration_p50, None, "an absent median stays absent");
+    {
+        let state = server.state();
+        let locked = state.lock().await;
+        let query = locked
+            .session_stats_query
+            .as_ref()
+            .expect("the stats read reached the server");
+        assert_eq!(query["from"], "1");
+        assert_eq!(query["tools"], "detail");
+    }
+
+    let mut log = client.session_log(&key, Some(0), false).await.expect("log");
+    let first = log.next().await.expect("first frame").expect("item");
+    assert_eq!(first.kind, "session.created");
+    assert_eq!(first.sequence(), Some(1));
+    assert_eq!(first.aggregate(), Some("ses_shared"));
+    assert_eq!(first.extra["futureLogField"], json!({"kept": true}));
+    let second = log.next().await.expect("second frame").expect("item");
+    assert_eq!(second.kind, "log.synced");
+    assert_eq!(second.sequence(), Some(1));
+    assert!(log.next().await.is_none(), "the stored log ends");
+
+    server.shutdown();
+}

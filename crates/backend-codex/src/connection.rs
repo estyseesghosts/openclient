@@ -983,6 +983,16 @@ impl domain::ManagementBackend for CodexConnection {
             Ok(())
         })
     }
+
+    fn export_session<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        _redaction: domain::ExportRedaction,
+    ) -> Pending<'a, domain::SessionExport> {
+        // The daemon has no export method; the neutral conversation read
+        // from history is exported client-side and labelled as such.
+        Box::pin(domain::export_from_conversation(self, session))
+    }
 }
 
 impl domain::CatalogBackend for CodexConnection {
@@ -1172,6 +1182,7 @@ impl domain::Connection for CodexConnection {
                 | Feature::UsageLimits
                 | Feature::PermissionPolicy
                 | Feature::PermissionPolicySet
+                | Feature::SessionExport
         )
     }
     fn management(&self) -> &dyn domain::ManagementBackend {
@@ -1389,5 +1400,12 @@ mod tests {
         assert!(!connection.supports(Feature::PermissionRules));
         assert!(!connection.supports(Feature::Projects));
         assert!(!connection.supports(Feature::ShellInventory));
+        // Codex has no server export, import, log or stats method. Export is
+        // still offered, as a labelled client-side document built from
+        // neutral history; the other three report unsupported.
+        assert!(connection.supports(Feature::SessionExport));
+        assert!(!connection.supports(Feature::SessionImport));
+        assert!(!connection.supports(Feature::SessionLog));
+        assert!(!connection.supports(Feature::SessionStats));
     }
 }

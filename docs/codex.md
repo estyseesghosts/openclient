@@ -172,3 +172,11 @@ A fresh session reports its effective model even when none was requested: the
 the catalog's provider id, `codex`. The reply's own `modelProvider` names the
 daemon's underlying provider (`litellm` on this machine), not the harness
 identity consumers match catalog entries by.
+
+## Transfer, logs and statistics
+
+Codex has no server export, import, session log or statistics method. The
+adapter advertises `Feature::SessionExport` only because a client-side export
+is still possible: it pages neutral history and labels the document as a
+client-side conversation export, never as a server transcript. Import, logs and
+statistics report unsupported, and nothing is fabricated for them.

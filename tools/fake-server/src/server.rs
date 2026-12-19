@@ -111,6 +111,16 @@ pub struct FakeConfig {
     /// Saved worktree directories keyed by project id, returned by
     /// `GET /api/worktree`. An absent project answers an empty array.
     pub worktrees: HashMap<String, Vec<Value>>,
+    /// Transfer documents keyed by session id, returned by
+    /// `GET /api/experimental/session/{sessionID}/export`. An absent session
+    /// answers 404.
+    pub session_exports: HashMap<String, Value>,
+    /// Statistics returned by `GET /api/experimental/session/stats`.
+    /// `None` answers an all-zero range with no activity.
+    pub session_stats: Option<Value>,
+    /// Log items streamed by
+    /// `GET /api/experimental/session/{sessionID}/log`, as raw item JSON.
+    pub session_log_items: Vec<String>,
     /// Server-reported diffs keyed by session ID or `sessionID:fromMessageID`.
     pub diffs: HashMap<String, Vec<Value>>,
     /// If set, a diff read answers with this HTTP status.
@@ -254,6 +264,21 @@ pub struct FakeConfig {
     pub job_cancel_gate: Option<MessageGate>,
 }
 
+/// A durable event and the log watermark the log route streams by default.
+fn default_log_items() -> Vec<String> {
+    vec![
+        json!({
+            "id": "evt_log_1",
+            "type": "session.created",
+            "durable": {"aggregateID": "ses_shared", "seq": 1, "version": 1},
+            "data": {"sessionID": "ses_shared"},
+            "futureLogField": {"kept": true}
+        })
+        .to_string(),
+        json!({"type": "log.synced", "aggregateID": "ses_shared", "seq": 1}).to_string(),
+    ]
+}
+
 impl Default for FakeConfig {
     fn default() -> Self {
         Self {
@@ -283,6 +308,9 @@ impl Default for FakeConfig {
                     "futureWorktreeField": {"kept": true}
                 })],
             )]),
+            session_exports: HashMap::new(),
+            session_stats: None,
+            session_log_items: default_log_items(),
             diffs: HashMap::new(),
             diffs_failure: None,
             vcs_info: json!({
@@ -893,6 +921,12 @@ pub struct StateData {
     pub location_reloads: usize,
     /// Query parameters of the last VCS read, in arrival order.
     pub vcs_last_query: Option<HashMap<String, String>>,
+    /// Import bodies the server received, in arrival order.
+    pub session_imports: Vec<Value>,
+    /// Session ids of export reads, in arrival order.
+    pub session_export_reads: Vec<String>,
+    /// Query parameters of the last statistics read.
+    pub session_stats_query: Option<HashMap<String, String>>,
 }
 
 /// Shared handle to a running fake server.
@@ -1079,6 +1113,9 @@ impl FakeServer {
                 command_list_reads: 0,
                 auth_revoked,
                 vcs_last_query: None,
+                session_imports: Vec::new(),
+                session_export_reads: Vec::new(),
+                session_stats_query: None,
             })),
         };
         let app = router(state.clone(), address);
@@ -1145,6 +1182,19 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route("/api/location", get(get_location))
         .route("/api/location/reload", post(reload_location))
         .route("/api/worktree", get(list_worktrees_route))
+        .route("/api/experimental/session/stats", get(session_stats_route))
+        .route(
+            "/api/experimental/session/import",
+            post(import_session_route),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/export",
+            get(export_session_route),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/log",
+            get(session_log_route),
+        )
         .route("/api/vcs", get(vcs_info_route))
         .route("/api/vcs/status", get(vcs_status_route))
         .route("/api/vcs/base", get(vcs_base_route))
@@ -2460,6 +2510,98 @@ async fn list_worktrees_route(
         .cloned()
         .unwrap_or_default();
     Json(worktrees).into_response()
+}
+
+async fn export_session_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.session_export_reads.push(session_id.clone());
+    let Some(mut document) = state.config.session_exports.get(&session_id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if query.get("sanitize").map(String::as_str) == Some("true") {
+        if let Some(object) = document.as_object_mut() {
+            object.insert("sanitized".into(), json!(true));
+        }
+    }
+    Json(json!({ "data": document })).into_response()
+}
+
+async fn import_session_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let Some(info) = body.get("info").cloned() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    state.session_imports.push(body);
+    Json(json!({ "data": info })).into_response()
+}
+
+async fn session_stats_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.session_stats_query = Some(query);
+    let stats = state.config.session_stats.clone().unwrap_or_else(|| {
+        json!({
+            "range": {"from": 0.0, "to": 0.0},
+            "sessions": 0, "subagents": 0, "prompts": 0, "steps": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}},
+            "cost": 0.0,
+            "tools": {"mode": "none"},
+            "activeDays": 0, "streak": 0,
+            "activity": [], "models": []
+        })
+    });
+    Json(json!({ "data": stats })).into_response()
+}
+
+async fn session_log_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(_session_id): Path<String>,
+) -> Response {
+    let items = {
+        let state = shared.lock().await;
+        if let Err(response) = authorize(&state, &headers).await {
+            return *response;
+        }
+        state.config.session_log_items.clone()
+    };
+    let mut body = String::new();
+    for item in items {
+        let kind = serde_json::from_str::<Value>(&item)
+            .ok()
+            .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "message".into());
+        let encoded = Value::String(item).to_string();
+        body.push_str(&format!("event: {kind}\ndata: {encoded}\n\n"));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn vcs_info_route(

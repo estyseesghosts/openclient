@@ -200,6 +200,127 @@ fn neutral_worktree(worktree: protocol_v2::WorktreeDirectory) -> domain::Worktre
     }
 }
 
+fn neutral_export(
+    data: protocol_v2::SessionTransferData,
+) -> Result<domain::SessionExport, BackendError> {
+    let info = data.session_info().map_err(|error| {
+        BackendError::decode(format!("invalid exported session summary: {error}"))
+    })?;
+    Ok(domain::SessionExport {
+        session: session_record(info),
+        payload: domain::ExportPayload::Server {
+            info: data.info,
+            messages: data.messages,
+            extra: data.extra,
+        },
+    })
+}
+
+fn neutral_tool_totals(totals: &protocol_v2::SessionToolTotals) -> domain::ToolTotals {
+    domain::ToolTotals {
+        calls: totals.calls,
+        succeeded: totals.succeeded,
+        failed: totals.failed,
+        unfinished: totals.unfinished,
+    }
+}
+
+fn neutral_tool_usage(usage: protocol_v2::SessionToolUsage) -> domain::ToolUsage {
+    domain::ToolUsage {
+        name: usage.name,
+        calls: usage.calls,
+        succeeded: usage.succeeded,
+        failed: usage.failed,
+        unfinished: usage.unfinished,
+        duration_p50: usage.duration_p50,
+    }
+}
+
+fn neutral_stats_tools(tools: protocol_v2::SessionStatsTools) -> domain::StatsTools {
+    match tools {
+        protocol_v2::SessionStatsTools::None => domain::StatsTools::None,
+        protocol_v2::SessionStatsTools::Summary { totals } => domain::StatsTools::Summary {
+            totals: neutral_tool_totals(&totals),
+        },
+        protocol_v2::SessionStatsTools::Detail { totals, usage } => domain::StatsTools::Detail {
+            totals: neutral_tool_totals(&totals),
+            usage: usage.into_iter().map(neutral_tool_usage).collect(),
+        },
+        protocol_v2::SessionStatsTools::Unknown => domain::StatsTools::Unknown,
+    }
+}
+
+fn neutral_stats(info: protocol_v2::SessionStatsInfo) -> domain::SessionStats {
+    domain::SessionStats {
+        range: domain::StatsRange {
+            from_ms: info.range.from,
+            to_ms: info.range.to,
+        },
+        sessions: info.sessions,
+        subagents: info.subagents,
+        prompts: info.prompts,
+        steps: info.steps,
+        tokens: conversation::usage(&info.tokens),
+        cost: info.cost,
+        tools: neutral_stats_tools(info.tools),
+        active_days: info.active_days,
+        streak: info.streak,
+        activity: info
+            .activity
+            .into_iter()
+            .map(|activity| domain::StatsActivity {
+                date: activity.date,
+                steps: activity.steps,
+            })
+            .collect(),
+        models: info
+            .models
+            .into_iter()
+            .map(|model| domain::StatsModelUsage {
+                model: catalog::model_ref(&model.model),
+                steps: model.steps,
+                tokens: conversation::usage(&model.tokens),
+                cost: model.cost,
+            })
+            .collect(),
+        extra: info.extra,
+    }
+}
+
+fn neutral_log_item(item: protocol_v2::SessionLogItem) -> domain::SessionLogItem {
+    let sequence = item.sequence();
+    let aggregate = item.aggregate().map(str::to_owned);
+    let version = item.durable.and_then(|durable| match durable.version {
+        serde_json::Value::Null => None,
+        version => Some(version),
+    });
+    domain::SessionLogItem {
+        id: item.id,
+        kind: item.kind,
+        sequence,
+        aggregate,
+        version,
+        data: item.data,
+        extra: item.extra,
+    }
+}
+
+/// The transport log stream as the neutral pull-based source.
+struct LogSource {
+    stream: transport::SessionLogStream,
+}
+
+impl domain::SessionLogSource for LogSource {
+    fn next(&mut self) -> domain::NextSessionLog<'_> {
+        Box::pin(async move {
+            self.stream
+                .next()
+                .await
+                .map(|item| item.map(neutral_log_item).map_err(backend_error))
+        })
+    }
+}
+
 fn neutral_vcs_info(info: protocol_v2::VcsInfo) -> domain::VcsInfo {
     domain::VcsInfo {
         provider: info.provider,
@@ -847,7 +968,11 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Projects
             | domain::Feature::Worktrees
             | domain::Feature::PermissionRules
-            | domain::Feature::ServiceReload => true,
+            | domain::Feature::ServiceReload
+            | domain::Feature::SessionExport
+            | domain::Feature::SessionImport
+            | domain::Feature::SessionLog
+            | domain::Feature::SessionStats => true,
             domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
@@ -1037,6 +1162,42 @@ impl domain::ManagementBackend for OpenCodeConnection {
                 text: generated.text,
                 cost: Some(generated.cost),
             })
+        })
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        redaction: domain::ExportRedaction,
+    ) -> Pending<'a, domain::SessionExport> {
+        let sanitize = match redaction {
+            domain::ExportRedaction::Complete => None,
+            domain::ExportRedaction::Redacted => Some(true),
+        };
+        call(
+            self.client.export_session(session, sanitize),
+            neutral_export,
+        )
+    }
+
+    fn import_session<'a>(
+        &'a self,
+        export: &'a domain::SessionExport,
+        location: Option<&'a LocationKey>,
+    ) -> Pending<'a, domain::SessionRecord> {
+        Box::pin(async move {
+            let domain::ExportPayload::Server { info, messages, .. } = &export.payload else {
+                return Err(BackendError::new(
+                    domain::ErrorKind::InvalidRequest,
+                    "a client-side export cannot be imported",
+                ));
+            };
+            let info = self
+                .client
+                .import_session(info, messages, location)
+                .await
+                .map_err(backend_error)?;
+            Ok(session_record(info))
         })
     }
 }
@@ -1495,6 +1656,47 @@ impl domain::InspectionBackend for OpenCodeConnection {
         action: &'a domain::NativeGoalAction,
     ) -> Pending<'a, Option<domain::NativeGoal>> {
         Box::pin(goal_action::change(&self.client, target, action))
+    }
+
+    fn session_log<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        after: Option<u64>,
+        follow: bool,
+    ) -> Pending<'a, Box<dyn domain::SessionLogSource>> {
+        Box::pin(async move {
+            let stream = self
+                .client
+                .session_log(session, after, follow)
+                .await
+                .map_err(backend_error)?;
+            Ok(Box::new(LogSource { stream }) as Box<dyn domain::SessionLogSource>)
+        })
+    }
+
+    fn session_stats<'a>(
+        &'a self,
+        query: &'a domain::StatsQuery,
+    ) -> Pending<'a, domain::SessionStats> {
+        Box::pin(async move {
+            let wire = transport::StatsQuery {
+                from_ms: query.from_ms,
+                to_ms: query.to_ms,
+                project: query.project.clone(),
+                timezone: query.timezone.clone(),
+                tools: query.tools.map(|tools| match tools {
+                    domain::StatsToolDetail::None => protocol_v2::SessionStatsToolMode::None,
+                    domain::StatsToolDetail::Summary => protocol_v2::SessionStatsToolMode::Summary,
+                    domain::StatsToolDetail::Detail => protocol_v2::SessionStatsToolMode::Detail,
+                }),
+            };
+            let info = self
+                .client
+                .session_stats(&wire)
+                .await
+                .map_err(backend_error)?;
+            Ok(neutral_stats(info))
+        })
     }
 }
 

@@ -50,7 +50,10 @@
 | Session forms | `GET /api/session/{sessionID}/form` | Pending user input; more scoped routes apply |
 | Session permissions | `GET /api/session/{sessionID}/permission` | Pending approvals; response routes from pinned schema |
 | Global events | `GET /api/event` | **Volatile** event stream across locations |
-| Experimental session log | `GET /api/experimental/session/{sessionID}/log` | Optional durable log, not baseline dependency |
+| Experimental session log | `GET /api/experimental/session/{sessionID}/log` | Optional durable log, not baseline dependency; `after` is exclusive, `follow` is explicit |
+| Experimental session export | `GET /api/experimental/session/{sessionID}/export` | Complete projected transcript; `sanitize` is an explicit request |
+| Experimental session import | `POST /api/experimental/session/import` | Re-imports a server export; a parent must exist before its children |
+| Experimental session stats | `GET /api/experimental/session/stats` | Aggregate activity, usage and tool reliability for a range |
 
 The spec also includes message list, form answer/cancel, permission answer, project/model/agent catalogs and plugin RPC. **Before implementing, generate their exact method/path/body/response mapping from the pinned OpenAPI** and store it in a machine-readable test matrix; this table is a development map, not a full endpoint catalog. Do not invent an endpoint from a method name.
 

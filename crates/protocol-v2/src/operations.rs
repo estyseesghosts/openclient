@@ -248,6 +248,26 @@ pub const OPERATIONS: &[Operation] = &[
     operation("provider.list", "GET", "/api/provider"),
     operation("server.pair", "POST", "/api/pair"),
     operation("server.connect", "GET", "/auth/connect/{code}"),
+    operation(
+        "experimental.session.stats",
+        "GET",
+        "/api/experimental/session/stats",
+    ),
+    operation(
+        "experimental.session.import",
+        "POST",
+        "/api/experimental/session/import",
+    ),
+    operation(
+        "experimental.session.export",
+        "GET",
+        "/api/experimental/session/{sessionID}/export",
+    ),
+    operation(
+        "experimental.session.log",
+        "GET",
+        "/api/experimental/session/{sessionID}/log",
+    ),
 ];
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ use protocol_v2::InboxUser;
 use protocol_v2::IntegrationSummary;
 use protocol_v2::LocationEnvelope;
 use protocol_v2::LocationPublicInfo;
+use protocol_v2::LocationPublicRef;
 use protocol_v2::McpAddRequest;
 use protocol_v2::McpConfig;
 use protocol_v2::McpResourceCatalog;
@@ -54,7 +55,12 @@ use protocol_v2::ReferenceInfo;
 use protocol_v2::SavedPermission;
 use protocol_v2::ServerInfo;
 use protocol_v2::SessionActiveKind;
+use protocol_v2::SessionImportRequest;
 use protocol_v2::SessionInfo;
+use protocol_v2::SessionLogItem;
+use protocol_v2::SessionStatsInfo;
+use protocol_v2::SessionStatsToolMode;
+use protocol_v2::SessionTransferData;
 use protocol_v2::SessionsPage;
 use protocol_v2::ShellInfo;
 use protocol_v2::ShellOutput;
@@ -287,6 +293,53 @@ impl MessageQuery {
             pairs.push(("type", kind.clone()));
         }
         pairs
+    }
+}
+
+/// Filters for `GET /api/experimental/session/stats`.
+///
+/// Every field is optional; `None` leaves the server default in place.
+#[derive(Clone, Debug, Default)]
+pub struct StatsQuery {
+    /// Start of the range in Unix milliseconds, inclusive.
+    pub from_ms: Option<f64>,
+    /// End of the range in Unix milliseconds, exclusive.
+    pub to_ms: Option<f64>,
+    /// Restrict to one project.
+    pub project: Option<ProjectId>,
+    /// IANA time zone used to group activity by day.
+    pub timezone: Option<String>,
+    /// How much tool usage to report.
+    pub tools: Option<SessionStatsToolMode>,
+}
+
+impl StatsQuery {
+    fn pairs(&self) -> Result<Vec<(&'static str, String)>, TransportError> {
+        let mut pairs = Vec::new();
+        for (name, value) in [("from", self.from_ms), ("to", self.to_ms)] {
+            if let Some(value) = value {
+                if !value.is_finite() {
+                    return Err(TransportError {
+                        kind: ApiErrorKind::InvalidRequest,
+                        status: None,
+                        wire_tag: Some("NonFiniteStatsRange".into()),
+                        message: format!("stats {name} must be a finite millisecond value"),
+                        retry_after_ms: None,
+                    });
+                }
+                pairs.push((name, value.to_string()));
+            }
+        }
+        if let Some(project) = &self.project {
+            pairs.push(("project", project.as_str().to_string()));
+        }
+        if let Some(timezone) = &self.timezone {
+            pairs.push(("timezone", timezone.clone()));
+        }
+        if let Some(tools) = self.tools {
+            pairs.push(("tools", tools.as_str().to_string()));
+        }
+        Ok(pairs)
     }
 }
 
@@ -2368,6 +2421,125 @@ impl OpenCodeClient {
             .await
     }
 
+    /// Exports one complete projected transcript.
+    ///
+    /// `sanitize` is sent only when the caller chose it: `None` omits the
+    /// query parameter, `Some(true)` asks for redaction and `Some(false)`
+    /// states the default explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
+    pub async fn export_session(
+        &self,
+        key: &SessionKey,
+        sanitize: Option<bool>,
+    ) -> Result<SessionTransferData, TransportError> {
+        self.ensure_session(key)?;
+        let query: Vec<(&str, String)> = sanitize
+            .map(|value| vec![("sanitize", value.to_string())])
+            .unwrap_or_default();
+        let request = self.request(
+            "experimental.session.export",
+            &[("sessionID", key.session().as_str())],
+            &query,
+        )?;
+        let envelope: DataEnvelope<SessionTransferData> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Imports one projected transcript, optionally at an explicit location.
+    ///
+    /// The request body carries the exported summary and message rows back
+    /// unchanged. A `None` location omits the field; it is never sent as null.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn import_session(
+        &self,
+        info: &Value,
+        messages: &[Value],
+        location: Option<&LocationKey>,
+    ) -> Result<SessionInfo, TransportError> {
+        let body = SessionImportRequest {
+            info: info.clone(),
+            messages: messages.to_vec(),
+            location: location.map(|directory| LocationPublicRef {
+                directory: directory.clone(),
+            }),
+        };
+        let request = self.request("experimental.session.import", &[], &[])?;
+        let envelope: DataEnvelope<SessionInfo> = self.send_json(request.json(&body)).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads aggregate session activity for an optional range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when a range bound is not finite, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
+    pub async fn session_stats(
+        &self,
+        query: &StatsQuery,
+    ) -> Result<SessionStatsInfo, TransportError> {
+        let pairs = query.pairs()?;
+        let request = self.request("experimental.session.stats", &[], &pairs)?;
+        let envelope: DataEnvelope<SessionStatsInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads a session's durable event log as a server-sent event stream.
+    ///
+    /// `after` is an exclusive aggregate sequence. `follow` keeps the stream
+    /// open for live events after the stored ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, the operation is
+    /// missing from the inventory, its URL cannot be built, the connection fails or does not
+    /// respond within the request timeout, or the server returns a non-success status.
+    pub async fn session_log(
+        &self,
+        key: &SessionKey,
+        after: Option<u64>,
+        follow: bool,
+    ) -> Result<SessionLogStream, TransportError> {
+        self.ensure_session(key)?;
+        let operation = Operation::find("experimental.session.log").ok_or_else(|| {
+            TransportError::decode(
+                "experimental.session.log is missing from the operation inventory",
+            )
+        })?;
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(after) = after {
+            query.push(("after", after.to_string()));
+        }
+        if follow {
+            query.push(("follow", "true".to_owned()));
+        }
+        let url = self
+            .endpoint
+            .request_url(
+                operation.path,
+                &[("sessionID", key.session().as_str())],
+                &query,
+            )
+            .map_err(|error| TransportError::decode(error.to_string()))?;
+        let request = self.http.get(url);
+        let request = match &self.credential {
+            Some(credential) => credential.apply(request),
+            None => request,
+        };
+        self.open_sse(request, decode_log_item).await
+    }
+
     /// Subscribes to `/api/event`.
     ///
     /// Events arriving during disconnection are lost. The caller reconciles
@@ -2416,13 +2588,21 @@ impl OpenCodeClient {
         if let Some(credential) = &self.credential {
             request = credential.apply(request);
         }
-        // Bound the header phase: a server that accepts and never sends
-        // headers must fail here so reconnect machinery engages. The
-        // streaming body that follows is not bounded by this deadline;
-        // `EventStream::next` bounds each individual read by
-        // `stream_idle_timeout` instead, and every chunk resets that
-        // budget, so a healthy long-lived subscription survives while a
-        // silent one expires into the reconnect path.
+        self.open_sse(request, decode_envelope).await
+    }
+
+    /// Opens one SSE response and wraps it in a bounded, pull-based stream.
+    ///
+    /// The header phase is bounded by the request timeout so a server that
+    /// accepts and never sends headers fails here. The streaming body that
+    /// follows is bounded per read by `stream_idle_timeout` instead, and
+    /// every chunk resets that budget, so a healthy long-lived subscription
+    /// survives while a silent one expires into the caller's reconnect path.
+    async fn open_sse<T>(
+        &self,
+        request: RequestBuilder,
+        decode: fn(&SseEvent) -> Result<T, TransportError>,
+    ) -> Result<SseStream<T>, TransportError> {
         let response = match tokio::time::timeout(self.limits.request_timeout, request.send()).await
         {
             Ok(result) => result.map_err(|error| TransportError::from_reqwest(&error))?,
@@ -2453,10 +2633,10 @@ impl OpenCodeClient {
             .is_some_and(|value| value.starts_with("text/event-stream"));
         if !is_event_stream {
             return Err(TransportError::decode(
-                "event subscription did not return text/event-stream",
+                "streaming read did not return text/event-stream",
             ));
         }
-        Ok(EventStream {
+        Ok(SseStream {
             response,
             parser: SseParser::new(self.limits.sse_buffer_bytes, self.limits.sse_event_bytes),
             pending: VecDeque::new(),
@@ -2465,6 +2645,7 @@ impl OpenCodeClient {
             ended: false,
             server: self.server,
             epoch: self.epoch,
+            decode,
         })
     }
 
@@ -2590,7 +2771,7 @@ impl OpenCodeClient {
 ///
 /// This is intentionally pull-based: the runtime actor drains it into a
 /// bounded queue so a slow renderer cannot block the socket.
-pub struct EventStream {
+pub struct SseStream<T> {
     response: Response,
     parser: SseParser,
     pending: VecDeque<SseEvent>,
@@ -2599,19 +2780,26 @@ pub struct EventStream {
     ended: bool,
     server: ServerId,
     epoch: ConnectionEpoch,
+    decode: fn(&SseEvent) -> Result<T, TransportError>,
 }
 
-impl std::fmt::Debug for EventStream {
+/// The `/api/event` subscription.
+pub type EventStream = SseStream<EventEnvelope>;
+
+/// The `experimental.session.log` subscription.
+pub type SessionLogStream = SseStream<SessionLogItem>;
+
+impl<T> std::fmt::Debug for SseStream<T> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("EventStream")
+            .debug_struct("SseStream")
             .field("server", &self.server)
             .field("epoch", &self.epoch)
             .finish_non_exhaustive()
     }
 }
 
-impl EventStream {
+impl<T> SseStream<T> {
     /// The owning server.
     #[must_use]
     pub const fn server(&self) -> ServerId {
@@ -2645,10 +2833,10 @@ impl EventStream {
     /// defined results, so the same error is returned by every later call
     /// once any already-drained pending events have been delivered, and
     /// the caller must reconnect.
-    pub async fn next(&mut self) -> Option<Result<EventEnvelope, TransportError>> {
+    pub async fn next(&mut self) -> Option<Result<T, TransportError>> {
         loop {
             if let Some(event) = self.pending.pop_front() {
-                return Some(decode_envelope(&event));
+                return Some((self.decode)(&event));
             }
             if let Some(error) = &self.terminal_error {
                 return Some(Err(error.clone()));
@@ -2741,6 +2929,21 @@ fn decode_envelope(event: &SseEvent) -> Result<EventEnvelope, TransportError> {
     serde_json::from_str(&event.data).map_err(|error| {
         TransportError::decode(format!(
             "event payload does not match the pinned v2 contract: {error}"
+        ))
+    })
+}
+
+/// Decodes one log frame. The pinned schema types the SSE `data` as a JSON
+/// string holding the item, so the string is unwrapped before the item decode.
+fn decode_log_item(event: &SseEvent) -> Result<SessionLogItem, TransportError> {
+    let encoded: String = serde_json::from_str(&event.data).map_err(|error| {
+        TransportError::decode(format!(
+            "session log frame is not an encoded string: {error}"
+        ))
+    })?;
+    serde_json::from_str(&encoded).map_err(|error| {
+        TransportError::decode(format!(
+            "session log item does not match the pinned v2 contract: {error}"
         ))
     })
 }

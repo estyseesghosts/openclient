@@ -855,6 +855,16 @@ impl ManagementBackend for AmarettoConnection {
         })
     }
 
+    fn export_session<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        _redaction: harness_api::ExportRedaction,
+    ) -> Pending<'a, harness_api::SessionExport> {
+        // The daemon has no export frame; the neutral conversation read from
+        // history is exported client-side and labelled as such.
+        Box::pin(harness_api::export_from_conversation(self, session))
+    }
+
     fn update_session<'a>(
         &'a self,
         target: &'a OperationTarget,
@@ -1857,6 +1867,41 @@ mod unit {
             }],
         };
         assert_eq!(render_patch(&file), "@@ -1,2 +1,2 @@\n-old\n+new\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transfer_features_split_the_client_export_from_server_routes() {
+        use fake_amaretto::session_meta;
+        use fake_amaretto::FakeDaemon;
+        use fake_amaretto::Scenario;
+        use fake_amaretto::SessionScenario;
+        use harness_api::Connection as _;
+        use identity::ConnectionEpoch;
+        use identity::ServerId;
+
+        let daemon = FakeDaemon::start(
+            Scenario::default().with_session(SessionScenario::new(session_meta("ses_support"))),
+        )
+        .await
+        .expect("bind fake");
+        let (name, stream) = crate::connector::handshake_async(daemon.socket_path())
+            .await
+            .expect("hello");
+        let connection = AmarettoConnection::new(
+            ServerId::new(),
+            ConnectionEpoch::new(1),
+            name,
+            stream,
+            Some(daemon.socket_path().to_path_buf()),
+            std::sync::Arc::new(crate::connection::DeferredAgents::new()),
+        );
+        // No export, import, log or stats frame exists in the daemon
+        // catalogue. Export is still offered as a labelled client-side
+        // document built from neutral history; the rest are unsupported.
+        assert!(connection.supports(harness_api::Feature::SessionExport));
+        assert!(!connection.supports(harness_api::Feature::SessionImport));
+        assert!(!connection.supports(harness_api::Feature::SessionLog));
+        assert!(!connection.supports(harness_api::Feature::SessionStats));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

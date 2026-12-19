@@ -156,3 +156,14 @@ reshaped from the last status. A usage-limit bar built from
 it would be a made-up number, so `usage_limits` keeps the
 contract's unsupported answer. The test is
 `usage_limits_stay_unadvertised_because_amaretto_tracks_no_windows`.
+
+## Transfer, logs and statistics
+
+The daemon catalogue has no export, import, session log or statistics frame.
+`Feature::SessionExport` is advertised because the adapter can still page
+neutral history into a client-side export, labelled as a conversation export
+rather than a server transcript. `Feature::SessionImport`,
+`Feature::SessionLog` and `Feature::SessionStats` stay unadvertised and answer
+unsupported. `session.usage` is the current session's token totals, not an
+aggregate statistics range, so it does not stand in for the statistics route.
+The test is `transfer_features_split_the_client_export_from_server_routes`.
