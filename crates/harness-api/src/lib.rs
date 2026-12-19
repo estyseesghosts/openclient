@@ -71,6 +71,7 @@ pub use backend::RewindModel;
 pub use backend::RewindOptions;
 pub use backend::SessionBackend;
 pub use backend::SessionFilter;
+pub use backend::SessionFilterSupport;
 pub use backend::SessionPage;
 pub use backend::SessionRecord;
 pub use backend::Unsupported;

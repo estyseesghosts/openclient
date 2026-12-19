@@ -20,6 +20,7 @@ use harness_api::NativeGoalAction;
 use harness_api::NativeGoalStatus;
 use harness_api::NativeReviewTarget;
 use harness_api::NewSession;
+use harness_api::PageOrder;
 use harness_api::PermissionReply;
 use harness_api::PromptDraft;
 use harness_api::ServerChange;
@@ -29,6 +30,7 @@ use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::LocationKey;
 use identity::OperationTarget;
+use identity::ProjectId;
 use identity::ServerId;
 use identity::SessionId;
 use identity::SessionKey;
@@ -687,6 +689,78 @@ async fn an_archived_session_reads_as_archived() {
         .unwrap();
     let record = fixture.connection.session(&fixture.key).await.unwrap();
     assert!(record.archived);
+}
+
+#[tokio::test]
+async fn the_archived_filter_chooses_the_bucket_and_cursors_stay_opaque() {
+    let (server, connection) = connect(&[("FAKE_CODEX_EXISTING_TURN", "1")]);
+    let key = SessionKey::new(server, SessionId::try_new("existing-thread").unwrap());
+    let target = OperationTarget::new(key, BindingRevision::new(1), ConnectionEpoch::new(1));
+
+    let active = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(active.sessions.len(), 1);
+    assert_eq!(active.next, None);
+
+    connection
+        .management()
+        .update_session(&target, None, Some(true))
+        .await
+        .unwrap();
+
+    let active = connection
+        .list_sessions(&SessionFilter::default())
+        .await
+        .unwrap();
+    assert!(
+        active.sessions.is_empty(),
+        "archived rows stay hidden by default"
+    );
+    assert_eq!(active.next, None, "no synthetic archived bucket cursor");
+
+    let archived = connection
+        .list_sessions(&SessionFilter {
+            archived: Some(true),
+            ..SessionFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(archived.sessions.len(), 1);
+    assert!(archived.sessions[0].archived);
+    assert_eq!(archived.next, None, "the server cursor is passed through");
+}
+
+#[tokio::test]
+async fn codex_refuses_session_filters_it_cannot_send() {
+    let fixture = session().await;
+    let refused = [
+        SessionFilter {
+            search: Some("needle".into()),
+            ..SessionFilter::default()
+        },
+        SessionFilter {
+            directory: Some("/work".into()),
+            ..SessionFilter::default()
+        },
+        SessionFilter {
+            project: Some(ProjectId::try_new("prj_one").expect("project id")),
+            ..SessionFilter::default()
+        },
+        SessionFilter {
+            order: Some(PageOrder::Ascending),
+            ..SessionFilter::default()
+        },
+    ];
+    for filter in refused {
+        let error = fixture
+            .connection
+            .list_sessions(&filter)
+            .await
+            .expect_err("the filter has no Codex wire field");
+        assert_eq!(error.kind, ErrorKind::Incompatible);
+    }
 }
 
 #[tokio::test]

@@ -118,7 +118,8 @@ impl Actor {
             );
         }
 
-        match fetch_sessions(client.as_ref(), self.config.server, deadline).await {
+        let filter = harness_api::SessionFilter::default();
+        match fetch_sessions(client.as_ref(), self.config.server, deadline, &filter).await {
             Ok(listing) => {
                 let mut sessions = listing.sessions;
                 for summary in &mut sessions {

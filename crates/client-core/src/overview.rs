@@ -893,6 +893,31 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_busy_row_is_kept_in_all_but_never_counted_active() {
+        let server = ServerId::new();
+        let mut archived = session(server, "ses_archived", "prj", true);
+        archived.archived = true;
+        let active = session(server, "ses_active", "prj", true);
+        let input = snapshot(
+            server,
+            vec![archived, active],
+            1,
+            1,
+            ConnectionStatus::Ready,
+        );
+        let overview = refreshed(&input);
+
+        assert_eq!(overview.filtered(OverviewFilter::All).count(), 2);
+        let active_rows: Vec<_> = overview.filtered(OverviewFilter::Active).collect();
+        assert_eq!(active_rows.len(), 1);
+        assert_eq!(active_rows[0].key.session().as_str(), "ses_active");
+        assert_eq!(
+            row(&overview, server, "ses_archived").state(),
+            SessionState::Idle
+        );
+    }
+
+    #[test]
     fn thousands_of_sessions_build_deterministically() {
         let first = ServerId::new();
         let second = ServerId::new();

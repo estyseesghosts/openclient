@@ -12,6 +12,7 @@ use harness_api::BackendError;
 use harness_api::Pending;
 use identity::ConnectionEpoch;
 use identity::FormId;
+use identity::LocationKey;
 use identity::MessageId;
 use identity::MessageKey;
 use identity::OperationTarget;
@@ -501,6 +502,52 @@ impl domain::EventSource for Events {
     }
 }
 
+/// OpenCode's session list expresses every neutral filter.
+const SESSION_FILTER_SUPPORT: domain::SessionFilterSupport = domain::SessionFilterSupport {
+    search: true,
+    archived: true,
+    directory: true,
+    project: true,
+    ascending_order: true,
+};
+
+/// Maps the neutral filter onto OpenCode's session query.
+///
+/// `parent: None` means any parent, so it becomes `ParentFilter::Any`, and
+/// `order: None` keeps the newest-first default. A directory is validated as
+/// a location key because OpenCode treats it as a server path, not free text.
+fn session_query(filter: &domain::SessionFilter) -> Result<transport::SessionQuery, BackendError> {
+    filter.check_supported(SESSION_FILTER_SUPPORT)?;
+    let directory = filter
+        .directory
+        .as_deref()
+        .map(LocationKey::try_new)
+        .transpose()
+        .map_err(|error| {
+            BackendError::new(
+                domain::ErrorKind::InvalidRequest,
+                format!("invalid session directory: {error}"),
+            )
+        })?;
+    let order = match filter.order.unwrap_or(domain::PageOrder::Descending) {
+        domain::PageOrder::Ascending => transport::SessionOrder::Ascending,
+        domain::PageOrder::Descending => transport::SessionOrder::Descending,
+    };
+    Ok(transport::SessionQuery {
+        limit: filter.limit,
+        order: Some(order),
+        directory,
+        project: filter.project.clone(),
+        parent: filter
+            .parent
+            .clone()
+            .map_or(transport::ParentFilter::Any, transport::ParentFilter::Of),
+        archived: filter.archived,
+        search: filter.search.clone(),
+        cursor: filter.cursor.clone(),
+    })
+}
+
 impl domain::SessionBackend for OpenCodeConnection {
     fn running_sessions(&self) -> Pending<'_, Vec<identity::SessionId>> {
         call(self.client.active_sessions(), Ok)
@@ -537,16 +584,7 @@ impl domain::SessionBackend for OpenCodeConnection {
         filter: &'a domain::SessionFilter,
     ) -> Pending<'a, domain::SessionPage> {
         Box::pin(async move {
-            let query = transport::SessionQuery {
-                limit: filter.limit,
-                order: Some(transport::SessionOrder::Descending),
-                cursor: filter.cursor.clone(),
-                parent: filter
-                    .parent
-                    .clone()
-                    .map_or_else(Default::default, transport::ParentFilter::Of),
-                ..transport::SessionQuery::default()
-            };
+            let query = session_query(filter)?;
             let page = self
                 .client
                 .list_sessions(&query)
@@ -1238,6 +1276,43 @@ mod tests {
         assert!(!seeded.contains(&newest));
         seeded.insert(&newest);
         assert!(seeded.contains(&newest));
+    }
+
+    #[test]
+    fn the_session_query_carries_every_filter_and_defaults_newest_first() {
+        use harness_api::PageOrder;
+        use harness_api::SessionFilter;
+        use identity::ProjectId;
+        use identity::SessionId;
+
+        let default = super::session_query(&SessionFilter::default()).expect("default maps");
+        assert_eq!(default.order, Some(transport::SessionOrder::Descending));
+        assert_eq!(default.parent, transport::ParentFilter::Any);
+        assert_eq!(default.archived, None);
+        assert_eq!(default.search, None);
+        assert_eq!(default.directory, None);
+        assert_eq!(default.project, None);
+
+        let parent = SessionId::try_new("ses_parent").expect("session id");
+        let filter = SessionFilter {
+            limit: Some(7),
+            order: Some(PageOrder::Ascending),
+            parent: Some(parent.clone()),
+            archived: Some(true),
+            search: Some("needle".into()),
+            directory: Some("/srv/work".into()),
+            project: Some(ProjectId::try_new("prj_one").expect("project id")),
+            cursor: Some("cursor-1".into()),
+        };
+        let query = super::session_query(&filter).expect("full filter maps");
+        assert_eq!(query.limit, Some(7));
+        assert_eq!(query.order, Some(transport::SessionOrder::Ascending));
+        assert_eq!(query.parent, transport::ParentFilter::Of(parent));
+        assert_eq!(query.archived, Some(true));
+        assert_eq!(query.search.as_deref(), Some("needle"));
+        assert_eq!(query.directory.expect("directory").as_str(), "/srv/work");
+        assert_eq!(query.project.expect("project").as_str(), "prj_one");
+        assert_eq!(query.cursor.as_deref(), Some("cursor-1"));
     }
 
     #[test]

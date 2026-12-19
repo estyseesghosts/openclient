@@ -307,13 +307,29 @@ pub struct SessionRecord {
     pub status_detail: Option<crate::session_values::SessionStatusDetail>,
 }
 
-/// A newest-first page request over sessions.
+/// A page request over sessions, newest first unless `order` says otherwise.
+///
+/// Every optional field is a filter the server applies. An adapter that
+/// cannot honor one refuses the request through
+/// [`SessionFilter::check_supported`] instead of dropping it, so a caller
+/// never mistakes a narrower listing for the one it asked for.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SessionFilter {
     /// Maximum page size.
     pub limit: Option<u32>,
-    /// Only the children of this session.
+    /// Page order. `None` leaves the adapter's default, newest first.
+    pub order: Option<PageOrder>,
+    /// Only the children of this session. `None` means any parent.
     pub parent: Option<SessionId>,
+    /// Only sessions whose archived state matches. `None` leaves the
+    /// server's default.
+    pub archived: Option<bool>,
+    /// Free-text search the server performs.
+    pub search: Option<String>,
+    /// Server location filter, in the server's path semantics.
+    pub directory: Option<String>,
+    /// Server project filter.
+    pub project: Option<ProjectId>,
     /// Opaque cursor from the previous page.
     pub cursor: Option<String>,
 }
@@ -327,13 +343,59 @@ pub struct SessionPage {
     pub next: Option<String>,
 }
 
-/// Page order for a first history request.
+/// Page order for a first request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageOrder {
     /// Oldest first.
     Ascending,
     /// Newest first.
     Descending,
+}
+
+/// Which optional [`SessionFilter`] fields an adapter honors.
+///
+/// An adapter declares this once and calls
+/// [`SessionFilter::check_supported`] before building a request. The default
+/// refuses everything, so a new adapter opts in field by field.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionFilterSupport {
+    /// Free-text search reaches the server.
+    pub search: bool,
+    /// Archived rows can be included or excluded.
+    pub archived: bool,
+    /// A location filter reaches the server.
+    pub directory: bool,
+    /// A project filter reaches the server.
+    pub project: bool,
+    /// Oldest-first order is honored. Newest first is always the default.
+    pub ascending_order: bool,
+}
+
+impl SessionFilter {
+    /// Refuses the first set field `support` says the adapter cannot honor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::unsupported`] naming the filter. Adapters
+    /// call this before any request, so a refusal has no server effect.
+    pub fn check_supported(&self, support: SessionFilterSupport) -> Result<(), BackendError> {
+        if self.search.is_some() && !support.search {
+            return Err(BackendError::unsupported("session search"));
+        }
+        if self.archived.is_some() && !support.archived {
+            return Err(BackendError::unsupported("archived session filtering"));
+        }
+        if self.directory.is_some() && !support.directory {
+            return Err(BackendError::unsupported("session directory filtering"));
+        }
+        if self.project.is_some() && !support.project {
+            return Err(BackendError::unsupported("session project filtering"));
+        }
+        if self.order == Some(PageOrder::Ascending) && !support.ascending_order {
+            return Err(BackendError::unsupported("oldest-first session order"));
+        }
+        Ok(())
+    }
 }
 
 /// A page request over one session's messages.
@@ -445,7 +507,10 @@ pub trait SessionBackend: Send + Sync {
     fn info(&self) -> Pending<'_, BackendInfo>;
     /// Opens the live event stream.
     fn events(&self) -> Pending<'_, Box<dyn EventSource>>;
-    /// Lists sessions, newest first.
+    /// Lists sessions in the requested order, newest first by default.
+    ///
+    /// A filter the adapter cannot honor is refused with
+    /// [`BackendError::unsupported`], never silently dropped.
     fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage>;
     /// Sessions the server reports as running right now. A complete answer is
     /// authoritative for every session of the server: a session absent from
@@ -1598,6 +1663,52 @@ mod tests {
         assert_eq!(error.conflicts.len(), super::MAX_BACKEND_ERROR_CONFLICTS);
         assert!(error.message.len() < 8192);
         assert!(error.message.contains("10000 total"));
+    }
+
+    #[test]
+    fn a_session_filter_refuses_what_an_adapter_cannot_honor() {
+        use super::PageOrder;
+        use super::SessionFilter;
+        use super::SessionFilterSupport;
+        use identity::ProjectId;
+
+        let support = SessionFilterSupport {
+            search: true,
+            archived: false,
+            directory: true,
+            project: false,
+            ascending_order: false,
+        };
+        let filter = SessionFilter {
+            archived: Some(true),
+            ..SessionFilter::default()
+        };
+        assert_eq!(
+            filter.check_supported(support).unwrap_err().kind,
+            ErrorKind::Incompatible
+        );
+        let filter = SessionFilter {
+            search: Some("needle".into()),
+            directory: Some("/srv/work".into()),
+            ..SessionFilter::default()
+        };
+        assert!(filter.check_supported(support).is_ok());
+        let filter = SessionFilter {
+            project: Some(ProjectId::try_new("prj_one").expect("project id")),
+            ..SessionFilter::default()
+        };
+        assert!(filter.check_supported(support).is_err());
+        let filter = SessionFilter {
+            order: Some(PageOrder::Ascending),
+            ..SessionFilter::default()
+        };
+        assert!(filter.check_supported(support).is_err());
+        // Newest first is the universal default and is never refused.
+        let filter = SessionFilter {
+            order: Some(PageOrder::Descending),
+            ..SessionFilter::default()
+        };
+        assert!(filter.check_supported(support).is_ok());
     }
 
     struct EmptyEvents;

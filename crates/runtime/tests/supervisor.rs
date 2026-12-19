@@ -3283,6 +3283,52 @@ async fn session_discovery_follows_cursors_past_the_first_page() {
 }
 
 #[tokio::test]
+async fn an_archived_session_reaches_the_snapshot() {
+    let sessions = vec![json!({
+        "id": "ses_archived",
+        "projectID": "prj_one",
+        "agent": "build",
+        "model": {"id": "model", "providerID": "provider"},
+        "cost": 0.0,
+        "tokens": {
+            "input": 0, "output": 0, "reasoning": 0,
+            "cache": {"read": 0, "write": 0}
+        },
+        "time": {"created": 0.0, "updated": 1.0, "archived": 2.0},
+        "title": "Archived session",
+        "location": {"directory": "/srv/work"},
+        "outcome": "succeeded"
+    })];
+    let fake = FakeServer::start(FakeConfig {
+        sessions,
+        ..FakeConfig::default()
+    })
+    .await
+    .expect("fake server");
+    let server = ServerId::new();
+    let handle = runtime::spawn(config(&fake, server, None));
+    let mut updates = handle.subscribe();
+
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && !snapshot.sessions.is_empty()
+    })
+    .await;
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|session| session.key.session().as_str() == "ses_archived" && session.archived),
+        "an archived row is listed, not hidden"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
 async fn an_interrupt_is_served_while_a_history_request_is_pending() {
     use fake_opencode::server::MessageGate;
 

@@ -141,8 +141,7 @@ async fn children_usage_and_fork() {
     let roots = connection
         .list_sessions(&SessionFilter {
             limit: Some(10),
-            parent: None,
-            cursor: None,
+            ..SessionFilter::default()
         })
         .await
         .expect("roots");
@@ -163,8 +162,7 @@ async fn children_usage_and_fork() {
     let roots = connection
         .list_sessions(&SessionFilter {
             limit: Some(10),
-            parent: None,
-            cursor: None,
+            ..SessionFilter::default()
         })
         .await
         .expect("roots again");
@@ -176,7 +174,7 @@ async fn children_usage_and_fork() {
         .list_sessions(&SessionFilter {
             limit: Some(10),
             parent: Some(parent_id.clone()),
-            cursor: None,
+            ..SessionFilter::default()
         })
         .await
         .expect("children");

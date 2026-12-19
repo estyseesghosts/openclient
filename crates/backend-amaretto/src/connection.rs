@@ -101,6 +101,7 @@ use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use harness_api::SessionBackend;
 use harness_api::SessionFilter;
+use harness_api::SessionFilterSupport;
 use harness_api::SessionPage;
 use harness_api::SessionRecord;
 use harness_api::SessionStatus;
@@ -1883,6 +1884,17 @@ fn history_cursor(cursor: Option<&str>) -> Result<Option<i64>, BackendError> {
     }
 }
 
+/// Amaretto's session list filters by exact cwd, parent and archived
+/// state, newest first. Search and project have no wire field, and the
+/// daemon cannot reverse its order, so those are refused.
+const SESSION_FILTER_SUPPORT: SessionFilterSupport = SessionFilterSupport {
+    search: false,
+    archived: true,
+    directory: true,
+    project: false,
+    ascending_order: false,
+};
+
 impl SessionBackend for AmarettoConnection {
     fn info(&self) -> Pending<'_, BackendInfo> {
         Box::pin(async move {
@@ -1944,6 +1956,7 @@ impl SessionBackend for AmarettoConnection {
 
     fn list_sessions<'a>(&'a self, filter: &'a SessionFilter) -> Pending<'a, SessionPage> {
         Box::pin(async move {
+            filter.check_supported(SESSION_FILTER_SUPPORT)?;
             let transport = self.live_transport().await?;
             let offset = cursor_offset(filter.cursor.as_deref())?;
             let limit = filter.limit.map_or(DEFAULT_LIST_LIMIT, u64::from);
@@ -1956,18 +1969,18 @@ impl SessionBackend for AmarettoConnection {
             // children still arrive through their parent query with
             // SessionRecord.parent set from the daemon metadata.
             let body = serde_json::to_value(SessionListReq {
-                cwd: None,
+                cwd: filter.directory.clone(),
                 limit: fetch,
                 parent: filter
                     .parent
                     .as_ref()
                     .map(|parent| parent.as_str().to_owned()),
                 include_children: filter.parent.is_some(),
-                // The harness filter has no archived flag, so ask
+                // No archived preference keeps the old behavior: ask
                 // for archived rows too and carry the daemon's
-                // archived_at as SessionRecord.archived; hiding
-                // them here would make archived state unobservable.
-                include_archived: true,
+                // archived_at as SessionRecord.archived. An explicit
+                // filter is the caller's to choose.
+                include_archived: filter.archived.unwrap_or(true),
             })
             .map_err(|error| BackendError::decode(error.to_string()))?;
             let reply: SessionListRes = transport

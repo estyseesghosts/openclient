@@ -109,6 +109,17 @@ fn now_ms() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
 }
 
+/// Codex lists one archived bucket per request. Search, directory and
+/// project filters have no wire field here, and the daemon lists newest
+/// first only, so those filters are refused rather than dropped.
+const SESSION_FILTER_SUPPORT: domain::SessionFilterSupport = domain::SessionFilterSupport {
+    search: false,
+    archived: true,
+    directory: false,
+    project: false,
+    ascending_order: false,
+};
+
 /// Root catalogs omit internal threads; a child catalog requires an exact parent.
 fn listed(thread: &wire::Thread, parent: Option<&SessionId>) -> bool {
     match parent {
@@ -296,22 +307,17 @@ impl CodexConnection {
         Ok(read.thread)
     }
 
-    /// Lists active threads, then archived ones. The cursor names which.
+    /// Lists one archived bucket. The filter chooses it; the cursor is the
+    /// server's own and carries the bucket state forward opaquely.
     async fn list(
         &self,
         filter: &domain::SessionFilter,
     ) -> Result<domain::SessionPage, BackendError> {
-        let (archived, cursor) = match filter.cursor.as_deref() {
-            None => (false, None),
-            Some(cursor) => match cursor.split_once(':') {
-                Some(("a", rest)) => (true, (!rest.is_empty()).then_some(rest)),
-                Some(("n", rest)) => (false, Some(rest)),
-                _ => return Err(refuse("the session cursor is not from Codex")),
-            },
-        };
+        filter.check_supported(SESSION_FILTER_SUPPORT)?;
+        let archived = filter.archived.unwrap_or(false);
         let mut params = json!({
             "limit": filter.limit.unwrap_or(50),
-            "cursor": cursor,
+            "cursor": filter.cursor.as_deref(),
             "archived": archived,
         });
         if filter.parent.is_some() {
@@ -353,11 +359,10 @@ impl CodexConnection {
             provisional_sessions.push(self.record(thread, None)?);
         }
         sessions.splice(0..0, provisional_sessions);
-        let next = match page.next_cursor {
-            Some(cursor) => Some(format!("{}:{cursor}", if archived { "a" } else { "n" })),
-            None => (!archived).then(|| "a:".to_owned()),
-        };
-        Ok(domain::SessionPage { sessions, next })
+        Ok(domain::SessionPage {
+            sessions,
+            next: page.next_cursor,
+        })
     }
 
     async fn create(

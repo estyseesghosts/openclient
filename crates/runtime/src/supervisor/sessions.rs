@@ -205,7 +205,8 @@ impl Actor {
         let started_generation = self.sessions.generation;
         let id = self.next_request();
         self.spawn_bulk_request(id, async move {
-            let result = fetch_children(client.as_ref(), server, &parent).await;
+            let filter = harness_api::SessionFilter::default();
+            let result = fetch_children(client.as_ref(), server, &parent, &filter).await;
             Completion::Children {
                 target,
                 parent,
@@ -509,7 +510,8 @@ impl Actor {
         self.sessions.refresh_request = Some(id);
         self.spawn_bulk_request(id, async move {
             let deadline = std::time::Instant::now() + ACTOR_NETWORK_TIMEOUT;
-            let result = fetch_sessions(client.as_ref(), server, deadline).await;
+            let filter = harness_api::SessionFilter::default();
+            let result = fetch_sessions(client.as_ref(), server, deadline, &filter).await;
             Completion::Sessions {
                 epoch,
                 started_generation,
