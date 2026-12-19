@@ -46,6 +46,20 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const TURNS_PER_PAGE: u32 = 50;
 /// Codex reports one provider per thread and none per model.
 const PROVIDER: &str = "codex";
+/// Inline images are the only attachments Codex takes: the prompt path sends
+/// any `data:image/` URI as an image and refuses every other inline payload.
+const ADMITTED_KINDS: &[domain::AttachmentKind] = &[
+    domain::AttachmentKind::Png,
+    domain::AttachmentKind::Jpeg,
+    domain::AttachmentKind::Gif,
+    domain::AttachmentKind::WebP,
+    domain::AttachmentKind::Bmp,
+];
+/// The largest inline image the request envelope can carry. One RPC request
+/// is capped at 24 MiB (`rpc::MAX_REQUEST_BYTES`), and a data URL is base64,
+/// which grows the payload by 4/3: 16 MiB of image bytes leaves over 2 MiB for
+/// the text and the envelope.
+const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Builds Codex connections for one profile.
 #[derive(Clone, Debug)]
@@ -110,9 +124,10 @@ fn now_ms() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
 }
 
-/// Codex lists one archived bucket per request. Search, directory and
-/// project filters have no wire field here, and the daemon lists newest
-/// first only, so those filters are refused rather than dropped.
+/// Codex lists one archived bucket per request. The pinned schema accepts
+/// `cwd`, `searchTerm` and `sortDirection` on `thread/list`, but this adapter
+/// does not send them yet, and it has no project filter at all. Those filter
+/// fields are refused rather than dropped.
 const SESSION_FILTER_SUPPORT: domain::SessionFilterSupport = domain::SessionFilterSupport {
     search: false,
     archived: true,
@@ -987,11 +1002,18 @@ impl domain::ManagementBackend for CodexConnection {
     fn export_session<'a>(
         &'a self,
         session: &'a SessionKey,
-        _redaction: domain::ExportRedaction,
+        redaction: domain::ExportRedaction,
     ) -> Pending<'a, domain::SessionExport> {
         // The daemon has no export method; the neutral conversation read
-        // from history is exported client-side and labelled as such.
-        Box::pin(domain::export_from_conversation(self, session))
+        // from history is exported client-side and labelled as such. That
+        // document is the conversation itself, so a requested redaction is
+        // refused rather than silently ignored.
+        Box::pin(async move {
+            if redaction == domain::ExportRedaction::Redacted {
+                return Err(BackendError::unsupported("a redacted session export"));
+            }
+            domain::export_from_conversation(self, session).await
+        })
     }
 }
 
@@ -1163,9 +1185,11 @@ impl domain::Connection for CodexConnection {
                 _ => false,
             });
         }
-        // MCP mutation, MCP connection and single-form reads are
-        // OpenCode-only capabilities: Codex exposes none of those
-        // routes, so they stay unadvertised.
+        // MCP mutation, MCP connection and single-form reads are not
+        // mapped by this adapter. Codex exposes MCP status, resource reads
+        // and an OAuth login, but no route to add, remove or connect a
+        // server, and this adapter does not write configuration. No method
+        // reads one form by identity. They stay unadvertised.
         if matches!(
             feature,
             Feature::McpMutation | Feature::McpConnection | Feature::FormGet
@@ -1178,6 +1202,10 @@ impl domain::Connection for CodexConnection {
         if matches!(feature, Feature::SkillFiles | Feature::SkillActivation) {
             return false;
         }
+        // SessionEditing covers the Codex thread operations this adapter
+        // maps: renaming, archiving and unarchiving, and deleting. Codex has
+        // no route to move a thread to another project directory, so
+        // move_session stays unsupported even while the feature is on.
         matches!(
             feature,
             Feature::SessionEditing
@@ -1210,14 +1238,18 @@ impl domain::Connection for CodexConnection {
         self
     }
     fn prompt_policy(&self) -> domain::PromptPolicy {
-        // Codex reports no attachment limit or mention dialect of its own
-        // through this contract, so it keeps the conservative prompt
-        // default: no admitted attachments, typed text unchanged. Its
-        // rewind drops later turns without touching files, and its native
-        // goal is accounted in tokens.
-        domain::PromptPolicy::default()
-            .with_rewind_model(domain::RewindModel::HistoryRevert)
-            .with_goal_model(domain::GoalModel::Tokens)
+        // Codex takes inline images and no other attachment: its prompt path
+        // sends `data:image/` URIs as images and refuses other inline data.
+        // It has no mention dialect of its own, so typed text is sent
+        // unchanged. Its rewind drops later turns without touching files,
+        // and its native goal is accounted in tokens.
+        domain::PromptPolicy::new(
+            MAX_INLINE_IMAGE_BYTES,
+            ADMITTED_KINDS,
+            domain::MentionDialect::PlainText,
+        )
+        .with_rewind_model(domain::RewindModel::HistoryRevert)
+        .with_goal_model(domain::GoalModel::Tokens)
     }
     fn rewind_model(&self) -> domain::RewindModel {
         domain::RewindModel::HistoryRevert
@@ -1387,7 +1419,9 @@ mod tests {
     use std::path::PathBuf;
 
     use harness_api::Connector as _;
+    use harness_api::ErrorKind;
     use harness_api::Feature;
+    use serde_json::json;
 
     use super::CodexConnector;
     use crate::process::CodexSettings;
@@ -1416,5 +1450,29 @@ mod tests {
         assert!(!connection.supports(Feature::SessionImport));
         assert!(!connection.supports(Feature::SessionLog));
         assert!(!connection.supports(Feature::SessionStats));
+    }
+
+    #[test]
+    fn inline_images_are_sent_and_other_inline_data_is_refused() {
+        let draft = |uri: &str| harness_api::PromptDraft {
+            text: "look".into(),
+            delivery: None,
+            files: vec![harness_api::PromptFileAttachment {
+                uri: uri.into(),
+                ..Default::default()
+            }],
+            agents: Vec::new(),
+            resume: None,
+        };
+        let sent = super::input(&draft("data:image/png;base64,AAAA"))
+            .expect("an inline image is admitted");
+        assert_eq!(sent[0], json!({ "type": "text", "text": "look" }));
+        assert_eq!(
+            sent[1],
+            json!({ "type": "image", "url": "data:image/png;base64,AAAA" })
+        );
+        let error = super::input(&draft("data:text/plain;base64,AAAA"))
+            .expect_err("other inline data is refused");
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
     }
 }

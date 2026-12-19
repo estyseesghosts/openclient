@@ -733,7 +733,7 @@ async fn the_archived_filter_chooses_the_bucket_and_cursors_stay_opaque() {
 }
 
 #[tokio::test]
-async fn codex_refuses_session_filters_it_cannot_send() {
+async fn codex_refuses_session_filters_it_does_not_map() {
     let fixture = session().await;
     let refused = [
         SessionFilter {
@@ -758,7 +758,7 @@ async fn codex_refuses_session_filters_it_cannot_send() {
             .connection
             .list_sessions(&filter)
             .await
-            .expect_err("the filter has no Codex wire field");
+            .expect_err("this adapter does not send the filter");
         assert_eq!(error.kind, ErrorKind::Incompatible);
     }
 }
@@ -961,4 +961,66 @@ async fn an_unmaterialized_empty_thread_reads_as_empty_history_and_still_takes_a
         answers(&fixture.history().await).contains("echo: hello unmaterialized"),
         "the prompted turn is readable after the empty-thread fallback"
     );
+}
+
+#[tokio::test]
+async fn a_redacted_export_is_refused_instead_of_exported_unredacted() {
+    let fixture = session().await;
+    let export = fixture
+        .connection
+        .management()
+        .export_session(&fixture.key, harness_api::ExportRedaction::Complete)
+        .await
+        .expect("a complete export is built client-side");
+    assert_eq!(
+        export.source(),
+        harness_api::ExportSource::ClientConversation
+    );
+    let error = fixture
+        .connection
+        .management()
+        .export_session(&fixture.key, harness_api::ExportRedaction::Redacted)
+        .await
+        .expect_err("redaction is not silently dropped");
+    assert_eq!(error.kind, ErrorKind::Incompatible);
+    assert!(error.message.contains("redacted"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn session_editing_names_the_thread_operations_codex_backs() {
+    let fixture = session().await;
+    assert!(fixture
+        .connection
+        .supports(harness_api::Feature::SessionEditing));
+    let destination = LocationKey::try_new("/elsewhere").expect("location");
+    let error = fixture
+        .connection
+        .management()
+        .move_session(&fixture.target, &destination, None)
+        .await
+        .expect_err("Codex has no move route");
+    assert_eq!(error.kind, ErrorKind::Incompatible);
+    assert!(
+        error.message.contains("moving sessions"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn the_prompt_policy_admits_the_inline_images_the_input_sends() {
+    let fixture = session().await;
+    let policy = fixture.connection.prompt_policy();
+    for kind in [
+        harness_api::AttachmentKind::Png,
+        harness_api::AttachmentKind::Jpeg,
+        harness_api::AttachmentKind::Gif,
+        harness_api::AttachmentKind::WebP,
+        harness_api::AttachmentKind::Bmp,
+    ] {
+        assert!(policy.admits(kind), "{kind:?} is sent as an image");
+    }
+    assert!(!policy.admits(harness_api::AttachmentKind::Pdf));
+    assert!(!policy.admits(harness_api::AttachmentKind::Text));
+    assert!(policy.max_attachment_bytes > 0);
 }

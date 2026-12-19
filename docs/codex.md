@@ -153,9 +153,16 @@ events. Live review has yet to be verified.
 
 ## Not offered
 
-Agents, server commands, shell, staged rewind, session diffs, background jobs,
-MCP status, read receipts, side questions and location forms. Commands that
-need one of these are refused and keep the draft.
+This adapter does not map agents, server commands, shell, staged rewind,
+session diffs, background jobs, MCP status, read receipts, side questions or
+location forms. Some of these exist in Codex's protocol, for example shell as
+`thread/shellCommand` and `command/exec`, and MCP status as
+`mcpServerStatus/list`; they are simply not wired here. Commands that need one
+are refused and keep the draft.
+
+Moving a session to another project directory is refused too. Codex has no
+move route, so the `SessionEditing` feature covers only renaming, archiving
+and unarchiving, and deleting a thread.
 
 ## Input and models
 

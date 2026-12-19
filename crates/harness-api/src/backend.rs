@@ -1387,7 +1387,8 @@ pub const FEATURES: [Feature; 49] = [
 /// One optional behavior an adapter may offer beyond sessions and turns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Feature {
-    /// Renaming, archiving, moving and deleting sessions.
+    /// Renaming, archiving, moving or deleting sessions, as an adapter
+    /// backs them.
     SessionEditing,
     /// Forking a session.
     Fork,
