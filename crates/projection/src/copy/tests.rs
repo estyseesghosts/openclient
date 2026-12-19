@@ -166,6 +166,7 @@ fn bounded_tool_output_is_labelled_by_who_truncated_it() {
         status,
         body: "preview".into(),
         diffs: Vec::new(),
+        todos: None,
         has_full_content: recoverable,
         truncated: true,
     };

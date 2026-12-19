@@ -6,6 +6,7 @@ use crate::model::ItemStatus;
 use crate::model::TranscriptItem;
 use crate::model::TranscriptItemId;
 use crate::model::INLINE_PREVIEW_CHARS;
+use crate::todo::TodoItem;
 use crate::tools::ToolChild;
 
 use crate::preview::text_preview;
@@ -26,6 +27,7 @@ use harness_api::MessageId as DomainMessageId;
 use harness_api::ObservedModel;
 use harness_api::ShellStatus;
 use harness_api::ToolCall;
+use harness_api::ToolKind;
 use identity::MessageId;
 use identity::MessageKey;
 use identity::PartId;
@@ -124,6 +126,34 @@ impl Projection {
             .get(id)
             .and_then(|index| self.items.get(*index))
             .map(Arc::as_ref)
+    }
+
+    /// The todo list in effect at `boundary`.
+    ///
+    /// Reads rows in transcript order and keeps the input of the latest
+    /// completed todo call. Rows at or after `boundary` are not read, where
+    /// `boundary` is a staged revert's message: a revert leaves the last
+    /// completed list before it in effect instead of erasing the list. A
+    /// boundary that is not in the transcript bounds nothing, matching the
+    /// server behaviour where the boundary message stays in the list.
+    ///
+    /// `None` means no completed todo call before the boundary carried a
+    /// readable list. An empty slice is a completed empty list, which is a
+    /// real answer and not the same as missing.
+    #[must_use]
+    pub fn todos(&self, boundary: Option<&DomainMessageId>) -> Option<&[TodoItem]> {
+        let mut found: Option<Option<&[TodoItem]>> = None;
+        for item in &self.items {
+            if boundary.is_some_and(|boundary| item.message.as_ref() == Some(boundary)) {
+                break;
+            }
+            for child in &item.children {
+                if child.kind == ToolKind::Todo && child.status == ItemStatus::Completed {
+                    found = Some(child.todos.as_deref());
+                }
+            }
+        }
+        found.flatten()
     }
 
     /// Recomputes the whole projection from the store.
@@ -2470,6 +2500,7 @@ mod tests {
             status: ItemStatus::Completed,
             body: "body".into(),
             diffs: Vec::new(),
+            todos: None,
             has_full_content,
             truncated,
         };
@@ -2527,6 +2558,7 @@ mod tests {
                         hidden,
                         numbered,
                     }],
+                    todos: None,
                     has_full_content: true,
                     truncated: false,
                 }],
@@ -2912,6 +2944,89 @@ mod tests {
             .collect();
         assert_eq!(bodies, ["older", "a", "b"]);
     }
+    fn todos_input(items: &[(&str, &str)]) -> DataValue {
+        DataValue::Object(std::collections::BTreeMap::from([(
+            "todos".to_owned(),
+            DataValue::Sequence(
+                items
+                    .iter()
+                    .map(|(text, status)| {
+                        DataValue::Object(std::collections::BTreeMap::from([
+                            ("content".to_owned(), DataValue::Text((*text).to_owned())),
+                            ("status".to_owned(), DataValue::Text((*status).to_owned())),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        )]))
+    }
+
+    fn todo_entry(session: &SessionKey, id: &str, input: DataValue) -> ConversationEntry {
+        let call = domain_tool(
+            harness_api::ToolKind::Todo,
+            &format!("call_{id}"),
+            "todowrite",
+            harness_api::ToolState::Completed {
+                output: None,
+                input,
+                content: Vec::new(),
+                metadata: DataValue::Null,
+            },
+            Vec::new(),
+        );
+        canonical_entry(
+            session,
+            id,
+            EntryContent::Assistant(Box::new(AssistantContent {
+                part_ids: Vec::new(),
+                agent: None,
+                model: None,
+                parts: vec![ContentPart::Tool(Box::new(call))],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                usage: None,
+            })),
+        )
+    }
+
+    #[test]
+    fn a_revert_boundary_keeps_the_last_completed_todo_list_before_it() {
+        let session = session();
+        let first = todo_entry(
+            &session,
+            "msg_todo_first",
+            todos_input(&[("one", "completed"), ("two", "pending")]),
+        );
+        let boundary = todo_entry(
+            &session,
+            "msg_todo_boundary",
+            todos_input(&[("three", "in_progress")]),
+        );
+        let later = todo_entry(&session, "msg_todo_later", todos_input(&[]));
+        let mut store = ConversationStore::new(session.clone());
+        store
+            .0
+            .apply_snapshot(store.snapshot_ticket(), vec![first, boundary, later])
+            .expect("snapshot");
+        let mut projection = Projection::new(session.clone());
+        projection.refresh(&store);
+
+        let boundary_id =
+            DomainMessageId::try_new(session, "msg_todo_boundary").expect("message id");
+        let before = projection
+            .todos(Some(&boundary_id))
+            .expect("the first list survives the boundary");
+        let texts: Vec<&str> = before.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two"]);
+        assert_eq!(
+            projection.todos(None),
+            Some(&[][..]),
+            "the later empty list is still the latest answer without a boundary"
+        );
+    }
+
     fn canonical_entry(session: &SessionKey, id: &str, content: EntryContent) -> ConversationEntry {
         let item = ItemId::try_new(session.clone(), None, id).expect("item id");
         let message = DomainMessageId::try_new(session.clone(), id).expect("message id");

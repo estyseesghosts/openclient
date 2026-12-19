@@ -13,6 +13,7 @@ use harness_api::ToolOutput;
 use harness_api::ToolState;
 
 use crate::ItemStatus;
+use crate::TodoItem;
 use crate::TranscriptItemId;
 
 /// Longest argument summary shown on one child row.
@@ -121,6 +122,9 @@ pub struct ToolChild {
     pub body: String,
     /// Parsed edit patches, one per changed file in report order.
     pub diffs: Vec<DiffPreview>,
+    /// Todo list the call's input carried, when it is a todo call. `None` is
+    /// a missing list; `Some` with an empty vector is an empty list.
+    pub todos: Option<Vec<TodoItem>>,
     /// Whether the inspector can retrieve more for this call.
     pub has_full_content: bool,
     /// Whether `body` is a truncation.
@@ -196,6 +200,7 @@ impl From<ToolKind> for ToolCategory {
 pub(crate) fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
     let (status, mut body, has_full_content, mut truncated) = presentation(tool);
     let diffs = edit_diffs(tool);
+    let todos = todo_list(tool);
     let path = tool_path(tool);
     let totals = (!diffs.is_empty()).then(|| {
         diffs.iter().fold((0, 0), |(added, removed), diff| {
@@ -234,8 +239,23 @@ pub(crate) fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
         status,
         body: sanitize_terminal_text(&body),
         diffs,
+        todos,
         has_full_content,
         truncated,
+    }
+}
+
+/// Todo list a call's settled input carries. Only a typed todo call has one,
+/// and a streaming or unknown call has nothing settled to read.
+fn todo_list(tool: &ToolCall) -> Option<Vec<TodoItem>> {
+    if tool.kind != ToolKind::Todo {
+        return None;
+    }
+    match &tool.state {
+        ToolState::Running { input, .. }
+        | ToolState::Completed { input, .. }
+        | ToolState::Error { input, .. } => crate::todo::from_input(input),
+        ToolState::Streaming { .. } | ToolState::Unknown(_) => None,
     }
 }
 
@@ -788,6 +808,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::TodoStatus;
 
     fn value(raw: Value) -> DataValue {
         match raw {
@@ -1213,6 +1234,73 @@ mod tests {
             children[0].label
         );
         assert_eq!(summarize(&children), "Delegated 3 tasks");
+    }
+
+    #[test]
+    fn todo_input_projects_typed_items_with_mixed_statuses() {
+        let tool = edit(
+            harness_api::ToolKind::Todo,
+            "todowrite",
+            serde_json::json!({
+                "todos": [
+                    { "content": "done", "status": "completed" },
+                    { "content": "working", "status": "in_progress" },
+                    { "content": "open", "status": "pending" },
+                    { "content": "dropped", "status": "cancelled" },
+                    { "content": "odd", "status": "weird" },
+                    { "content": "unstated" }
+                ]
+            }),
+        );
+        let child = build_child(&tool, TranscriptItemId::from_encoded("todo-mixed"));
+        let todos = child.todos.expect("the input carried a list");
+        let texts: Vec<&str> = todos.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["done", "working", "open", "dropped", "odd", "unstated"]
+        );
+        assert!(todos[0].status.is_checked());
+        assert!(todos[1].status.is_unchecked());
+        assert!(todos[2].status.is_unchecked());
+        assert!(todos[3].status.is_unchecked());
+        assert_eq!(todos[4].status, TodoStatus::Unknown(Some("weird".into())));
+        assert!(todos[5].status.is_unknown());
+        assert_eq!(todos[5].status, TodoStatus::Unknown(None));
+    }
+
+    #[test]
+    fn an_empty_todo_list_is_not_a_missing_one() {
+        let empty = build_child(
+            &edit(
+                harness_api::ToolKind::Todo,
+                "todowrite",
+                serde_json::json!({ "todos": [] }),
+            ),
+            TranscriptItemId::from_encoded("todo-empty"),
+        );
+        let missing = build_child(
+            &edit(
+                harness_api::ToolKind::Todo,
+                "todowrite",
+                serde_json::json!({ "description": "list" }),
+            ),
+            TranscriptItemId::from_encoded("todo-missing"),
+        );
+        assert_eq!(empty.todos, Some(Vec::new()));
+        assert_eq!(missing.todos, None);
+    }
+
+    #[test]
+    fn a_non_todo_call_never_carries_todo_items() {
+        let child = build_child(
+            &edit(
+                harness_api::ToolKind::Other,
+                "todowrite",
+                serde_json::json!({ "todos": [{ "content": "x", "status": "pending" }] }),
+            ),
+            TranscriptItemId::from_encoded("not-todo"),
+        );
+        assert_eq!(child.todos, None);
     }
 
     #[test]

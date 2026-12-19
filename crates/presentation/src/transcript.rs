@@ -1867,6 +1867,7 @@ mod tests {
             status,
             body: String::new(),
             diffs: Vec::new(),
+            todos: None,
             has_full_content: true,
             truncated: false,
         }
@@ -1890,6 +1891,7 @@ mod tests {
                 hidden: 0,
                 numbered: false,
             }],
+            todos: None,
             has_full_content: true,
             truncated: false,
         }
@@ -2009,6 +2011,7 @@ mod tests {
                             status,
                             body: String::new(),
                             diffs: Vec::new(),
+                            todos: None,
                             has_full_content: false,
                             truncated: false,
                         }
@@ -2294,6 +2297,7 @@ mod tests {
                     numbered: false,
                 })
                 .collect(),
+            todos: None,
             has_full_content: false,
             truncated: false,
         };

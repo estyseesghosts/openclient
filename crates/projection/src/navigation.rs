@@ -281,6 +281,7 @@ mod tests {
             status: ItemStatus::Completed,
             body: String::new(),
             diffs: Vec::new(),
+            todos: None,
             has_full_content: true,
             truncated: false,
         };

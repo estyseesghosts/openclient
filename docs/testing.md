@@ -164,6 +164,14 @@ flight during the GET. Current integration coverage:
   successful result inline; the context menu's **Inspect** is the explicit
   fetch path. Queue previews stay single-line and bounded; an inbox revision
   republishes commands without rebuilding the transcript.
+- `crates/projection/src/tools.rs`: todo input projects to typed items with
+  mixed statuses, an empty list stays distinct from a missing one, an unknown
+  status keeps its text, and a non-todo call never carries items.
+- `crates/projection/src/projector.rs`: a revert boundary keeps the last
+  completed todo list before it instead of the later list.
+- `crates/runtime/src/supervisor/turn_work.rs`: a turn plan is exposed with
+  its explanation and steps, a newer turn replaces it, and retention keeps the
+  16 most recently updated sessions.
 - `crates/projection/src/expansion.rs`: inline expansion toggles, independent
   rows, and clearing on session change.
 - `crates/projection/src/preview.rs`: one character budget shared by plain

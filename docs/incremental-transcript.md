@@ -39,6 +39,20 @@ review. Work landed in three reviewed commits:
 - Conformance replay, reconnect, stale-page and full-rebuild tests remain in
   the workspace suite.
 
+## Typed todo and turn plan
+
+Todo tool input projects into typed items instead of raw argument JSON. A
+completed todo call is the list in effect, and a staged revert boundary
+bounds which calls count: the list is the last completed one before the
+boundary, so a revert does not erase it. An empty list and a missing one stay
+distinct, and a status this build does not name stays unknown with the
+harness's own text.
+
+Turn plans stay Codex-only live state in `runtime::TurnWork`. Codex's
+`turn/plan/updated` event replaces the plan of its turn, and the supervisor
+keeps the latest plan for the 16 most recently updated sessions. A harness
+that never emits a turn plan never gets one invented for it.
+
 ## Benchmark
 
 Release, 64 iterations, same machine as the cleanup-3 baseline:

@@ -17,6 +17,7 @@ mod preview;
 mod projector;
 mod rows;
 mod search;
+mod todo;
 mod tools;
 mod viewport;
 
@@ -54,6 +55,8 @@ pub use search::search_transcript;
 pub use search::search_transcript_rows;
 pub use search::SearchField;
 pub use search::SearchHit;
+pub use todo::TodoItem;
+pub use todo::TodoStatus;
 pub use tools::background_status;
 pub use tools::sanitize_terminal_text;
 pub use tools::summarize;
