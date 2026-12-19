@@ -3,6 +3,7 @@
 use super::location_catalogs::CatalogKind;
 use super::{Actor, CallerSettlement, Completion};
 use crate::commands::CommandOutcome;
+use crate::commands::SkillWriteOutcome;
 use identity::OperationTarget;
 use tokio::sync::oneshot;
 
@@ -103,6 +104,106 @@ impl Actor {
         });
     }
 
+    /// Enables or disables one published skill at a location.
+    pub(super) fn set_skill_enabled(
+        &mut self,
+        directory: String,
+        selector: harness_api::SkillSelector,
+        enabled: bool,
+        completion: oneshot::Sender<SkillWriteOutcome>,
+    ) {
+        let refused = |reason: &str| SkillWriteOutcome::NotAdmitted {
+            reason: reason.into(),
+        };
+        if !self.supports(harness_api::Feature::SkillConfigWrite) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused(
+                "this server does not support skill configuration writes",
+            )));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused("offline; the skill was not changed")));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            refused("the skill change was cancelled before dispatch"),
+            SkillWriteOutcome::Unknown {
+                reason: "connection changed before the skill change was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = client
+                .catalogs()
+                .set_skill_enabled(&directory, &selector, enabled)
+                .await
+                .map(Some);
+            let completion = settle.take_sender();
+            Completion::SkillWrite {
+                epoch,
+                location: directory,
+                subject: "skill configuration".into(),
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Replaces the extra roots searched for skills at a location.
+    ///
+    /// An empty list is sent as an empty list: it clears the roots instead of
+    /// leaving them unchanged.
+    pub(super) fn set_skill_extra_roots(
+        &mut self,
+        directory: String,
+        roots: Vec<String>,
+        completion: oneshot::Sender<SkillWriteOutcome>,
+    ) {
+        let refused = |reason: &str| SkillWriteOutcome::NotAdmitted {
+            reason: reason.into(),
+        };
+        if !self.supports(harness_api::Feature::SkillExtraRoots) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused("this server does not support skill extra roots")));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused("offline; the extra roots were not changed")));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            refused("the extra-roots change was cancelled before dispatch"),
+            SkillWriteOutcome::Unknown {
+                reason: "connection changed before the extra-roots change was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = client
+                .catalogs()
+                .set_skill_extra_roots(&directory, &roots)
+                .await
+                .map(|()| None);
+            let completion = settle.take_sender();
+            Completion::SkillWrite {
+                epoch,
+                location: directory,
+                subject: "skill extra roots".into(),
+                completion,
+                result,
+            }
+        });
+    }
+
     /// Applies one skill file read to its requester.
     pub(super) fn complete_skill_file(&mut self, completion: Completion) {
         let Completion::SkillFile {
@@ -152,6 +253,45 @@ impl Actor {
                     self.connection.last_error = Some(error.message.clone());
                     CommandOutcome::Rejected {
                         reason: error.message,
+                    }
+                }
+            }
+        };
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
+        self.publish();
+    }
+
+    /// Reports one skill configuration write and re-reads the skills catalog
+    /// it changed.
+    pub(super) fn complete_skill_write(&mut self, completion: Completion) {
+        let Completion::SkillWrite {
+            epoch,
+            location,
+            subject,
+            completion,
+            result,
+        } = completion
+        else {
+            return;
+        };
+        let outcome = if epoch != self.connection.epoch {
+            SkillWriteOutcome::Unknown {
+                reason: "connection changed before the skill change was known".into(),
+            }
+        } else {
+            match result {
+                Ok(config) => {
+                    self.connection.last_error = None;
+                    let entry = self.catalogs.locations.entry(&location);
+                    entry.invalidate(CatalogKind::Skills);
+                    self.refresh_catalog(CatalogKind::Skills, location);
+                    SkillWriteOutcome::Applied { config }
+                }
+                Err(error) => {
+                    self.connection.last_error = Some(error.message.clone());
+                    SkillWriteOutcome::Rejected {
+                        reason: format!("{subject}: {}", error.message),
                     }
                 }
             }

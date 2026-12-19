@@ -238,6 +238,52 @@ impl CommandOutcome {
     }
 }
 
+/// What one skill configuration write settled as.
+///
+/// A write is a mutation: `Unknown` means it may have taken effect, so the
+/// catalog is reconciled instead of resending it. `Applied` carries the
+/// server's effective answer, which can differ from the request when a policy
+/// overrides it.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SkillWriteOutcome {
+    /// The server accepted the write.
+    Applied {
+        /// The server's answer for an enable write. `None` for a write that
+        /// reports no state, such as replacing the extra roots.
+        config: Option<harness_api::SkillConfigOutcome>,
+    },
+    /// The request provably did not take effect.
+    Rejected {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The runtime refused the request before dispatch.
+    NotAdmitted {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The local control queue was full; nothing reached the server.
+    LocalOverload {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+    /// The request may have reached the server, but its result was lost.
+    Unknown {
+        /// Safe diagnostic text.
+        reason: String,
+    },
+}
+
+impl SkillWriteOutcome {
+    /// Whether the outcome is indeterminate and authoritative reconciliation
+    /// is required instead of a retry.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
 /// What the server proved about one session creation.
 ///
 /// A timeout is not a rejection: the session may exist without the client
@@ -1264,6 +1310,33 @@ pub enum ServerCommand {
         resume: Option<bool>,
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Enable or disable one published skill at a location.
+    ///
+    /// The selector names exactly one skill, by published name or server path.
+    /// The mutation is never retried automatically: a lost acknowledgement is
+    /// reported as unknown, and the catalog is the state to reconcile against.
+    SetSkillEnabled {
+        /// Location in the server's spelling.
+        directory: String,
+        /// The skill to change.
+        selector: harness_api::SkillSelector,
+        /// Whether the skill should be enabled.
+        enabled: bool,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SkillWriteOutcome>,
+    },
+    /// Replace the extra roots searched for skills at a location.
+    ///
+    /// The list is authoritative: a root left out is removed, and an empty
+    /// list clears them. The mutation is never retried automatically.
+    SetSkillExtraRoots {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Roots to search, in the server's spelling.
+        roots: Vec<String>,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<SkillWriteOutcome>,
     },
     /// Read one session's authoritative parent link from the server.
     SessionParent {

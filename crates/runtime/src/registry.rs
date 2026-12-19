@@ -403,6 +403,8 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::ConnectMcpServer { .. }
         | ServerCommand::DisconnectMcpServer { .. }
         | ServerCommand::SkillFile { .. }
+        | ServerCommand::SetSkillEnabled { .. }
+        | ServerCommand::SetSkillExtraRoots { .. }
         | ServerCommand::ReplaceConnection { .. }
         | ServerCommand::ReloadService { .. }
         | ServerCommand::RestartService { .. }
@@ -440,6 +442,8 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::ConnectMcpServer { .. }
         | ServerCommand::DisconnectMcpServer { .. }
         | ServerCommand::SkillFile { .. }
+        | ServerCommand::SetSkillEnabled { .. }
+        | ServerCommand::SetSkillExtraRoots { .. }
         | ServerCommand::SendPrompt { .. }
         | ServerCommand::MarkViewed { .. }
         | ServerCommand::CancelJob { .. }

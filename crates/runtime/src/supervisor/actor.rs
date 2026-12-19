@@ -1044,6 +1044,17 @@ impl Actor {
                 resume,
                 completion,
             } => self.activate_skill(target, skill, resume, completion),
+            ServerCommand::SetSkillEnabled {
+                directory,
+                selector,
+                enabled,
+                completion,
+            } => self.set_skill_enabled(directory, selector, enabled, completion),
+            ServerCommand::SetSkillExtraRoots {
+                directory,
+                roots,
+                completion,
+            } => self.set_skill_extra_roots(directory, roots, completion),
             ServerCommand::SessionParent {
                 session,
                 completion,
@@ -1502,6 +1513,7 @@ impl Actor {
             completion @ Completion::SkillActivation { .. } => {
                 self.complete_skill_activation(completion)
             }
+            completion @ Completion::SkillWrite { .. } => self.complete_skill_write(completion),
             completion @ (Completion::Sessions { .. } | Completion::CreateSession { .. }) => {
                 self.complete_sessions(completion).await;
             }

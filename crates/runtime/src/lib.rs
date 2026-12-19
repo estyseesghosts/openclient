@@ -41,6 +41,7 @@ pub use commands::SessionLogHandle;
 pub use commands::SessionMutationOutcome;
 pub use commands::ShellOutputOutcome;
 pub use commands::SideQuestionOutcome;
+pub use commands::SkillWriteOutcome;
 pub use commands::SubmissionId;
 pub use commands::SubmissionOutcome;
 pub use commands::VcsReadOutcome;

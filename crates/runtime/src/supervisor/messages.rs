@@ -277,6 +277,14 @@ pub(super) enum Completion {
         completion: oneshot::Sender<crate::commands::CommandOutcome>,
         result: Result<(), BackendError>,
     },
+    SkillWrite {
+        epoch: ConnectionEpoch,
+        location: String,
+        /// The skill or roots the write named, for a rejection message.
+        subject: String,
+        completion: oneshot::Sender<crate::commands::SkillWriteOutcome>,
+        result: Result<Option<harness_api::SkillConfigOutcome>, BackendError>,
+    },
     Sessions {
         epoch: ConnectionEpoch,
         /// Catalog generation when the list request began. Local observations

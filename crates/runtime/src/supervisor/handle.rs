@@ -984,6 +984,57 @@ impl ServerHandle {
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 
+    /// Enables or disables one published skill at a location.
+    ///
+    /// The selector names exactly one skill, by published name or server path.
+    /// The write is sent at most once: a lost acknowledgement is
+    /// [`crate::SkillWriteOutcome::Unknown`], never retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn set_skill_enabled(
+        &self,
+        directory: String,
+        selector: harness_api::SkillSelector,
+        enabled: bool,
+    ) -> Result<crate::SkillWriteOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SetSkillEnabled {
+            directory,
+            selector,
+            enabled,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Replaces the extra roots searched for skills at a location.
+    ///
+    /// The list is authoritative: a root left out is removed, and an empty
+    /// list clears them. The write is sent at most once: a lost
+    /// acknowledgement is [`crate::SkillWriteOutcome::Unknown`], never
+    /// retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn set_skill_extra_roots(
+        &self,
+        directory: String,
+        roots: Vec<String>,
+    ) -> Result<crate::SkillWriteOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SetSkillExtraRoots {
+            directory,
+            roots,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
     /// Reads one session's parent link from the server.
     ///
     /// This is evidence for ancestry verification only; it never changes the
