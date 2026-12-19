@@ -1311,3 +1311,26 @@ fn limit(window: &Value) -> Option<domain::UsageLimit> {
         resets_at: window.get("resetsAt").and_then(Value::as_i64),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use harness_api::Connector as _;
+
+    use super::CodexConnector;
+    use crate::process::CodexSettings;
+
+    #[test]
+    fn the_codex_connection_is_coherent() {
+        let connector = CodexConnector(CodexSettings::new(PathBuf::from("/bin/false")));
+        let connection = connector
+            .connect(identity::ServerId::new(), identity::ConnectionEpoch::new(1))
+            .expect("connection");
+        assert!(
+            connection.supports_coherence_violations().is_empty(),
+            "{:?}",
+            connection.supports_coherence_violations()
+        );
+    }
+}

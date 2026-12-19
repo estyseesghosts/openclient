@@ -1253,9 +1253,10 @@ pub trait Connection: SessionBackend {
     /// can only fail, so the publication is certainly wrong. The
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
-    /// methods, and features may be gated per version. Features with
-    /// no single sub-backend (side questions ride the session
-    /// backend) are not listed.
+    /// methods, and features may be gated per version. Every one of
+    /// the 29 features in FEATURES names its backing sub-backend
+    /// here, side questions included: they are ManagementBackend
+    /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
         use std::ptr::eq as ptr_eq;
         let management = !ptr_eq(self.management(), &UNSUPPORTED_BACKEND);
@@ -1265,11 +1266,12 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 24] = [
+        let backed: [(Feature, bool); 26] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
             (Feature::AgentSelection, management),
+            (Feature::SideQuestions, management),
             (Feature::ReadReceipts, management),
             (Feature::HistoryRevert, management),
             (Feature::FileUndo, management),
@@ -1279,6 +1281,7 @@ pub trait Connection: SessionBackend {
             (Feature::Models, catalogs),
             (Feature::Agents, catalogs),
             (Feature::Mcp, catalogs),
+            (Feature::Commands, catalogs),
             (Feature::Interactions, interactions),
             (Feature::LocationForms, interactions),
             (Feature::LocationFormEvents, interactions),
@@ -1371,6 +1374,7 @@ mod tests {
     use super::JobBackend;
     use super::MentionDialect;
     use super::MessageId;
+    use super::MessageKey;
     use super::OperationTarget;
     use super::Pending;
     use super::PromptPolicy;
@@ -1844,5 +1848,134 @@ mod tests {
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
         assert_eq!(listed.len(), super::FEATURES.len());
+    }
+
+    #[test]
+    fn every_feature_is_enumerated_exactly_once() {
+        let listed = [
+            Feature::SessionEditing,
+            Feature::Fork,
+            Feature::ModelSelection,
+            Feature::AgentSelection,
+            Feature::Models,
+            Feature::Agents,
+            Feature::Commands,
+            Feature::Mcp,
+            Feature::SideQuestions,
+            Feature::ReadReceipts,
+            Feature::Interactions,
+            Feature::LocationForms,
+            Feature::LocationFormEvents,
+            Feature::Inbox,
+            Feature::Compaction,
+            Feature::Jobs,
+            Feature::BackgroundTools,
+            Feature::Shell,
+            Feature::Rewind,
+            Feature::Diff,
+            Feature::FileSearch,
+            Feature::Goals,
+            Feature::NativeReview,
+            Feature::HistoryRevert,
+            Feature::UsageLimits,
+            Feature::PermissionPolicy,
+            Feature::PermissionPolicySet,
+            Feature::FileUndo,
+            Feature::PermissionMode,
+        ];
+        assert_eq!(listed.len(), super::FEATURES.len());
+        for feature in listed {
+            assert_eq!(
+                super::FEATURES
+                    .iter()
+                    .filter(|known| **known == feature)
+                    .count(),
+                1,
+                "{feature:?} must appear exactly once in FEATURES"
+            );
+        }
+        let mut sorted = super::FEATURES.to_vec();
+        sorted.sort_by_key(|feature| format!("{feature:?}"));
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            super::FEATURES.len(),
+            "FEATURES must not repeat a variant"
+        );
+    }
+
+    /// A connection that advertises exactly the listed features and
+    /// backs none of them, leaving every sub-backend getter at the
+    /// unsupported sentinel.
+    struct AdvertisedOnly {
+        advertised: &'static [Feature],
+    }
+
+    impl super::SessionBackend for AdvertisedOnly {
+        fn info(&self) -> Pending<'_, super::BackendInfo> {
+            super::unsupported("info")
+        }
+        fn events(&self) -> Pending<'_, Box<dyn super::EventSource>> {
+            super::unsupported("events")
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            _filter: &'a super::SessionFilter,
+        ) -> Pending<'a, super::SessionPage> {
+            super::unsupported("list")
+        }
+        fn session<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, super::SessionRecord> {
+            super::unsupported("session")
+        }
+        fn create_session<'a>(
+            &'a self,
+            _new: &'a super::NewSession,
+        ) -> Pending<'a, super::SessionRecord> {
+            super::unsupported("create")
+        }
+        fn history<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _query: &'a super::HistoryQuery,
+        ) -> Pending<'a, super::HistoryPage> {
+            super::unsupported("history")
+        }
+        fn message<'a>(&'a self, _message: &'a MessageKey) -> Pending<'a, super::HistoryRecord> {
+            super::unsupported("message")
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            _target: &'a OperationTarget,
+            _draft: &'a super::PromptDraft,
+        ) -> Pending<'a, super::InboxUser> {
+            super::unsupported("prompt")
+        }
+        fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
+            super::unsupported("interrupt")
+        }
+    }
+
+    impl super::Connection for AdvertisedOnly {
+        fn supports(&self, feature: Feature) -> bool {
+            self.advertised.contains(&feature)
+        }
+    }
+
+    #[test]
+    fn an_advertised_feature_over_the_sentinel_is_a_violation() {
+        use super::Connection as _;
+        let silent = AdvertisedOnly { advertised: &[] };
+        assert!(
+            silent.supports_coherence_violations().is_empty(),
+            "advertising nothing is always coherent"
+        );
+        let commands = AdvertisedOnly {
+            advertised: &[Feature::Commands],
+        };
+        assert_eq!(
+            commands.supports_coherence_violations(),
+            vec![Feature::Commands],
+            "advertising Commands with catalogs() at the sentinel is a violation"
+        );
     }
 }

@@ -1239,4 +1239,26 @@ mod tests {
         seeded.insert(&newest);
         assert!(seeded.contains(&newest));
     }
+
+    #[test]
+    fn the_opencode_connection_is_coherent() {
+        use identity::ConnectionEpoch;
+        use identity::ServerId;
+        use transport::ClientLimits;
+        use transport::ServerEndpoint;
+        use transport::TransportSecurity;
+
+        let endpoint =
+            ServerEndpoint::parse("http://127.0.0.1:9", TransportSecurity::AllowPlaintext)
+                .expect("plain test endpoint");
+        let connector = super::OpenCodeConnector::shared(endpoint, None, ClientLimits::default());
+        let connection = connector
+            .connect(ServerId::new(), ConnectionEpoch::new(1))
+            .expect("connection");
+        assert!(
+            connection.supports_coherence_violations().is_empty(),
+            "{:?}",
+            connection.supports_coherence_violations()
+        );
+    }
 }

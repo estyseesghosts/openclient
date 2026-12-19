@@ -1658,3 +1658,22 @@ async fn staged_rewind_survives_a_reconnect() {
     );
     daemon.shutdown().await;
 }
+
+/// The publication contract: every advertised feature names a
+/// sub-backend that is actually present, so the coherence check finds
+/// nothing to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_advertised_feature_is_backed_by_a_sub_backend() {
+    let daemon = FakeDaemon::start(
+        Scenario::default().with_session(SessionScenario::new(session_meta(SID))),
+    )
+    .await
+    .expect("bind fake");
+    let (_server, connection) = connect(&daemon).await;
+    assert!(
+        connection.supports_coherence_violations().is_empty(),
+        "{:?}",
+        connection.supports_coherence_violations()
+    );
+    daemon.shutdown().await;
+}

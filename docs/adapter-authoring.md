@@ -42,6 +42,16 @@ turn start and end events and a stable identity for an accepted prompt.
 - Live changes and re-read history of the same turn must agree on identities.
 - Log no prompt, token or tool output.
 
+## `matches!` adapters
+
+An adapter whose `supports` is a `matches!` list swallows a new
+`Feature`: it reports false with no compile error. When adding one:
+
+1.  Add the arm to `matches!`, so the feature is published.
+2.  Wire the sub-backend that backs it, overriding the matching accessor.
+3.  Call `supports_coherence_violations` in the contract test and assert it
+    is empty, so a published feature without its backend fails.
+
 ## Fixtures and tests
 
 Pin one release. Record its schema, license provenance and sanitized
