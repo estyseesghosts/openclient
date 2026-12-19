@@ -73,6 +73,7 @@ pub use discovery::ReferenceSource;
 pub use error::ApiErrorKind;
 pub use error::DecodeError;
 pub use error::WireError;
+pub use event::CatalogChangeKind;
 pub use event::DecodedEvent;
 pub use event::EventEnvelope;
 pub use event::ExecutionPhase;

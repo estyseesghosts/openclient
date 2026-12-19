@@ -514,6 +514,44 @@ impl EventEnvelope {
                     kind: self.kind.clone(),
                 }),
             },
+            // Server catalogs change outside any session. Model, agent and
+            // command catalogs are re-read by their own capability; the rest
+            // are retained as a kind this build does not refresh so the
+            // change is not silently dropped.
+            "model.updated" | "models-dev.refreshed" => Ok(DecodedEvent::CatalogChanged {
+                kind: CatalogChangeKind::Models,
+                server: None,
+            }),
+            "agent.updated" => Ok(DecodedEvent::CatalogChanged {
+                kind: CatalogChangeKind::Agents,
+                server: None,
+            }),
+            "command.updated" => Ok(DecodedEvent::CatalogChanged {
+                kind: CatalogChangeKind::Commands,
+                server: None,
+            }),
+            // Post-pin: shape unpinned, so a payload without a named server
+            // stays Unknown rather than becoming a decode error.
+            "mcp.status.changed" | "mcp.resources.changed" => match self.data::<McpServerData>() {
+                Ok(data) => Ok(DecodedEvent::CatalogChanged {
+                    kind: CatalogChangeKind::Mcp,
+                    server: Some(data.server),
+                }),
+                Err(_) => Ok(DecodedEvent::Unknown {
+                    kind: self.kind.clone(),
+                }),
+            },
+            "provider.updated"
+            | "project.updated"
+            | "experimental.job.updated"
+            | "skill.updated"
+            | "config.updated"
+            | "credential.updated"
+            | "worktree.updated"
+            | "vcs.branch.updated" => Ok(DecodedEvent::CatalogChanged {
+                kind: CatalogChangeKind::Other(self.kind.clone()),
+                server: None,
+            }),
             "location.shutdown" => Ok(DecodedEvent::LocationShutdown),
             "filesystem.changed" => Ok(DecodedEvent::FilesystemChanged),
             _ => Ok(DecodedEvent::Unknown {
@@ -535,6 +573,22 @@ impl EventEnvelope {
     fn session_only(&self) -> Result<SessionId, DecodeError> {
         self.data::<SessionOnlyData>().map(|data| data.session_id)
     }
+}
+
+/// The server catalog a [`DecodedEvent::CatalogChanged`] names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CatalogChangeKind {
+    /// The chat model catalog.
+    Models,
+    /// The agent catalog.
+    Agents,
+    /// The named-command catalog.
+    Commands,
+    /// The MCP server catalog.
+    Mcp,
+    /// A catalog-shaped event this build does not refresh. The string is the
+    /// server's event kind, retained for diagnostics.
+    Other(String),
 }
 
 /// A decoded event this client understands.
@@ -1025,6 +1079,14 @@ pub enum DecodedEvent {
         /// New goal, or `None` when cleared.
         goal: Option<GoalState>,
     },
+    /// A server catalog changed outside any session. The owner re-reads just
+    /// that catalog instead of reloading all server state.
+    CatalogChanged {
+        /// Which catalog changed.
+        kind: CatalogChangeKind,
+        /// MCP server name, when the event names one.
+        server: Option<String>,
+    },
     /// A server location shut down; affected state must be reconciled.
     LocationShutdown,
     /// Files changed on the server; caches may need invalidation.
@@ -1072,6 +1134,11 @@ pub enum SessionStatus {
     /// A status family this build does not interpret.
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Deserialize)]
+struct McpServerData {
+    server: String,
 }
 
 #[derive(Deserialize)]
@@ -1618,6 +1685,85 @@ mod tests {
                 kind: "session.tool.durable".into()
             }
         );
+    }
+
+    #[test]
+    fn catalog_events_decode_to_their_scoped_kind() {
+        for (kind, expected) in [
+            ("model.updated", CatalogChangeKind::Models),
+            ("models-dev.refreshed", CatalogChangeKind::Models),
+            ("agent.updated", CatalogChangeKind::Agents),
+            ("command.updated", CatalogChangeKind::Commands),
+            (
+                "provider.updated",
+                CatalogChangeKind::Other("provider.updated".into()),
+            ),
+            (
+                "project.updated",
+                CatalogChangeKind::Other("project.updated".into()),
+            ),
+            (
+                "experimental.job.updated",
+                CatalogChangeKind::Other("experimental.job.updated".into()),
+            ),
+            (
+                "skill.updated",
+                CatalogChangeKind::Other("skill.updated".into()),
+            ),
+            (
+                "config.updated",
+                CatalogChangeKind::Other("config.updated".into()),
+            ),
+            (
+                "credential.updated",
+                CatalogChangeKind::Other("credential.updated".into()),
+            ),
+            (
+                "worktree.updated",
+                CatalogChangeKind::Other("worktree.updated".into()),
+            ),
+            (
+                "vcs.branch.updated",
+                CatalogChangeKind::Other("vcs.branch.updated".into()),
+            ),
+        ] {
+            assert_eq!(
+                envelope(kind, serde_json::json!({}))
+                    .decode()
+                    .expect("catalog event decodes"),
+                DecodedEvent::CatalogChanged {
+                    kind: expected,
+                    server: None,
+                },
+                "{kind} must keep its catalog kind"
+            );
+        }
+
+        for (kind, server) in [
+            ("mcp.status.changed", "mcp_a"),
+            ("mcp.resources.changed", "mcp_b"),
+        ] {
+            assert_eq!(
+                envelope(kind, serde_json::json!({"server": server}))
+                    .decode()
+                    .expect("MCP catalog event decodes"),
+                DecodedEvent::CatalogChanged {
+                    kind: CatalogChangeKind::Mcp,
+                    server: Some(server.into()),
+                },
+                "{kind} names its server"
+            );
+            // The post-pin shape is not pinned field by field, so a
+            // payload without a string server stays Unknown rather than
+            // becoming a decode error.
+            for data in [serde_json::json!({}), serde_json::json!({"server": 7})] {
+                assert_eq!(
+                    envelope(kind, data).decode().expect("post-pin MCP event"),
+                    DecodedEvent::Unknown { kind: kind.into() },
+                    "{kind} without a server name is not a catalog change"
+                );
+            }
+        }
     }
 
     fn envelope(kind: &str, data: serde_json::Value) -> EventEnvelope {

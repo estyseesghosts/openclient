@@ -194,6 +194,25 @@ pub enum NoticeSeverity {
     Error,
 }
 
+/// A server catalog a non-session event reports as changed.
+///
+/// Catalogs are per location, and the event names no location, so an owner
+/// re-reads the kind for every location it caches.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CatalogChangeKind {
+    /// The chat model catalog.
+    Models,
+    /// The agent catalog.
+    Agents,
+    /// The named-command catalog.
+    Commands,
+    /// The MCP server catalog.
+    Mcp,
+    /// A catalog-shaped event this build does not refresh. The string is the
+    /// server's event kind, retained for diagnostics.
+    Other(String),
+}
+
 /// What an event means for client state other than transcript content.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerChange {
@@ -637,6 +656,15 @@ pub enum ServerChange {
         new_sid: Option<String>,
         /// Checkpoint restored in the new session, when any.
         restored_checkpoint: Option<String>,
+    },
+    /// A server catalog changed outside any session. The owner re-reads
+    /// that kind for each location it caches instead of reloading all server
+    /// state; a kind with no catalog here is retained and ignored.
+    CatalogChanged {
+        /// Which catalog changed.
+        kind: CatalogChangeKind,
+        /// Native MCP server name, when the event names one.
+        server: Option<String>,
     },
     /// The account the server acts under changed.
     AccountChanged,

@@ -1422,6 +1422,7 @@ pub(crate) fn translate_decoded_event(
         // capability (session, permission, inbox, compaction, shell, revert, form,
         // usage and step lifecycle), so the transcript translator yields nothing.
         DecodedEvent::AgentSelected { .. }
+        | DecodedEvent::CatalogChanged { .. }
         | DecodedEvent::CompactionDelta { .. }
         | DecodedEvent::CompactionEnded { .. }
         | DecodedEvent::CompactionFailed { .. }

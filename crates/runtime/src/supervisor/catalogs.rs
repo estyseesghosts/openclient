@@ -1,5 +1,6 @@
 //! Catalog refresh and agent/model switching completions.
 
+use super::location_catalogs::CatalogKind;
 use super::{Actor, CallerSettlement, Completion, Input};
 use crate::snapshot::CatalogStatus;
 use crate::snapshot::Proof;
@@ -140,6 +141,16 @@ impl Actor {
         ] {
             self.refresh_catalog(kind, location.to_owned());
         }
+    }
+
+    /// Re-reads one catalog kind for every cached location after the server
+    /// reported it changed. A read already in flight coalesces: its slot
+    /// records one follow-up instead of a second request.
+    pub(super) fn refresh_catalog_kind(&mut self, kind: CatalogKind) {
+        for location in self.catalogs.locations.invalidate(kind) {
+            self.refresh_catalog(kind, location);
+        }
+        self.publish();
     }
 
     fn refresh_catalog(&mut self, kind: CatalogKind, location: String) {
@@ -424,11 +435,18 @@ impl Actor {
                 if epoch != self.connection.epoch {
                     return;
                 }
-                self.catalogs
-                    .locations
-                    .entry(&location)
-                    .models
-                    .finish(result.map_err(message));
+                let again = {
+                    let slot = &mut self.catalogs.locations.entry(&location).models;
+                    slot.finish(result.map_err(message));
+                    slot.take_refresh_again()
+                };
+                if again {
+                    self.catalogs
+                        .locations
+                        .entry(&location)
+                        .invalidate(CatalogKind::Models);
+                    self.refresh_catalog(CatalogKind::Models, location);
+                }
             }
             Completion::Agents {
                 epoch,
@@ -438,11 +456,18 @@ impl Actor {
                 if epoch != self.connection.epoch {
                     return;
                 }
-                self.catalogs
-                    .locations
-                    .entry(&location)
-                    .agents
-                    .finish(result.map_err(message));
+                let again = {
+                    let slot = &mut self.catalogs.locations.entry(&location).agents;
+                    slot.finish(result.map_err(message));
+                    slot.take_refresh_again()
+                };
+                if again {
+                    self.catalogs
+                        .locations
+                        .entry(&location)
+                        .invalidate(CatalogKind::Agents);
+                    self.refresh_catalog(CatalogKind::Agents, location);
+                }
             }
             Completion::CommandsCatalog {
                 epoch,
@@ -452,11 +477,18 @@ impl Actor {
                 if epoch != self.connection.epoch {
                     return;
                 }
-                self.catalogs
-                    .locations
-                    .entry(&location)
-                    .commands
-                    .finish(result.map_err(message));
+                let again = {
+                    let slot = &mut self.catalogs.locations.entry(&location).commands;
+                    slot.finish(result.map_err(message));
+                    slot.take_refresh_again()
+                };
+                if again {
+                    self.catalogs
+                        .locations
+                        .entry(&location)
+                        .invalidate(CatalogKind::Commands);
+                    self.refresh_catalog(CatalogKind::Commands, location);
+                }
             }
             _ => unreachable!("complete_catalogs received another completion"),
         }
@@ -474,11 +506,18 @@ impl Actor {
         if epoch != self.connection.epoch {
             return;
         }
-        self.catalogs
-            .locations
-            .entry(location)
-            .mcp
-            .finish(result.map_err(|error| error.message));
+        let again = {
+            let slot = &mut self.catalogs.locations.entry(location).mcp;
+            slot.finish(result.map_err(|error| error.message));
+            slot.take_refresh_again()
+        };
+        if again {
+            self.catalogs
+                .locations
+                .entry(location)
+                .invalidate(CatalogKind::Mcp);
+            self.refresh_catalog(CatalogKind::Mcp, location.to_owned());
+        }
         self.sync_active_catalogs();
         self.publish();
     }
@@ -584,15 +623,6 @@ impl Actor {
             _ => unreachable!("complete_switch received another completion"),
         }
     }
-}
-
-/// Which per-location catalog a read fills.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CatalogKind {
-    Models,
-    Agents,
-    Commands,
-    Mcp,
 }
 
 impl Actor {

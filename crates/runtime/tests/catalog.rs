@@ -1665,6 +1665,74 @@ async fn a_delayed_location_catalog_lands_only_on_its_own_location() {
 }
 
 #[tokio::test]
+async fn a_catalog_event_refreshes_the_loaded_catalog_and_coalesces() {
+    let fake = FakeServer::start(two_project_config()).await.expect("fake");
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        models_of(snapshot, &a).is_some_and(|models| models.loaded().is_some())
+    })
+    .await;
+
+    // Hold the next model-list read so a second change can arrive mid-read.
+    let gate = MessageGate::default();
+    fake.state()
+        .lock()
+        .await
+        .config
+        .location_model_gates
+        .insert("/srv/a".into(), gate.clone());
+    let entered = gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    fake.state()
+        .lock()
+        .await
+        .config
+        .location_models
+        .insert("/srv/a".into(), vec![model_json("beta", &[])]);
+    emit(&fake, "evt_model_1", "model.updated", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("the refresh read reached the server");
+
+    // A second change while the first read is in flight coalesces into one
+    // follow-up read instead of a concurrent duplicate.
+    fake.state()
+        .lock()
+        .await
+        .config
+        .location_models
+        .insert("/srv/a".into(), vec![model_json("gamma", &[])]);
+    emit(&fake, "evt_model_2", "model.updated", json!({})).await;
+
+    gate.release.add_permits(2);
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        models_of(snapshot, &a).is_some_and(|models| {
+            models.loaded().is_some()
+                && models.items.iter().any(|model| model.model_id() == "gamma")
+        })
+    })
+    .await;
+    let ids: Vec<_> = models_of(&snapshot, &a)
+        .expect("catalog")
+        .items
+        .iter()
+        .map(|model| model.model_id().to_owned())
+        .collect();
+    assert_eq!(ids, vec!["gamma".to_owned()]);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
 async fn identical_locations_on_two_servers_keep_separate_catalogs() {
     let first = FakeServer::start(two_project_config()).await.expect("fake");
     let mut other = two_project_config();

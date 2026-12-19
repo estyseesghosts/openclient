@@ -489,6 +489,12 @@ fn change(event: DecodedEvent) -> ServerChange {
             text,
         },
         DecodedEvent::LocationShutdown | DecodedEvent::FilesystemChanged => ServerChange::Reload,
+        // A catalog event is scoped by kind, never a bare reload: the
+        // runtime re-reads only the affected per-location catalog.
+        DecodedEvent::CatalogChanged { kind, server } => ServerChange::CatalogChanged {
+            kind: catalog_change_kind(kind),
+            server,
+        },
         DecodedEvent::Unknown { kind } => ServerChange::Unknown(kind),
         // Stream-only events: the transcript translator owns their content, and
         // session-level state does not change.
@@ -503,6 +509,16 @@ fn change(event: DecodedEvent) -> ServerChange {
         | DecodedEvent::ToolInputStarted { .. }
         | DecodedEvent::ToolProgress { .. }
         | DecodedEvent::ServerConnected => ServerChange::Other,
+    }
+}
+
+fn catalog_change_kind(kind: protocol_v2::CatalogChangeKind) -> harness_api::CatalogChangeKind {
+    match kind {
+        protocol_v2::CatalogChangeKind::Models => harness_api::CatalogChangeKind::Models,
+        protocol_v2::CatalogChangeKind::Agents => harness_api::CatalogChangeKind::Agents,
+        protocol_v2::CatalogChangeKind::Commands => harness_api::CatalogChangeKind::Commands,
+        protocol_v2::CatalogChangeKind::Mcp => harness_api::CatalogChangeKind::Mcp,
+        protocol_v2::CatalogChangeKind::Other(kind) => harness_api::CatalogChangeKind::Other(kind),
     }
 }
 
@@ -966,6 +982,83 @@ mod audit_regressions {
                 "{kind} must reload its session instead of decoding to Unknown"
             );
         }
+    }
+
+    #[test]
+    fn catalog_events_map_to_scoped_catalog_changes() {
+        let mut t = fresh();
+        for (kind, expected) in [
+            ("model.updated", harness_api::CatalogChangeKind::Models),
+            (
+                "models-dev.refreshed",
+                harness_api::CatalogChangeKind::Models,
+            ),
+            ("agent.updated", harness_api::CatalogChangeKind::Agents),
+            ("command.updated", harness_api::CatalogChangeKind::Commands),
+            (
+                "provider.updated",
+                harness_api::CatalogChangeKind::Other("provider.updated".into()),
+            ),
+            (
+                "project.updated",
+                harness_api::CatalogChangeKind::Other("project.updated".into()),
+            ),
+            (
+                "experimental.job.updated",
+                harness_api::CatalogChangeKind::Other("experimental.job.updated".into()),
+            ),
+            (
+                "skill.updated",
+                harness_api::CatalogChangeKind::Other("skill.updated".into()),
+            ),
+            (
+                "config.updated",
+                harness_api::CatalogChangeKind::Other("config.updated".into()),
+            ),
+            (
+                "credential.updated",
+                harness_api::CatalogChangeKind::Other("credential.updated".into()),
+            ),
+            (
+                "worktree.updated",
+                harness_api::CatalogChangeKind::Other("worktree.updated".into()),
+            ),
+            (
+                "vcs.branch.updated",
+                harness_api::CatalogChangeKind::Other("vcs.branch.updated".into()),
+            ),
+        ] {
+            let event = feed_one(&mut t, kind, &json!({}));
+            assert_eq!(
+                event.change,
+                ServerChange::CatalogChanged {
+                    kind: expected,
+                    server: None,
+                },
+                "{kind} must not fall through to Unknown or a bare Reload"
+            );
+        }
+        for (kind, server) in [
+            ("mcp.status.changed", "mcp_a"),
+            ("mcp.resources.changed", "mcp_b"),
+        ] {
+            let event = feed_one(&mut t, kind, &json!({"server": server}));
+            assert_eq!(
+                event.change,
+                ServerChange::CatalogChanged {
+                    kind: harness_api::CatalogChangeKind::Mcp,
+                    server: Some(server.into()),
+                },
+                "{kind} keeps its server name"
+            );
+        }
+        // No named server and no session: retained as Unknown, never
+        // fabricated into McpServerChanged.
+        let event = feed_one(&mut t, "mcp.status.changed", &json!({}));
+        assert_eq!(
+            event.change,
+            ServerChange::Unknown("mcp.status.changed".into())
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Server event application: envelopes, queued drains and event identity.
 
+use super::location_catalogs::CatalogKind;
 use super::revert::CommitState;
 use super::{Actor, CatalogField, Input};
 use crate::snapshot::DiagnosticKind;
@@ -663,6 +664,21 @@ impl Actor {
             }
             ServerChange::Reload => {
                 self.refresh(inputs).await;
+            }
+            ServerChange::CatalogChanged { kind, .. } => {
+                // Catalogs are per location and the event names none: re-read
+                // the kind for every cached location. A kind this build has no
+                // catalog for is retained by the adapter and ignored here.
+                let kind = match kind {
+                    harness_api::CatalogChangeKind::Models => Some(CatalogKind::Models),
+                    harness_api::CatalogChangeKind::Agents => Some(CatalogKind::Agents),
+                    harness_api::CatalogChangeKind::Commands => Some(CatalogKind::Commands),
+                    harness_api::CatalogChangeKind::Mcp => Some(CatalogKind::Mcp),
+                    harness_api::CatalogChangeKind::Other(_) => None,
+                };
+                if let Some(kind) = kind {
+                    self.refresh_catalog_kind(kind);
+                }
             }
             // Lifetime usage has no slot on the session snapshot yet, so
             // there is nothing to store. Per-message usage is derived from

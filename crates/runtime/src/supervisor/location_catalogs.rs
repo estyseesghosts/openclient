@@ -30,6 +30,9 @@ pub(super) struct Slot<T> {
     pub(super) in_flight: bool,
     /// The request carrying the read, so a dead task can be reaped.
     pub(super) request: Option<super::RequestId>,
+    /// A server-reported change arrived while a read was in flight. One
+    /// follow-up read is owed when it settles, so a burst coalesces.
+    pub(super) refresh_again: bool,
 }
 
 impl<T> Default for Slot<T> {
@@ -39,6 +42,7 @@ impl<T> Default for Slot<T> {
             items: Arc::from(Vec::new()),
             in_flight: false,
             request: None,
+            refresh_again: false,
         }
     }
 }
@@ -75,6 +79,28 @@ impl<T> Slot<T> {
         }
     }
 
+    /// Marks a settled catalog stale after a server-reported change.
+    ///
+    /// A loaded or failed slot becomes unread so the next refresh reads it;
+    /// the last items stay as display hints. While a read is in flight
+    /// nothing is discarded: one follow-up read is recorded instead and
+    /// started by the completion path when the read settles.
+    pub(super) fn invalidate(&mut self) {
+        if self.in_flight {
+            self.refresh_again = true;
+            return;
+        }
+        self.status = CatalogStatus::Unloaded;
+    }
+
+    /// Takes the follow-up flag set by [`Slot::invalidate`] during a read.
+    ///
+    /// The caller that settles a read owns starting the follow-up; taking
+    /// the flag keeps one change from triggering more than one extra read.
+    pub(super) fn take_refresh_again(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_again)
+    }
+
     fn view(&self) -> CatalogView<T> {
         CatalogView {
             status: self.status.clone(),
@@ -85,6 +111,7 @@ impl<T> Slot<T> {
     fn forget_connection(&mut self) {
         self.in_flight = false;
         self.request = None;
+        self.refresh_again = false;
         self.status = CatalogStatus::Unloaded;
     }
 }
@@ -98,7 +125,27 @@ pub(super) struct Entry {
     pub(super) mcp: Slot<McpServerInfo>,
 }
 
+/// Which per-location catalog a read fills.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CatalogKind {
+    Models,
+    Agents,
+    Commands,
+    Mcp,
+}
+
 impl Entry {
+    /// Invalidates one catalog kind for this location, coalescing a change
+    /// that arrives while its read is in flight.
+    pub(super) fn invalidate(&mut self, kind: CatalogKind) {
+        match kind {
+            CatalogKind::Models => self.models.invalidate(),
+            CatalogKind::Agents => self.agents.invalidate(),
+            CatalogKind::Commands => self.commands.invalidate(),
+            CatalogKind::Mcp => self.mcp.invalidate(),
+        }
+    }
+
     fn in_flight(&self) -> bool {
         self.models.in_flight
             || self.agents.in_flight
@@ -155,6 +202,19 @@ impl LocationCatalogs {
     /// The entry for `location`, if cached.
     pub(super) fn get(&self, location: &str) -> Option<&Entry> {
         self.entries.get(location)
+    }
+
+    /// Invalidates one catalog kind for every cached location and returns
+    /// those locations in cache order, so the caller can start their reads.
+    pub(super) fn invalidate(&mut self, kind: CatalogKind) -> Vec<String> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        for entry in self.entries.values_mut() {
+            entry.invalidate(kind);
+        }
+        self.changed = true;
+        self.order.iter().cloned().collect()
     }
 
     /// Treats every catalog as unread after the connection was replaced. Items
@@ -276,6 +336,51 @@ mod tests {
                 .is_some(),
             "the requested location is retained"
         );
+    }
+
+    #[test]
+    fn invalidation_resets_a_settled_catalog_and_coalesces_an_in_flight_one() {
+        let mut slot: super::Slot<u8> = super::Slot::default();
+        slot.begin(super::super::requests::RequestId(1));
+        slot.finish(Ok(vec![1]));
+        assert_eq!(slot.status, CatalogStatus::Loaded);
+        slot.invalidate();
+        assert_eq!(
+            slot.status,
+            CatalogStatus::Unloaded,
+            "a loaded catalog is read again"
+        );
+        assert_eq!(
+            slot.items.as_ref(),
+            &[1],
+            "the last items stay as display hints"
+        );
+
+        slot.begin(super::super::requests::RequestId(2));
+        slot.invalidate();
+        assert!(slot.in_flight, "an in-flight read is never discarded");
+        assert_eq!(slot.status, CatalogStatus::Loading);
+        assert!(slot.take_refresh_again(), "one follow-up read is owed");
+        assert!(!slot.take_refresh_again(), "and only one");
+        slot.finish(Ok(vec![2]));
+        assert_eq!(slot.status, CatalogStatus::Loaded);
+    }
+
+    #[test]
+    fn invalidating_a_kind_leaves_other_catalogs_current() {
+        let mut cache = LocationCatalogs::default();
+        let entry = cache.entry("/a");
+        entry.models.begin(super::super::requests::RequestId(1));
+        entry.models.finish(Ok(Vec::new()));
+        entry.agents.begin(super::super::requests::RequestId(2));
+        entry.agents.finish(Ok(Vec::new()));
+        assert_eq!(
+            cache.invalidate(super::CatalogKind::Models),
+            vec!["/a".to_owned()]
+        );
+        let entry = cache.get("/a").expect("location stays cached");
+        assert_eq!(entry.models.status, CatalogStatus::Unloaded);
+        assert_eq!(entry.agents.status, CatalogStatus::Loaded);
     }
 
     #[test]

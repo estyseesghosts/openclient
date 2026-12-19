@@ -8,7 +8,10 @@
 > (`server.connect`) is implemented by `OpenCodeClient::redeem_pairing_code`,
 > and `profiles::pair` uses it for one-use pairing links; `server.pair` has no
 > transport method. The `project`/`model`/`config`/`credential` event kinds
-> decode to `Unknown`. The deliverables below are the original contract, not a
+> decode to `DecodedEvent::CatalogChanged` rather than `Unknown`: model, agent,
+> command and MCP changes invalidate just their per-location catalog, and the
+> rest keep their event kind as `CatalogChangeKind::Other`. The deliverables
+> below are the original contract, not a
 > list of finished work; see [capability-matrix.md](capability-matrix.md) for the
 > per-operation state.
 
