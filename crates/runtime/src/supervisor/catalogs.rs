@@ -159,7 +159,7 @@ impl Actor {
         self.publish();
     }
 
-    fn refresh_catalog(&mut self, kind: CatalogKind, location: String) {
+    pub(super) fn refresh_catalog(&mut self, kind: CatalogKind, location: String) {
         if !self.supports(match kind {
             CatalogKind::Models => harness_api::Feature::Models,
             CatalogKind::Agents => harness_api::Feature::Agents,

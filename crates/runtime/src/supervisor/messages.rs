@@ -253,6 +253,29 @@ pub(super) enum Completion {
         location: String,
         result: Result<Vec<harness_api::SkillSummary>, BackendError>,
     },
+    McpResources {
+        epoch: ConnectionEpoch,
+        completion: oneshot::Sender<Result<harness_api::McpResourceCatalog, String>>,
+        result: Result<harness_api::McpResourceCatalog, BackendError>,
+    },
+    McpMutation {
+        epoch: ConnectionEpoch,
+        location: String,
+        server: String,
+        completion: oneshot::Sender<crate::commands::CommandOutcome>,
+        result: Result<(), BackendError>,
+    },
+    SkillFile {
+        epoch: ConnectionEpoch,
+        completion: oneshot::Sender<Result<harness_api::FsFileContent, String>>,
+        result: Result<harness_api::FsFileContent, BackendError>,
+    },
+    SkillActivation {
+        epoch: ConnectionEpoch,
+        location: String,
+        completion: oneshot::Sender<crate::commands::CommandOutcome>,
+        result: Result<(), BackendError>,
+    },
     Sessions {
         epoch: ConnectionEpoch,
         /// Catalog generation when the list request began. Local observations

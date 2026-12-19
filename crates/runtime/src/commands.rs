@@ -1050,6 +1050,74 @@ pub enum ServerCommand {
         /// Location to read, compared exactly.
         location: identity::LocationKey,
     },
+    /// Read the MCP resources and URI templates one location reports.
+    McpResources {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<harness_api::McpResourceCatalog, String>>,
+    },
+    /// Install or replace one MCP server at a location.
+    AddMcpServer {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Server to install; an existing name is replaced.
+        config: harness_api::McpServerConfig,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Remove one MCP server from a location's runtime set.
+    RemoveMcpServer {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Server name as the location reports it.
+        name: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Connect one MCP server at runtime.
+    ConnectMcpServer {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Server name as the location reports it.
+        name: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Disconnect one MCP server at runtime.
+    DisconnectMcpServer {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Server name as the location reports it.
+        name: String,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Read one file of a published skill, bounded by `max_bytes`.
+    SkillFile {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Skill identifier from the catalog.
+        skill: String,
+        /// Path relative to the skill root in the server's spelling.
+        path: String,
+        /// Most bytes to read.
+        max_bytes: usize,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<Result<harness_api::FsFileContent, String>>,
+    },
+    /// Activate one published skill in a session.
+    ActivateSkill {
+        /// Target captured by the reader.
+        target: OperationTarget,
+        /// Skill identifier from the catalog.
+        skill: String,
+        /// Whether the server resumes after appending the skill message;
+        /// `None` keeps the server's default.
+        resume: Option<bool>,
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
     /// Read one session's authoritative parent link from the server.
     SessionParent {
         /// Qualified session whose parent is read.

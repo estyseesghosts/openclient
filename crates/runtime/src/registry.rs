@@ -388,7 +388,8 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::ForkSession { target, .. }
         | ServerCommand::MoveSession { target, .. }
         | ServerCommand::BackgroundTools { target, .. }
-        | ServerCommand::RunCommand { target, .. } => Some(target),
+        | ServerCommand::RunCommand { target, .. }
+        | ServerCommand::ActivateSkill { target, .. } => Some(target),
         ServerCommand::OpenSession(_)
         | ServerCommand::WatchChildren { .. }
         | ServerCommand::SubscribeSession { .. }
@@ -396,6 +397,12 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::ListChildren { .. }
         | ServerCommand::SessionParent { .. }
         | ServerCommand::LoadCatalogs { .. }
+        | ServerCommand::McpResources { .. }
+        | ServerCommand::AddMcpServer { .. }
+        | ServerCommand::RemoveMcpServer { .. }
+        | ServerCommand::ConnectMcpServer { .. }
+        | ServerCommand::DisconnectMcpServer { .. }
+        | ServerCommand::SkillFile { .. }
         | ServerCommand::ReplaceConnection { .. }
         | ServerCommand::ReloadService { .. }
         | ServerCommand::RestartService { .. }
@@ -419,7 +426,13 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         ServerCommand::WatchChildren { parent, .. } => Some(parent),
         ServerCommand::SessionParent { session, .. } => Some(session),
         ServerCommand::LoadCatalogs { .. } => None,
-        ServerCommand::SendPrompt { .. }
+        ServerCommand::McpResources { .. }
+        | ServerCommand::AddMcpServer { .. }
+        | ServerCommand::RemoveMcpServer { .. }
+        | ServerCommand::ConnectMcpServer { .. }
+        | ServerCommand::DisconnectMcpServer { .. }
+        | ServerCommand::SkillFile { .. }
+        | ServerCommand::SendPrompt { .. }
         | ServerCommand::MarkViewed { .. }
         | ServerCommand::CancelJob { .. }
         | ServerCommand::SideQuestion { .. }
@@ -459,6 +472,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::MoveSession { .. }
         | ServerCommand::BackgroundTools { .. }
         | ServerCommand::RunCommand { .. }
+        | ServerCommand::ActivateSkill { .. }
         | ServerCommand::CreateSession { .. }
         | ServerCommand::ReplaceConnection { .. }
         | ServerCommand::ReloadService { .. }

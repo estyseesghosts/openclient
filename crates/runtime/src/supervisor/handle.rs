@@ -727,6 +727,150 @@ impl ServerHandle {
         self.send(ServerCommand::LoadCatalogs { location }).await
     }
 
+    /// Reads the MCP resources and URI templates one location reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own reason when the location cannot answer.
+    pub async fn mcp_resources(
+        &self,
+        directory: String,
+    ) -> Result<Result<harness_api::McpResourceCatalog, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::McpResources {
+            directory,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Installs or replaces one MCP server at a location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn add_mcp_server(
+        &self,
+        directory: String,
+        config: harness_api::McpServerConfig,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::AddMcpServer {
+            directory,
+            config,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Removes one MCP server from a location's runtime set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn remove_mcp_server(
+        &self,
+        directory: String,
+        name: String,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RemoveMcpServer {
+            directory,
+            name,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Connects one MCP server at runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn connect_mcp_server(
+        &self,
+        directory: String,
+        name: String,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ConnectMcpServer {
+            directory,
+            name,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Disconnects one MCP server at runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn disconnect_mcp_server(
+        &self,
+        directory: String,
+        name: String,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::DisconnectMcpServer {
+            directory,
+            name,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads one file of a published skill, bounded by `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own reason when the file cannot be read.
+    pub async fn skill_file(
+        &self,
+        directory: String,
+        skill: String,
+        path: String,
+        max_bytes: usize,
+    ) -> Result<Result<harness_api::FsFileContent, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SkillFile {
+            directory,
+            skill,
+            path,
+            max_bytes,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Activates one published skill in a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn activate_skill(
+        &self,
+        target: OperationTarget,
+        skill: String,
+        resume: Option<bool>,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ActivateSkill {
+            target,
+            skill,
+            resume,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
     /// Reads one session's parent link from the server.
     ///
     /// This is evidence for ancestry verification only; it never changes the

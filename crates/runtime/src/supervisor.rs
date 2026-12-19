@@ -50,6 +50,8 @@ mod connection;
 mod events;
 
 mod catalogs;
+mod mcp;
+mod skills;
 
 mod shells;
 

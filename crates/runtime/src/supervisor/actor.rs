@@ -971,6 +971,47 @@ impl Actor {
                 self.load_location_catalogs(location.as_str());
                 self.publish();
             }
+            ServerCommand::McpResources {
+                directory,
+                completion,
+            } => self.mcp_resources(directory, completion),
+            ServerCommand::AddMcpServer {
+                directory,
+                config,
+                completion,
+            } => self.mcp_change(directory, super::mcp::McpChange::Add(config), completion),
+            ServerCommand::RemoveMcpServer {
+                directory,
+                name,
+                completion,
+            } => self.mcp_change(directory, super::mcp::McpChange::Remove(name), completion),
+            ServerCommand::ConnectMcpServer {
+                directory,
+                name,
+                completion,
+            } => self.mcp_change(directory, super::mcp::McpChange::Connect(name), completion),
+            ServerCommand::DisconnectMcpServer {
+                directory,
+                name,
+                completion,
+            } => self.mcp_change(
+                directory,
+                super::mcp::McpChange::Disconnect(name),
+                completion,
+            ),
+            ServerCommand::SkillFile {
+                directory,
+                skill,
+                path,
+                max_bytes,
+                completion,
+            } => self.skill_file(directory, skill, path, max_bytes, completion),
+            ServerCommand::ActivateSkill {
+                target,
+                skill,
+                resume,
+                completion,
+            } => self.activate_skill(target, skill, resume, completion),
             ServerCommand::SessionParent {
                 session,
                 completion,
@@ -1423,6 +1464,12 @@ impl Actor {
                 location,
                 result,
             } => self.complete_skills_catalog(epoch, &location, result),
+            completion @ Completion::McpResources { .. } => self.complete_mcp_resources(completion),
+            completion @ Completion::McpMutation { .. } => self.complete_mcp_mutation(completion),
+            completion @ Completion::SkillFile { .. } => self.complete_skill_file(completion),
+            completion @ Completion::SkillActivation { .. } => {
+                self.complete_skill_activation(completion)
+            }
             completion @ (Completion::Sessions { .. } | Completion::CreateSession { .. }) => {
                 self.complete_sessions(completion).await;
             }

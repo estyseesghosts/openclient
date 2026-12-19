@@ -1,0 +1,163 @@
+//! Skill file reads and activation for one session.
+
+use super::location_catalogs::CatalogKind;
+use super::{Actor, CallerSettlement, Completion};
+use crate::commands::CommandOutcome;
+use identity::OperationTarget;
+use tokio::sync::oneshot;
+
+impl Actor {
+    /// Reads one file of a published skill, bounded by `max_bytes`.
+    pub(super) fn skill_file(
+        &mut self,
+        directory: String,
+        skill: String,
+        path: String,
+        max_bytes: usize,
+        completion: oneshot::Sender<Result<harness_api::FsFileContent, String>>,
+    ) {
+        if !self.supports(harness_api::Feature::SkillFiles) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support skill files".into())));
+            return;
+        }
+        if path.is_empty() {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("a skill file needs a path".into())));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the skill file cannot be read".into())));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client
+                .catalogs()
+                .skill_file(&directory, &skill, &path, max_bytes)
+                .await;
+            Completion::SkillFile {
+                epoch,
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Activates one published skill in a session.
+    pub(super) fn activate_skill(
+        &mut self,
+        target: OperationTarget,
+        skill: String,
+        resume: Option<bool>,
+        completion: oneshot::Sender<CommandOutcome>,
+    ) {
+        let refused = |reason: &str| CommandOutcome::NotAdmitted {
+            reason: reason.into(),
+        };
+        if target.session().server() != self.config.server {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused("skill target belongs to another server")));
+            return;
+        }
+        if !self.target_is_current(&target) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused("skill target is stale; reselect the session")));
+            return;
+        }
+        if let Some(block) = self.feature_block(&target, harness_api::Feature::SkillActivation) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused(block.message())));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(refused("offline; the skill was not activated")));
+            return;
+        };
+        let location = self.location_of(target.session()).unwrap_or_default();
+        let epoch = self.connection.epoch;
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            refused("the skill activation was cancelled before dispatch"),
+            CommandOutcome::Unknown {
+                reason: "connection changed before the activation was known".into(),
+            },
+        );
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result = client
+                .management()
+                .activate_skill(&target, &skill, resume)
+                .await;
+            let completion = settle.take_sender();
+            Completion::SkillActivation {
+                epoch,
+                location,
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Applies one skill file read to its requester.
+    pub(super) fn complete_skill_file(&mut self, completion: Completion) {
+        let Completion::SkillFile {
+            epoch,
+            completion,
+            result,
+        } = completion
+        else {
+            return;
+        };
+        let outcome = if epoch != self.connection.epoch {
+            Err("connection changed before the skill file was read".into())
+        } else {
+            result.map_err(|error| error.message)
+        };
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
+    }
+
+    /// Reports one activation and re-reads the skills catalog it may change.
+    pub(super) fn complete_skill_activation(&mut self, completion: Completion) {
+        let Completion::SkillActivation {
+            epoch,
+            location,
+            completion,
+            result,
+        } = completion
+        else {
+            return;
+        };
+        let outcome = if epoch != self.connection.epoch {
+            CommandOutcome::Unknown {
+                reason: "connection changed before the activation was known".into(),
+            }
+        } else {
+            match result {
+                Ok(()) => {
+                    self.connection.last_error = None;
+                    if !location.is_empty() {
+                        let entry = self.catalogs.locations.entry(&location);
+                        entry.invalidate(CatalogKind::Skills);
+                        self.refresh_catalog(CatalogKind::Skills, location);
+                    }
+                    CommandOutcome::Succeeded
+                }
+                Err(error) => {
+                    self.connection.last_error = Some(error.message.clone());
+                    CommandOutcome::Rejected {
+                        reason: error.message,
+                    }
+                }
+            }
+        };
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
+        self.publish();
+    }
+}
