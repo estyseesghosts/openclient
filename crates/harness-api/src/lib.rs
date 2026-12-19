@@ -160,6 +160,7 @@ pub use session_values::RewindFiles;
 pub use session_values::SessionOutcome;
 pub use session_values::SessionStatusDetail;
 pub use session_values::SessionWait;
+pub use session_values::ShellRecord;
 pub use usage_report::UsageAccount;
 pub use usage_report::UsageMeter;
 pub use usage_report::UsageReport;

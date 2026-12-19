@@ -70,6 +70,7 @@ async fn connect_handshakes_and_info_reports_the_daemon() {
     assert!(connection.supports(Feature::Jobs));
     assert!(connection.supports(Feature::BackgroundTools));
     assert!(connection.supports(Feature::Shell));
+    assert!(!connection.supports(Feature::ShellInventory));
     assert!(connection.supports(Feature::SessionEditing));
     assert_eq!(
         connection.rewind_model(),

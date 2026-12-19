@@ -53,7 +53,7 @@ rewritten:
 | Authentication, pairing | `OpenCodeClient::redeem_pairing_code` exists (`crates/transport/src/client.rs`) and `profiles::pair` calls it (`crates/profiles/src/pairing.rs`) | **Reduced:** the transport and the profile pairing path exist; `server.pair` has no transport, and no frontend adopts a one-use code flow. |
 | Location | `OpenCodeClient::location` exists (`crates/transport/src/client.rs`), and `runtime::supervisor::location_catalogs` has per-location `Slot` / `Entry`, eviction and stale-on-failure | **Reduced:** the transport and cache exist; a runtime caller and a portable selector are unproven. |
 | Continue/open | `ServerHandle::subscribe_session` and `supervisor::session_view::lease` exist | **Active/Reduced:** keyed reader infrastructure exists; independent reader scenarios remain to prove. |
-| Shell output / remove | `OpenCodeClient::remove_shell`, `ServerHandle::remove_shell` and `supervisor::shells::remove_shell` exist | **Active:** kills a running command. `shell.list` and `shell.get` have transport (`list_shells`, `get_shell`) with no runtime caller; `shell.create` is unexposed. |
+| Shell output / remove | `OpenCodeClient::remove_shell`, `ServerHandle::remove_shell` and `supervisor::shells::remove_shell` exist | **Active:** kills a running command. `shell.list` and `shell.get` have transport (`list_shells`, `get_shell`) and adapter reads (`JobBackend::list_shells`, `JobBackend::shell`) under `Feature::ShellInventory`, with no runtime caller; `shell.create` is unexposed. |
 | Jobs | `supervisor::shell.rs` calls `OpenCodeClient::list_jobs` | **Active/Reduced:** runtime caller exists; late registration remains open. `experimental.job.cancel` is wire, runtime and portable (`cancel_job`, `prepare_job_cancel`); only the desktop action awaits approval. |
 | Mark viewed | `OpenCodeClient::mark_viewed`, `ServerHandle::mark_viewed` | **Active:** receipts name one observed idle transition; new idle state is never marked by an older view. |
 
@@ -63,8 +63,9 @@ and portable (`cancel_job`, `prepare_job_cancel`);
 `experimental.automation.*` has typed transport read and transition wrappers;
 `fs.list`, `fs.read`, `reference.list`, `shell.list`, `shell.get`,
 `permission.request.list` and `worktree.list` have transport methods. What is
-still open: no runtime or neutral caller for `fs.list`, `fs.read`, references,
-shell list/get, location permissions or MCP resource metadata;
+still open: no runtime caller for `fs.list`, `fs.read`, references,
+shell list/get, location permissions or MCP resource metadata (the file and
+shell reads have adapter methods, but nothing in the runtime calls them);
 `worktree.create`, `worktree.refresh` and `worktree.remove` have no transport;
 `shell.create` is unexposed. Presence in the schema is not support, and a
 transport method is not an adapter or UI feature. Deferred families (push,
@@ -85,7 +86,7 @@ None claims a live result.
 | MCP resources; `mcp.resource.catalog` | `McpResourceCatalog`, templates separate | — | — | Pending approval | T, P | Unverified | **Wire only**; metadata, no invocation |
 | Skills; `skill.list` | `SkillSummary`, no file body | — | — | Pending approval | T, A, P | Unverified | **Wire + adapter:** neutral summary only; no local or remote skill-file read, and `skill.updated` stays `CatalogChangeKind::Other` with no runtime refresh |
 | Agent identity; `agent.get` | `AgentInfo` | — | — | Pending approval | T | Unverified | **Wire only**; existing model/agent precedence unchanged |
-| Shell rediscovery; `shell.list`, `shell.get` | `ShellInfo` + location envelope | — | — | Pending approval | T | Unverified | **Wire only**; final status and exit survive the read, no terminal emulation |
+| Shell rediscovery; `shell.list`, `shell.get` | `ShellInfo` + location envelope | `JobBackend::list_shells`, `JobBackend::shell` (adapter) | — | Pending approval | T | Unverified | **Wire + adapter:** `Feature::ShellInventory` is separate from shell execution; final status and exit survive the read, no terminal emulation; no runtime caller yet |
 | Job cancel; `experimental.job.cancel` | typed `204` wrapper, `JobCancelOutcome` | `cancel_job` | `cancel_job`, `prepare_job_cancel` | Pending approval | T, R, C, P | Unverified | **Wire + runtime + portable:** a captured target selects the owning session; accepted/no-op/unknown/stale are distinct and never auto-retried; distinct from shell remove and session interrupt. Desktop action remains pending approval. |
 
 ## How to read the inventory
@@ -198,7 +199,7 @@ The principal source maps are [`client.rs`](../../crates/transport/src/client.rs
 | Jobs; `experimental.job.list` | `JobInfo` | `list_jobs` | `JobsState` | — | activity indicators | worker/shell job status | R, C | Unverified | **Active/Reduced:** observed-session lifecycle and late job registration remain open. |
 | Automations; `experimental.automation.list/get/pause/resume/delete` | `AutomationSummary`, no instructions or output | full typed read + transition wrappers | — | Pending approval | — | — | T, P | Unverified | **Wire only:** pauses/resumes/deletes are explicit requests, return authoritative state, and retain no script, state or last output. Creation and execution remain deferred. |
 | Run shell; `session.shell` | shell message types | `run_shell` | `run_shell` | `prepare_shell` | `!` command | shell job | R, C | L | Timed-out command does not prove whether background work continues. |
-| Shell output; `shell.output` | `ShellOutput` | `shell_output` | `read_shell_output`, polling | — | shell row/inspector | shell job | T, R | Unverified | **Active/Reduced:** polling follows selected session; timeout currently projects as failure. `shell.remove` (`DELETE /api/shell/{id}`) is `remove_shell` in transport and `ServerHandle::remove_shell` (`ServerCommand::RemoveShell`) in runtime: it kills a running command, which then exits as `killed`. `shell.list` and `shell.get` have transport (`list_shells`, `get_shell`) but no runtime caller; `shell.create` has no identified transport. |
+| Shell output; `shell.output` | `ShellOutput` | `shell_output` | `read_shell_output`, polling | — | shell row/inspector | shell job | T, R | Unverified | **Active/Reduced:** polling follows selected session; timeout currently projects as failure. `shell.remove` (`DELETE /api/shell/{id}`) is `remove_shell` in transport and `ServerHandle::remove_shell` (`ServerCommand::RemoveShell`) in runtime: it kills a running command, which then exits as `killed`. `shell.list` and `shell.get` have transport (`list_shells`, `get_shell`) and adapter reads (`JobBackend::list_shells`, `JobBackend::shell`) under `Feature::ShellInventory` but no runtime caller; `shell.create` has no identified transport. |
 | Background; `session.background` | empty response | `background_tools` | `background_tools` | command dispatch | background controls | worker/shell job | R | Unverified | Captured target exists; background confirmation needs job reconciliation. |
 | Terminal service; `pty.list/create/get/update/remove/connect.token/connect` | — | — | — | — | — | PTY smoke is frontend evidence only | None | Unverified | **Missing:** pinned PTY routes need typed transport and portable control; no terminal UI is implied. |
 | SSE/reconnect; `event.subscribe` and the event families listed below | `EventEnvelope`, `DecodedEvent` | `event_stream` | event pump, per-session routing and reconciliation | server snapshots | streaming | event admission/reconnect | T, R, C | Unverified | **Reduced:** independent consumer recovery and complete event coverage remain to prove. |

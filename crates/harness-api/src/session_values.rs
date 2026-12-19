@@ -7,6 +7,8 @@ use identity::SessionId;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::conversation::ShellStatus;
+
 /// Delivery mode of a durably admitted prompt.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -452,6 +454,26 @@ pub struct JobInfo {
     pub shell_id: Option<String>,
     /// Child session this job runs, for subagent jobs.
     pub child_session_id: Option<String>,
+}
+
+/// One server-owned shell process, as the inventory reports it.
+///
+/// This is metadata only: the command line, its working directory, its
+/// lifecycle status and its exit. Output is never embedded; it stays behind
+/// the separate bounded shell-output read, so an inventory read cannot
+/// emulate a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellRecord {
+    /// Server shell identifier.
+    pub id: String,
+    /// Lifecycle status.
+    pub status: ShellStatus,
+    /// Command line as executed by the server.
+    pub command: String,
+    /// Working directory in the server host's path syntax.
+    pub cwd: Option<String>,
+    /// Exit code, when the process ended with one.
+    pub exit: Option<f64>,
 }
 
 #[cfg(test)]

@@ -1377,5 +1377,6 @@ mod tests {
         assert!(connection.supports(Feature::PermissionPolicy));
         assert!(!connection.supports(Feature::PermissionRules));
         assert!(!connection.supports(Feature::Projects));
+        assert!(!connection.supports(Feature::ShellInventory));
     }
 }

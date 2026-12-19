@@ -283,6 +283,24 @@ pub const fn session_outcome(value: wire::SessionOutcome) -> domain::SessionOutc
     }
 }
 
+/// Translates one server shell inventory record.
+#[must_use]
+pub(crate) fn shell_record(value: wire::ShellInfo) -> domain::ShellRecord {
+    domain::ShellRecord {
+        id: value.id,
+        status: match value.status {
+            wire::ShellStatus::Running => domain::ShellStatus::Running,
+            wire::ShellStatus::Exited => domain::ShellStatus::Exited,
+            wire::ShellStatus::Timeout => domain::ShellStatus::Timeout,
+            wire::ShellStatus::Killed => domain::ShellStatus::Killed,
+            wire::ShellStatus::Unknown => domain::ShellStatus::Unknown,
+        },
+        command: value.command,
+        cwd: value.cwd,
+        exit: value.exit,
+    }
+}
+
 /// Translates retained shell output.
 #[must_use]
 pub fn shell_output(value: wire::ShellOutput) -> domain::ShellOutput {

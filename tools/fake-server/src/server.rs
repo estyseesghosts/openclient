@@ -785,6 +785,8 @@ pub struct StateData {
     pub generate_requests: usize,
     /// Explicit job-cancel requests the server received.
     pub job_cancels: usize,
+    /// Shell-output reads the server received, counted before any gate.
+    pub shell_output_reads: usize,
     /// Session-move requests the server received.
     pub session_moves: usize,
     /// Automation pause/resume transitions the server received.
@@ -983,6 +985,7 @@ impl FakeServer {
                 compact_requests: 0,
                 generate_requests: 0,
                 job_cancels: 0,
+                shell_output_reads: 0,
                 session_moves: 0,
                 automation_transitions: 0,
                 automation_deletes: 0,
@@ -2413,6 +2416,7 @@ fn fake_shell(shell_id: &str) -> Value {
         "status": "exited",
         "command": "echo disposable",
         "cwd": "/work",
+        "exit": 7,
         "shell": "cmd",
         "file": "",
         "metadata": {},
@@ -3070,10 +3074,11 @@ async fn shell_output(
     Path(shell_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let state = shared.lock().await;
+    let mut state = shared.lock().await;
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
+    state.shell_output_reads += 1;
     let output = state.config.shell_outputs.get(&shell_id).cloned();
     let state = delay_and_relock(&shared, state).await;
     let Some(output) = output else {

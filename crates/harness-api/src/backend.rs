@@ -57,6 +57,7 @@ use crate::session_values::PromptDraft;
 use crate::session_values::PromptFileAttachment;
 use crate::session_values::RevertState;
 use crate::session_values::SessionOutcome;
+use crate::session_values::ShellRecord;
 
 /// One request's eventual result.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
@@ -835,6 +836,20 @@ pub trait JobBackend: Send + Sync {
     ) -> Pending<'a, ShellOutput> {
         unsupported("shell output")
     }
+    /// Lists the shells at one location.
+    ///
+    /// An empty list is a real answer: the location has no shells, which is
+    /// distinct from a harness that cannot report them.
+    fn list_shells<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<ShellRecord>> {
+        unsupported("shell inventory")
+    }
+    /// Reads one shell's final status and exit.
+    ///
+    /// This is metadata only. Output stays behind `shell_output`; no terminal
+    /// is emulated.
+    fn shell<'a>(&'a self, _directory: &'a str, _shell: &'a str) -> Pending<'a, ShellRecord> {
+        unsupported("shell inventory")
+    }
     /// Kills and forgets a shell.
     fn remove_shell<'a>(
         &'a self,
@@ -1073,7 +1088,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 35] = [
+pub const FEATURES: [Feature; 36] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1093,6 +1108,7 @@ pub const FEATURES: [Feature; 35] = [
     Feature::Jobs,
     Feature::BackgroundTools,
     Feature::Shell,
+    Feature::ShellInventory,
     Feature::Rewind,
     Feature::Diff,
     Feature::FileSearch,
@@ -1155,6 +1171,9 @@ pub enum Feature {
     BackgroundTools,
     /// User shell commands and output.
     Shell,
+    /// Shell inventory, as reported by JobBackend::list_shells and
+    /// JobBackend::shell.
+    ShellInventory,
     /// Staged rewind.
     Rewind,
     /// Session diffs.
@@ -1399,7 +1418,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 33 features in FEATURES names its backing sub-backend
+    /// the 36 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1411,7 +1430,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 31] = [
+        let backed: [(Feature, bool); 32] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1437,6 +1456,7 @@ pub trait Connection: SessionBackend {
             (Feature::Jobs, jobs),
             (Feature::BackgroundTools, jobs),
             (Feature::Shell, jobs),
+            (Feature::ShellInventory, jobs),
             (Feature::Rewind, rewind),
             (Feature::Diff, inspection),
             (Feature::FileSearch, inspection),
@@ -2095,7 +2115,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::Projects));
         assert!(super::FEATURES.contains(&Feature::McpResources));
         assert!(super::FEATURES.contains(&Feature::Skills));
-        assert_eq!(super::FEATURES.len(), 35);
+        assert!(super::FEATURES.contains(&Feature::ShellInventory));
+        assert_eq!(super::FEATURES.len(), 36);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2124,6 +2145,7 @@ mod tests {
             Feature::Jobs,
             Feature::BackgroundTools,
             Feature::Shell,
+            Feature::ShellInventory,
             Feature::Rewind,
             Feature::Diff,
             Feature::FileSearch,

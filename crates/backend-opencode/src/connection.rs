@@ -752,6 +752,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Jobs
             | domain::Feature::BackgroundTools
             | domain::Feature::Shell
+            | domain::Feature::ShellInventory
             | domain::Feature::Rewind
             | domain::Feature::Diff
             | domain::Feature::FileSearch
@@ -1117,6 +1118,19 @@ impl domain::JobBackend for OpenCodeConnection {
                 .shell_output(session, directory, shell, cursor, limit),
             |output| Ok(session_values::shell_output(output)),
         )
+    }
+    fn list_shells<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::ShellRecord>> {
+        call(self.client.list_shells(directory), |shells| {
+            Ok(shells
+                .into_iter()
+                .map(session_values::shell_record)
+                .collect())
+        })
+    }
+    fn shell<'a>(&'a self, directory: &'a str, shell: &'a str) -> Pending<'a, domain::ShellRecord> {
+        call(self.client.get_shell(shell, directory), |info| {
+            Ok(session_values::shell_record(info))
+        })
     }
     fn remove_shell<'a>(
         &'a self,
