@@ -1594,3 +1594,63 @@ async fn job_listing_carries_the_wire_session_id() {
     assert_eq!(jobs[0].session_id.as_str(), "ses_shared");
     server.shutdown();
 }
+
+#[tokio::test]
+async fn vcs_reads_use_the_declared_routes_and_keep_unknown_fields() {
+    let server = FakeServer::start(config()).await.expect("fake server");
+    let client = client_for(&server, ServerId::new(), ConnectionEpoch::new(1));
+
+    let info = client.vcs_info("/work").await.expect("VCS info");
+    assert_eq!(info.provider.as_deref(), Some("git"));
+    assert_eq!(info.branch.current.as_deref(), Some("main"));
+    assert_eq!(
+        info.branch.extra["futureBranchField"],
+        json!({"kept": true}),
+        "an unknown branch field must survive decoding"
+    );
+
+    let status = client.vcs_status("/work").await.expect("VCS status");
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].status, protocol_v2::VcsFileStatusKind::Modified);
+
+    let base = client
+        .vcs_base("/work")
+        .await
+        .expect("VCS base")
+        .expect("base reported");
+    assert_eq!(base.name, "main");
+    assert_eq!(base.reference, "abc123");
+    assert_eq!(base.source, protocol_v2::VcsBaseSource::Default);
+
+    let branches = client
+        .vcs_branches("/work", Some("feat"), Some(1))
+        .await
+        .expect("VCS branches");
+    assert_eq!(branches, vec!["feature".to_owned()]);
+
+    let diffs = client
+        .vcs_diff(
+            "/work",
+            protocol_v2::VcsMode::Working,
+            Some("main"),
+            Some(3),
+            Some(protocol_v2::VcsUntracked::Files),
+        )
+        .await
+        .expect("VCS diff");
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].file, "src/main.rs");
+
+    let state = server.state();
+    let locked = state.lock().await;
+    let query = locked
+        .vcs_last_query
+        .as_ref()
+        .expect("the VCS read reached the server");
+    assert_eq!(query["mode"], "working");
+    assert_eq!(query["base"], "main");
+    assert_eq!(query["context"], "3");
+    assert_eq!(query["untracked"], "files");
+    drop(locked);
+    server.shutdown();
+}

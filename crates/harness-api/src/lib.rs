@@ -27,6 +27,7 @@ mod project;
 mod server_events;
 mod session_values;
 mod usage_report;
+mod vcs;
 
 pub use catalog::{
     AgentId, Availability, CollaborationModeId, ModelId, ModelIdentity, ModelOption,
@@ -164,3 +165,11 @@ pub use session_values::ShellRecord;
 pub use usage_report::UsageAccount;
 pub use usage_report::UsageMeter;
 pub use usage_report::UsageReport;
+pub use vcs::VcsBase;
+pub use vcs::VcsBaseSource;
+pub use vcs::VcsBranch;
+pub use vcs::VcsFileStatus;
+pub use vcs::VcsInfo;
+pub use vcs::VcsMode;
+pub use vcs::VcsStatus;
+pub use vcs::VcsUntracked;

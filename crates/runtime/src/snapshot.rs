@@ -60,6 +60,8 @@ pub enum Capability {
 /// panics in debug builds and aliases silently in release ones, so the count
 /// is a compile-time obligation here rather than a runtime surprise. The
 /// masks were widened from `u32` when the thirty-third feature arrived.
+/// Sixty-four variants still fit: their discriminants run from zero to
+/// sixty-three.
 const _: () = assert!(
     harness_api::FEATURES.len() <= u64::BITS as usize,
     "capability bitmask overflow: Feature variants must fit in a u64 mask"

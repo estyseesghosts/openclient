@@ -187,6 +187,67 @@ fn project_info(info: protocol_v2::ProjectInfo) -> Result<domain::ProjectInfo, B
     })
 }
 
+fn neutral_vcs_info(info: protocol_v2::VcsInfo) -> domain::VcsInfo {
+    domain::VcsInfo {
+        provider: info.provider,
+        branch: neutral_vcs_branch(info.branch),
+        extra: info.extra,
+    }
+}
+
+fn neutral_vcs_branch(branch: protocol_v2::VcsBranch) -> domain::VcsBranch {
+    domain::VcsBranch {
+        current: branch.current,
+        default: branch.default,
+        extra: branch.extra,
+    }
+}
+
+fn neutral_vcs_status(status: protocol_v2::VcsFileStatus) -> domain::VcsStatus {
+    let kind = match status.status {
+        protocol_v2::VcsFileStatusKind::Added => domain::VcsFileStatus::Added,
+        protocol_v2::VcsFileStatusKind::Deleted => domain::VcsFileStatus::Deleted,
+        protocol_v2::VcsFileStatusKind::Modified => domain::VcsFileStatus::Modified,
+        protocol_v2::VcsFileStatusKind::Unknown => domain::VcsFileStatus::Unknown,
+    };
+    domain::VcsStatus {
+        file: status.file,
+        additions: status.additions,
+        deletions: status.deletions,
+        status: kind,
+        extra: status.extra,
+    }
+}
+
+fn neutral_vcs_base(base: protocol_v2::VcsBase) -> domain::VcsBase {
+    let source = match base.source {
+        protocol_v2::VcsBaseSource::Reflog => domain::VcsBaseSource::Reflog,
+        protocol_v2::VcsBaseSource::Default => domain::VcsBaseSource::Default,
+        protocol_v2::VcsBaseSource::Unknown => domain::VcsBaseSource::Unknown,
+    };
+    domain::VcsBase {
+        name: base.name,
+        reference: base.reference,
+        source,
+        extra: base.extra,
+    }
+}
+
+fn wire_vcs_mode(mode: domain::VcsMode) -> protocol_v2::VcsMode {
+    match mode {
+        domain::VcsMode::Working => protocol_v2::VcsMode::Working,
+        domain::VcsMode::Branch => protocol_v2::VcsMode::Branch,
+        domain::VcsMode::Committed => protocol_v2::VcsMode::Committed,
+    }
+}
+
+fn wire_vcs_untracked(untracked: domain::VcsUntracked) -> protocol_v2::VcsUntracked {
+    match untracked {
+        domain::VcsUntracked::Files => protocol_v2::VcsUntracked::Files,
+        domain::VcsUntracked::Folders => protocol_v2::VcsUntracked::Folders,
+    }
+}
+
 fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
     domain::SessionRecord {
         revert: info.revert.as_ref().map(session_values::revert_state),
@@ -758,6 +819,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::FileSearch
             | domain::Feature::FileList
             | domain::Feature::FileRead
+            | domain::Feature::VcsRead
             | domain::Feature::UsageLimits
             | domain::Feature::Goals
             | domain::Feature::Projects => true,
@@ -1240,6 +1302,48 @@ impl domain::InspectionBackend for OpenCodeConnection {
         call(self.client.list_projects(), |projects| {
             projects.into_iter().map(project_info).collect()
         })
+    }
+    fn vcs_info<'a>(&'a self, directory: &'a str) -> Pending<'a, domain::VcsInfo> {
+        call(self.client.vcs_info(directory), |info| {
+            Ok(neutral_vcs_info(info))
+        })
+    }
+    fn vcs_status<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::VcsStatus>> {
+        call(self.client.vcs_status(directory), |statuses| {
+            Ok(statuses.into_iter().map(neutral_vcs_status).collect())
+        })
+    }
+    fn vcs_base<'a>(&'a self, directory: &'a str) -> Pending<'a, Option<domain::VcsBase>> {
+        call(self.client.vcs_base(directory), |base| {
+            Ok(base.map(neutral_vcs_base))
+        })
+    }
+    fn vcs_branches<'a>(
+        &'a self,
+        directory: &'a str,
+        search: Option<&'a str>,
+        limit: Option<u32>,
+    ) -> Pending<'a, Vec<String>> {
+        call(self.client.vcs_branches(directory, search, limit), Ok)
+    }
+    fn vcs_diff<'a>(
+        &'a self,
+        directory: &'a str,
+        mode: domain::VcsMode,
+        base: Option<&'a str>,
+        context: Option<u32>,
+        untracked: Option<domain::VcsUntracked>,
+    ) -> Pending<'a, Vec<domain::FileDiff>> {
+        call(
+            self.client.vcs_diff(
+                directory,
+                wire_vcs_mode(mode),
+                base,
+                context,
+                untracked.map(wire_vcs_untracked),
+            ),
+            |values| Ok(values.iter().map(session_values::file_diff).collect()),
+        )
     }
     fn goal<'a>(
         &'a self,

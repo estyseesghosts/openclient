@@ -1023,6 +1023,51 @@ pub trait InspectionBackend: Send + Sync {
     fn projects(&self) -> Pending<'_, Vec<ProjectInfo>> {
         unsupported("projects")
     }
+    /// Repository state at one location: provider and branches.
+    ///
+    /// `directory` is the location in the harness's own spelling. The read
+    /// never mutates the repository, and a harness without a VCS concept
+    /// refuses instead of answering an empty repository.
+    fn vcs_info<'a>(&'a self, _directory: &'a str) -> Pending<'a, crate::VcsInfo> {
+        unsupported("VCS info")
+    }
+    /// Working-tree file status at one location.
+    ///
+    /// An empty list is a clean repository, not a refused read.
+    fn vcs_status<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<crate::VcsStatus>> {
+        unsupported("VCS status")
+    }
+    /// The comparison base the harness chose, when it reports one.
+    fn vcs_base<'a>(&'a self, _directory: &'a str) -> Pending<'a, Option<crate::VcsBase>> {
+        unsupported("VCS base")
+    }
+    /// Branch names at one location, optionally filtered and bounded.
+    ///
+    /// `search` and `limit` are applied by the server; an adapter that
+    /// cannot honor one refuses the request instead of dropping it.
+    fn vcs_branches<'a>(
+        &'a self,
+        _directory: &'a str,
+        _search: Option<&'a str>,
+        _limit: Option<u32>,
+    ) -> Pending<'a, Vec<String>> {
+        unsupported("VCS branches")
+    }
+    /// A repository diff at one location.
+    ///
+    /// `mode` is required by the wire contract. `base` narrows a branch
+    /// comparison, `context` bounds the patch context, and `untracked`
+    /// chooses how untracked entries are reported.
+    fn vcs_diff<'a>(
+        &'a self,
+        _directory: &'a str,
+        _mode: crate::VcsMode,
+        _base: Option<&'a str>,
+        _context: Option<u32>,
+        _untracked: Option<crate::VcsUntracked>,
+    ) -> Pending<'a, Vec<crate::FileDiff>> {
+        unsupported("VCS diff")
+    }
     /// The session's goal.
     fn goal<'a>(
         &'a self,
@@ -1088,7 +1133,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 36] = [
+pub const FEATURES: [Feature; 37] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1125,6 +1170,7 @@ pub const FEATURES: [Feature; 36] = [
     Feature::PermissionRules,
     Feature::Projects,
     Feature::McpResources,
+    Feature::VcsRead,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1208,6 +1254,9 @@ pub enum Feature {
     /// The server's authoritative project inventory, as reported by
     /// InspectionBackend::projects.
     Projects,
+    /// Repository state, branches and diffs at one location, as reported by
+    /// InspectionBackend's VCS reads.
+    VcsRead,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1418,7 +1467,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 36 features in FEATURES names its backing sub-backend
+    /// the 37 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1430,7 +1479,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 32] = [
+        let backed: [(Feature, bool); 33] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1463,6 +1512,7 @@ pub trait Connection: SessionBackend {
             (Feature::FileList, inspection),
             (Feature::FileRead, inspection),
             (Feature::Projects, inspection),
+            (Feature::VcsRead, inspection),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2116,7 +2166,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::McpResources));
         assert!(super::FEATURES.contains(&Feature::Skills));
         assert!(super::FEATURES.contains(&Feature::ShellInventory));
-        assert_eq!(super::FEATURES.len(), 36);
+        assert!(super::FEATURES.contains(&Feature::VcsRead));
+        assert_eq!(super::FEATURES.len(), 37);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2162,6 +2213,7 @@ mod tests {
             Feature::PermissionRules,
             Feature::Projects,
             Feature::McpResources,
+            Feature::VcsRead,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

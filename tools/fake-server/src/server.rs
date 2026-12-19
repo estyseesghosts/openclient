@@ -109,6 +109,18 @@ pub struct FakeConfig {
     pub diffs: HashMap<String, Vec<Value>>,
     /// If set, a diff read answers with this HTTP status.
     pub diffs_failure: Option<u16>,
+    /// Repository info answered by `GET /api/vcs`.
+    pub vcs_info: Value,
+    /// Working-tree status entries answered by `GET /api/vcs/status`.
+    pub vcs_status: Vec<Value>,
+    /// Comparison base answered by `GET /api/vcs/base`; `None` answers null.
+    pub vcs_base: Option<Value>,
+    /// Branch names answered by `GET /api/vcs/branch`.
+    pub vcs_branches: Vec<String>,
+    /// Diff entries answered by `GET /api/vcs/diff`.
+    pub vcs_diff: Vec<Value>,
+    /// If set, every VCS read answers with this HTTP status.
+    pub vcs_failure: Option<u16>,
     /// Named command catalog returned by `GET /api/command`.
     pub commands: Vec<Value>,
     /// Retained shell output keyed by server shell id.
@@ -253,6 +265,34 @@ impl Default for FakeConfig {
             })],
             diffs: HashMap::new(),
             diffs_failure: None,
+            vcs_info: json!({
+                "provider": "git",
+                "branch": {
+                    "current": "main",
+                    "default": "main",
+                    "futureBranchField": {"kept": true}
+                },
+                "futureInfoField": "kept"
+            }),
+            vcs_status: vec![json!({
+                "file": "src/main.rs",
+                "additions": 2,
+                "deletions": 1,
+                "status": "modified",
+                "futureStatusField": true
+            })],
+            vcs_base: Some(json!({
+                "name": "main", "ref": "abc123", "source": "default"
+            })),
+            vcs_branches: vec!["main".into(), "feature".into()],
+            vcs_diff: vec![json!({
+                "file": "src/main.rs",
+                "patch": "@@ -1 +1 @@\n-old\n+new",
+                "additions": 1,
+                "deletions": 1,
+                "status": "modified"
+            })],
+            vcs_failure: None,
             commands: Vec::new(),
             shell_outputs: HashMap::new(),
             shell_truncated: Vec::new(),
@@ -821,6 +861,8 @@ pub struct StateData {
     pub command_list_reads: usize,
     /// Whether the credential has been revoked for all subsequent requests.
     pub auth_revoked: bool,
+    /// Query parameters of the last VCS read, in arrival order.
+    pub vcs_last_query: Option<HashMap<String, String>>,
 }
 
 /// Shared handle to a running fake server.
@@ -1002,6 +1044,7 @@ impl FakeServer {
                 dropped_command_response: false,
                 command_list_reads: 0,
                 auth_revoked,
+                vcs_last_query: None,
             })),
         };
         let app = router(state.clone(), address);
@@ -1062,6 +1105,11 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route("/api/permission/request", get(list_location_permissions))
         .route("/api/location", get(get_location))
         .route("/api/worktree", get(list_worktrees_route))
+        .route("/api/vcs", get(vcs_info_route))
+        .route("/api/vcs/status", get(vcs_status_route))
+        .route("/api/vcs/base", get(vcs_base_route))
+        .route("/api/vcs/branch", get(vcs_branch_route))
+        .route("/api/vcs/diff", get(vcs_diff_route))
         .route(
             "/api/session/{session_id}",
             get(get_session)
@@ -2330,6 +2378,126 @@ async fn list_worktrees_route(
         return Json(json!([])).into_response();
     }
     Json(json!([{"directory": "D:/Work/repo-feature", "strategy": "clone"}])).into_response()
+}
+
+async fn vcs_info_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.vcs_last_query = Some(query.clone());
+    if let Some(status) = state.config.vcs_failure {
+        return error_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            "_tag",
+            "UnknownError",
+        );
+    }
+    let info = state.config.vcs_info.clone();
+    location_envelope(requested_directory(&query), &info)
+}
+
+async fn vcs_status_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.vcs_last_query = Some(query.clone());
+    if let Some(status) = state.config.vcs_failure {
+        return error_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            "_tag",
+            "UnknownError",
+        );
+    }
+    let data = json!(state.config.vcs_status.clone());
+    location_envelope(requested_directory(&query), &data)
+}
+
+async fn vcs_base_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.vcs_last_query = Some(query.clone());
+    if let Some(status) = state.config.vcs_failure {
+        return error_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            "_tag",
+            "UnknownError",
+        );
+    }
+    let data = state.config.vcs_base.clone().unwrap_or(Value::Null);
+    location_envelope(requested_directory(&query), &data)
+}
+
+async fn vcs_branch_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.vcs_last_query = Some(query.clone());
+    if let Some(status) = state.config.vcs_failure {
+        return error_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            "_tag",
+            "UnknownError",
+        );
+    }
+    let mut branches = state.config.vcs_branches.clone();
+    if let Some(search) = query.get("search") {
+        branches.retain(|branch| branch.contains(search.as_str()));
+    }
+    if let Some(limit) = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        branches.truncate(limit);
+    }
+    let data = json!(branches);
+    location_envelope(requested_directory(&query), &data)
+}
+
+async fn vcs_diff_route(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    // `mode` is required by the pinned route; a caller that drops it
+    // must see the server's rejection, not a guessed default.
+    if !query.contains_key("mode") {
+        return error_response(StatusCode::BAD_REQUEST, "_tag", "InvalidRequestError");
+    }
+    state.vcs_last_query = Some(query.clone());
+    if let Some(status) = state.config.vcs_failure {
+        return error_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            "_tag",
+            "UnknownError",
+        );
+    }
+    let data = json!(state.config.vcs_diff.clone());
+    location_envelope(requested_directory(&query), &data)
 }
 
 async fn move_session_route(

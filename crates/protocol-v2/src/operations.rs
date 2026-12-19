@@ -166,6 +166,11 @@ pub const OPERATIONS: &[Operation] = &[
     operation("worktree.create", "POST", "/api/worktree"),
     operation("worktree.refresh", "POST", "/api/worktree/refresh"),
     operation("worktree.remove", "DELETE", "/api/worktree"),
+    operation("vcs.get", "GET", "/api/vcs"),
+    operation("vcs.status", "GET", "/api/vcs/status"),
+    operation("vcs.base", "GET", "/api/vcs/base"),
+    operation("vcs.branch.list", "GET", "/api/vcs/branch"),
+    operation("vcs.diff", "GET", "/api/vcs/diff"),
     operation(
         "experimental.automation.list",
         "GET",
@@ -727,6 +732,27 @@ mod tests {
         assert_eq!(agent.mode, crate::agent::AgentMode::Unknown);
         assert!(!agent.mode.selectable());
         assert!(!agent.mode.mentionable());
+    }
+
+    #[test]
+    fn vcs_read_operations_are_declared_and_init_is_not() {
+        // Section 5 OC-P1-6: the five read routes are in the inventory,
+        // and the repository-wide mutation stays out of it.
+        for (id, method, path) in [
+            ("vcs.get", "GET", "/api/vcs"),
+            ("vcs.status", "GET", "/api/vcs/status"),
+            ("vcs.base", "GET", "/api/vcs/base"),
+            ("vcs.branch.list", "GET", "/api/vcs/branch"),
+            ("vcs.diff", "GET", "/api/vcs/diff"),
+        ] {
+            let declared = Operation::find(id).unwrap_or_else(|| panic!("{id} is not declared"));
+            assert_eq!(declared.method, method, "{id}");
+            assert_eq!(declared.path, path, "{id}");
+        }
+        assert!(
+            Operation::find("vcs.init").is_none(),
+            "vcs.init mutates the repository and must stay out of the contract"
+        );
     }
 
     #[test]

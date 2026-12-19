@@ -57,6 +57,11 @@ use protocol_v2::ShellInfo;
 use protocol_v2::ShellOutput;
 use protocol_v2::SkillSummary;
 use protocol_v2::UsageLimits;
+use protocol_v2::VcsBase;
+use protocol_v2::VcsFileStatus;
+use protocol_v2::VcsInfo;
+use protocol_v2::VcsMode;
+use protocol_v2::VcsUntracked;
 use protocol_v2::WireError;
 use protocol_v2::WorktreeDirectory;
 use protocol_v2::GOAL_RPC_ID;
@@ -755,6 +760,110 @@ impl OpenCodeClient {
         let query = [("projectID", project_id.to_owned())];
         let request = self.request("worktree.list", &[], &query)?;
         self.send_json(request).await
+    }
+
+    /// Reads repository provider and branch state at one location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn vcs_info(&self, directory: &str) -> Result<VcsInfo, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("vcs.get", &[], &query)?;
+        let envelope: LocationEnvelope<VcsInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads working-tree file status at one location.
+    ///
+    /// An empty list is a clean repository, not a missing route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn vcs_status(&self, directory: &str) -> Result<Vec<VcsFileStatus>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("vcs.status", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<VcsFileStatus>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads the comparison base the server chose, when it reports one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn vcs_base(&self, directory: &str) -> Result<Option<VcsBase>, TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("vcs.base", &[], &query)?;
+        let envelope: LocationEnvelope<Option<VcsBase>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists branch names at one location, optionally filtered and bounded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn vcs_branches(
+        &self,
+        directory: &str,
+        search: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, TransportError> {
+        let mut query = vec![("location[directory]", directory.to_owned())];
+        if let Some(search) = search {
+            query.push(("search", search.to_owned()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        let request = self.request("vcs.branch.list", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<String>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads a repository diff at one location.
+    ///
+    /// `mode` is required by the wire contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn vcs_diff(
+        &self,
+        directory: &str,
+        mode: VcsMode,
+        base: Option<&str>,
+        context: Option<u32>,
+        untracked: Option<VcsUntracked>,
+    ) -> Result<Vec<FileDiff>, TransportError> {
+        let mut query = vec![
+            ("location[directory]", directory.to_owned()),
+            ("mode", mode.as_str().to_owned()),
+        ];
+        if let Some(base) = base {
+            query.push(("base", base.to_owned()));
+        }
+        if let Some(context) = context {
+            query.push(("context", context.to_string()));
+        }
+        if let Some(untracked) = untracked {
+            query.push(("untracked", untracked.as_str().to_owned()));
+        }
+        let request = self.request("vcs.diff", &[], &query)?;
+        let envelope: LocationEnvelope<Vec<FileDiff>> = self.send_json(request).await?;
+        Ok(envelope.data)
     }
 
     /// Reads the snapshot of sessions running in this server process.
