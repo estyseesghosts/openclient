@@ -17,6 +17,7 @@ use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::patch;
 use axum::routing::post;
+use axum::routing::put;
 use axum::Json;
 use axum::Router;
 use base64::Engine;
@@ -824,6 +825,10 @@ pub struct StateData {
     pub form_cancels: Vec<(String, String)>,
     /// Location-owned form cancellations received as `(directory, form ID)`.
     pub location_form_cancels: Vec<(String, String)>,
+    /// MCP server configurations received as `(directory, server name, config)`.
+    pub mcp_add_requests: Vec<(String, String, Value)>,
+    /// MCP server removals received as `(directory, server name)`.
+    pub mcp_remove_requests: Vec<(String, String)>,
     /// Named command executions received.
     pub command_runs: Vec<Value>,
     /// Inbox reads received, in upstream session order.
@@ -1039,6 +1044,8 @@ impl FakeServer {
                 location_form_replies: Vec::new(),
                 form_cancels: Vec::new(),
                 location_form_cancels: Vec::new(),
+                mcp_add_requests: Vec::new(),
+                mcp_remove_requests: Vec::new(),
                 command_runs: Vec::new(),
                 inbox_reads: Vec::new(),
                 message_reads: Vec::new(),
@@ -1123,6 +1130,10 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route("/api/agent", get(list_agents))
         .route("/api/command", get(list_commands))
         .route("/api/mcp", get(list_mcp))
+        .route(
+            "/api/experimental/mcp/{server}",
+            put(add_mcp_server).delete(remove_mcp_server),
+        )
         .route("/api/form", get(list_location_forms))
         .route("/api/session", get(list_sessions).post(create_session))
         .route("/api/project", get(list_projects_route))
@@ -1215,7 +1226,7 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         )
         .route(
             "/api/session/{session_id}/form/{form_id}",
-            delete(cancel_form),
+            get(get_form).delete(cancel_form),
         )
         .route("/api/session/{session_id}/inbox", get(list_inbox))
         .route(
@@ -3171,6 +3182,76 @@ async fn list_mcp(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct McpAddBody {
+    config: Value,
+}
+
+async fn add_mcp_server(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(server_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<McpAddBody>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let mut state = delay_and_relock(&shared, state).await;
+    let directory = query
+        .get("location[directory]")
+        .or_else(|| query.get("location%5Bdirectory%5D"))
+        .cloned()
+        .unwrap_or_default();
+    state
+        .mcp_add_requests
+        .push((directory, server_name.clone(), body.config));
+    // The real route replaces an entry with the same name and connects it.
+    state
+        .config
+        .mcp_servers
+        .retain(|server| server.get("name").and_then(Value::as_str) != Some(server_name.as_str()));
+    state.config.mcp_servers.push(json!({
+        "name": server_name,
+        "status": {"status": "connected"},
+    }));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn remove_mcp_server(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(server_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let mut state = delay_and_relock(&shared, state).await;
+    let directory = query
+        .get("location[directory]")
+        .or_else(|| query.get("location%5Bdirectory%5D"))
+        .cloned()
+        .unwrap_or_default();
+    state
+        .mcp_remove_requests
+        .push((directory, server_name.clone()));
+    let Some(index) = state.config.mcp_servers.iter().position(|server| {
+        server.get("name").and_then(Value::as_str) == Some(server_name.as_str())
+    }) else {
+        let body = json!({
+            "_tag": "McpServerNotFoundError",
+            "server": server_name,
+            "message": format!("McpServerNotFoundError: {server_name}"),
+        });
+        return (StatusCode::NOT_FOUND, Json(body)).into_response();
+    };
+    state.config.mcp_servers.remove(index);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn list_location_forms(
     State((shared, _)): State<(FakeServerState, SocketAddr)>,
     headers: HeaderMap,
@@ -3224,6 +3305,32 @@ async fn list_forms(
         .cloned()
         .unwrap_or_default();
     Json(json!({ "data": items })).into_response()
+}
+
+async fn get_form(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path((session_id, form_id)): Path<(String, String)>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let state = delay_and_relock(&shared, state).await;
+    if let Some(&status) = state.config.forms_failures.get(&session_id) {
+        return scripted_failure(status);
+    }
+    let form = state
+        .config
+        .forms
+        .get(&session_id)
+        .into_iter()
+        .flatten()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(form_id.as_str()));
+    match form {
+        Some(form) => Json(json!({ "data": form })).into_response(),
+        None => not_found("FormNotFoundError", "id", &form_id, &session_id),
+    }
 }
 
 #[derive(Deserialize)]

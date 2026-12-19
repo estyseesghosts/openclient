@@ -817,6 +817,8 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Commands
             | domain::Feature::Mcp
             | domain::Feature::McpResources
+            | domain::Feature::McpMutation
+            | domain::Feature::FormGet
             | domain::Feature::Skills
             | domain::Feature::SideQuestions
             | domain::Feature::ReadReceipts
@@ -1061,6 +1063,24 @@ impl domain::CatalogBackend for OpenCodeConnection {
             Ok(catalog::mcp_resource_catalog(&value))
         })
     }
+    fn add_mcp_server<'a>(
+        &'a self,
+        directory: &'a str,
+        config: &'a domain::McpServerConfig,
+    ) -> Pending<'a, ()> {
+        let wire = match catalog::mcp_config(config) {
+            Ok(wire) => wire,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        unit(Box::pin(self.client.add_mcp_server(
+            directory,
+            &config.name,
+            wire,
+        )))
+    }
+    fn remove_mcp_server<'a>(&'a self, directory: &'a str, name: &'a str) -> Pending<'a, ()> {
+        unit(Box::pin(self.client.remove_mcp_server(directory, name)))
+    }
     fn skills<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::SkillSummary>> {
         call(self.client.list_skills(directory), |values| {
             Ok(values.iter().map(catalog::skill_summary).collect())
@@ -1101,6 +1121,15 @@ impl domain::InteractionBackend for OpenCodeConnection {
     fn forms<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<domain::FormInfo>> {
         call(self.client.list_forms(session), |values| {
             Ok(values.iter().map(interactions::form_info).collect())
+        })
+    }
+    fn form<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        form: &'a FormId,
+    ) -> Pending<'a, domain::FormInfo> {
+        call(self.client.get_form(session, form), |value| {
+            Ok(interactions::form_info(&value))
         })
     }
     fn reply_form<'a>(

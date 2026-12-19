@@ -36,6 +36,7 @@ use crate::interactions::PermissionRequest;
 use crate::models::AgentInfo;
 use crate::models::CommandInfo;
 use crate::models::McpResourceCatalog;
+use crate::models::McpServerConfig;
 use crate::models::McpServerInfo;
 use crate::models::ModelInfo;
 use crate::models::ModelRef;
@@ -699,6 +700,22 @@ pub trait CatalogBackend: Send + Sync {
     fn mcp_resources<'a>(&'a self, _directory: &'a str) -> Pending<'a, McpResourceCatalog> {
         unsupported("MCP resources")
     }
+    /// Installs or replaces one MCP server at a location. A server with an
+    /// existing name is updated, since the wire has one operation for both.
+    ///
+    /// An adapter that cannot mutate without provider authentication refuses a
+    /// server requiring OAuth before sending anything.
+    fn add_mcp_server<'a>(
+        &'a self,
+        _directory: &'a str,
+        _config: &'a McpServerConfig,
+    ) -> Pending<'a, ()> {
+        unsupported("MCP server mutation")
+    }
+    /// Removes one MCP server from a location's runtime set.
+    fn remove_mcp_server<'a>(&'a self, _directory: &'a str, _name: &'a str) -> Pending<'a, ()> {
+        unsupported("MCP server mutation")
+    }
     /// Published skills, without their file bodies.
     fn skills<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<SkillSummary>> {
         unsupported("skills")
@@ -723,6 +740,10 @@ pub trait InteractionBackend: Send + Sync {
     /// A session's forms.
     fn forms<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, Vec<FormInfo>> {
         unsupported("forms")
+    }
+    /// One session form by identity, as the server currently reports it.
+    fn form<'a>(&'a self, _session: &'a SessionKey, _form: &'a FormId) -> Pending<'a, FormInfo> {
+        unsupported("one form")
     }
     /// Answers a session form.
     fn reply_form<'a>(
@@ -1156,7 +1177,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 38] = [
+pub const FEATURES: [Feature; 40] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1195,6 +1216,8 @@ pub const FEATURES: [Feature; 38] = [
     Feature::Worktrees,
     Feature::McpResources,
     Feature::VcsRead,
+    Feature::McpMutation,
+    Feature::FormGet,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1284,6 +1307,11 @@ pub enum Feature {
     /// Repository state, branches and diffs at one location, as reported by
     /// InspectionBackend's VCS reads.
     VcsRead,
+    /// Adding, replacing and removing MCP servers, as done by
+    /// CatalogBackend::add_mcp_server and CatalogBackend::remove_mcp_server.
+    McpMutation,
+    /// Reading one form by identity, as done by InteractionBackend::form.
+    FormGet,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1494,7 +1522,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 38 features in FEATURES names its backing sub-backend
+    /// the 40 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1506,7 +1534,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 34] = [
+        let backed: [(Feature, bool); 36] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1541,6 +1569,8 @@ pub trait Connection: SessionBackend {
             (Feature::Projects, inspection),
             (Feature::Worktrees, inspection),
             (Feature::VcsRead, inspection),
+            (Feature::McpMutation, catalogs),
+            (Feature::FormGet, interactions),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2196,7 +2226,9 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::Skills));
         assert!(super::FEATURES.contains(&Feature::ShellInventory));
         assert!(super::FEATURES.contains(&Feature::VcsRead));
-        assert_eq!(super::FEATURES.len(), 38);
+        assert!(super::FEATURES.contains(&Feature::McpMutation));
+        assert!(super::FEATURES.contains(&Feature::FormGet));
+        assert_eq!(super::FEATURES.len(), 40);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2244,6 +2276,8 @@ mod tests {
             Feature::Worktrees,
             Feature::McpResources,
             Feature::VcsRead,
+            Feature::McpMutation,
+            Feature::FormGet,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

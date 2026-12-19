@@ -161,6 +161,16 @@ pub const OPERATIONS: &[Operation] = &[
         "/api/experimental/usage/limits",
     ),
     operation("mcp.resource.catalog", "GET", "/api/mcp/resource"),
+    operation(
+        "experimental.mcp.add",
+        "PUT",
+        "/api/experimental/mcp/{server}",
+    ),
+    operation(
+        "experimental.mcp.remove",
+        "DELETE",
+        "/api/experimental/mcp/{server}",
+    ),
     operation("skill.list", "GET", "/api/skill"),
     operation("agent.get", "GET", "/api/agent/{agentID}"),
     operation("worktree.list", "GET", "/api/worktree"),
@@ -215,6 +225,11 @@ pub const OPERATIONS: &[Operation] = &[
         "/api/session/{sessionID}/permission/{requestID}/reply",
     ),
     operation("session.form.list", "GET", "/api/session/{sessionID}/form"),
+    operation(
+        "session.form.get",
+        "GET",
+        "/api/session/{sessionID}/form/{formID}",
+    ),
     operation(
         "session.form.reply",
         "POST",

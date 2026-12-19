@@ -34,6 +34,8 @@ use protocol_v2::InboxUser;
 use protocol_v2::IntegrationSummary;
 use protocol_v2::LocationEnvelope;
 use protocol_v2::LocationPublicInfo;
+use protocol_v2::McpAddRequest;
+use protocol_v2::McpConfig;
 use protocol_v2::McpResourceCatalog;
 use protocol_v2::McpServerInfo;
 use protocol_v2::Message;
@@ -545,6 +547,43 @@ impl OpenCodeClient {
         let request = self.request("mcp.list", &[], &query)?;
         let envelope: DataEnvelope<Vec<McpServerInfo>> = self.send_json(request).await?;
         Ok(envelope.data)
+    }
+
+    /// Installs or replaces one MCP server at a location.
+    ///
+    /// The route connects the server immediately. There is no separate update
+    /// operation: a server with an existing name replaces the old entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
+    pub async fn add_mcp_server(
+        &self,
+        directory: &str,
+        name: &str,
+        config: McpConfig,
+    ) -> Result<(), TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("experimental.mcp.add", &[("server", name)], &query)?;
+        self.send_empty(request.json(&McpAddRequest { config }))
+            .await
+    }
+
+    /// Removes one MCP server from a location's runtime set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
+    pub async fn remove_mcp_server(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<(), TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("experimental.mcp.remove", &[("server", name)], &query)?;
+        self.send_empty(request).await
     }
 
     /// Reads one provider's display-safe availability at a location.
@@ -1841,6 +1880,34 @@ impl OpenCodeClient {
             &[],
         )?;
         let envelope: ItemsEnvelope<FormInfo> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Reads one session form by identity.
+    ///
+    /// The server answers a form outside this session as not found, so the
+    /// session and form are always sent together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the key belongs to another server, or the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, the
+    /// response exceeds the size limit, or the body does not match the pinned v2 contract.
+    pub async fn get_form(
+        &self,
+        key: &SessionKey,
+        form_id: &identity::FormId,
+    ) -> Result<FormInfo, TransportError> {
+        self.ensure_session(key)?;
+        let request = self.request(
+            "session.form.get",
+            &[
+                ("sessionID", key.session().as_str()),
+                ("formID", form_id.as_str()),
+            ],
+            &[],
+        )?;
+        let envelope: DataEnvelope<FormInfo> = self.send_json(request).await?;
         Ok(envelope.data)
     }
 

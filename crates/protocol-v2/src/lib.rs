@@ -107,6 +107,11 @@ pub use location::LocationRef;
     reason = "the re-export keeps the deprecated hint public for existing callers"
 )]
 pub use looks_compatible::looks_compatible;
+pub use mcp::McpAddRequest;
+pub use mcp::McpConfig;
+pub use mcp::McpLocalConfig;
+pub use mcp::McpOAuth;
+pub use mcp::McpRemoteConfig;
 pub use mcp::McpServerInfo;
 pub use mcp::McpStatus;
 pub use message::AssistantMessage;

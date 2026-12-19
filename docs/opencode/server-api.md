@@ -53,6 +53,25 @@
 
 The spec also includes message list, form answer/cancel, permission answer, project/model/agent catalogs and plugin RPC. **Before implementing, generate their exact method/path/body/response mapping from the pinned OpenAPI** and store it in a machine-readable test matrix; this table is a development map, not a full endpoint catalog. Do not invent an endpoint from a method name.
 
+MCP server mutation uses two pinned experimental routes. `PUT
+/api/experimental/mcp/{server}` (`experimental.mcp.add`) installs a server or
+replaces the one with the same name, connecting it immediately; there is no
+separate update route. `DELETE /api/experimental/mcp/{server}`
+(`experimental.mcp.remove`) stops it and drops it from the runtime set until
+restart. `McpConfig` follows the pinned `Mcp.LocalConfigEncoded` and
+`Mcp.RemoteConfigEncoded` shapes and keeps every field it does not name.
+
+Only non-OAuth servers may be mutated. A remote configuration whose `oauth`
+field carries an object is refused before any request is sent. Provider
+authentication and credentialing are not part of this client. An absent
+`oauth` field is not a promise that the server will never ask for
+authentication: a server that does reports `NeedsAuth` from `mcp.list` and is
+left alone.
+
+`session.form.get` (`GET /api/session/{sessionID}/form/{formID}`) is a
+read-only form detail. It decodes to the same `FormInfo` as the list; the
+detail's `state` is not projected.
+
 ## Request routing and serialization
 
 ```rust

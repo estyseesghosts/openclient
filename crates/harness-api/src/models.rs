@@ -1,6 +1,7 @@
 //! Catalog entries a client offers for selection: models, agents, commands and
 //! tool servers. Adapters translate their harness's listings into these.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::Deserialize;
@@ -289,6 +290,65 @@ impl McpStatus {
     pub const fn is_connected(&self) -> bool {
         matches!(self, Self::Connected)
     }
+}
+
+/// One MCP server to install or replace at a location.
+///
+/// Installing a server with an existing name updates it: the wire has one
+/// operation for both. A remote server that requires OAuth is refused by the
+/// adapter before any request, because provider authentication and
+/// credentialing are outside this contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpServerConfig {
+    /// Server name, used as the tool-name prefix.
+    pub name: String,
+    /// Whether the server starts disabled.
+    pub disabled: bool,
+    /// How the server is launched or reached.
+    pub transport: McpTransport,
+}
+
+/// How an MCP server is reached.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum McpTransport {
+    /// A process the harness launches (stdio).
+    Local(McpLocalTransport),
+    /// An HTTP endpoint.
+    Remote(McpRemoteTransport),
+}
+
+/// A locally launched MCP server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpLocalTransport {
+    /// Executable and arguments.
+    pub command: Vec<String>,
+    /// Working directory, when one is required.
+    pub cwd: Option<String>,
+    /// Extra environment variables.
+    pub environment: BTreeMap<String, String>,
+}
+
+/// A remote MCP server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpRemoteTransport {
+    /// Endpoint URL.
+    pub url: String,
+    /// Extra request headers.
+    pub headers: BTreeMap<String, String>,
+    /// OAuth declaration.
+    pub auth: McpAuth,
+}
+
+/// OAuth declaration for a remote MCP server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpAuth {
+    /// No OAuth field is sent.
+    Unspecified,
+    /// OAuth is explicitly disabled.
+    Disabled,
+    /// OAuth is required. A mutation carrying this is refused before any
+    /// request is sent.
+    Required,
 }
 
 #[cfg(test)]

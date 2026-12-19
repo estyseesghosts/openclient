@@ -1,5 +1,7 @@
 //! Translation between OpenCode catalog DTOs and the neutral catalog types.
 
+use std::collections::BTreeMap;
+
 use harness_api as domain;
 use protocol_v2 as wire;
 
@@ -137,8 +139,55 @@ pub fn mcp_server(value: &wire::McpServerInfo) -> domain::McpServerInfo {
     }
 }
 
+/// Translates one MCP server configuration for `experimental.mcp.add`.
+///
+/// A remote server that requires OAuth is refused here, before any request:
+/// provider authentication and credentialing are outside this contract.
+///
+/// # Errors
+///
+/// Returns an `InvalidRequest` error when the remote configuration requires
+/// OAuth.
+pub(crate) fn mcp_config(
+    config: &domain::McpServerConfig,
+) -> Result<wire::McpConfig, domain::BackendError> {
+    let disabled = config.disabled.then_some(true);
+    match &config.transport {
+        domain::McpTransport::Local(local) => Ok(wire::McpConfig::Local(wire::McpLocalConfig {
+            command: local.command.clone(),
+            cwd: local.cwd.clone(),
+            environment: local.environment.clone(),
+            disabled,
+            extra: BTreeMap::new(),
+        })),
+        domain::McpTransport::Remote(remote) => {
+            let oauth = match remote.auth {
+                domain::McpAuth::Unspecified => None,
+                domain::McpAuth::Disabled => Some(wire::McpOAuth::Disabled(false)),
+                domain::McpAuth::Required => {
+                    return Err(domain::BackendError::new(
+                        domain::ErrorKind::InvalidRequest,
+                        format!(
+                            "MCP server {} requires OAuth; provider authentication is not part of this operation",
+                            config.name
+                        ),
+                    ));
+                }
+            };
+            Ok(wire::McpConfig::Remote(wire::McpRemoteConfig {
+                url: remote.url.clone(),
+                headers: remote.headers.clone(),
+                oauth,
+                disabled,
+                extra: BTreeMap::new(),
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::mcp_config;
     use super::mcp_resource_catalog;
 
     #[test]
@@ -166,5 +215,67 @@ mod tests {
         assert!(empty.is_empty());
         assert!(empty.resources.is_empty());
         assert!(empty.templates.is_empty());
+    }
+
+    fn server(name: &str, transport: harness_api::McpTransport) -> harness_api::McpServerConfig {
+        harness_api::McpServerConfig {
+            name: name.to_owned(),
+            disabled: false,
+            transport,
+        }
+    }
+
+    #[test]
+    fn local_and_unauthenticated_remote_configurations_map_to_the_pinned_shape() {
+        let local = server(
+            "files",
+            harness_api::McpTransport::Local(harness_api::McpLocalTransport {
+                command: vec!["node".into(), "server.js".into()],
+                cwd: Some("/srv/mcp".into()),
+                environment: std::collections::BTreeMap::from([("A".into(), "1".into())]),
+            }),
+        );
+        let wire = mcp_config(&local).expect("local configuration maps");
+        let protocol_v2::McpConfig::Local(wire) = wire else {
+            panic!("a local transport must map to a local configuration");
+        };
+        assert_eq!(wire.command, ["node", "server.js"]);
+        assert_eq!(wire.cwd.as_deref(), Some("/srv/mcp"));
+        assert_eq!(wire.environment["A"], "1");
+        assert_eq!(wire.disabled, None);
+
+        let remote = server(
+            "remote",
+            harness_api::McpTransport::Remote(harness_api::McpRemoteTransport {
+                url: "https://mcp.example.test".into(),
+                headers: std::collections::BTreeMap::new(),
+                auth: harness_api::McpAuth::Disabled,
+            }),
+        );
+        let wire = mcp_config(&remote).expect("an OAuth opt-out maps");
+        let protocol_v2::McpConfig::Remote(wire) = wire else {
+            panic!("a remote transport must map to a remote configuration");
+        };
+        assert_eq!(
+            wire.oauth,
+            Some(protocol_v2::McpOAuth::Disabled(false)),
+            "an explicit opt-out is sent, not dropped"
+        );
+    }
+
+    #[test]
+    fn a_remote_oauth_requirement_is_refused_before_it_becomes_wire() {
+        let remote = server(
+            "remote",
+            harness_api::McpTransport::Remote(harness_api::McpRemoteTransport {
+                url: "https://mcp.example.test".into(),
+                headers: std::collections::BTreeMap::new(),
+                auth: harness_api::McpAuth::Required,
+            }),
+        );
+        let error = mcp_config(&remote).expect_err("OAuth mutation is refused");
+        assert_eq!(error.kind, harness_api::ErrorKind::InvalidRequest);
+        assert!(error.message.contains("OAuth"), "{error}");
+        assert!(error.message.contains("remote"), "{error}");
     }
 }

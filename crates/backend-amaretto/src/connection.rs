@@ -2439,6 +2439,12 @@ impl Connection for AmarettoConnection {
         // same deferred semantics as agent switching: the daemon
         // records the selection and the core applies it with the
         // next user message.
+        // MCP mutation and single-form reads are OpenCode-only
+        // capabilities: amaretto exposes neither, so they stay
+        // unadvertised.
+        if matches!(feature, Feature::McpMutation | Feature::FormGet) {
+            return false;
+        }
         matches!(
             feature,
             Feature::Models

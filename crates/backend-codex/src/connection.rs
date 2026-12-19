@@ -1148,6 +1148,12 @@ impl domain::Connection for CodexConnection {
                 _ => false,
             });
         }
+        // MCP mutation and single-form reads are OpenCode-only
+        // capabilities: Codex exposes neither route, so they stay
+        // unadvertised.
+        if matches!(feature, Feature::McpMutation | Feature::FormGet) {
+            return false;
+        }
         matches!(
             feature,
             Feature::SessionEditing

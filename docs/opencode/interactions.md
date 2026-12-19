@@ -56,3 +56,7 @@ choices submit the declared value, and custom choices can submit user text.
 Forms requiring an external acknowledgment must be completed in the upstream
 client. The shared client can cancel them through its existing form operation.
 
+Reading one form uses `session.form.get`, exposed as
+`InteractionBackend::form` under `Feature::FormGet`. It is read-only: the
+client never creates a form, and the detail's `state` is not projected yet.
+
