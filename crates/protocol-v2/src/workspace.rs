@@ -4,8 +4,11 @@
 //! never used as identity, and a server-reported path is kept in the server's
 //! own spelling rather than interpreted on the client's operating system.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 /// Server-reported project timestamps.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -19,7 +22,10 @@ pub struct ProjectTime {
 }
 
 /// One authoritative project record.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+///
+/// Equality is structural but not total: a preserved unknown field may hold a
+/// JSON number, which has no `Eq` implementation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ProjectInfo {
     /// Server-owned project identity.
     pub id: String,
@@ -30,6 +36,10 @@ pub struct ProjectInfo {
     pub name: Option<String>,
     /// Server-reported timestamps.
     pub time: ProjectTime,
+    /// Fields this build does not name, preserved exactly as reported so a
+    /// newer server field survives a decode and re-encode.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// The project a validated location belongs to.
@@ -76,6 +86,22 @@ mod tests {
         assert_eq!(project.id, "prj_1");
         assert_eq!(project.canonical, "C:/Work/Repo");
         assert_eq!(project.name.as_deref(), Some("Repo"));
+        assert_eq!(
+            project.extra["sandboxes"],
+            serde_json::json!([]),
+            "an unnamed field is preserved, not dropped"
+        );
+    }
+
+    #[test]
+    fn a_project_without_unknown_fields_has_an_empty_extra_map() {
+        let raw = br#"{
+            "id": "prj_1", "canonical": "/srv/repo",
+            "time": {"created": 1, "updated": 2, "active": 3}
+        }"#;
+        let project: ProjectInfo = serde_json::from_slice(raw).expect("project");
+        assert!(project.extra.is_empty());
+        assert_eq!(project.name, None);
     }
 
     #[test]

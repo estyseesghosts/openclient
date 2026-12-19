@@ -103,6 +103,8 @@ pub struct FakeConfig {
     pub models: Vec<Value>,
     /// Agent catalog returned by `GET /api/agent`.
     pub agents: Vec<Value>,
+    /// Project records returned by `GET /api/project`.
+    pub projects: Vec<Value>,
     /// Server-reported diffs keyed by session ID or `sessionID:fromMessageID`.
     pub diffs: HashMap<String, Vec<Value>>,
     /// If set, a diff read answers with this HTTP status.
@@ -245,6 +247,10 @@ impl Default for FakeConfig {
             inbox: HashMap::new(),
             models: Vec::new(),
             agents: Vec::new(),
+            projects: vec![json!({
+                "id": "prj_shared", "canonical": "C:/Work/repo", "name": "Repo",
+                "time": {"created": 1, "updated": 2, "active": 3}, "sandboxes": []
+            })],
             diffs: HashMap::new(),
             diffs_failure: None,
             commands: Vec::new(),
@@ -2285,11 +2291,7 @@ async fn list_projects_route(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    Json(json!([{
-        "id": "prj_shared", "canonical": "C:/Work/repo", "name": "Repo",
-        "time": {"created": 1, "updated": 2, "active": 3}, "sandboxes": []
-    }]))
-    .into_response()
+    Json(state.config.projects.clone()).into_response()
 }
 
 async fn get_location(
@@ -3803,6 +3805,40 @@ mod tests {
             .await
             .expect("response body reads");
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn project_inventory_returns_the_configured_projects() {
+        let config = FakeConfig {
+            projects: vec![
+                serde_json::json!({
+                    "id": "prj_a", "canonical": "/work/a", "name": "A",
+                    "time": {"created": 1, "updated": 2, "active": 3},
+                    "futureField": true
+                }),
+                serde_json::json!({
+                    "id": "prj_b", "canonical": "/work/b",
+                    "time": {"created": 4, "updated": 5, "active": 6}
+                }),
+            ],
+            ..FakeConfig::default()
+        };
+        let server = super::FakeServer::start(config)
+            .await
+            .expect("fake server starts");
+        let response = super::list_projects_route(
+            axum::extract::State((server.state(), server.address())),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("project body");
+        let projects = body.as_array().expect("project array");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0]["id"], "prj_a");
+        assert_eq!(projects[0]["futureField"], serde_json::json!(true));
+        assert_eq!(projects[1]["id"], "prj_b");
     }
 
     #[tokio::test]

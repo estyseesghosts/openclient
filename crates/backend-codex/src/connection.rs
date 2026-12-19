@@ -1376,5 +1376,6 @@ mod tests {
         // adding the ruleset feature must not change that report.
         assert!(connection.supports(Feature::PermissionPolicy));
         assert!(!connection.supports(Feature::PermissionRules));
+        assert!(!connection.supports(Feature::Projects));
     }
 }

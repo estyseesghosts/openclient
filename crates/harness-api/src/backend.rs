@@ -40,6 +40,7 @@ use crate::models::ModelInfo;
 use crate::models::ModelRef;
 use crate::permission_rules::PermissionRuleset;
 use crate::policy::PermissionPolicy;
+use crate::project::ProjectInfo;
 use crate::server_events::ServerEvent;
 use crate::session_values::Delivery;
 use crate::session_values::FileDiff;
@@ -987,6 +988,15 @@ pub trait InspectionBackend: Send + Sync {
     ) -> Pending<'a, FsFileContent> {
         unsupported("file read")
     }
+    /// Lists the server's authoritative projects, including those without
+    /// sessions.
+    ///
+    /// Identity is the server's own project id. An adapter must not infer
+    /// groups from session directories. An empty list is a server with no
+    /// projects, distinct from the unsupported default.
+    fn projects(&self) -> Pending<'_, Vec<ProjectInfo>> {
+        unsupported("projects")
+    }
     /// The session's goal.
     fn goal<'a>(
         &'a self,
@@ -1052,7 +1062,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 32] = [
+pub const FEATURES: [Feature; 33] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1085,6 +1095,7 @@ pub const FEATURES: [Feature; 32] = [
     Feature::FileUndo,
     Feature::PermissionMode,
     Feature::PermissionRules,
+    Feature::Projects,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1157,6 +1168,9 @@ pub enum Feature {
     /// The permission ruleset applied at one location, as reported by
     /// InspectionBackend::permission_rules.
     PermissionRules,
+    /// The server's authoritative project inventory, as reported by
+    /// InspectionBackend::projects.
+    Projects,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1367,7 +1381,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 32 features in FEATURES names its backing sub-backend
+    /// the 33 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1379,7 +1393,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 28] = [
+        let backed: [(Feature, bool); 29] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1408,6 +1422,7 @@ pub trait Connection: SessionBackend {
             (Feature::FileSearch, inspection),
             (Feature::FileList, inspection),
             (Feature::FileRead, inspection),
+            (Feature::Projects, inspection),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2032,7 +2047,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::PermissionRules));
         assert!(super::FEATURES.contains(&Feature::FileList));
         assert!(super::FEATURES.contains(&Feature::FileRead));
-        assert_eq!(super::FEATURES.len(), 32);
+        assert!(super::FEATURES.contains(&Feature::Projects));
+        assert_eq!(super::FEATURES.len(), 33);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2074,6 +2090,7 @@ mod tests {
             Feature::FileUndo,
             Feature::PermissionMode,
             Feature::PermissionRules,
+            Feature::Projects,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

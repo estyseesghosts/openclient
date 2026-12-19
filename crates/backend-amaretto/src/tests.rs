@@ -62,6 +62,7 @@ async fn connect_handshakes_and_info_reports_the_daemon() {
     assert!(connection.supports(Feature::FileSearch));
     assert!(connection.supports(Feature::ModelSelection));
     assert!(!connection.supports(Feature::UsageLimits));
+    assert!(!connection.supports(Feature::Projects));
     assert!(connection.supports(Feature::Fork));
     assert!(connection.supports(Feature::Compaction));
     assert!(connection.supports(Feature::Diff));

@@ -55,20 +55,19 @@ pub enum Capability {
     Ready,
 }
 
-/// The capability masks hold one bit per [`Feature`] in a `u32`. Adding a
-/// variant past the thirty-second would shift by thirty-two or more, which
+/// The capability masks hold one bit per [`Feature`] in a `u64`. Adding a
+/// variant past the sixty-fourth would shift by sixty-four or more, which
 /// panics in debug builds and aliases silently in release ones, so the count
-/// is a compile-time obligation here rather than a runtime surprise. Exactly
-/// thirty-two variants still fit: their discriminants run from zero to
-/// thirty-one.
+/// is a compile-time obligation here rather than a runtime surprise. The
+/// masks were widened from `u32` when the thirty-third feature arrived.
 const _: () = assert!(
-    harness_api::FEATURES.len() <= u32::BITS as usize,
-    "capability bitmask overflow: Feature variants must fit in a u32 mask"
+    harness_api::FEATURES.len() <= u64::BITS as usize,
+    "capability bitmask overflow: Feature variants must fit in a u64 mask"
 );
 
 /// The bit for one feature, or zero when the discriminant no longer fits.
-const fn feature_bit(feature: Feature) -> u32 {
-    match 1_u32.checked_shl(feature as u32) {
+const fn feature_bit(feature: Feature) -> u64 {
+    match 1_u64.checked_shl(feature as u32) {
         Some(bit) => bit,
         None => 0,
     }
@@ -92,8 +91,8 @@ impl Capability {
 /// guess: it is recorded only after the operation returned a usable result.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Capabilities {
-    supported: u32,
-    proven: u32,
+    supported: u64,
+    proven: u64,
     online: bool,
 }
 
@@ -129,7 +128,7 @@ impl Capabilities {
     }
 }
 
-fn set_bit(mask: &mut u32, feature: Feature, value: bool) {
+fn set_bit(mask: &mut u64, feature: Feature, value: bool) {
     let bit = feature_bit(feature);
     if value {
         *mask |= bit;

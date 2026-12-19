@@ -17,6 +17,7 @@ use identity::MessageId;
 use identity::MessageKey;
 use identity::OperationTarget;
 use identity::PermissionId;
+use identity::ProjectId;
 use identity::ServerId;
 use identity::SessionKey;
 use transport::ClientLimits;
@@ -168,6 +169,22 @@ fn fs_file_content(file: transport::FileBytes) -> domain::FsFileContent {
         bytes: file.bytes,
         content_type: file.content_type,
     }
+}
+
+fn project_info(info: protocol_v2::ProjectInfo) -> Result<domain::ProjectInfo, BackendError> {
+    let id = ProjectId::try_new(&info.id)
+        .map_err(|error| BackendError::decode(format!("invalid project id: {error}")))?;
+    Ok(domain::ProjectInfo {
+        id,
+        canonical: info.canonical,
+        name: info.name,
+        time: domain::ProjectTime {
+            created_ms: info.time.created,
+            updated_ms: info.time.updated,
+            active_ms: info.time.active,
+        },
+        extra: info.extra,
+    })
 }
 
 fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
@@ -739,7 +756,8 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::FileList
             | domain::Feature::FileRead
             | domain::Feature::UsageLimits
-            | domain::Feature::Goals => true,
+            | domain::Feature::Goals
+            | domain::Feature::Projects => true,
             domain::Feature::HistoryRevert
             | domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
@@ -1190,6 +1208,11 @@ impl domain::InspectionBackend for OpenCodeConnection {
     ) -> Pending<'a, domain::FsFileContent> {
         call(self.client.read_file(directory, path, max_bytes), |file| {
             Ok(fs_file_content(file))
+        })
+    }
+    fn projects(&self) -> Pending<'_, Vec<domain::ProjectInfo>> {
+        call(self.client.list_projects(), |projects| {
+            projects.into_iter().map(project_info).collect()
         })
     }
     fn goal<'a>(

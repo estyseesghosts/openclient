@@ -186,6 +186,11 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
         first_ready.capabilities.state(Feature::Compaction),
         Capability::Unsupported
     );
+    assert_ne!(
+        first_ready.capabilities.state(Feature::Projects),
+        Capability::Unsupported,
+        "OpenCode's project inventory is advertised through the capability mask"
+    );
     // Each server publishes the prompt policy its own harness reported:
     // OpenCode's URI dialect and staged rewind for the fake OpenCode
     // servers, and the minimal fake's fail-closed default below.
