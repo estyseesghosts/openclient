@@ -26,6 +26,7 @@ mod review;
 mod rpc;
 mod socket;
 mod state;
+mod turn_diffs;
 mod version;
 mod wire;
 

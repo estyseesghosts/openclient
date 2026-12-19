@@ -84,6 +84,29 @@ local storage. Servers with their own inbox refuse it.
 from live events. Codex does not keep them in history, so they are absent after
 a reconnect. A diff describes file changes; nothing here applies or undoes it.
 
+`ServerHandle::session_diff` answers `Feature::Diff`. Codex has no session-diff
+method, so the adapter builds the answer from what it already reads: the
+`fileChange` items of every turn, and the daemon's own `turn/diff/updated`
+aggregate when one arrives. Both reports are kept per turn, bounded to the
+newest 256 turns and roughly 4 MiB of patch text per connection, so a selected
+earlier turn shows its own changes instead of the latest turn's. The live
+aggregate wins over the item report for its turn. An empty aggregate is a real
+empty answer; a turn that has reported nothing is refused, never answered as
+empty. A file changed in several turns keeps one row whose patches follow one
+another and whose counts add up, because the row is a patch sequence, not a
+re-derived unified diff.
+
+A message identity is `{turn}:{item}` in this adapter, so `from` and `to`
+select turns by that prefix and `None` means the oldest or newest retained
+turn. A message outside the retained window is refused rather than mapped to a
+nearby turn. A requested `context` is refused too: Codex renders each patch
+itself, and the adapter cannot re-cut it to a requested context.
+
+The diff surface is the core turn and item contract, which the recorded 0.168.0,
+0.173.0 and 0.179.0 comparisons leave unchanged. The 0.166.0 profile marks only
+goals and review unavailable, so every accepted release advertises the diff;
+an unverified release is not gated on the optional goal or review probes.
+
 ## Permission policy
 
 `ServerHandle::permission_policy` reads Codex's own `config/read` at a location
@@ -183,10 +206,10 @@ guess. An unverified release is not probed for it yet.
 ## Not offered
 
 This adapter does not map agents, server commands, shell, staged rewind,
-session diffs, background jobs, MCP mutation or connection, read receipts,
-side questions or location forms. Some of these exist in Codex's protocol,
-for example shell as `thread/shellCommand` and `command/exec`; they are simply
-not wired here. Commands that need one are refused and keep the draft.
+background jobs, MCP mutation or connection, read receipts, side questions
+or location forms. Some of these exist in Codex's protocol, for example
+shell as `thread/shellCommand` and `command/exec`; they are simply not wired
+here. Commands that need one are refused and keep the draft.
 
 Moving a session to another project directory is refused too. Codex has no
 move route, so the `SessionEditing` feature covers only renaming, archiving

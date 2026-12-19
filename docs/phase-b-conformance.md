@@ -16,7 +16,9 @@
 | Account usage limits | no | when reported |
 | Turn plan and diff | no | live events only |
 | Agents, server commands, shell, jobs | yes | no |
-| Session diff, goals, MCP status | yes | no |
+| Session diff | yes | yes, from retained turns |
+| Goals | yes | yes, per profile |
+| MCP status | yes | no |
 | Read receipts, side questions, location forms | yes | no |
 
 ## Supported versions
@@ -38,7 +40,7 @@ Paths are under `core/`. "Fake" means the scripted child or service.
 | Reconnect after a crash, equal IDs across harnesses | `conformance.rs` | `conformance.rs`, `crates/runtime/tests` |
 | Approval, steer, interrupt, crash, stale target | `adapter.rs` | `crates/runtime/tests`, `tools/core-consumer` |
 | Durable queue and restart | `tools/fake-codex/tests/queue.rs` | server inbox, `tools/core-consumer` |
-| Revert, usage, plan and diff | `adapter.rs` | `history_revert.rs` (conversation revert and staged file rewind kept separate) |
+| Revert, usage, plan and diff | `adapter.rs` (per-turn aggregation, live update, empty versus missing, context refusal) | `history_revert.rs` (conversation revert and staged file rewind kept separate) |
 | File references | `crates/backend-codex/src/file_uri.rs` | `client-core` tests |
 | Readiness and ownership | `adapter.rs`, `crates/backend-codex` unit tests | `tools/core-consumer` |
 | Renderer independence | `tools/core-consumer/tests/dependency_boundary.rs` | same |

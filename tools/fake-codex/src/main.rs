@@ -3,8 +3,9 @@
 //!
 //! A turn echoes its input. These words change it: `ASK` requests a command
 //! approval, `SLOW` leaves the turn running until it is steered or interrupted,
-//! `STRANGE` sends a request no client supports, `PLAN` reports a plan and a diff
-//! and `CRASH` exits.
+//! `STRANGE` sends a request no client supports, `PLAN` reports a plan and a diff,
+//! `EDIT` reports a file change, `LIVEDIFF` sends an aggregated turn diff,
+//! `EMPTYDIFF` reports an empty one and `CRASH` exits.
 //!
 //! `FAKE_CODEX_VERSION`, `FAKE_CODEX_SIGNED_OUT` and
 //! `FAKE_CODEX_CUSTOM_PROVIDER` change the handshake.
@@ -268,6 +269,31 @@ impl Server {
                 notify(
                     "turn/diff/updated",
                     &json!({ "threadId": thread, "turnId": turn_id, "diff": "+one" }),
+                );
+            }
+            if words.contains("EDIT") {
+                // One unique path per turn, so a range test can count turns.
+                let path = format!("src/{turn_id}.rs");
+                let diff = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n");
+                let id = self.id("item");
+                self.add(
+                    thread,
+                    json!({ "type": "fileChange", "id": id, "status": "completed",
+                        "changes": [{ "path": path, "kind": { "type": "update" },
+                            "diff": diff }] }),
+                );
+            }
+            if words.contains("LIVEDIFF") {
+                notify(
+                    "turn/diff/updated",
+                    &json!({ "threadId": thread, "turnId": turn_id,
+                        "diff": "--- a/src/live.rs\n+++ b/src/live.rs\n@@ -1 +1 @@\n-before\n+after\n" }),
+                );
+            }
+            if words.contains("EMPTYDIFF") {
+                notify(
+                    "turn/diff/updated",
+                    &json!({ "threadId": thread, "turnId": turn_id, "diff": "" }),
                 );
             }
             let mut echoed = format!("echo: {words}");

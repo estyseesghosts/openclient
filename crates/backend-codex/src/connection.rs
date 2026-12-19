@@ -36,7 +36,10 @@ use crate::process::CodexSettings;
 use crate::process::Held;
 use crate::rpc::Rpc;
 use crate::state::EventResult;
+use crate::state::Inner;
 use crate::state::Shared;
+use crate::turn_diffs::DiffRangeError;
+use crate::turn_diffs::PageOrder;
 use crate::wire;
 
 pub(crate) const BUDGET: Duration = Duration::from_secs(30);
@@ -218,10 +221,15 @@ impl CodexConnection {
         let status = resumed.thread.status;
         let active = if status == Some(wire::ThreadStatus::Active) {
             match self.turns(thread, 1, None, "desc").await {
-                Ok(page) => page.data.into_iter().next().and_then(|turn| {
-                    (turn.status == wire::TurnStatus::InProgress && !turn.id.is_empty())
-                        .then_some(turn.id)
-                }),
+                Ok(page) => {
+                    if let Some(turn) = page.data.first() {
+                        Self::record_turn(&mut self.shared.lock(), thread, turn, true);
+                    }
+                    page.data.into_iter().next().and_then(|turn| {
+                        (turn.status == wire::TurnStatus::InProgress && !turn.id.is_empty())
+                            .then_some(turn.id)
+                    })
+                }
                 Err(error) if error.kind == ErrorKind::Incompatible => None,
                 Err(error) => return Err(error),
             }
@@ -491,6 +499,14 @@ impl CodexConnection {
             }
             Err(error) => return Err(error),
         };
+        {
+            let mut inner = self.shared.lock();
+            // A page in the requested order keeps the retained turns in
+            // chronological order: an older descending page is prepended.
+            for turn in &turns {
+                Self::record_turn(&mut inner, &thread, turn, descending);
+            }
+        }
         let mut records = Vec::new();
         for turn in turns {
             let mut turn_records = items::turn_records(session, turn);
@@ -519,10 +535,42 @@ impl CodexConnection {
             .cloned()
             .unwrap_or_else(|| json!([]));
         let mut turns: Vec<wire::Turn> = decode(turns)?;
+        {
+            let mut inner = self.shared.lock();
+            if descending {
+                for turn in turns.iter().rev() {
+                    Self::record_turn(&mut inner, thread, turn, true);
+                }
+            } else {
+                for turn in &turns {
+                    Self::record_turn(&mut inner, thread, turn, false);
+                }
+            }
+        }
         if descending {
             turns.reverse();
         }
         Ok(turns)
+    }
+
+    /// Keeps one stored turn's file changes for the session diff.
+    fn record_turn(inner: &mut Inner, thread: &str, turn: &wire::Turn, front: bool) {
+        let report = items::turn_report(turn);
+        // An unfinished turn with nothing yet is missing, not empty.
+        let files = if report.files.is_empty() && !report.complete {
+            None
+        } else {
+            Some(report.files)
+        };
+        inner.thread(thread).diffs.record_history(
+            &turn.id,
+            files,
+            if front {
+                PageOrder::Front
+            } else {
+                PageOrder::Back
+            },
+        );
     }
 
     async fn prompt(
@@ -1096,6 +1144,34 @@ impl domain::InboxBackend for CodexConnection {
 }
 
 impl domain::InspectionBackend for CodexConnection {
+    fn diff<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        from: Option<&'a MessageId>,
+        to: Option<&'a MessageId>,
+        context: Option<u32>,
+    ) -> Pending<'a, Vec<domain::FileDiff>> {
+        Box::pin(async move {
+            let thread = self.own(session)?;
+            if context.is_some() {
+                return Err(BackendError::unsupported(
+                    "a requested diff context; Codex reports each patch as it renders it",
+                ));
+            }
+            let inner = self.shared.lock();
+            let state = inner.threads.get(&thread).ok_or_else(|| {
+                BackendError::new(
+                    ErrorKind::InvalidRequest,
+                    "the session has no read turns to diff",
+                )
+            })?;
+            state
+                .diffs
+                .range(from.map(MessageId::as_str), to.map(MessageId::as_str))
+                .map_err(range_error)
+        })
+    }
+
     fn native_goal<'a>(
         &'a self,
         session: &'a SessionKey,
@@ -1231,6 +1307,7 @@ impl domain::Connection for CodexConnection {
                 | Feature::Interactions
                 | Feature::Compaction
                 | Feature::FileSearch
+                | Feature::Diff
                 | Feature::HistoryRevert
                 | Feature::UsageLimits
                 | Feature::PermissionPolicy
@@ -1416,6 +1493,27 @@ fn limit(kind: &str, window: &Value) -> Option<domain::UsageMeter> {
     })
 }
 
+/// The adapter error for a range the retained turns cannot answer.
+fn range_error(error: DiffRangeError) -> BackendError {
+    match error {
+        DiffRangeError::NoTurns => {
+            BackendError::unsupported("a session diff before any turn was read")
+        }
+        DiffRangeError::UnknownMessage(message) => BackendError::new(
+            ErrorKind::InvalidRequest,
+            format!("no retained turn contains message {message}"),
+        ),
+        DiffRangeError::Reversed => BackendError::new(
+            ErrorKind::InvalidRequest,
+            "the diff range starts after it ends",
+        ),
+        DiffRangeError::Unreported(turn) => BackendError::new(
+            ErrorKind::Incompatible,
+            format!("no diff was reported for turn {turn}"),
+        ),
+    }
+}
+
 /// Fields of `value` that the named keys do not cover.
 fn unknown_fields(value: &Value, known: &[&str]) -> BTreeMap<String, Value> {
     value
@@ -1456,6 +1554,9 @@ mod tests {
         // Codex reports an approval and sandbox policy, not a ruleset;
         // adding the ruleset feature must not change that report.
         assert!(connection.supports(Feature::PermissionPolicy));
+        // The session diff reads retained turns, so it is advertised
+        // wherever history is; it needs no optional release contract.
+        assert!(connection.supports(Feature::Diff));
         assert!(!connection.supports(Feature::PermissionRules));
         assert!(!connection.supports(Feature::Projects));
         assert!(!connection.supports(Feature::ShellInventory));

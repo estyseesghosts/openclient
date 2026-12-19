@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 use crate::rpc::Rpc;
+use crate::turn_diffs::TurnDiffs;
 use crate::wire::Thread;
 use crate::wire::ThreadStatus;
 
@@ -100,6 +101,8 @@ pub(crate) struct ThreadState {
     /// Created here and not yet listed by Codex, which lists a thread only
     /// after its first turn.
     pub provisional: Option<Thread>,
+    /// Bounded per-turn file changes, for the session diff.
+    pub diffs: TurnDiffs,
 }
 
 impl ThreadState {

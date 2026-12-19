@@ -19,6 +19,8 @@ use harness_api::ConversationTime;
 use harness_api::DataValue;
 use harness_api::Diagnostic;
 use harness_api::EntryContent;
+use harness_api::FileDiff;
+use harness_api::FileStatus;
 use harness_api::FinishReason;
 use harness_api::HistoryRecord;
 use harness_api::ItemId;
@@ -213,19 +215,60 @@ fn assistant(native: &str, parts: Vec<ContentPart>, finish: Option<FinishReason>
 
 /// Codex sends bare file text for added and deleted files and a unified patch
 /// for changed ones.
-fn patch(change: FileChange) -> String {
+fn patch(change: &FileChange) -> String {
     let sign = match change.kind {
         ChangeKind::Add => '+',
         ChangeKind::Delete => '-',
-        ChangeKind::Update | ChangeKind::Unknown => return bounded(change.diff),
+        ChangeKind::Update | ChangeKind::Unknown => return bounded(change.diff.clone()),
     };
     let mut patch = String::new();
-    for line in bounded(change.diff).lines() {
+    for line in bounded(change.diff.clone()).lines() {
         patch.push(sign);
         patch.push_str(line);
         patch.push('\n');
     }
     patch
+}
+
+/// One file change as a neutral diff row.
+///
+/// The patch is Codex's own text, made whole for added and deleted files; the
+/// counts are read off it. A change kind this build does not interpret keeps
+/// [`FileStatus::Unknown`], never a guessed `Modified`.
+pub(crate) fn file_diff(change: &FileChange) -> FileDiff {
+    let patch = patch(change);
+    let (additions, deletions) = match change.kind {
+        ChangeKind::Add => (patch.lines().count() as u64, 0),
+        ChangeKind::Delete => (0, patch.lines().count() as u64),
+        ChangeKind::Update | ChangeKind::Unknown => {
+            let mut additions = 0;
+            let mut deletions = 0;
+            for line in patch.lines() {
+                if line.starts_with("+++") || line.starts_with("---") {
+                    continue;
+                }
+                if line.starts_with('+') {
+                    additions += 1;
+                } else if line.starts_with('-') {
+                    deletions += 1;
+                }
+            }
+            (additions, deletions)
+        }
+    };
+    FileDiff {
+        file: change.path.clone(),
+        patch,
+        additions,
+        deletions,
+        status: match change.kind {
+            ChangeKind::Add => FileStatus::Added,
+            ChangeKind::Delete => FileStatus::Deleted,
+            ChangeKind::Update => FileStatus::Modified,
+            ChangeKind::Unknown => FileStatus::Unknown,
+        },
+        more: false,
+    }
 }
 
 fn user_text(content: Vec<UserContent>) -> (String, Vec<DataValue>) {
@@ -334,7 +377,7 @@ pub(crate) fn item_record(session: &SessionKey, turn: &str, raw: Value) -> Optio
                 .enumerate()
                 .map(|(index, change)| {
                     let path = DataValue::Text(change.path.clone());
-                    let diff = DataValue::Text(patch(change));
+                    let diff = DataValue::Text(patch(&change));
                     let state = tool_state(
                         &status,
                         object([("path", path)]),
@@ -467,6 +510,37 @@ pub(crate) fn turn_end(session: &SessionKey, turn: &Turn) -> Option<Conversation
     )
 }
 
+/// What one stored turn reports beyond its transcript rows.
+pub(crate) struct TurnReport {
+    /// File changes of the turn, merged per path.
+    pub files: Vec<FileDiff>,
+    /// Whether the turn has an end, so an empty report means no changes
+    /// rather than no report yet.
+    pub complete: bool,
+}
+
+/// Aggregates a stored turn's file changes and whether it is complete.
+pub(crate) fn turn_report(turn: &Turn) -> TurnReport {
+    let mut files = Vec::new();
+    for raw in &turn.items {
+        if raw.get("type").and_then(Value::as_str) != Some("fileChange") {
+            continue;
+        }
+        let Some(changes) = raw.get("changes").and_then(Value::as_array) else {
+            continue;
+        };
+        for change in changes {
+            if let Ok(change) = serde_json::from_value::<FileChange>(change.clone()) {
+                crate::turn_diffs::merge(&mut files, &[file_diff(&change)]);
+            }
+        }
+    }
+    TurnReport {
+        files,
+        complete: !matches!(turn.status, TurnStatus::InProgress | TurnStatus::Unknown),
+    }
+}
+
 /// One turn's records, oldest first.
 pub(crate) fn turn_records(session: &SessionKey, mut turn: Turn) -> Vec<HistoryRecord> {
     let items = std::mem::take(&mut turn.items);
@@ -564,12 +638,29 @@ mod tests {
     }
 
     #[test]
+    fn a_file_change_item_decodes() {
+        let record = content(
+            json!({"type": "fileChange", "id": "x", "status": "completed",
+            "changes": [{ "path": "a", "kind": { "type": "update" },
+                "diff": "@@ -1 +1 @@\n-a\n+b\n" }]}),
+        );
+        assert!(
+            matches!(record, Some(HistoryRecord::Entry(_))),
+            "{record:?}"
+        );
+    }
+
+    #[test]
     fn added_files_become_patches() {
         let change = FileChange {
             path: "a".into(),
             diff: "one\ntwo\n".into(),
             kind: ChangeKind::Add,
         };
-        assert_eq!(patch(change), "+one\n+two\n");
+        assert_eq!(patch(&change), "+one\n+two\n");
+        let diff = file_diff(&change);
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 0);
+        assert_eq!(diff.status, FileStatus::Added);
     }
 }

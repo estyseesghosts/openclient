@@ -40,6 +40,7 @@ use crate::state::OpenRequest;
 use crate::state::Shared;
 use crate::state::MAX_OPEN_REQUESTS;
 use crate::wire::Account;
+use crate::wire::FileChange;
 use crate::wire::ThreadStatus;
 use crate::wire::TokenCounts;
 use crate::wire::Turn;
@@ -245,6 +246,15 @@ pub(crate) fn usage(counts: TokenCounts) -> Usage {
     }
 }
 
+/// File changes from one wire report, in report order.
+fn file_changes(changes: &[Value]) -> Vec<harness_api::FileDiff> {
+    changes
+        .iter()
+        .filter_map(|change| serde_json::from_value::<FileChange>(change.clone()).ok())
+        .map(|change| items::file_diff(&change))
+        .collect()
+}
+
 impl Shared {
     fn file_patch(inner: &mut Inner, key: &SessionKey, params: &Value) {
         let (Some(turn), Some(id), Some(changes)) = (
@@ -254,6 +264,13 @@ impl Shared {
         ) else {
             return;
         };
+        // A patch update is a real report even when its item is no longer
+        // tracked, so it reaches the turn before the early return below.
+        let files = file_changes(changes);
+        inner
+            .thread(key.session().as_str())
+            .diffs
+            .record_items(turn, id, &files);
         let slot = (key.session().to_string(), turn.to_owned(), id.to_owned());
         let Some(paths) = inner.changing.get_mut(&slot) else {
             return;
@@ -292,6 +309,13 @@ impl Shared {
                     .filter_map(|change| string(change, "path").map(str::to_owned))
                     .collect();
                 inner.changing.insert(slot, paths);
+            }
+            if let Some(changes) = raw.get("changes").and_then(Value::as_array) {
+                let files = file_changes(changes);
+                inner
+                    .thread(key.session().as_str())
+                    .diffs
+                    .record_items(turn, id, &files);
             }
         }
         if kind == "contextCompaction" {
@@ -355,6 +379,8 @@ impl Shared {
             }
             thread.finished = Some(turn.id.clone());
             thread.provisional = None;
+            // A finished turn with no report at all had no file changes.
+            inner.thread(session.as_str()).diffs.record_end(&turn.id);
             inner.changing.retain(|(owner, active_turn, _), _| {
                 owner != session.as_str() || active_turn != &turn.id
             });
@@ -504,11 +530,16 @@ impl Shared {
                 None => return,
             },
             "turn/diff/updated" => match (string(params, "turnId"), string(params, "diff")) {
-                (Some(turn), Some(diff)) => ServerChange::TurnDiff {
-                    session,
-                    turn: turn.to_owned(),
-                    diff: items::bounded(diff.to_owned()),
-                },
+                (Some(turn), Some(diff)) => {
+                    // The daemon's aggregate is the turn's best report; an
+                    // unattributed body is kept in the event only.
+                    inner.thread(session.as_str()).diffs.record_live(turn, diff);
+                    ServerChange::TurnDiff {
+                        session,
+                        turn: turn.to_owned(),
+                        diff: items::bounded(diff.to_owned()),
+                    }
+                }
                 _ => return,
             },
             "thread/goal/updated" => {

@@ -782,6 +782,135 @@ async fn a_plan_and_diff_carry_their_turn() {
     assert_eq!(planned, changed);
 }
 
+/// Message identities of the user rows, oldest first.
+fn user_messages(entries: &[ConversationEntry]) -> Vec<identity::MessageId> {
+    entries
+        .iter()
+        .filter(|entry| matches!(entry.content, EntryContent::User { .. }))
+        .filter_map(ConversationEntry::message)
+        .map(|message| identity::MessageId::try_new(message.native()).expect("a message id"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_session_diff_aggregates_every_turn_in_its_range() {
+    let mut fixture = session().await;
+    fixture.send("EDIT one").await;
+    fixture.idle().await;
+    fixture.send("EDIT two").await;
+    fixture.idle().await;
+    let users = user_messages(&fixture.history().await);
+    assert_eq!(users.len(), 2);
+
+    let both = fixture
+        .connection
+        .inspection()
+        .diff(&fixture.key, Some(&users[0]), None, None)
+        .await
+        .expect("both turns");
+    assert_eq!(both.len(), 2, "one file per turn: {both:?}");
+
+    let second = fixture
+        .connection
+        .inspection()
+        .diff(&fixture.key, Some(&users[1]), None, None)
+        .await
+        .expect("the second turn only");
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].file, both[0].file);
+
+    let first = fixture
+        .connection
+        .inspection()
+        .diff(&fixture.key, Some(&users[0]), Some(&users[0]), None)
+        .await
+        .expect("the first turn only");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].file, both[0].file);
+    // The started item and its completion are one report, not two.
+    assert_eq!(first[0].additions, 1);
+    assert_eq!(first[0].deletions, 1);
+}
+
+#[tokio::test]
+async fn a_live_turn_diff_replaces_its_item_report() {
+    let mut fixture = session().await;
+    fixture.send("EDIT LIVEDIFF").await;
+    fixture.idle().await;
+    let users = user_messages(&fixture.history().await);
+    let files = fixture
+        .connection
+        .inspection()
+        .diff(&fixture.key, Some(&users[0]), None, None)
+        .await
+        .expect("the live aggregate");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file, "src/live.rs");
+    assert_eq!(files[0].additions, 1);
+    assert_eq!(files[0].deletions, 1);
+}
+
+#[tokio::test]
+async fn an_empty_turn_diff_is_an_answer_not_a_missing_one() {
+    let mut fixture = session().await;
+    fixture.send("EMPTYDIFF").await;
+    fixture.idle().await;
+    fixture.send("nothing to change").await;
+    fixture.idle().await;
+    let users = user_messages(&fixture.history().await);
+    for user in &users {
+        let files = fixture
+            .connection
+            .inspection()
+            .diff(&fixture.key, Some(user), Some(user), None)
+            .await
+            .expect("an empty diff is still an answer");
+        assert!(files.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_turn_with_no_report_is_refused() {
+    let mut fixture = session().await;
+    fixture.send("SLOW").await;
+    fixture
+        .until(|change| matches!(change, ServerChange::Other))
+        .await;
+    let users = user_messages(&fixture.history().await);
+    let error = fixture
+        .connection
+        .inspection()
+        .diff(&fixture.key, Some(&users[0]), None, None)
+        .await
+        .expect_err("a running turn with nothing yet has no diff");
+    assert_eq!(error.kind, ErrorKind::Incompatible);
+    assert!(error.message.contains("no diff was reported"), "{error}");
+}
+
+#[tokio::test]
+async fn a_context_request_is_refused_rather_than_ignored() {
+    let fixture = session().await;
+    let error = fixture
+        .connection
+        .inspection()
+        .diff(&fixture.key, None, None, Some(3))
+        .await
+        .expect_err("Codex cannot re-cut a patch");
+    assert_eq!(error.kind, ErrorKind::Incompatible);
+    assert!(error.message.contains("context"), "{error}");
+}
+
+#[tokio::test]
+async fn a_0166_profile_refuses_absent_goals_and_keeps_the_diff() {
+    let fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.166.0")]).await;
+    assert!(!fixture.connection.supports(harness_api::Feature::Goals));
+    assert!(!fixture
+        .connection
+        .supports(harness_api::Feature::NativeReview));
+    // The diff reads core turn items, which the profile does not mark absent.
+    assert!(fixture.connection.supports(harness_api::Feature::Diff));
+}
+
 #[tokio::test]
 async fn reverting_drops_the_named_turn_and_later_ones() {
     let mut fixture = session().await;
