@@ -7,7 +7,7 @@
 //!
 //! Exhaustiveness policy (OC-13#17): most public enums here are
 //! deliberately exhaustive. They are the versioned wire and domain
-//! vocabulary of the pinned protocols (the 33-entry FEATURES list,
+//! vocabulary of the pinned protocols (the FEATURES list,
 //! delivery and file states, tool states), and frontends matching
 //! them exhaustively is the point: a new variant should be a compile
 //! error in every consumer until it is handled. The exceptions are
