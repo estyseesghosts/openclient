@@ -38,6 +38,7 @@ use crate::models::CommandInfo;
 use crate::models::McpServerInfo;
 use crate::models::ModelInfo;
 use crate::models::ModelRef;
+use crate::permission_rules::PermissionRuleset;
 use crate::policy::PermissionPolicy;
 use crate::server_events::ServerEvent;
 use crate::session_values::Delivery;
@@ -945,6 +946,18 @@ pub trait InspectionBackend: Send + Sync {
     fn permission_policy<'a>(&'a self, _directory: &'a str) -> Pending<'a, PermissionPolicy> {
         unsupported("permission policy")
     }
+    /// The permission ruleset the harness applies at one location. Read only;
+    /// this never changes saved rules.
+    ///
+    /// The two failure shapes mean different things. An
+    /// [`ErrorKind::Incompatible`] error means the harness has no ruleset
+    /// concept at all, while `Ok(PermissionRuleset::default())` is a harness
+    /// that has one and applies no rules. A caller must not treat the empty
+    /// set as "no capability", or it will offer rule management to a harness
+    /// that cannot answer.
+    fn permission_rules<'a>(&'a self, _directory: &'a str) -> Pending<'a, PermissionRuleset> {
+        unsupported("permission rules")
+    }
     /// Searches files by name.
     fn find_files<'a>(
         &'a self,
@@ -1019,7 +1032,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 29] = [
+pub const FEATURES: [Feature; 30] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1049,6 +1062,7 @@ pub const FEATURES: [Feature; 29] = [
     Feature::PermissionPolicySet,
     Feature::FileUndo,
     Feature::PermissionMode,
+    Feature::PermissionRules,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1114,6 +1128,9 @@ pub enum Feature {
     FileUndo,
     /// Reading the session's permission mode and setting it.
     PermissionMode,
+    /// The permission ruleset applied at one location, as reported by
+    /// InspectionBackend::permission_rules.
+    PermissionRules,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1324,7 +1341,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 29 features in FEATURES names its backing sub-backend
+    /// the 30 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1369,12 +1386,13 @@ pub trait Connection: SessionBackend {
             .filter(|(feature, present)| self.supports(*feature) && !*present)
             .map(|(feature, _)| feature)
             .collect();
-        // Goals, UsageLimits and PermissionPolicy are inspection
-        // backed too; the same one-directional rule applies.
+        // Goals, UsageLimits, PermissionPolicy and PermissionRules are
+        // inspection backed too; the same one-directional rule applies.
         for feature in [
             Feature::UsageLimits,
             Feature::Goals,
             Feature::PermissionPolicy,
+            Feature::PermissionRules,
         ] {
             if self.supports(feature) && !inspection {
                 violations.push(feature);
@@ -1447,6 +1465,7 @@ mod tests {
     use super::MessageKey;
     use super::OperationTarget;
     use super::Pending;
+    use super::PermissionRuleset;
     use super::PromptPolicy;
     use super::RewindBackend;
     use super::RewindModel;
@@ -1454,6 +1473,29 @@ mod tests {
     use super::ServerId;
     use super::SessionId;
     use super::SessionKey;
+
+    /// A harness that has a ruleset concept and applies no rules.
+    struct EmptyRules;
+
+    impl InspectionBackend for EmptyRules {
+        fn permission_rules<'a>(&'a self, _directory: &'a str) -> Pending<'a, PermissionRuleset> {
+            Box::pin(async { Ok(PermissionRuleset::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_ruleset_capability_is_distinct_from_an_empty_ruleset() {
+        let absent = super::Unsupported
+            .permission_rules("dir")
+            .await
+            .expect_err("the default has no ruleset capability");
+        assert_eq!(absent.kind, ErrorKind::Incompatible);
+        let empty = EmptyRules
+            .permission_rules("dir")
+            .await
+            .expect("an empty ruleset is still an answer");
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn the_default_policy_refuses_attachments_and_sends_plain_text() {
@@ -1959,7 +2001,8 @@ mod tests {
     fn every_feature_is_listed_and_permission_policy_is_backed() {
         assert!(super::FEATURES.contains(&Feature::PermissionPolicy));
         assert!(super::FEATURES.contains(&Feature::PermissionPolicySet));
-        assert_eq!(super::FEATURES.len(), 29);
+        assert!(super::FEATURES.contains(&Feature::PermissionRules));
+        assert_eq!(super::FEATURES.len(), 30);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -1998,6 +2041,7 @@ mod tests {
             Feature::PermissionPolicySet,
             Feature::FileUndo,
             Feature::PermissionMode,
+            Feature::PermissionRules,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

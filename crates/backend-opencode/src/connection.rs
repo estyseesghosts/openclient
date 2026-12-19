@@ -728,6 +728,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
+            | domain::Feature::PermissionRules
             | domain::Feature::FileUndo
             | domain::Feature::PermissionMode => false,
         }
@@ -1340,5 +1341,9 @@ mod tests {
             "{:?}",
             connection.supports_coherence_violations()
         );
+        // The v2 surface has no saved-rule read yet, so both stay
+        // unadvertised rather than guessed from pending requests.
+        assert!(!connection.supports(harness_api::Feature::PermissionPolicy));
+        assert!(!connection.supports(harness_api::Feature::PermissionRules));
     }
 }

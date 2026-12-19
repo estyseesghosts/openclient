@@ -7,7 +7,7 @@
 //!
 //! Exhaustiveness policy (OC-13#17): most public enums here are
 //! deliberately exhaustive. They are the versioned wire and domain
-//! vocabulary of the pinned protocols (the 29-entry FEATURES list,
+//! vocabulary of the pinned protocols (the 30-entry FEATURES list,
 //! delivery and file states, tool states), and frontends matching
 //! them exhaustively is the point: a new variant should be a compile
 //! error in every consumer until it is handled. The exceptions are
@@ -21,6 +21,7 @@ mod conversation;
 mod identity;
 mod interactions;
 mod models;
+mod permission_rules;
 mod policy;
 mod server_events;
 mod session_values;
@@ -103,6 +104,9 @@ pub use models::ModelLimit;
 pub use models::ModelRef;
 pub use models::ModelUnavailable;
 pub use models::ModelVariant;
+pub use permission_rules::PermissionEffect;
+pub use permission_rules::PermissionRule;
+pub use permission_rules::PermissionRuleset;
 pub use policy::ApprovalPolicy;
 pub use policy::PermissionMode;
 pub use policy::PermissionPolicy;

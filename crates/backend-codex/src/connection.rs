@@ -1356,6 +1356,7 @@ mod tests {
     use std::path::PathBuf;
 
     use harness_api::Connector as _;
+    use harness_api::Feature;
 
     use super::CodexConnector;
     use crate::process::CodexSettings;
@@ -1371,5 +1372,9 @@ mod tests {
             "{:?}",
             connection.supports_coherence_violations()
         );
+        // Codex reports an approval and sandbox policy, not a ruleset;
+        // adding the ruleset feature must not change that report.
+        assert!(connection.supports(Feature::PermissionPolicy));
+        assert!(!connection.supports(Feature::PermissionRules));
     }
 }

@@ -1675,5 +1675,9 @@ async fn every_advertised_feature_is_backed_by_a_sub_backend() {
         "{:?}",
         connection.supports_coherence_violations()
     );
+    // Amaretto reports a permission mode and policy, not a ruleset;
+    // adding the ruleset feature must not change that report.
+    assert!(connection.supports(Feature::PermissionPolicy));
+    assert!(!connection.supports(Feature::PermissionRules));
     daemon.shutdown().await;
 }
