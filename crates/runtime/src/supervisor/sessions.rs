@@ -52,6 +52,7 @@ pub(super) fn summary_from_info(
         updated_ms: session.updated_ms as i64,
         agent: session.agent,
         model: session.model,
+        permission_policy: session.permission_policy,
         pending_agent: session.pending_agent,
         pending_model: session.pending_model,
         cost: session.cost,
@@ -97,6 +98,7 @@ impl Actor {
         expected_connection: ConnectionEpoch,
         directory: identity::LocationKey,
         (model, agent): (Option<ModelRef>, Option<String>),
+        policy: Option<harness_api::PermissionPolicy>,
         title: Option<String>,
         completion: oneshot::Sender<CreateSessionOutcome>,
     ) {
@@ -158,6 +160,7 @@ impl Actor {
                     directory,
                     model,
                     agent,
+                    policy,
                     title,
                 })
                 .await;
@@ -1135,6 +1138,7 @@ mod tests {
                 project: ProjectId::try_new("prj_list").expect("project id"),
                 agent: None,
                 model: None,
+                permission_policy: None,
                 pending_agent: None,
                 pending_model: None,
                 cost: None,
@@ -1236,6 +1240,7 @@ mod tests {
                 id: "test-model".to_owned(),
                 variant: None,
             }),
+            permission_policy: None,
             pending_agent: Some("plan".to_owned()),
             pending_model: Some(ModelRef {
                 provider_id: "fake".to_owned(),

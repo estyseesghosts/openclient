@@ -116,6 +116,7 @@ fn record() -> SessionRecord {
         project: identity::ProjectId::try_new("prj_minimal").expect("project id"),
         agent: None,
         model: None,
+        permission_policy: None,
         pending_agent: None,
         pending_model: None,
         cost: None,

@@ -140,6 +140,7 @@ mod tests {
 
     fn summary(key: &SessionKey, parent: Option<&str>) -> SessionSummary {
         SessionSummary {
+            permission_policy: None,
             permission_mode: None,
             revert: None,
             key: key.clone(),

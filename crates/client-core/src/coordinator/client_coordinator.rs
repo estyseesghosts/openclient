@@ -894,6 +894,9 @@ impl<D> ClientCoordinator<D> {
             runtime::SessionAction::UndoFileChanges { .. } => crate::OperationKind::FileUndo,
             runtime::SessionAction::RedoFileChanges => crate::OperationKind::FileRedo,
             runtime::SessionAction::SetPermissionMode(_) => crate::OperationKind::PermissionMode,
+            runtime::SessionAction::SetPermissionPolicy(_) => {
+                crate::OperationKind::PermissionPolicySet
+            }
         };
         if !kind.supported_by(snapshot.capabilities) {
             return Err(ActionBlocked::NotSelectable {

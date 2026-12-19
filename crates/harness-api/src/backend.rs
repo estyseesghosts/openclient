@@ -267,6 +267,10 @@ pub struct SessionRecord {
     pub agent: Option<String>,
     /// Selected model.
     pub model: Option<ModelRef>,
+    /// Effective permission policy, when the harness reported one.
+    /// Parts are independent; a value this build does not interpret is
+    /// `Unknown`, never a guessed default.
+    pub permission_policy: Option<PermissionPolicy>,
     /// Agent switch recorded but not yet in effect: the target the
     /// next user message applies. `None` when no switch is pending.
     pub pending_agent: Option<String>,
@@ -392,6 +396,8 @@ pub struct NewSession {
     pub model: Option<ModelRef>,
     /// Agent to start with.
     pub agent: Option<String>,
+    /// Permission policy to request, or the server's own default.
+    pub policy: Option<PermissionPolicy>,
     /// Display title.
     pub title: Option<String>,
 }
@@ -533,6 +539,15 @@ pub trait ManagementBackend: Send + Sync {
         _mode: crate::PermissionMode,
     ) -> Pending<'a, ()> {
         unsupported("permission mode")
+    }
+    /// Sets the session's permission policy. The harness applies it from
+    /// the next turn; nothing already running is changed.
+    fn set_permission_policy<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _policy: PermissionPolicy,
+    ) -> Pending<'a, ()> {
+        unsupported("permission policy changes")
     }
     /// Pins the session's model.
     fn switch_model<'a>(
@@ -934,7 +949,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 28] = [
+pub const FEATURES: [Feature; 29] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -961,6 +976,7 @@ pub const FEATURES: [Feature; 28] = [
     Feature::HistoryRevert,
     Feature::UsageLimits,
     Feature::PermissionPolicy,
+    Feature::PermissionPolicySet,
     Feature::FileUndo,
     Feature::PermissionMode,
 ];
@@ -1021,6 +1037,9 @@ pub enum Feature {
     /// The permission policy applied at one location, as reported
     /// by InspectionBackend::permission_policy.
     PermissionPolicy,
+    /// Setting one session's permission policy, as done by
+    /// ManagementBackend::set_permission_policy.
+    PermissionPolicySet,
     /// Undoing and redoing the file changes of recent turns.
     FileUndo,
     /// Reading the session's permission mode and setting it.
@@ -1246,7 +1265,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 23] = [
+        let backed: [(Feature, bool); 24] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1255,6 +1274,7 @@ pub trait Connection: SessionBackend {
             (Feature::HistoryRevert, management),
             (Feature::FileUndo, management),
             (Feature::PermissionMode, management),
+            (Feature::PermissionPolicySet, management),
             (Feature::NativeReview, management),
             (Feature::Models, catalogs),
             (Feature::Agents, catalogs),
@@ -1818,7 +1838,8 @@ mod tests {
     #[test]
     fn every_feature_is_listed_and_permission_policy_is_backed() {
         assert!(super::FEATURES.contains(&Feature::PermissionPolicy));
-        assert_eq!(super::FEATURES.len(), 28);
+        assert!(super::FEATURES.contains(&Feature::PermissionPolicySet));
+        assert_eq!(super::FEATURES.len(), 29);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();

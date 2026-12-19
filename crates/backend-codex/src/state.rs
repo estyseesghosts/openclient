@@ -92,6 +92,10 @@ pub(crate) struct ThreadState {
     pub finished: Option<String>,
     /// The model to use from the next turn.
     pub model: Option<ModelRef>,
+    /// The effective permission policy, as a start or resume envelope
+    /// reported it. None until one does; a part this build does not
+    /// interpret stays Unknown.
+    pub policy: Option<harness_api::PermissionPolicy>,
     pub usage: Option<Usage>,
     /// Created here and not yet listed by Codex, which lists a thread only
     /// after its first turn.

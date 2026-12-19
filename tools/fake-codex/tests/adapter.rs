@@ -68,6 +68,7 @@ async fn session_with_environment(environment: &[(&str, &str)]) -> Fixture {
         directory: LocationKey::try_new("/work").expect("/work is a valid location key"),
         model: None,
         agent: None,
+        policy: None,
         title: Some("title".into()),
     };
     let record = connection
@@ -521,6 +522,7 @@ async fn a_new_thread_keeps_the_requested_working_directory_and_one_initial_prom
         directory: LocationKey::try_new("D:\\work\\nested").unwrap(),
         model: None,
         agent: None,
+        policy: None,
         title: None,
     };
     let record = connection.create_session(&new).await.unwrap();

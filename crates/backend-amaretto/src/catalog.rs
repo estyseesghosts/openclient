@@ -242,6 +242,7 @@ pub(crate) fn session_record(
         project,
         agent: meta.agent.clone(),
         model,
+        permission_policy: None,
         pending_agent,
         pending_model,
         cost: status.and_then(|status| status.cost_usd),

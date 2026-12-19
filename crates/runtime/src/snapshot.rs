@@ -291,6 +291,8 @@ pub struct SessionSummary {
     pub agent: Option<String>,
     /// Server-reported selected model.
     pub model: Option<ModelRef>,
+    /// Effective permission policy, when the harness reported one.
+    pub permission_policy: Option<harness_api::PermissionPolicy>,
     /// Agent switch recorded but not yet in effect, when the
     /// server reports one; applied by the next user message.
     pub pending_agent: Option<String>,

@@ -159,6 +159,7 @@ fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
     domain::SessionRecord {
         revert: info.revert.as_ref().map(session_values::revert_state),
         model: info.model.as_ref().map(catalog::model_ref),
+        permission_policy: None,
         tokens: conversation::usage(&info.tokens),
         outcome: info.outcome.map(session_values::session_outcome),
         id: info.id,
@@ -569,6 +570,11 @@ impl domain::SessionBackend for OpenCodeConnection {
         new: &'a domain::NewSession,
     ) -> Pending<'a, domain::SessionRecord> {
         Box::pin(async move {
+            if new.policy.is_some() {
+                return Err(BackendError::unsupported(
+                    "choosing a permission policy at creation",
+                ));
+            }
             let new = transport::NewSession {
                 directory: new.directory.clone(),
                 model: new.model.as_ref().map(catalog::wire_model_ref),
@@ -683,6 +689,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::UsageLimits
             | domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
+            | domain::Feature::PermissionPolicySet
             | domain::Feature::FileUndo
             | domain::Feature::PermissionMode => false,
         }

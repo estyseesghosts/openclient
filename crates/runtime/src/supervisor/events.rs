@@ -912,6 +912,7 @@ mod tests {
                 project: ProjectId::try_new("prj_test").expect("project id"),
                 agent: None,
                 model: None,
+                permission_policy: None,
                 pending_agent: None,
                 pending_model: None,
                 cost: None,

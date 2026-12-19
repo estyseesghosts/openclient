@@ -88,6 +88,8 @@ pub enum OperationKind {
     FileRedo,
     /// The session's permission mode was set.
     PermissionMode,
+    /// The session's permission policy was set.
+    PermissionPolicySet,
 }
 
 impl OperationKind {
@@ -115,6 +117,7 @@ impl OperationKind {
             Self::AgentSwitch => Some(Feature::AgentSelection),
             Self::FileUndo | Self::FileRedo => Some(Feature::FileUndo),
             Self::PermissionMode => Some(Feature::PermissionMode),
+            Self::PermissionPolicySet => Some(Feature::PermissionPolicySet),
             Self::Prompt
             | Self::SessionMutation
             | Self::NamedCommand

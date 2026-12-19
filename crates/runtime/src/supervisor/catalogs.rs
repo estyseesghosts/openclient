@@ -331,6 +331,12 @@ impl Actor {
                 crate::commands::SessionAction::SetPermissionMode(mode) => {
                     client.management().set_permission_mode(&target, mode).await
                 }
+                crate::commands::SessionAction::SetPermissionPolicy(policy) => {
+                    client
+                        .management()
+                        .set_permission_policy(&target, policy)
+                        .await
+                }
             };
             let completion = settle.take_sender();
             Completion::SessionAction {

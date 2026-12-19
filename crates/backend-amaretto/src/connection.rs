@@ -2071,6 +2071,11 @@ impl SessionBackend for AmarettoConnection {
             if new.title.is_some() {
                 return Err(BackendError::unsupported("session titles at creation"));
             }
+            if new.policy.is_some() {
+                return Err(BackendError::unsupported(
+                    "choosing a permission policy at creation",
+                ));
+            }
             // A blank agent can never be recorded, so refuse it
             // before anything is created rather than after.
             if new

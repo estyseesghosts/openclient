@@ -694,12 +694,29 @@ async fn hello_catalog_sessions_and_commands() {
 
     let new = harness_api::NewSession {
         directory: identity::LocationKey::try_new("/work/repo").expect("location"),
+        policy: None,
         model: None,
         agent: None,
         title: None,
     };
     let created = connection.create_session(&new).await.expect("create");
     assert_eq!(created.id.as_str(), SID);
+    let refused = connection
+        .create_session(&harness_api::NewSession {
+            policy: Some(harness_api::PermissionPolicy::new(
+                harness_api::ApprovalPolicy::OnRequest,
+                harness_api::SandboxPolicy::ReadOnly,
+            )),
+            ..new.clone()
+        })
+        .await
+        .expect_err("a requested policy is refused, not dropped");
+    assert_eq!(refused.kind, ErrorKind::Incompatible);
+    assert!(
+        refused.message.contains("permission policy"),
+        "{}",
+        refused.message
+    );
 
     let history = connection
         .history(&key, &HistoryQuery::default())
@@ -1281,6 +1298,7 @@ async fn a_chosen_agent_is_deferred_from_creation_to_the_first_message() {
     let record = connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: Some("plan".to_owned()),
             title: None,
@@ -1366,6 +1384,7 @@ async fn deleting_a_session_forgets_its_deferred_agent() {
     connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: Some("plan".to_owned()),
             title: None,
@@ -1381,6 +1400,7 @@ async fn deleting_a_session_forgets_its_deferred_agent() {
     connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: None,
             title: None,
@@ -1423,6 +1443,7 @@ async fn a_refused_deferred_agent_fails_the_first_message_not_creation() {
     let record = connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: Some("ghost".to_owned()),
             title: None,
@@ -1494,6 +1515,7 @@ async fn a_deferred_creation_agent_survives_a_reconnect_through_the_same_connect
     let created = first
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: Some("plan".to_owned()),
             title: None,
@@ -1562,6 +1584,7 @@ async fn an_explicit_switch_supersedes_a_deferred_creation_agent() {
     let created = connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: Some("plan".to_owned()),
             title: None,
@@ -1624,6 +1647,7 @@ async fn a_racing_explicit_switch_wins_over_the_deferred_creation_agent() {
     connection
         .create_session(&harness_api::NewSession {
             directory: identity::LocationKey::try_new("/srv/repo").expect("location"),
+            policy: None,
             model: None,
             agent: Some("plan".to_owned()),
             title: None,

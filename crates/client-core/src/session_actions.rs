@@ -59,6 +59,7 @@ pub struct PreparedCreateSession {
     intent: NavigationIntent,
     directory: LocationKey,
     model: Option<ModelRef>,
+    policy: Option<harness_api::PermissionPolicy>,
     title: Option<String>,
     handle: ServerHandle,
 }
@@ -77,6 +78,12 @@ impl PreparedCreateSession {
         self
     }
 
+    /// Requests this permission policy for the new session.
+    pub fn with_permission_policy(mut self, policy: Option<harness_api::PermissionPolicy>) -> Self {
+        self.policy = policy;
+        self
+    }
+
     pub(crate) fn new(
         operation: OperationId,
         intent: NavigationIntent,
@@ -91,6 +98,7 @@ impl PreparedCreateSession {
             intent,
             directory,
             model,
+            policy: None,
             title,
             handle,
         }
@@ -106,10 +114,11 @@ impl PreparedCreateSession {
     pub async fn dispatch(self) -> OperationOutcome<CreateSessionOutcome> {
         let result = self
             .handle
-            .create_session_at(
+            .create_session_with_policy_at(
                 self.intent.epoch,
                 self.directory,
                 (self.model, self.agent),
+                self.policy,
                 self.title,
             )
             .await;

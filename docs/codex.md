@@ -95,6 +95,31 @@ Codex does not report, or one this build does not know, is
 choice. OpenCode reports no approval policy through this contract, so its
 result is an explicit unsupported error.
 
+A session carries a policy of its own. `NewSession::policy` asks for one at
+creation; Codex takes it as `approvalPolicy` (a string) plus `sandbox` (a
+string mode: `read-only`, `workspace-write` or `danger-full-access`) on
+`thread/start`. The reply reports the policy actually in effect, so the adapter
+seeds its thread state from the reply even when the request asked for none:
+Codex materializes its defaults (`on-request` and read-only) at thread start,
+while `config/read` may still show null keys. `SessionRecord::permission_policy`
+is that seeded value, and the runtime publishes it as
+`SessionSummary::permission_policy`.
+
+Mid-session, `ManagementBackend::set_permission_policy` (the runtime's
+`SessionAction::SetPermissionPolicy`, gated on `Feature::PermissionPolicySet`)
+stores a different policy for the session. It sends nothing itself; every
+following `turn/start` carries `approvalPolicy` and `sandboxPolicy`. The sandbox
+is a tagged object there (`{"type": "readOnly"}`, `{"type": "workspaceWrite"}`
+or `{"type": "dangerFullAccess"}`), not the thread/start string; the two methods
+do not share a shape. A turn already running keeps its policy.
+
+Only policy parts this build interprets are ever sent back. A requested
+`Unknown` is refused with an unsupported error rather than guessed, and a
+reported part this build does not interpret stays `Unknown` and is left out of
+the turn override, so Codex keeps its own setting. `thread/read` does not carry
+the policy at all; readback comes from the start and resume replies, and resume
+seeds it the same way.
+
 ## Native goals
 
 The 0.168.0 adapter advertises `Feature::Goals`. Use
@@ -136,3 +161,9 @@ is refused. Codex, not Sandcat, refuses an image a model cannot take.
 
 A chosen model and effort apply from the next turn. A running turn keeps its
 own; Sandcat never substitutes another model.
+
+A fresh session reports its effective model even when none was requested: the
+`thread/start` reply fills the daemon's default, and the adapter stores it under
+the catalog's provider id, `codex`. The reply's own `modelProvider` names the
+daemon's underlying provider (`litellm` on this machine), not the harness
+identity consumers match catalog entries by.

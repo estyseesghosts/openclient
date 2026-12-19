@@ -656,6 +656,7 @@ mod plain_fork {
             project: identity::ProjectId::try_new("prj_plain").expect("project id"),
             agent: None,
             model: None,
+            permission_policy: None,
             pending_agent: None,
             pending_model: None,
             cost: None,

@@ -39,6 +39,12 @@ struct Thread {
     name: Option<String>,
     archived: bool,
     turns: Vec<Turn>,
+    /// Effective model, including the fake's default.
+    model: Option<String>,
+    /// Effective approval policy, in the daemon's spelling.
+    approval: String,
+    /// Effective sandbox tag, in the SandboxPolicy spelling.
+    sandbox: String,
 }
 
 impl Thread {
@@ -51,9 +57,42 @@ impl Thread {
             "preview": "",
             "updatedAt": 1_700_000_000,
             "source": "appServer",
+            "model": self.model,
             "status": { "type": if active { "active" } else { "idle" } },
         })
     }
+}
+
+/// The tagged SandboxPolicy object a start or resume response reports.
+fn sandbox_policy(tag: &str) -> Value {
+    match tag {
+        "workspaceWrite" => json!({ "type": "workspaceWrite", "writableRoots": [],
+            "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false }),
+        "dangerFullAccess" => json!({ "type": "dangerFullAccess" }),
+        _ => json!({ "type": "readOnly", "networkAccess": false }),
+    }
+}
+
+/// Normalizes a thread/start string mode or a turn/start policy tag.
+fn sandbox_tag(value: &str) -> &'static str {
+    match value {
+        "workspace-write" | "workspaceWrite" => "workspaceWrite",
+        "danger-full-access" | "dangerFullAccess" => "dangerFullAccess",
+        _ => "readOnly",
+    }
+}
+
+/// The thread/start or thread/resume response: the thread plus the
+/// effective settings the real daemon reports beside it.
+fn envelope(thread: &Thread) -> Value {
+    json!({
+        "thread": thread.value(),
+        "model": thread.model,
+        "modelProvider": "fake",
+        "reasoningEffort": null,
+        "approvalPolicy": thread.approval,
+        "sandbox": sandbox_policy(&thread.sandbox),
+    })
 }
 
 #[derive(Default)]
@@ -175,7 +214,7 @@ impl Server {
         }
     }
 
-    fn run(&mut self, thread: &str, params: &Value) -> Value {
+    fn run(&mut self, thread: &str, params: &Value, applied: Option<&(String, String)>) -> Value {
         let words = params
             .pointer("/input/0/text")
             .and_then(Value::as_str)
@@ -227,7 +266,13 @@ impl Server {
                     &json!({ "threadId": thread, "turnId": turn_id, "diff": "+one" }),
                 );
             }
-            self.say(thread, &format!("echo: {words}"));
+            let mut echoed = format!("echo: {words}");
+            if let Some((approval, sandbox)) = applied {
+                // The request's per-turn override is visible in the answer,
+                // so a client test can prove it reached the wire.
+                echoed.push_str(&format!(" [approval={approval} sandbox={sandbox}]"));
+            }
+            self.say(thread, &echoed);
             self.finish(thread, "completed");
         }
         Value::Null
@@ -320,11 +365,29 @@ impl Server {
                     name: None,
                     archived: false,
                     turns: Vec::new(),
+                    model: Some(
+                        params
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("fake-model")
+                            .to_owned(),
+                    ),
+                    approval: params
+                        .get("approvalPolicy")
+                        .and_then(Value::as_str)
+                        .unwrap_or("on-request")
+                        .to_owned(),
+                    sandbox: params
+                        .get("sandbox")
+                        .and_then(Value::as_str)
+                        .map(sandbox_tag)
+                        .unwrap_or("readOnly")
+                        .to_owned(),
                 };
-                let value = thread.value();
+                let value = envelope(&thread);
                 self.threads.push(thread);
-                notify("thread/started", &json!({ "thread": value }));
-                json!({ "thread": value })
+                notify("thread/started", &json!({ "thread": value["thread"] }));
+                value
             }
             "thread/list" => {
                 if std::env::var_os("FAKE_CODEX_THREAD_LIST_FAILS").is_some() {
@@ -359,9 +422,10 @@ impl Server {
                     .collect();
                 json!({ "data": data, "nextCursor": null })
             }
-            "thread/read" | "thread/resume" => {
+            "thread/read" => {
                 json!({ "thread": self.thread(&thread_id).ok_or_else(missing)?.value() })
             }
+            "thread/resume" => envelope(self.thread(&thread_id).ok_or_else(missing)?),
             "thread/goal/get" => {
                 if std::env::var_os("FAKE_CODEX_GOALS_UNSUPPORTED").is_some() {
                     return Err(json!({ "code": -32601,
@@ -473,8 +537,28 @@ impl Server {
                 if let Some(params) = params.as_object_mut() {
                     params.insert("requestId".into(), id.clone());
                 }
+                let approval = params.get("approvalPolicy").and_then(Value::as_str);
+                let sandbox = params
+                    .pointer("/sandboxPolicy/type")
+                    .and_then(Value::as_str);
+                let applied = if approval.is_some() || sandbox.is_some() {
+                    let thread = self.thread(&thread_id).ok_or_else(missing)?;
+                    let before = (thread.approval.clone(), thread.sandbox.clone());
+                    if let Some(approval) = approval {
+                        thread.approval = approval.to_owned();
+                    }
+                    if let Some(sandbox) = sandbox {
+                        thread.sandbox = sandbox_tag(sandbox).to_owned();
+                    }
+                    let after = (thread.approval.clone(), thread.sandbox.clone());
+                    // Echo only a real change: re-sending the thread's own
+                    // policy is still applied but adds no words.
+                    (after != before).then_some(after)
+                } else {
+                    None
+                };
                 // Answers before its notifications, so it writes its own.
-                self.run(&thread_id, &params)
+                self.run(&thread_id, &params, applied.as_ref())
             }
             "turn/steer" => {
                 let expected = text(&params, "expectedTurnId").to_owned();
@@ -589,6 +673,9 @@ fn main() {
                 status: "inProgress",
                 items: Vec::new(),
             }],
+            model: Some("fake-model".into()),
+            approval: "on-request".into(),
+            sandbox: "readOnly".into(),
         });
     }
     // A reader thread owns the blocking stdin read so the main loop can
@@ -768,6 +855,7 @@ mod tests {
             server.run(
                 thread,
                 &json!({ "input": [{ "text": "ASK please" }], "requestId": 1 }),
+                None,
             );
         }
         assert_eq!(server.waiting.len(), 2);

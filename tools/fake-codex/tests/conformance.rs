@@ -27,6 +27,7 @@ use runtime::NativeGoalState;
 use runtime::ServerCommand;
 use runtime::ServerHandle;
 use runtime::ServerSnapshot;
+use runtime::SessionAction;
 use runtime::SupervisorConfig;
 
 #[path = "../../../crates/runtime/tests/support/minimal.rs"]
@@ -275,6 +276,80 @@ async fn permission_policy_is_reported_only_where_the_harness_has_one() {
             .is_err(),
         "OpenCode reports no approval policy"
     );
+}
+
+#[tokio::test]
+async fn a_codex_session_policy_is_set_for_the_next_turn_and_reads_back() {
+    let codex = start(Kind::Codex).await;
+    let session = open(Kind::Codex, &codex).await;
+    assert_ne!(
+        codex
+            .handle
+            .snapshot()
+            .capabilities
+            .state(Feature::PermissionPolicySet),
+        Capability::Unsupported
+    );
+    let target = codex
+        .handle
+        .action_target(&session)
+        .expect("the policy target");
+    let policy = harness_api::PermissionPolicy::new(
+        harness_api::ApprovalPolicy::Never,
+        harness_api::SandboxPolicy::DangerFullAccess,
+    );
+    let outcome = codex
+        .handle
+        .session_action(target.clone(), SessionAction::SetPermissionPolicy(policy))
+        .await
+        .expect("the policy command is answered");
+    assert_eq!(outcome, Ok(()));
+    codex
+        .handle
+        .submit_prompt(
+            target,
+            PromptDraft {
+                text: "policy".into(),
+                ..PromptDraft::default()
+            },
+        )
+        .await
+        .expect("the prompt is accepted");
+    until(&codex, |snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.key == session && summary.permission_policy == Some(policy))
+            && snapshot.active.as_ref().is_some_and(|view| {
+                view.items.iter().any(|item| {
+                    item.body
+                        .contains("[approval=never sandbox=dangerFullAccess]")
+                })
+            })
+    })
+    .await;
+
+    // OpenCode has no such control, and refuses instead of dropping it.
+    let opened = start(Kind::OpenCode).await;
+    let open_session = open(Kind::OpenCode, &opened).await;
+    let target = opened
+        .handle
+        .action_target(&open_session)
+        .expect("the target");
+    assert_eq!(
+        opened
+            .handle
+            .snapshot()
+            .capabilities
+            .state(Feature::PermissionPolicySet),
+        Capability::Unsupported
+    );
+    let outcome = opened
+        .handle
+        .session_action(target, SessionAction::SetPermissionPolicy(policy))
+        .await
+        .expect("the command is answered");
+    assert!(outcome.is_err(), "{outcome:?}");
 }
 
 #[tokio::test]

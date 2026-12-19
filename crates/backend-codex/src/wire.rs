@@ -61,8 +61,20 @@ pub(crate) enum ThreadStatus {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadEnvelope {
     pub thread: Thread,
+    /// The model in effect, including the daemon default a null request got.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// A string for the simple policies, an object for a granular one.
+    #[serde(default)]
+    pub approval_policy: Option<Value>,
+    /// The tagged sandbox policy object.
+    #[serde(default)]
+    pub sandbox: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]

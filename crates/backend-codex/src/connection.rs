@@ -184,6 +184,7 @@ impl CodexConnection {
         if resumed.thread.id != thread {
             return Err(BackendError::decode("Codex resumed a different thread"));
         }
+        let reported = reported_policy(resumed.approval_policy.as_ref(), resumed.sandbox.as_ref());
         let status = resumed.thread.status;
         let active = if status == Some(wire::ThreadStatus::Active) {
             match self.turns(thread, 1, None, "desc").await {
@@ -200,6 +201,9 @@ impl CodexConnection {
         let mut inner = self.shared.lock();
         let state = inner.thread(thread);
         state.reconcile_execution(revision, status, active);
+        if let Some(policy) = reported {
+            state.policy = Some(policy);
+        }
         if state.status == Some(wire::ThreadStatus::NotLoaded) {
             return Err(BackendError::new(
                 ErrorKind::Busy,
@@ -246,6 +250,7 @@ impl CodexConnection {
                 .model
                 .map(|model| model_ref(model, thread.reasoning_effort))
         });
+        let permission_policy = state.policy;
         let title = thread
             .name
             .or_else(|| thread.preview.lines().next().map(str::to_owned))
@@ -263,6 +268,7 @@ impl CodexConnection {
             project,
             agent: None,
             model,
+            permission_policy,
             pending_agent: None,
             pending_model: None,
             cost: None,
@@ -362,12 +368,19 @@ impl CodexConnection {
             return Err(BackendError::unsupported("choosing an agent"));
         }
         let model = new.model.as_ref().map(|model| model.id.clone());
-        let started: wire::ThreadEnvelope = self
-            .ask(
-                "thread/start",
-                json!({ "cwd": new.directory.as_str(), "model": model }),
-            )
-            .await?;
+        let mut params = json!({ "cwd": new.directory.as_str(), "model": model });
+        if let Some(policy) = new.policy {
+            // thread/start takes the sandbox as its string mode, unlike
+            // turn/start, which takes the tagged policy object.
+            let (approval, sandbox) = requested_policy(policy)?;
+            params["approvalPolicy"] = json!(approval);
+            params["sandbox"] = json!(sandbox);
+        }
+        let started: wire::ThreadEnvelope = self.ask("thread/start", params).await?;
+        let reported_model = started
+            .model
+            .map(|id| model_ref(id, started.reasoning_effort.clone()));
+        let reported = reported_policy(started.approval_policy.as_ref(), started.sandbox.as_ref());
         let mut thread = started.thread;
         if let Some(title) = &new.title {
             // The thread exists now, so a failed rename must not read as a
@@ -387,7 +400,12 @@ impl CodexConnection {
             let mut inner = self.shared.lock();
             let state = inner.thread(&thread.id);
             state.loaded = true;
-            state.model.clone_from(&new.model);
+            // A null request still gets a model: the daemon answers with
+            // its default, which later turns re-send by that id.
+            state.model = new.model.clone().or(reported_model);
+            if let Some(policy) = reported {
+                state.policy = Some(policy);
+            }
             state.provisional = Some(copy_thread(&thread));
         }
         self.record(thread, Some(false))
@@ -484,7 +502,7 @@ impl CodexConnection {
         let input = input(draft)?;
         self.resume_for_change(&thread).await?;
         let client_id = uuid::Uuid::new_v4().to_string();
-        let (active, model, revision) = {
+        let (active, model, policy, revision) = {
             let mut inner = self.shared.lock();
             let state = inner.thread(&thread);
             if state.active.is_none() && state.status == Some(wire::ThreadStatus::Active) {
@@ -496,6 +514,7 @@ impl CodexConnection {
             (
                 state.active.clone(),
                 state.model.clone(),
+                state.policy,
                 state.execution_revision,
             )
         };
@@ -529,6 +548,14 @@ impl CodexConnection {
                     if let Some(effort) = model.variant {
                         params.insert("effort".into(), json!(effort));
                     }
+                }
+                if let (Some((approval, sandbox)), Some(params)) =
+                    (policy.and_then(turn_policy), params.as_object_mut())
+                {
+                    // turn/start takes the sandbox as a tagged policy
+                    // object, not the thread/start string mode.
+                    params.insert("approvalPolicy".into(), json!(approval));
+                    params.insert("sandboxPolicy".into(), sandbox);
                 }
                 let started = self.call("turn/start", params).await?;
                 let Some(turn) = started
@@ -927,6 +954,21 @@ impl domain::ManagementBackend for CodexConnection {
             Ok(())
         })
     }
+
+    fn set_permission_policy<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        policy: domain::PermissionPolicy,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let thread = self.target(target)?;
+            // Validate before storing: an uninterpreted part must never
+            // become a guessed wire value on a later turn.
+            requested_policy(policy)?;
+            self.shared.lock().thread(&thread).policy = Some(policy);
+            Ok(())
+        })
+    }
 }
 
 impl domain::CatalogBackend for CodexConnection {
@@ -1094,6 +1136,7 @@ impl domain::Connection for CodexConnection {
                 | Feature::HistoryRevert
                 | Feature::UsageLimits
                 | Feature::PermissionPolicy
+                | Feature::PermissionPolicySet
         )
     }
     fn management(&self) -> &dyn domain::ManagementBackend {
@@ -1127,6 +1170,103 @@ impl domain::Connection for CodexConnection {
     fn goal_model(&self) -> domain::GoalModel {
         domain::GoalModel::Tokens
     }
+}
+
+/// The thread/start spellings of a requested policy.
+///
+/// A part this build does not interpret is refused rather than guessed.
+fn requested_policy(
+    policy: domain::PermissionPolicy,
+) -> Result<(&'static str, &'static str), BackendError> {
+    let approval = match policy.approval {
+        domain::ApprovalPolicy::Untrusted => "untrusted",
+        domain::ApprovalPolicy::OnRequest => "on-request",
+        domain::ApprovalPolicy::Never => "never",
+        _ => {
+            return Err(BackendError::unsupported(
+                "an approval policy this build does not interpret",
+            ));
+        }
+    };
+    let sandbox = match policy.sandbox {
+        domain::SandboxPolicy::ReadOnly => "read-only",
+        domain::SandboxPolicy::WorkspaceWrite => "workspace-write",
+        domain::SandboxPolicy::DangerFullAccess => "danger-full-access",
+        _ => {
+            return Err(BackendError::unsupported(
+                "a sandbox policy this build does not interpret",
+            ));
+        }
+    };
+    Ok((approval, sandbox))
+}
+
+/// The policy a start or resume envelope reported.
+///
+/// A reported part this build does not interpret is Unknown, never a
+/// guessed default; None means the envelope carried neither field.
+fn reported_policy(
+    approval: Option<&Value>,
+    sandbox: Option<&Value>,
+) -> Option<domain::PermissionPolicy> {
+    let approval = approval.map(|value| match value.as_str() {
+        Some("untrusted") => domain::ApprovalPolicy::Untrusted,
+        Some("on-request") => domain::ApprovalPolicy::OnRequest,
+        Some("never") => domain::ApprovalPolicy::Never,
+        _ => domain::ApprovalPolicy::Unknown,
+    });
+    let sandbox = sandbox.map(|value| {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| value.as_str());
+        match kind {
+            Some("readOnly" | "read-only") => domain::SandboxPolicy::ReadOnly,
+            Some("workspaceWrite" | "workspace-write") => domain::SandboxPolicy::WorkspaceWrite,
+            Some("dangerFullAccess" | "danger-full-access") => {
+                domain::SandboxPolicy::DangerFullAccess
+            }
+            _ => domain::SandboxPolicy::Unknown,
+        }
+    });
+    match (approval, sandbox) {
+        (None, None) => None,
+        (approval, sandbox) => Some(domain::PermissionPolicy::new(
+            approval.unwrap_or(domain::ApprovalPolicy::Unknown),
+            sandbox.unwrap_or(domain::SandboxPolicy::Unknown),
+        )),
+    }
+}
+
+/// The turn/start override for a fully known policy.
+///
+/// turn/start takes the sandbox as a tagged object, unlike thread/start's
+/// string mode. A part this build does not interpret is left out, so the
+/// daemon keeps its own setting instead of receiving a guess.
+fn turn_policy(policy: domain::PermissionPolicy) -> Option<(&'static str, Value)> {
+    let approval = match policy.approval {
+        domain::ApprovalPolicy::Untrusted => "untrusted",
+        domain::ApprovalPolicy::OnRequest => "on-request",
+        domain::ApprovalPolicy::Never => "never",
+        _ => return None,
+    };
+    // The full tagged object the daemon itself reports, with the schema's
+    // defaults spelled out, rather than relying on its deserializer defaults.
+    let sandbox = match policy.sandbox {
+        domain::SandboxPolicy::ReadOnly => {
+            json!({ "type": "readOnly", "networkAccess": false })
+        }
+        domain::SandboxPolicy::WorkspaceWrite => json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false,
+        }),
+        domain::SandboxPolicy::DangerFullAccess => json!({ "type": "dangerFullAccess" }),
+        _ => return None,
+    };
+    Some((approval, sandbox))
 }
 
 /// Reads the two policy fields Codex reported.

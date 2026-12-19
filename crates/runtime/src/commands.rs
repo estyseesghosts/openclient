@@ -694,6 +694,8 @@ pub enum ServerCommand {
         directory: identity::LocationKey,
         /// Optional model pin.
         model: Option<ModelRef>,
+        /// Optional permission policy for the new session.
+        policy: Option<harness_api::PermissionPolicy>,
         /// Presentation title; the server may replace it.
         title: Option<String>,
         /// Completion channel carrying the typed creation outcome; a dropped
@@ -1128,6 +1130,8 @@ pub enum SessionAction {
     RedoFileChanges,
     /// Sets the session's permission mode.
     SetPermissionMode(harness_api::PermissionMode),
+    /// Sets the session's permission policy.
+    SetPermissionPolicy(harness_api::PermissionPolicy),
 }
 
 impl SessionAction {
@@ -1137,6 +1141,7 @@ impl SessionAction {
         match self {
             Self::UndoFileChanges { .. } | Self::RedoFileChanges => harness_api::Feature::FileUndo,
             Self::SetPermissionMode(_) => harness_api::Feature::PermissionMode,
+            Self::SetPermissionPolicy(_) => harness_api::Feature::PermissionPolicySet,
         }
     }
 }

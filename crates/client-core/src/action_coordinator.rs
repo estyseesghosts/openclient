@@ -723,6 +723,7 @@ impl PreparedSessionAction {
             runtime::SessionAction::UndoFileChanges { .. } => OperationKind::FileUndo,
             runtime::SessionAction::RedoFileChanges => OperationKind::FileRedo,
             runtime::SessionAction::SetPermissionMode(_) => OperationKind::PermissionMode,
+            runtime::SessionAction::SetPermissionPolicy(_) => OperationKind::PermissionPolicySet,
         }
     }
 

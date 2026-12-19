@@ -381,6 +381,7 @@ fn session_summaries(count: usize) -> Vec<runtime::SessionSummary> {
             SessionId::try_new(format!("ses_child_{index}")).expect("generated session id")
         };
         items.push(runtime::SessionSummary {
+            permission_policy: None,
             permission_mode: None,
             revert: None,
             key: SessionKey::new(server, id),

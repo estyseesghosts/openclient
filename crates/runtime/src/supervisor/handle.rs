@@ -266,12 +266,40 @@ impl ServerHandle {
         (model, agent): (Option<ModelRef>, Option<String>),
         title: Option<String>,
     ) -> Result<CreateSessionOutcome, RuntimeError> {
+        self.create_session_with_policy_at(
+            expected_connection,
+            directory,
+            (model, agent),
+            None,
+            title,
+        )
+        .await
+    }
+
+    /// Creates a session with a requested permission policy, only if the
+    /// actor still has the captured connection.
+    ///
+    /// The policy is the harness's own vocabulary; the adapter refuses one
+    /// it does not interpret instead of substituting a default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn create_session_with_policy_at(
+        &self,
+        expected_connection: ConnectionEpoch,
+        directory: identity::LocationKey,
+        (model, agent): (Option<ModelRef>, Option<String>),
+        policy: Option<harness_api::PermissionPolicy>,
+        title: Option<String>,
+    ) -> Result<CreateSessionOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::CreateSession {
             agent,
             expected_connection,
             directory,
             model,
+            policy,
             title,
             completion,
         })
