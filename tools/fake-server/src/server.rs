@@ -149,6 +149,9 @@ pub struct FakeConfig {
     pub skills: Vec<Value>,
     /// Gates `GET /api/skill` while a test watches an in-flight refresh.
     pub skill_list_gate: Option<MessageGate>,
+    /// Shell records answered by `GET /api/shell`; `None` answers one
+    /// disposable exited shell.
+    pub shell_records: Option<Vec<Value>>,
     /// Retained shell output keyed by server shell id.
     pub shell_outputs: HashMap<String, String>,
     /// Shell ids whose retained output was cut, reported as truncated.
@@ -358,6 +361,7 @@ impl Default for FakeConfig {
                 "id": "sk_1", "name": "review", "path": "/fake/SKILL.md", "content": ""
             })],
             skill_list_gate: None,
+            shell_records: None,
             shell_outputs: HashMap::new(),
             shell_truncated: Vec::new(),
             request_delay: None,
@@ -2883,7 +2887,12 @@ async fn list_shells_route(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    location_envelope(requested_directory(&query), &json!([fake_shell("sh_1")]))
+    let shells = state
+        .config
+        .shell_records
+        .clone()
+        .unwrap_or_else(|| vec![fake_shell("sh_1")]);
+    location_envelope(requested_directory(&query), &json!(shells))
 }
 
 async fn get_shell_route(

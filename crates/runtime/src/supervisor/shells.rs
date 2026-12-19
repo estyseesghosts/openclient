@@ -292,6 +292,56 @@ impl Actor {
         });
     }
 
+    /// Lists the shells at one location.
+    ///
+    /// An empty list is a real answer, distinct from a harness that cannot
+    /// report shells.
+    pub(super) fn list_shells(
+        &mut self,
+        directory: String,
+        completion: oneshot::Sender<Result<Vec<harness_api::ShellRecord>, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; shells cannot be listed".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::ShellInventory) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support shell inventory".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.jobs().list_shells(&directory).await;
+            Completion::ListShells { completion, result }
+        });
+    }
+
+    /// Reads one shell's final status and exit at a location.
+    pub(super) fn read_shell(
+        &mut self,
+        directory: String,
+        shell_id: String,
+        completion: oneshot::Sender<Result<harness_api::ShellRecord, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the shell cannot be read".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::ShellInventory) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support shell inventory".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.jobs().shell(&directory, &shell_id).await;
+            Completion::ReadShell { completion, result }
+        });
+    }
+
     /// Reads one requested page directly for the Output inspector.
     pub(super) fn read_shell_output(
         &mut self,

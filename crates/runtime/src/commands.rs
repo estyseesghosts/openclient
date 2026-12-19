@@ -519,6 +519,11 @@ pub enum SessionMutationOutcome {
         /// Qualified new session.
         session: SessionKey,
     },
+    /// An import returned the new server-owned session.
+    Imported {
+        /// Qualified new session.
+        session: SessionKey,
+    },
     /// The mutation may have been applied but its result was lost.
     Unknown {
         /// Safe diagnostic text.
@@ -647,6 +652,80 @@ pub enum QueueRecallOutcome {
     Refused(storage_redb::QueueRefusal),
     /// The operation could not be completed locally.
     Unavailable(String),
+}
+
+/// One VCS read at a location.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VcsReadRequest {
+    /// Repository provider and branches.
+    Info,
+    /// Working-tree file status; an empty list is a clean repository.
+    Status,
+    /// The comparison base the harness chose, when it reports one.
+    Base,
+    /// Branch names, filtered and bounded by the server when asked.
+    Branches {
+        /// Server-side branch filter.
+        search: Option<String>,
+        /// Maximum branches the server returns.
+        limit: Option<u32>,
+    },
+    /// A repository diff.
+    Diff {
+        /// What the diff compares.
+        mode: harness_api::VcsMode,
+        /// Branch or revision narrowing a branch comparison.
+        base: Option<String>,
+        /// Unchanged lines around each hunk.
+        context: Option<u32>,
+        /// How untracked entries are reported.
+        untracked: Option<harness_api::VcsUntracked>,
+    },
+}
+
+/// The answer to one VCS read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VcsReadOutcome {
+    /// Repository provider and branches.
+    Info(harness_api::VcsInfo),
+    /// Working-tree file status.
+    Status(Vec<harness_api::VcsStatus>),
+    /// The comparison base, when the harness chose one.
+    Base(Option<harness_api::VcsBase>),
+    /// Branch names in server order.
+    Branches(Vec<String>),
+    /// Changed files in server order.
+    Diff(Vec<harness_api::FileDiff>),
+}
+
+/// A pulled session log stream returned to its caller.
+///
+/// The owner drains the source, so a slow reader cannot block the server's
+/// socket. Items arrive in server order; the stored log ending is `None`, a
+/// clean end rather than an error.
+pub struct SessionLogHandle {
+    source: Box<dyn harness_api::SessionLogSource>,
+}
+
+impl SessionLogHandle {
+    /// Wraps one backend log source.
+    #[must_use]
+    pub fn new(source: Box<dyn harness_api::SessionLogSource>) -> Self {
+        Self { source }
+    }
+
+    /// Pulls the next item, or `None` once the stored log ends.
+    pub async fn next(
+        &mut self,
+    ) -> Option<Result<harness_api::SessionLogItem, harness_api::BackendError>> {
+        self.source.next().await
+    }
+}
+
+impl std::fmt::Debug for SessionLogHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SessionLogHandle(..)")
+    }
 }
 
 /// A UI-to-runtime command. Every conversation mutation carries a target
@@ -1043,6 +1122,74 @@ pub enum ServerCommand {
         include_reasoning: bool,
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<ExportOutcome>,
+    },
+    /// Reads aggregate session activity for one range.
+    SessionStats {
+        /// Range, project, time zone and tool detail to report.
+        query: harness_api::StatsQuery,
+        /// The server's answer, or why it is unavailable.
+        completion: oneshot::Sender<Result<harness_api::SessionStats, String>>,
+    },
+    /// Opens one session's durable event log.
+    SessionLog {
+        /// Qualified session whose log is read.
+        session: SessionKey,
+        /// Exclusive sequence to start after; `None` starts at the beginning.
+        after: Option<u64>,
+        /// Keep the stream open for live items after the stored ones.
+        follow: bool,
+        /// The pulled source, or why it is unavailable.
+        completion: oneshot::Sender<Result<SessionLogHandle, String>>,
+    },
+    /// Imports one previously exported session.
+    ///
+    /// Only a server export can be imported. The mutation is never retried
+    /// automatically: a lost acknowledgement is reported as unknown.
+    ImportSession {
+        /// The export document to import.
+        export: Box<harness_api::SessionExport>,
+        /// Target directory overriding the document's own location.
+        location: Option<identity::LocationKey>,
+        /// What the server proved about the import.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Lists the shells at one location.
+    ///
+    /// An empty list is a real answer: the location has no shells, which is
+    /// distinct from a harness that cannot report them.
+    ListShells {
+        /// Location in the server's spelling.
+        directory: String,
+        /// The shells, or why they are unavailable.
+        completion: oneshot::Sender<Result<Vec<harness_api::ShellRecord>, String>>,
+    },
+    /// Reads one shell's final status and exit at a location.
+    ReadShell {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Server shell identifier.
+        shell_id: String,
+        /// The shell record, or why it is unavailable.
+        completion: oneshot::Sender<Result<harness_api::ShellRecord, String>>,
+    },
+    /// Performs one VCS read at a location.
+    VcsRead {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Which read to perform.
+        request: VcsReadRequest,
+        /// The answer, or why it is unavailable.
+        completion: oneshot::Sender<Result<VcsReadOutcome, String>>,
+    },
+    /// Reads the permission ruleset the harness applies at one location.
+    ///
+    /// An `Incompatible` error means the harness has no ruleset concept. An
+    /// empty ruleset is a harness that has one and applies no rules.
+    PermissionRules {
+        /// Location in the server's spelling.
+        directory: String,
+        /// The ruleset, or why it is unavailable.
+        completion: oneshot::Sender<Result<harness_api::PermissionRuleset, String>>,
     },
     /// Load every catalog for one location without selecting a session there.
     /// Results appear in `ServerSnapshot::location_catalogs`.

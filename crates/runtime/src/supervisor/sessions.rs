@@ -308,7 +308,8 @@ impl Actor {
                     .map(|()| None),
                 SessionMutationKind::Fork
                 | SessionMutationKind::Move
-                | SessionMutationKind::RevertHistory => {
+                | SessionMutationKind::RevertHistory
+                | SessionMutationKind::Import => {
                     Err(BackendError::decode("this action uses a dedicated command"))
                 }
             };
@@ -434,6 +435,65 @@ impl Actor {
             self.ledger.mark_materialized(session);
             self.request_history_tail(session.clone());
         }
+    }
+
+    /// Imports one previously exported session.
+    ///
+    /// Only a server export can be imported; a client-side document is refused
+    /// by the adapter with its own invalid-request error. This is a mutation,
+    /// so a lost acknowledgement is reported as unknown and never resent.
+    pub(super) fn import_session(
+        &mut self,
+        export: harness_api::SessionExport,
+        location: Option<identity::LocationKey>,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the session was not imported")));
+            return;
+        };
+        if !client.supports(harness_api::Feature::SessionImport) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("this server does not support session import")));
+            return;
+        }
+        let Some(slot) = self.admit_scenario() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SessionMutationOutcome::LocalOverload {
+                reason: "the local control queue is full; the session was not imported".into(),
+            }));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let session = SessionKey::new(self.config.server, export.session.id.clone());
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            failed("the import was cancelled before dispatch"),
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the import was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client
+                .management()
+                .import_session(&export, location.as_ref())
+                .await
+                .map(Some);
+            let completion = settle.take_sender();
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind: SessionMutationKind::Import,
+                completion,
+                result: Box::new(result),
+            }
+        });
     }
 
     pub(super) fn fork_session(
@@ -969,6 +1029,14 @@ impl Actor {
                                     session: SessionKey::new(self.config.server, info.id),
                                 },
                             ),
+                            SessionMutationKind::Import => info.map_or_else(
+                                || SessionMutationOutcome::Failed {
+                                    reason: "the import response carried no session".into(),
+                                },
+                                |info| SessionMutationOutcome::Imported {
+                                    session: SessionKey::new(self.config.server, info.id),
+                                },
+                            ),
                             _ => SessionMutationOutcome::Succeeded,
                         },
                         Err(error) if error.kind.admission_unknown() => {
@@ -1027,6 +1095,25 @@ impl Actor {
                                 self.reset_history(&session);
                                 self.refresh_sessions();
                                 SessionMutationOutcome::Succeeded
+                            }
+                            SessionMutationKind::Import => {
+                                self.catalogs.capabilities.record(
+                                    harness_api::Feature::SessionImport,
+                                    if info.is_some() {
+                                        Proof::Proven
+                                    } else {
+                                        Proof::Unproven
+                                    },
+                                );
+                                self.refresh_sessions();
+                                info.map_or_else(
+                                    || SessionMutationOutcome::Failed {
+                                        reason: "the import response carried no session".into(),
+                                    },
+                                    |info| SessionMutationOutcome::Imported {
+                                        session: SessionKey::new(self.config.server, info.id),
+                                    },
+                                )
                             }
                             SessionMutationKind::Rename
                             | SessionMutationKind::Archive

@@ -81,6 +81,7 @@ pub(super) enum SessionMutationKind {
     Fork,
     Move,
     RevertHistory,
+    Import,
 }
 
 /// A network result returned to the actor from a tracked task.
@@ -476,6 +477,36 @@ pub(super) enum Completion {
         kind: SessionMutationKind,
         completion: oneshot::Sender<SessionMutationOutcome>,
         result: Box<Result<Option<harness_api::SessionRecord>, BackendError>>,
+    },
+    /// Aggregate session activity for one range.
+    SessionStats {
+        completion: oneshot::Sender<Result<harness_api::SessionStats, String>>,
+        result: Result<harness_api::SessionStats, BackendError>,
+    },
+    /// One opened session log source.
+    SessionLog {
+        completion: oneshot::Sender<Result<crate::commands::SessionLogHandle, String>>,
+        result: Result<Box<dyn harness_api::SessionLogSource>, BackendError>,
+    },
+    /// The permission ruleset applied at one location.
+    PermissionRules {
+        completion: oneshot::Sender<Result<harness_api::PermissionRuleset, String>>,
+        result: Result<harness_api::PermissionRuleset, BackendError>,
+    },
+    /// One VCS read at a location.
+    VcsRead {
+        completion: oneshot::Sender<Result<crate::commands::VcsReadOutcome, String>>,
+        result: Result<crate::commands::VcsReadOutcome, BackendError>,
+    },
+    /// The shells listed at one location.
+    ListShells {
+        completion: oneshot::Sender<Result<Vec<harness_api::ShellRecord>, String>>,
+        result: Result<Vec<harness_api::ShellRecord>, BackendError>,
+    },
+    /// One shell record read at a location.
+    ReadShell {
+        completion: oneshot::Sender<Result<harness_api::ShellRecord, String>>,
+        result: Result<harness_api::ShellRecord, BackendError>,
     },
     /// A cache flush settled off the actor thread.
     FlushCache {

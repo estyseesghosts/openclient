@@ -19,6 +19,8 @@ use crate::commands::SessionAction;
 use crate::commands::SessionMutationOutcome;
 use crate::commands::ShellOutputOutcome;
 use crate::commands::SubmissionOutcome;
+use crate::commands::VcsReadOutcome;
+use crate::commands::VcsReadRequest;
 use crate::snapshot::Capabilities;
 use crate::snapshot::ConnectionStatus;
 use crate::snapshot::ServerSnapshot;
@@ -554,6 +556,49 @@ impl ServerHandle {
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 
+    /// Lists the shells at one location.
+    ///
+    /// An empty list is a real answer: the location has no shells. A harness
+    /// that cannot report them refuses with its reason instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn list_shells(
+        &self,
+        directory: String,
+    ) -> Result<Result<Vec<harness_api::ShellRecord>, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ListShells {
+            directory,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads one shell's final status and exit at a location.
+    ///
+    /// This is metadata only. Output stays behind [`Self::read_shell_output`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn read_shell(
+        &self,
+        directory: String,
+        shell_id: String,
+    ) -> Result<Result<harness_api::ShellRecord, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReadShell {
+            directory,
+            shell_id,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
     /// Reads the active session's durable inbox.
     ///
     /// # Errors
@@ -711,6 +756,74 @@ impl ServerHandle {
             destination,
             format,
             include_reasoning,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads aggregate session activity for one range.
+    ///
+    /// An all-zero answer is a real, empty range. A harness without the route
+    /// refuses with its reason instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn session_stats(
+        &self,
+        query: harness_api::StatsQuery,
+    ) -> Result<Result<harness_api::SessionStats, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SessionStats { query, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Opens one session's durable event log.
+    ///
+    /// The returned source is pulled by its owner. `after` is an exclusive
+    /// sequence and `follow` keeps the stream open past the stored items. A
+    /// failed pull is the server's own error; nothing is retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn session_log(
+        &self,
+        session: SessionKey,
+        after: Option<u64>,
+        follow: bool,
+    ) -> Result<Result<crate::commands::SessionLogHandle, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::SessionLog {
+            session,
+            after,
+            follow,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Imports one previously exported session.
+    ///
+    /// Only a server export can be imported. This is a mutation: it is sent at
+    /// most once, and a lost acknowledgement is reported as
+    /// [`SessionMutationOutcome::Unknown`], never retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn import_session(
+        &self,
+        export: harness_api::SessionExport,
+        location: Option<LocationKey>,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ImportSession {
+            export: Box::new(export),
+            location,
             completion,
         })
         .await?;
@@ -1025,6 +1138,51 @@ impl ServerHandle {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::PermissionPolicy {
             directory,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads the permission ruleset the harness applies at one location.
+    ///
+    /// This is read only; it never changes saved rules. An `Incompatible`
+    /// error means the harness has no ruleset concept, while an empty ruleset
+    /// means it has one and applies no rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn permission_rules(
+        &self,
+        directory: String,
+    ) -> Result<Result<harness_api::PermissionRuleset, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::PermissionRules {
+            directory,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Performs one VCS read at one location.
+    ///
+    /// The read never mutates the repository. An empty status list is a clean
+    /// repository, not a refused read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn vcs_read(
+        &self,
+        directory: String,
+        request: VcsReadRequest,
+    ) -> Result<Result<VcsReadOutcome, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::VcsRead {
+            directory,
+            request,
             completion,
         })
         .await?;

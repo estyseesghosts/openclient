@@ -410,6 +410,13 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::DefaultModel { .. }
         | ServerCommand::UsageLimits { .. }
         | ServerCommand::PermissionPolicy { .. }
+        | ServerCommand::SessionStats { .. }
+        | ServerCommand::SessionLog { .. }
+        | ServerCommand::ImportSession { .. }
+        | ServerCommand::ListShells { .. }
+        | ServerCommand::ReadShell { .. }
+        | ServerCommand::VcsRead { .. }
+        | ServerCommand::PermissionRules { .. }
         | ServerCommand::ReplyLocationForm { .. }
         | ServerCommand::CancelLocationForm { .. }
         | ServerCommand::Refresh { .. }
@@ -425,6 +432,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         ServerCommand::ListChildren { parent, .. } => Some(parent),
         ServerCommand::WatchChildren { parent, .. } => Some(parent),
         ServerCommand::SessionParent { session, .. } => Some(session),
+        ServerCommand::SessionLog { session, .. } => Some(session),
         ServerCommand::LoadCatalogs { .. } => None,
         ServerCommand::McpResources { .. }
         | ServerCommand::AddMcpServer { .. }
@@ -442,6 +450,12 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::RevertHistory { .. }
         | ServerCommand::UsageLimits { .. }
         | ServerCommand::PermissionPolicy { .. }
+        | ServerCommand::SessionStats { .. }
+        | ServerCommand::ImportSession { .. }
+        | ServerCommand::ListShells { .. }
+        | ServerCommand::ReadShell { .. }
+        | ServerCommand::VcsRead { .. }
+        | ServerCommand::PermissionRules { .. }
         | ServerCommand::Compact { .. }
         | ServerCommand::ChangeNativeGoal { .. }
         | ServerCommand::StartNativeReview { .. }

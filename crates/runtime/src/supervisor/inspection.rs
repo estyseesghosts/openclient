@@ -3,6 +3,8 @@
 use super::{Actor, CallerSettlement, Completion, SHELL_INSPECT_LIMIT};
 use crate::commands::DiffOutcome;
 use crate::commands::InspectionOutcome;
+use crate::commands::VcsReadOutcome;
+use crate::commands::VcsReadRequest;
 use crate::export::ReasoningInclusion;
 use crate::snapshot::Proof;
 use identity::MessageId;
@@ -146,6 +148,149 @@ impl Actor {
             .await;
             let completion = settle.take_sender();
             Completion::Export { completion, result }
+        });
+    }
+
+    /// Reads aggregate session activity for one range.
+    ///
+    /// An all-zero answer is a real, empty range; a harness without the route
+    /// is refused as unsupported instead.
+    pub(super) fn session_stats(
+        &mut self,
+        query: &harness_api::StatsQuery,
+        completion: oneshot::Sender<Result<harness_api::SessionStats, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; session statistics are unavailable".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::SessionStats) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
+                "this server does not support session statistics".into(),
+            )));
+            return;
+        }
+        let query = query.clone();
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.inspection().session_stats(&query).await;
+            Completion::SessionStats { completion, result }
+        });
+    }
+
+    /// Opens one session's durable event log.
+    ///
+    /// The returned source is pulled by its owner. Nothing here retries a
+    /// failed pull: the caller sees the server's own error and decides.
+    pub(super) fn session_log(
+        &mut self,
+        session: SessionKey,
+        after: Option<u64>,
+        follow: bool,
+        completion: oneshot::Sender<Result<crate::commands::SessionLogHandle, String>>,
+    ) {
+        if session.server() != self.config.server {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("the session log belongs to another server".into())));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the session log is unavailable".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::SessionLog) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support the session log".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client
+                .inspection()
+                .session_log(&session, after, follow)
+                .await;
+            Completion::SessionLog { completion, result }
+        });
+    }
+
+    /// Reads the permission ruleset applied at one location.
+    ///
+    /// An `Incompatible` error means the harness has no ruleset concept, while
+    /// an empty ruleset means it has one and applies no rules. Both are kept
+    /// distinct here: the error message is forwarded unchanged.
+    pub(super) fn permission_rules(
+        &mut self,
+        directory: String,
+        completion: oneshot::Sender<Result<harness_api::PermissionRuleset, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; permission rules are unavailable".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::PermissionRules) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support permission rules".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.inspection().permission_rules(&directory).await;
+            Completion::PermissionRules { completion, result }
+        });
+    }
+
+    /// Performs one VCS read at one location.
+    pub(super) fn vcs_read(
+        &mut self,
+        directory: String,
+        request: VcsReadRequest,
+        completion: oneshot::Sender<Result<VcsReadOutcome, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; VCS state is unavailable".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::VcsRead) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support VCS reads".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let inspection = client.inspection();
+            let result = match &request {
+                VcsReadRequest::Info => inspection
+                    .vcs_info(&directory)
+                    .await
+                    .map(VcsReadOutcome::Info),
+                VcsReadRequest::Status => inspection
+                    .vcs_status(&directory)
+                    .await
+                    .map(VcsReadOutcome::Status),
+                VcsReadRequest::Base => inspection
+                    .vcs_base(&directory)
+                    .await
+                    .map(VcsReadOutcome::Base),
+                VcsReadRequest::Branches { search, limit } => inspection
+                    .vcs_branches(&directory, search.as_deref(), *limit)
+                    .await
+                    .map(VcsReadOutcome::Branches),
+                VcsReadRequest::Diff {
+                    mode,
+                    base,
+                    context,
+                    untracked,
+                } => inspection
+                    .vcs_diff(&directory, *mode, base.as_deref(), *context, *untracked)
+                    .await
+                    .map(VcsReadOutcome::Diff),
+            };
+            Completion::VcsRead { completion, result }
         });
     }
 

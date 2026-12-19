@@ -967,6 +967,38 @@ impl Actor {
                 },
                 completion,
             ),
+            ServerCommand::SessionStats { query, completion } => {
+                self.session_stats(&query, completion);
+            }
+            ServerCommand::SessionLog {
+                session,
+                after,
+                follow,
+                completion,
+            } => self.session_log(session, after, follow, completion),
+            ServerCommand::ImportSession {
+                export,
+                location,
+                completion,
+            } => self.import_session(*export, location, completion),
+            ServerCommand::ListShells {
+                directory,
+                completion,
+            } => self.list_shells(directory, completion),
+            ServerCommand::ReadShell {
+                directory,
+                shell_id,
+                completion,
+            } => self.read_shell(directory, shell_id, completion),
+            ServerCommand::VcsRead {
+                directory,
+                request,
+                completion,
+            } => self.vcs_read(directory, request, completion),
+            ServerCommand::PermissionRules {
+                directory,
+                completion,
+            } => self.permission_rules(directory, completion),
             ServerCommand::LoadCatalogs { location } => {
                 self.load_location_catalogs(location.as_str());
                 self.publish();
@@ -1488,6 +1520,36 @@ impl Actor {
             }
             completion @ Completion::SessionMutation { .. } => {
                 self.complete_session_mutation(completion);
+            }
+            Completion::SessionStats { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::SessionLog { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(
+                    completion.send(
+                        result
+                            .map(crate::commands::SessionLogHandle::new)
+                            .map_err(|error| error.message),
+                    ),
+                );
+            }
+            Completion::PermissionRules { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::VcsRead { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::ListShells { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::ReadShell { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
             }
             Completion::FlushCache { session, result } => {
                 self.complete_flush_cache(&session, result);
