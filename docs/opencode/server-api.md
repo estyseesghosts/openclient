@@ -75,9 +75,21 @@ struct RequestContext {
 
 ## Event handling
 
-`GET /api/event` is **not a durable log**. The docs say slow consumers can overflow and disconnect, and events during disconnect are lost. Use one subscription per connected server (across locations), demultiplex by event's location/session payload, and mark affected objects dirty. On reconnect, overflow or uncertain sequence, fetch authoritative state and reconcile. Prefer targeted refresh by session but use a full server refresh after global invalidation. The optional session log may improve recovery only if probed and semantically verified.
+`GET /api/event` is **not a durable log**. The docs say slow consumers can overflow and disconnect, and events during disconnect are lost. Use one subscription per connected server (across locations), demultiplex by event's location/session payload, and mark affected objects dirty. On reconnect, overflow or uncertain sequence, fetch authoritative state and reconcile. Prefer targeted refresh by session but use a full server refresh after global invalidation. The optional session log may improve recovery only if probed and semantically verified; the probe below did not verify it, so it is not used.
 
 Event families to recognize early: session created/moved/archived/deleted; step/execution state; text and reasoning deltas; tool input/progress/success/failure; form and permission requests/replies; inbox delivery/cancellation; location shutdown; project, model, config and credential changes. Unknown events must not crash the client or silently mutate another server.
+
+## SSE resume and the session log: probe result
+
+Neither resume mechanism is durable on the current server. Do not adopt a cursor; reconcile after every reconnect.
+
+I probed a throwaway OpenCode 2.6.3 server on 127.0.0.1:47531 with isolated XDG config, data, state and cache directories under a scratch folder, a throwaway basic-auth password, and no model traffic. I opened `/api/event`, recorded event ids, disconnected, caused `session.created` and `session.renamed` events through the HTTP API, then reconnected with the `Last-Event-ID` header set to the last observed id. The resumed stream began with a fresh `server.connected` and delivered none of the missed events. Reconnecting from an earlier id replayed nothing either. A control reconnect without the header behaved the same.
+
+The stream frames carry the event id inside the JSON payload (`data: {"id":"evt_...","type":...}`) and no SSE `id:` line. `EventStream::last_event_id()` reads the SSE id field, so against this server it stays `None` and `event_stream_after` has no cursor to send in the first place.
+
+`GET /api/experimental/session/{sessionID}/log` is also not usable as a resume source here. It accepts `after` and `follow`, but every read returned only `log.synced` with the aggregate's current sequence, never the stored durable events. With `follow=true` open it still did not deliver new durable events. The pinned OpenAPI describes it as an experimental durable log; the live server exhibits a sequence high-water mark, not replay.
+
+The same probe did show that durable events carry `durable` metadata with an aggregate id and sequence. The server records the sequence. It does not replay it over either stream. Reconciliation from authoritative state remains the only reliable recovery path.
 
 ## Avoidables and traps
 
