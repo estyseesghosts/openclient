@@ -857,6 +857,10 @@ pub struct StateData {
     pub mcp_add_requests: Vec<(String, String, Value)>,
     /// MCP server removals received as `(directory, server name)`.
     pub mcp_remove_requests: Vec<(String, String)>,
+    /// MCP server connects received as `(directory, server name)`.
+    pub mcp_connect_requests: Vec<(String, String)>,
+    /// MCP server disconnects received as `(directory, server name)`.
+    pub mcp_disconnect_requests: Vec<(String, String)>,
     /// Named command executions received.
     pub command_runs: Vec<Value>,
     /// Inbox reads received, in upstream session order.
@@ -1082,6 +1086,8 @@ impl FakeServer {
                 location_form_cancels: Vec::new(),
                 mcp_add_requests: Vec::new(),
                 mcp_remove_requests: Vec::new(),
+                mcp_connect_requests: Vec::new(),
+                mcp_disconnect_requests: Vec::new(),
                 command_runs: Vec::new(),
                 inbox_reads: Vec::new(),
                 message_reads: Vec::new(),
@@ -1173,6 +1179,14 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route(
             "/api/experimental/mcp/{server}",
             put(add_mcp_server).delete(remove_mcp_server),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/connect",
+            post(connect_mcp_server),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/disconnect",
+            post(disconnect_mcp_server),
         )
         .route("/api/form", get(list_location_forms))
         .route("/api/session", get(list_sessions).post(create_session))
@@ -3407,6 +3421,87 @@ async fn remove_mcp_server(
         return (StatusCode::NOT_FOUND, Json(body)).into_response();
     };
     state.config.mcp_servers.remove(index);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Applies one runtime connection change to the fake MCP set.
+///
+/// The real route answers 404 for a name the location does not know, so the
+/// fake does too, after recording the attempt.
+fn set_mcp_connection(
+    mcp_servers: &mut [Value],
+    server_name: &str,
+    status: &str,
+) -> Option<Response> {
+    let Some(server) = mcp_servers
+        .iter_mut()
+        .find(|server| server.get("name").and_then(Value::as_str) == Some(server_name))
+    else {
+        let body = json!({
+            "_tag": "McpServerNotFoundError",
+            "server": server_name,
+            "message": format!("McpServerNotFoundError: {server_name}"),
+        });
+        return Some((StatusCode::NOT_FOUND, Json(body)).into_response());
+    };
+    *server = json!({
+        "name": server_name,
+        "status": {"status": status},
+    });
+    None
+}
+
+async fn connect_mcp_server(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(server_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let mut state = delay_and_relock(&shared, state).await;
+    let directory = query
+        .get("location[directory]")
+        .or_else(|| query.get("location%5Bdirectory%5D"))
+        .cloned()
+        .unwrap_or_default();
+    state
+        .mcp_connect_requests
+        .push((directory, server_name.clone()));
+    if let Some(response) =
+        set_mcp_connection(&mut state.config.mcp_servers, &server_name, "connected")
+    {
+        return response;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn disconnect_mcp_server(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(server_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let mut state = delay_and_relock(&shared, state).await;
+    let directory = query
+        .get("location[directory]")
+        .or_else(|| query.get("location%5Bdirectory%5D"))
+        .cloned()
+        .unwrap_or_default();
+    state
+        .mcp_disconnect_requests
+        .push((directory, server_name.clone()));
+    if let Some(response) =
+        set_mcp_connection(&mut state.config.mcp_servers, &server_name, "disabled")
+    {
+        return response;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

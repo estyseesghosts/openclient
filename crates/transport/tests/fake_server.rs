@@ -1,5 +1,6 @@
 //! Wire-contract tests against the deterministic fake v2 server.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ use identity::SessionKey;
 use protocol_v2::ApiErrorKind;
 use protocol_v2::DecodedEvent;
 use protocol_v2::Delivery;
+use protocol_v2::McpConfig;
+use protocol_v2::McpLocalConfig;
 use protocol_v2::PermissionReply;
 use protocol_v2::PromptFileAttachment;
 use protocol_v2::PromptFileSource;
@@ -1775,5 +1778,78 @@ async fn session_transfer_log_and_stats_read_the_documented_routes() {
     assert_eq!(second.sequence(), Some(1));
     assert!(log.next().await.is_none(), "the stored log ends");
 
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_connect_and_disconnect_reach_their_routes() {
+    let config = FakeConfig {
+        mcp_servers: vec![json!({
+            "name": "files",
+            "status": {"status": "disabled"},
+        })],
+        ..config()
+    };
+    let server = FakeServer::start(config).await.expect("fake server");
+    let client = client_for(&server, ServerId::new(), ConnectionEpoch::new(1));
+
+    client
+        .connect_mcp_server("/work", "files")
+        .await
+        .expect("connect");
+    client
+        .disconnect_mcp_server("/work", "files")
+        .await
+        .expect("disconnect");
+    let state = server.state();
+    {
+        let locked = state.lock().await;
+        assert_eq!(
+            locked.mcp_connect_requests,
+            vec![("/work".to_owned(), "files".to_owned())]
+        );
+        assert_eq!(
+            locked.mcp_disconnect_requests,
+            vec![("/work".to_owned(), "files".to_owned())]
+        );
+        assert_eq!(
+            locked.config.mcp_servers[0]["status"]["status"],
+            json!("disabled"),
+            "the last lifecycle call is reflected in the fake runtime set"
+        );
+    }
+    let missing = client
+        .connect_mcp_server("/work", "absent")
+        .await
+        .expect_err("unknown server");
+    assert_eq!(missing.kind, ApiErrorKind::NotFound);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn an_mcp_configuration_keeps_fields_the_contract_does_not_name() {
+    let server = FakeServer::start(config()).await.expect("fake server");
+    let client = client_for(&server, ServerId::new(), ConnectionEpoch::new(1));
+    let extra = BTreeMap::from([("futureOption".to_owned(), json!({"nested": true}))]);
+    let config = McpConfig::Local(McpLocalConfig {
+        command: vec!["node".into(), "server.js".into()],
+        cwd: None,
+        environment: BTreeMap::new(),
+        disabled: None,
+        extra,
+    });
+
+    client
+        .add_mcp_server("/work", "files", config)
+        .await
+        .expect("add server");
+    let state = server.state();
+    let locked = state.lock().await;
+    assert_eq!(
+        locked.mcp_add_requests[0].2["futureOption"],
+        json!({"nested": true}),
+        "an unnamed configuration field must survive the request"
+    );
+    drop(locked);
     server.shutdown();
 }

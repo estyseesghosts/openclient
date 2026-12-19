@@ -65,12 +65,35 @@ separate update route. `DELETE /api/experimental/mcp/{server}`
 restart. `McpConfig` follows the pinned `Mcp.LocalConfigEncoded` and
 `Mcp.RemoteConfigEncoded` shapes and keeps every field it does not name.
 
-Only non-OAuth servers may be mutated. A remote configuration whose `oauth`
-field carries an object is refused before any request is sent. Provider
-authentication and credentialing are not part of this client. An absent
-`oauth` field is not a promise that the server will never ask for
+Only non-OAuth servers may be mutated or connected. A remote configuration
+whose `oauth` field carries an object is refused before any request is sent.
+Provider authentication and credentialing are not part of this client. An
+absent `oauth` field is not a promise that the server will never ask for
 authentication: a server that does reports `NeedsAuth` from `mcp.list` and is
 left alone.
+
+The runtime lifecycle uses two more pinned experimental routes. `POST
+/api/experimental/mcp/{server}/connect` (`experimental.mcp.connect`) connects a
+server at runtime, overriding a disabled configuration until restart, and
+`POST /api/experimental/mcp/{server}/disconnect`
+(`experimental.mcp.disconnect`) takes its tools away until it is reconnected.
+Both carry the server name in the path and the location in the usual query,
+and both answer `204` with no body. `Feature::McpConnection` publishes them,
+and a location that does not know the name answers `404` with
+`McpServerNotFoundError`.
+
+Connect never authenticates. The route carries only a name, so before sending
+it the adapter reads the location's `mcp.list` and refuses a server whose
+reported status is `NeedsAuth`, with the same invalid-request answer the
+configuration path gives an `oauth` object. That read is a preflight, not a
+lock: a server that starts requiring authentication afterwards can still
+answer `NeedsAuth`, and its tools are then never treated as connected.
+
+Two MCP routes stay excluded. `POST /api/experimental/client-mcp/token`
+(`experimental.mcp.client.token`) mints a short-lived WebSocket ticket, which
+is credential issuance, and `GET /api/experimental/client-mcp`
+(`experimental.mcp.client`) is the WebSocket upgrade that hosts a client MCP
+server; this client's HTTP transport has no WebSocket channel.
 
 `session.form.get` (`GET /api/session/{sessionID}/form/{formID}`) is a
 read-only form detail. It decodes to the same `FormInfo` as the list; the

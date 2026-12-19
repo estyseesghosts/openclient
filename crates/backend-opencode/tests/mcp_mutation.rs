@@ -21,9 +21,11 @@ use transport::ServerEndpoint;
 use transport::TransportSecurity;
 
 async fn connection() -> (FakeServer, Arc<dyn harness_api::Connection>) {
-    let server = FakeServer::start(FakeConfig::default())
-        .await
-        .expect("fake server");
+    connection_with(FakeConfig::default()).await
+}
+
+async fn connection_with(config: FakeConfig) -> (FakeServer, Arc<dyn harness_api::Connection>) {
+    let server = FakeServer::start(config).await.expect("fake server");
     let endpoint = ServerEndpoint::parse(&server.base_url(), TransportSecurity::AllowPlaintext)
         .expect("plain test endpoint");
     let connector =
@@ -152,5 +154,92 @@ async fn a_missing_server_is_not_found_while_an_absent_capability_is_unsupported
     assert_eq!(error.kind, ErrorKind::Incompatible);
     assert!(error.message.contains("MCP server mutation"), "{error}");
 
+    let error = unsupported
+        .connect_mcp_server("/work", "files")
+        .await
+        .expect_err("no MCP connection");
+    assert_eq!(error.kind, ErrorKind::Incompatible);
+    assert!(error.message.contains("MCP server connection"), "{error}");
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn connecting_and_disconnecting_reaches_the_runtime_set() {
+    let config = FakeConfig {
+        mcp_servers: vec![json!({
+            "name": "files",
+            "status": {"status": "disabled"},
+        })],
+        ..FakeConfig::default()
+    };
+    let (server, connection) = connection_with(config).await;
+    assert!(connection.supports(Feature::McpConnection));
+
+    connection
+        .catalogs()
+        .connect_mcp_server("/work", "files")
+        .await
+        .expect("connect server");
+    connection
+        .catalogs()
+        .disconnect_mcp_server("/work", "files")
+        .await
+        .expect("disconnect server");
+
+    let state = server.state();
+    {
+        let locked = state.lock().await;
+        assert_eq!(
+            locked.mcp_connect_requests,
+            vec![("/work".to_owned(), "files".to_owned())]
+        );
+        assert_eq!(
+            locked.mcp_disconnect_requests,
+            vec![("/work".to_owned(), "files".to_owned())]
+        );
+    }
+
+    let error = connection
+        .catalogs()
+        .connect_mcp_server("/work", "absent")
+        .await
+        .expect_err("unknown server");
+    assert_eq!(
+        error.kind,
+        ErrorKind::NotFound,
+        "the route exists and names a missing server: {error}"
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn connecting_a_server_that_needs_authentication_is_refused_before_the_request() {
+    let config = FakeConfig {
+        mcp_servers: vec![json!({
+            "name": "private",
+            "status": {"status": "needs_auth", "error": "login required"},
+        })],
+        ..FakeConfig::default()
+    };
+    let (server, connection) = connection_with(config).await;
+
+    let error = connection
+        .catalogs()
+        .connect_mcp_server("/work", "private")
+        .await
+        .expect_err("authentication is refused");
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(error.message.contains("authentication"), "{error}");
+    assert!(error.message.contains("private"), "{error}");
+
+    let state = server.state();
+    let locked = state.lock().await;
+    assert!(
+        locked.mcp_connect_requests.is_empty(),
+        "a refused connect must not reach the server"
+    );
+    drop(locked);
     server.shutdown();
 }

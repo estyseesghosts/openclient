@@ -745,6 +745,20 @@ pub trait CatalogBackend: Send + Sync {
     fn remove_mcp_server<'a>(&'a self, _directory: &'a str, _name: &'a str) -> Pending<'a, ()> {
         unsupported("MCP server mutation")
     }
+    /// Connects one MCP server at runtime, overriding a disabled
+    /// configuration until restart.
+    ///
+    /// An adapter that cannot connect without provider authentication refuses
+    /// a server the location reports as requiring it before sending the
+    /// connect request.
+    fn connect_mcp_server<'a>(&'a self, _directory: &'a str, _name: &'a str) -> Pending<'a, ()> {
+        unsupported("MCP server connection")
+    }
+    /// Disconnects one MCP server at runtime, removing its tools until it is
+    /// reconnected.
+    fn disconnect_mcp_server<'a>(&'a self, _directory: &'a str, _name: &'a str) -> Pending<'a, ()> {
+        unsupported("MCP server connection")
+    }
     /// Published skills, without their file bodies.
     fn skills<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<SkillSummary>> {
         unsupported("skills")
@@ -1290,7 +1304,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 46] = [
+pub const FEATURES: [Feature; 47] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1337,6 +1351,7 @@ pub const FEATURES: [Feature; 46] = [
     Feature::SessionImport,
     Feature::SessionLog,
     Feature::SessionStats,
+    Feature::McpConnection,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1445,6 +1460,10 @@ pub enum Feature {
     SessionLog,
     /// Aggregate session activity.
     SessionStats,
+    /// Connecting and disconnecting MCP servers at runtime, as done by
+    /// CatalogBackend::connect_mcp_server and
+    /// CatalogBackend::disconnect_mcp_server.
+    McpConnection,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1655,7 +1674,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 46 features in FEATURES names its backing sub-backend
+    /// the 47 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1668,7 +1687,7 @@ pub trait Connection: SessionBackend {
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
         let service = !ptr_eq(self.service(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 40] = [
+        let backed: [(Feature, bool); 41] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1709,6 +1728,7 @@ pub trait Connection: SessionBackend {
             (Feature::SessionImport, management),
             (Feature::SessionLog, inspection),
             (Feature::SessionStats, inspection),
+            (Feature::McpConnection, catalogs),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2379,7 +2399,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::SessionImport));
         assert!(super::FEATURES.contains(&Feature::SessionLog));
         assert!(super::FEATURES.contains(&Feature::SessionStats));
-        assert_eq!(super::FEATURES.len(), 46);
+        assert!(super::FEATURES.contains(&Feature::McpConnection));
+        assert_eq!(super::FEATURES.len(), 47);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2471,6 +2492,7 @@ mod tests {
             Feature::SessionImport,
             Feature::SessionLog,
             Feature::SessionStats,
+            Feature::McpConnection,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

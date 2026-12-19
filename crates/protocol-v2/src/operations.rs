@@ -172,6 +172,16 @@ pub const OPERATIONS: &[Operation] = &[
         "DELETE",
         "/api/experimental/mcp/{server}",
     ),
+    operation(
+        "experimental.mcp.connect",
+        "POST",
+        "/api/experimental/mcp/{server}/connect",
+    ),
+    operation(
+        "experimental.mcp.disconnect",
+        "POST",
+        "/api/experimental/mcp/{server}/disconnect",
+    ),
     operation("skill.list", "GET", "/api/skill"),
     operation("agent.get", "GET", "/api/agent/{agentID}"),
     operation("worktree.list", "GET", "/api/worktree"),

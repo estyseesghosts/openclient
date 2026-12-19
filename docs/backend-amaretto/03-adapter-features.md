@@ -72,7 +72,8 @@ answers `unknown_type`, and the adapter surfaces that as an
 incompatible error instead of an empty catalog that would
 read as "no servers configured". Both tests are
 `mcp_catalog_maps_each_state_word_honestly` and
-`mcp_plugin_unmounted_is_an_error_not_an_empty_catalog`.
+`mcp_plugin_unmounted_is_an_error_not_an_empty_catalog`. MCP mutation and
+MCP connection are not advertised: the daemon exposes neither route.
 
 ## Goals
 

@@ -648,6 +648,40 @@ impl OpenCodeClient {
         self.send_empty(request).await
     }
 
+    /// Connects one MCP server at runtime, overriding a disabled configuration
+    /// until restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
+    pub async fn connect_mcp_server(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<(), TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("experimental.mcp.connect", &[("server", name)], &query)?;
+        self.send_empty(request).await
+    }
+
+    /// Disconnects one MCP server at runtime, removing its tools until it is
+    /// reconnected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, or reading the acknowledgement fails.
+    pub async fn disconnect_mcp_server(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<(), TransportError> {
+        let query = [("location[directory]", directory.to_owned())];
+        let request = self.request("experimental.mcp.disconnect", &[("server", name)], &query)?;
+        self.send_empty(request).await
+    }
+
     /// Reads one provider's display-safe availability at a location.
     ///
     /// # Errors

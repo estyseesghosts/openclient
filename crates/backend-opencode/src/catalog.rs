@@ -185,8 +185,41 @@ pub(crate) fn mcp_config(
     }
 }
 
+/// Refuses to connect a server the location reports as requiring
+/// authentication.
+///
+/// The connect route carries only a server name, so the reported status is
+/// the only evidence available before sending it. The read that supplies the
+/// status is a preflight, not a lock: a server that starts requiring
+/// authentication afterwards can still answer `NeedsAuth`, and its tools are
+/// then never treated as connected. A name the list does not mention is not
+/// refused here; the route itself answers with a not-found error.
+///
+/// # Errors
+///
+/// Returns an `InvalidRequest` error when the named server's reported status
+/// is `NeedsAuth`.
+pub(crate) fn ensure_no_authentication(
+    servers: &[domain::McpServerInfo],
+    name: &str,
+) -> Result<(), domain::BackendError> {
+    let needs_auth = servers.iter().any(|server| {
+        server.name == name && matches!(server.status, domain::McpStatus::NeedsAuth { .. })
+    });
+    if needs_auth {
+        return Err(domain::BackendError::new(
+            domain::ErrorKind::InvalidRequest,
+            format!(
+                "MCP server {name} requires authentication; provider authentication is not part of this operation"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::ensure_no_authentication;
     use super::mcp_config;
     use super::mcp_resource_catalog;
 
@@ -261,6 +294,34 @@ mod tests {
             Some(protocol_v2::McpOAuth::Disabled(false)),
             "an explicit opt-out is sent, not dropped"
         );
+    }
+
+    #[test]
+    fn a_server_reported_as_needing_authentication_is_refused_for_connect() {
+        let servers = [
+            harness_api::McpServerInfo {
+                name: "private".into(),
+                status: harness_api::McpStatus::NeedsAuth {
+                    error: "login required".into(),
+                },
+                title: None,
+                integration_id: None,
+            },
+            harness_api::McpServerInfo {
+                name: "files".into(),
+                status: harness_api::McpStatus::Connected,
+                title: None,
+                integration_id: None,
+            },
+        ];
+        let error = ensure_no_authentication(&servers, "private")
+            .expect_err("a server that needs authentication is refused");
+        assert_eq!(error.kind, harness_api::ErrorKind::InvalidRequest);
+        assert!(error.message.contains("authentication"), "{error}");
+        assert!(error.message.contains("private"), "{error}");
+        ensure_no_authentication(&servers, "files").expect("a connected server is not refused");
+        ensure_no_authentication(&servers, "never-listed")
+            .expect("an unlisted name is left to the route's not-found answer");
     }
 
     #[test]

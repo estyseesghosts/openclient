@@ -944,6 +944,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Mcp
             | domain::Feature::McpResources
             | domain::Feature::McpMutation
+            | domain::Feature::McpConnection
             | domain::Feature::FormGet
             | domain::Feature::Skills
             | domain::Feature::SideQuestions
@@ -1251,6 +1252,25 @@ impl domain::CatalogBackend for OpenCodeConnection {
     }
     fn remove_mcp_server<'a>(&'a self, directory: &'a str, name: &'a str) -> Pending<'a, ()> {
         unit(Box::pin(self.client.remove_mcp_server(directory, name)))
+    }
+    fn connect_mcp_server<'a>(&'a self, directory: &'a str, name: &'a str) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let servers = self
+                .client
+                .list_mcp_servers(directory)
+                .await
+                .map_err(backend_error)?;
+            let servers: Vec<domain::McpServerInfo> =
+                servers.iter().map(catalog::mcp_server).collect();
+            catalog::ensure_no_authentication(&servers, name)?;
+            self.client
+                .connect_mcp_server(directory, name)
+                .await
+                .map_err(backend_error)
+        })
+    }
+    fn disconnect_mcp_server<'a>(&'a self, directory: &'a str, name: &'a str) -> Pending<'a, ()> {
+        unit(Box::pin(self.client.disconnect_mcp_server(directory, name)))
     }
     fn skills<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::SkillSummary>> {
         call(self.client.list_skills(directory), |values| {
