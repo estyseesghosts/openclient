@@ -76,6 +76,16 @@ rewind is driven at the trait level and through its direct
 methods, not through that confirmation UI. The diff preview
 that UI shows does work here, since it rides on `Diff` above.
 
+History revert is a separate seam, and this rewind is not it.
+Conversation revert drops later turns and leaves every file alone,
+advertised as `Feature::HistoryRevert` and served by
+`ManagementBackend::revert_history`. Amaretto's rewind forks the
+session and restores a checkpoint, which changes files, so it must
+never be mapped to that operation. The daemon exposes no
+conversation-only revert frame, so the adapter leaves the feature
+unadvertised. If one appears, implement `revert_history` against it
+and keep the fork-checkpoint rewind under `Feature::Rewind`.
+
 The tests are `rewind_stage_commit_forks_and_the_switch_is_visible`
 and `rewind_conflicts_keep_the_stage_until_cleared`, plus the
 inherent listing and direct rewind test in the adapter's own

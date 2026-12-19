@@ -205,6 +205,9 @@ pub struct FakeConfig {
     pub fail_revert_reply: bool,
     /// Every revert step received, in order.
     pub revert_steps: Vec<String>,
+    /// The `files` choice of every stage received, in order: `None`
+    /// for commit and clear, which carry no body.
+    pub revert_files: Vec<Option<bool>>,
     /// Staged boundary by upstream session id.
     pub staged: HashMap<String, String>,
     /// Goals by upstream session id, answered by `opencode.goal/get`.
@@ -346,6 +349,7 @@ impl Default for FakeConfig {
             drop_shell_reply: false,
             shell_commands: Vec::new(),
             revert_steps: Vec::new(),
+            revert_files: Vec::new(),
             staged: HashMap::new(),
             auth_revoked: false,
             sessions_gate: None,
@@ -2064,6 +2068,7 @@ async fn revert_step(
     session: String,
     step: &str,
     boundary: Option<String>,
+    files: Option<bool>,
 ) -> Response {
     let mut state = shared.lock().await;
     if let Err(response) = authorize(&state, &headers).await {
@@ -2073,6 +2078,7 @@ async fn revert_step(
         return not_found("SessionNotFoundError", "sessionID", &session, &session);
     }
     state.config.revert_steps.push(step.to_owned());
+    state.config.revert_files.push(files);
     match &boundary {
         Some(boundary) => state.config.staged.insert(session, boundary.clone()),
         None => state.config.staged.remove(&session),
@@ -2112,7 +2118,8 @@ async fn revert_stage(
     Json(body): Json<Value>,
 ) -> Response {
     let boundary = body["messageID"].as_str().map(str::to_owned);
-    revert_step(shared, headers, session, "stage", boundary).await
+    let files = body["files"].as_bool();
+    revert_step(shared, headers, session, "stage", boundary, files).await
 }
 
 async fn revert_commit(
@@ -2120,7 +2127,7 @@ async fn revert_commit(
     headers: HeaderMap,
     Path(session): Path<String>,
 ) -> Response {
-    revert_step(shared, headers, session, "commit", None).await
+    revert_step(shared, headers, session, "commit", None, None).await
 }
 
 async fn revert_clear(
@@ -2128,7 +2135,7 @@ async fn revert_clear(
     headers: HeaderMap,
     Path(session): Path<String>,
 ) -> Response {
-    revert_step(shared, headers, session, "clear", None).await
+    revert_step(shared, headers, session, "clear", None, None).await
 }
 
 async fn run_shell(

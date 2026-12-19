@@ -27,7 +27,10 @@ stages as before, and fork-checkpoint stages through the same backend
 mechanism, where staging resolves the boundary's checkpoint and only
 commit forks and restores it; a plain session fork never substitutes,
 because it copies history without restoring files. History-revert
-prepares the history drop, and no model prepares nothing.
+prepares the history drop, and no model prepares nothing. The history
+drop is gated by `Feature::HistoryRevert`, not by the rewind model: a
+harness may offer a staged file rewind and a conversation revert at once,
+as OpenCode does.
 `prepare_revert_commit_reported` and
 `prepare_revert_clear_reported` derive the staged commit and clear.
 Every explicit API that takes a policy or a model keeps its signature

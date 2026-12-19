@@ -11,7 +11,7 @@
 | Compaction | yes | yes |
 | File search | yes | yes |
 | Inbox | server | client queue |
-| History revert (files unchanged) | no | yes |
+| History revert (files unchanged) | yes | yes (MVP) |
 | Staged workspace rewind | yes | no |
 | Account usage limits | no | when reported |
 | Turn plan and diff | no | live events only |
@@ -38,7 +38,7 @@ Paths are under `core/`. "Fake" means the scripted child or service.
 | Reconnect after a crash, equal IDs across harnesses | `conformance.rs` | `conformance.rs`, `crates/runtime/tests` |
 | Approval, steer, interrupt, crash, stale target | `adapter.rs` | `crates/runtime/tests`, `tools/core-consumer` |
 | Durable queue and restart | `tools/fake-codex/tests/queue.rs` | server inbox, `tools/core-consumer` |
-| Revert, usage, plan and diff | `adapter.rs` | not offered |
+| Revert, usage, plan and diff | `adapter.rs` | `history_revert.rs` (conversation revert and staged file rewind kept separate) |
 | File references | `crates/backend-codex/src/file_uri.rs` | `client-core` tests |
 | Readiness and ownership | `adapter.rs`, `crates/backend-codex` unit tests | `tools/core-consumer` |
 | Renderer independence | `tools/core-consumer/tests/dependency_boundary.rs` | same |

@@ -194,16 +194,17 @@ impl<D> ClientCoordinator<D> {
                 .prepare_revert_stage_with_options(review, boundary, model, options)
                 .map(|checked| checked.map(PreparedRewind::Staged)),
             RewindRoute::HistoryRevert => {
-                Some(self.prepare_history_revert(review.session(), boundary, model))
+                Some(self.prepare_history_revert(review.session(), boundary))
             }
         }
     }
 
     /// Prepares a history revert of the boundary the reader confirmed.
     ///
-    /// Only the reported history-revert model prepares one, and only
-    /// while the harness offers `Feature::HistoryRevert`; anything else
-    /// is refused here rather than sent to a harness that cannot do it.
+    /// The harness's advertised `Feature::HistoryRevert` is the only gate:
+    /// the rewind model decides how a rewind is routed, not whether a
+    /// conversation revert exists. A harness may offer both, as OpenCode
+    /// does with its staged file rewind.
     ///
     /// # Errors
     ///
@@ -212,14 +213,7 @@ impl<D> ClientCoordinator<D> {
         &mut self,
         session: &SessionKey,
         boundary: MessageId,
-        model: RewindModel,
     ) -> Result<PreparedRewind, ActionBlocked> {
-        if !matches!(model, RewindModel::HistoryRevert) {
-            return Err(ActionBlocked::UnsupportedFeature {
-                session: session.clone(),
-                feature: Feature::HistoryRevert,
-            });
-        }
         let captured = self.capture_session_action(session)?;
         let (target, handle) = self.validate_session_action(captured)?;
         require_feature(&handle, session, Feature::HistoryRevert)?;

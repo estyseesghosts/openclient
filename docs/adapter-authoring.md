@@ -30,6 +30,12 @@ or `inspection` only for the traits used.
 Without `Feature::Inbox` the runtime offers its own durable queue. It needs
 turn start and end events and a stable identity for an accepted prompt.
 
+`Feature::HistoryRevert` is separate from `Feature::Rewind`. The rewind model
+describes how a boundary rewind stages or forks; history revert drops later
+turns without touching files and is served by
+`ManagementBackend::revert_history`. A harness may offer one, the other or
+both. Never map a file-restoring rewind to `revert_history`.
+
 ## Obligations
 
 - Keep wire types and raw JSON inside the crate. Qualify every identity.

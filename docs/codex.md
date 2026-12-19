@@ -133,9 +133,12 @@ app-server exercises these exchanges. Live goal mutations have yet to be verifie
 ## Revert and usage
 
 `ServerHandle::revert_history` drops one turn and all later ones. Files are not
-changed, so confirm with `client_core::PendingHistoryRevert` and say so. It is
-not OpenCode's staged rewind, which Codex does not offer. The resident
-transcript is discarded and read again, and the client queue stops.
+changed, so confirm with `client_core::PendingHistoryRevert` and say so. This
+is the MVP shape: one `thread/revert` call, no stage to clear or commit
+afterwards. It is not OpenCode's staged file rewind, which Codex does not
+offer. OpenCode reaches the same conversation revert through a
+conversation-only stage and a commit; Codex drops the turns in one call. The
+resident transcript is discarded and read again, and the client queue stops.
 
 `ServerHandle::usage_limits` returns only the windows Codex reports, as a
 `UsageReport`. Codex has no location-scoped limits, so the report's location is

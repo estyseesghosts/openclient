@@ -590,8 +590,8 @@ async fn a_view_receipt_is_prepared_only_for_an_unseen_idle_transition() {
 
 /// A harness reporting the non-OpenCode values: plain-text mentions and
 /// a fork-checkpoint rewind. Sessions, a plain fork (which a rewind
-/// must never use), and the backend rewind stage/commit are offered,
-/// and every rewind call is recorded.
+/// must never use), the backend rewind stage/commit and a conversation
+/// revert are offered, and every call is recorded.
 mod plain_fork {
     use harness_api::BackendInfo;
     use harness_api::Connection;
@@ -625,16 +625,20 @@ mod plain_fork {
     pub(crate) type Forks = Arc<Mutex<Vec<Option<MessageId>>>>;
     /// Backend rewind calls, in order: `stage:<message>`, `commit`, `clear`.
     pub(crate) type Rewinds = Arc<Mutex<Vec<String>>>;
+    /// Conversation reverts, in order: `history:<message>`.
+    pub(crate) type Histories = Arc<Mutex<Vec<String>>>;
 
     #[derive(Debug)]
     pub(crate) struct PlainFork {
         pub forks: Forks,
         pub rewinds: Rewinds,
+        pub histories: Histories,
     }
 
     struct ConnectionImpl {
         forks: Forks,
         rewinds: Rewinds,
+        histories: Histories,
     }
 
     struct Silent;
@@ -683,6 +687,7 @@ mod plain_fork {
             Ok(Arc::new(ConnectionImpl {
                 forks: Arc::clone(&self.forks),
                 rewinds: Arc::clone(&self.rewinds),
+                histories: Arc::clone(&self.histories),
             }))
         }
     }
@@ -745,7 +750,9 @@ mod plain_fork {
         fn supports(&self, feature: harness_api::Feature) -> bool {
             matches!(
                 feature,
-                harness_api::Feature::Fork | harness_api::Feature::Rewind
+                harness_api::Feature::Fork
+                    | harness_api::Feature::Rewind
+                    | harness_api::Feature::HistoryRevert
             )
         }
 
@@ -804,6 +811,18 @@ mod plain_fork {
             self.forks.lock().expect("forks").push(before.cloned());
             ready(Ok(record("ses_forked")))
         }
+
+        fn revert_history<'a>(
+            &'a self,
+            _target: &'a OperationTarget,
+            before: &'a MessageId,
+        ) -> Pending<'a, ()> {
+            self.histories
+                .lock()
+                .expect("histories")
+                .push(format!("history:{before}"));
+            ready(Ok(()))
+        }
     }
 }
 
@@ -819,6 +838,7 @@ async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
             connector: Arc::new(plain_fork::PlainFork {
                 forks: Arc::clone(&forks),
                 rewinds: Arc::clone(&rewinds),
+                histories: plain_fork::Histories::default(),
             }),
         },
         initial_session: Some(a.clone()),
@@ -960,6 +980,141 @@ async fn a_plain_text_fork_checkpoint_harness_derives_its_own_dialects() {
     assert!(
         forks.lock().expect("forks").is_empty(),
         "the rewind never used a plain session fork"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_confirmed_history_revert_never_runs_a_file_step() {
+    let forks = plain_fork::Forks::default();
+    let rewinds = plain_fork::Rewinds::default();
+    let histories = plain_fork::Histories::default();
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_plain").expect("session id"));
+    let handle = runtime::spawn(SupervisorConfig {
+        server,
+        connection: runtime::ConnectionSpec {
+            connector: Arc::new(plain_fork::PlainFork {
+                forks: Arc::clone(&forks),
+                rewinds: Arc::clone(&rewinds),
+                histories: Arc::clone(&histories),
+            }),
+        },
+        initial_session: Some(a.clone()),
+        storage: None,
+        residency: runtime::ResidencyBudget::default(),
+    });
+    let mut updates = handle.subscribe();
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    let target = snapshot.active.as_ref().expect("active").target.clone();
+
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+
+    // The pending revert holds the exact target it was asked on: an
+    // unchanged target confirms, a replaced connection does not.
+    let boundary = identity::MessageId::try_new("msg_1").expect("message id");
+    let pending = client_core::PendingHistoryRevert::new(target.clone(), boundary.clone());
+    let reconnected = identity::OperationTarget::new(
+        target.session().clone(),
+        target.expected_binding(),
+        identity::ConnectionEpoch::new(target.expected_connection().get() + 1),
+    );
+    assert!(
+        pending.clone().confirm(&reconnected).is_none(),
+        "a reconnect voids the confirmation"
+    );
+    let (confirmed, before) = pending.confirm(&target).expect("unchanged target confirms");
+    assert_eq!(confirmed, target);
+    assert_eq!(before, boundary);
+
+    // The confirmed conversation revert rides the dedicated operation,
+    // not the staged file path.
+    let prepared = client
+        .prepare_history_revert(&a, before)
+        .expect("history revert prepares");
+    assert!(matches!(
+        prepared,
+        client_core::PreparedRewind::HistoryRevert(_)
+    ));
+    match prepared.dispatch().await {
+        client_core::PreparedRewindOutcome::HistoryRevert(outcome) => {
+            assert_eq!(outcome.kind, client_core::OperationKind::HistoryRevert);
+            assert_eq!(outcome.session.as_ref(), Some(&a));
+            assert_eq!(
+                outcome.result,
+                Ok(runtime::SessionMutationOutcome::Succeeded)
+            );
+        }
+        _ => panic!("a history revert dispatched as a staged file rewind"),
+    }
+    assert_eq!(
+        *histories.lock().expect("histories"),
+        vec!["history:msg_1".to_owned()]
+    );
+    assert!(
+        rewinds.lock().expect("rewinds").is_empty(),
+        "a conversation revert ran a file step"
+    );
+
+    // The same harness still drives the staged file path explicitly:
+    // stage, clear, stage, commit. None of it becomes a history revert.
+    let mut review = client_core::RewindReview::new(
+        a.clone(),
+        vec![client_core::Boundary {
+            session: a.clone(),
+            message: boundary.clone(),
+            text: "first".into(),
+            created_ms: 0,
+        }],
+    )
+    .expect("boundary");
+    let ticket = review.begin_preview().expect("ticket");
+    review.finish_preview(&ticket, Ok(Vec::new()));
+    client
+        .prepare_rewind(&review, boundary.clone())
+        .expect("boundary still selected")
+        .expect("reported model prepares a stage")
+        .dispatch()
+        .await;
+    client
+        .prepare_revert_clear_reported(&a)
+        .expect("clear prepares")
+        .dispatch()
+        .await;
+    client
+        .prepare_rewind(&review, boundary.clone())
+        .expect("boundary still selected")
+        .expect("reported model prepares a stage")
+        .dispatch()
+        .await;
+    client
+        .prepare_revert_commit_reported(&a, boundary)
+        .expect("commit prepares")
+        .dispatch()
+        .await;
+    assert_eq!(
+        *rewinds.lock().expect("rewinds"),
+        vec![
+            "stage:msg_1".to_owned(),
+            "clear".to_owned(),
+            "stage:msg_1".to_owned(),
+            "commit".to_owned(),
+        ],
+        "every stage was explicitly cleared or committed"
+    );
+    assert_eq!(
+        *histories.lock().expect("histories"),
+        vec!["history:msg_1".to_owned()],
+        "the file path never became a history revert"
     );
 
     handle

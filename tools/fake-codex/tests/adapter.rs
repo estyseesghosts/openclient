@@ -802,6 +802,71 @@ async fn reverting_drops_the_named_turn_and_later_ones() {
 }
 
 #[tokio::test]
+async fn reverting_a_turn_leaves_the_working_tree_untouched() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let marker = directory.path().join("marker.txt");
+    std::fs::write(&marker, "before").expect("marker is written");
+
+    let (server, connection) = connect(&[]);
+    connection.info().await.expect("info is available");
+    let events = connection.events().await.expect("the event stream opens");
+    let directory_key =
+        LocationKey::try_new(directory.path().to_str().expect("utf-8 path")).expect("location");
+    let record = connection
+        .create_session(&NewSession {
+            directory: directory_key,
+            model: None,
+            agent: None,
+            policy: None,
+            title: Some("files".into()),
+        })
+        .await
+        .expect("the session is created");
+    let key = SessionKey::new(server, record.id);
+    let target = OperationTarget::new(
+        key.clone(),
+        BindingRevision::new(1),
+        ConnectionEpoch::new(1),
+    );
+    let mut fixture = Fixture {
+        connection,
+        events,
+        key,
+        target,
+    };
+    fixture.send("one").await;
+    fixture.idle().await;
+    let first = fixture.history().await.len();
+    fixture.send("two").await;
+    fixture.idle().await;
+    let entries = fixture.history().await;
+    let second = identity::MessageId::try_new(entries[first].message().unwrap().native()).unwrap();
+    fixture
+        .connection
+        .management()
+        .revert_history(&fixture.target, &second)
+        .await
+        .unwrap();
+    assert_eq!(fixture.history().await.len(), first);
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("marker still reads"),
+        "before",
+        "a conversation revert never rewrites a file"
+    );
+    let names: Vec<String> = std::fs::read_dir(directory.path())
+        .expect("directory reads")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, ["marker.txt"], "the revert created no file");
+}
+
+#[tokio::test]
 async fn only_reported_usage_windows_are_returned() {
     let fixture = session().await;
     let limits = fixture

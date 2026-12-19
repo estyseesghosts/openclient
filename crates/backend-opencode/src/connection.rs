@@ -51,6 +51,11 @@ const OPENCODE_ADMITTED_KINDS: &[domain::AttachmentKind] = &[
 /// The prompt policy OpenCode connections report: its own 20 MB limit and
 /// admitted kinds, and its `file:` URI mention dialect with one-based
 /// `start`/`end` queries and UTF-16 mention spans.
+///
+/// The reported rewind model is the staged file rewind. Conversation
+/// revert is a separate capability, advertised as
+/// `Feature::HistoryRevert` and served by the conversation-only revert
+/// stage and its commit.
 #[must_use]
 pub const fn open_code_prompt_policy() -> domain::PromptPolicy {
     domain::PromptPolicy::new(
@@ -796,8 +801,10 @@ impl domain::Connection for OpenCodeConnection {
     fn supports(&self, feature: domain::Feature) -> bool {
         // Exhaustive on purpose: a future Feature variant must fail
         // to compile here instead of silently defaulting to true.
-        // HistoryRevert and NativeReview are not implemented by this
-        // adapter. OpenCode reports no permission policy through this
+        // NativeReview is not implemented by this adapter. History
+        // revert is the conversation-only revert stage and commit, a
+        // separate capability from the staged file rewind under
+        // Rewind. OpenCode reports no permission policy through this
         // contract, and its saved permission rules are read-only; the
         // policy default stays unsupported rather than guessing one.
         match feature {
@@ -823,6 +830,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Shell
             | domain::Feature::ShellInventory
             | domain::Feature::Rewind
+            | domain::Feature::HistoryRevert
             | domain::Feature::Diff
             | domain::Feature::FileSearch
             | domain::Feature::FileList
@@ -833,8 +841,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Projects
             | domain::Feature::Worktrees
             | domain::Feature::PermissionRules => true,
-            domain::Feature::HistoryRevert
-            | domain::Feature::NativeReview
+            domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
             | domain::Feature::FileUndo
@@ -917,6 +924,46 @@ impl domain::ManagementBackend for OpenCodeConnection {
 
     fn mark_viewed<'a>(&'a self, target: &'a OperationTarget, idle_ms: f64) -> Pending<'a, ()> {
         unit(Box::pin(self.client.mark_viewed(target, idle_ms)))
+    }
+
+    fn revert_history<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        before: &'a MessageId,
+    ) -> Pending<'a, ()> {
+        // A conversation revert stages with files: false and commits at
+        // once. The stage changes no files, but it must not linger: a
+        // definite commit refusal clears it. An uncertain commit may have
+        // applied, so its stage stays for a read to reconcile instead of
+        // being cleared blindly.
+        Box::pin(async move {
+            self.client
+                .revert_stage(target, before, false)
+                .await
+                .map_err(backend_error)?;
+            match self.client.revert_commit(target).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let error = backend_error(error);
+                    if error.kind.admission_unknown() {
+                        return Err(error);
+                    }
+                    match self.client.revert_clear(target).await {
+                        Ok(()) => Err(error),
+                        Err(clear_error) => {
+                            let clear_error = backend_error(clear_error);
+                            Err(BackendError::new(
+                                error.kind,
+                                format!(
+                                    "{}; clearing the staged revert also failed: {}",
+                                    error.message, clear_error.message
+                                ),
+                            ))
+                        }
+                    }
+                }
+            }
+        })
     }
 
     fn switch_model<'a>(
