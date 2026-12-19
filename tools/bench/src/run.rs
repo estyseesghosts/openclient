@@ -737,10 +737,22 @@ fn run(iterations: Iterations) -> (Vec<Stats>, WorkCounts) {
         .expect("same session");
     let mut merge_projection = projection::Projection::new(session());
     drop(merge_projection.refresh(&merge_store));
+    // Projection keeps one item per call; presentation owns the grouping.
     assert_eq!(
         merge_projection.items().len(),
+        1_000,
+        "projection keeps one item per tool call"
+    );
+    let mut merge_transcript = TranscriptState::new();
+    drop(merge_transcript.apply(
+        Some(&active_conversation(&merge_projection)),
+        presentation::CallDetail::Grouped,
+        &[],
+    ));
+    assert_eq!(
+        merge_transcript.ids().len(),
         1,
-        "the fixture must be one mergeable tool run"
+        "the fixture must be one merged tool run"
     );
     results.push(measure("merge_tool_run_1k", iterations, || {
         std::hint::black_box(cold_projection_refresh(&merge_store).items().len());

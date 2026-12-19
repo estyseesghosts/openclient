@@ -463,25 +463,47 @@ pub(crate) async fn concurrent_sessions_on_one_server() {
         "other sessions' queued prompts do not leak into A's inbox"
     );
 
-    harness.state(0).lock().await.running = true;
+    // The fake server tracks running work per session: B and C were both
+    // admitted, so an interrupt for B must clear only B and leave C running.
     let prepared = harness
         .client
         .prepare_interrupt(&second_key)
         .expect("prepare B interrupt");
     let interrupt = prepared.dispatch().await;
     interrupt.result.expect("interrupt command");
+    let fake = harness.state(0);
     let deadline = tokio::time::Instant::now() + crate::harness::WAIT;
-    while harness.state(0).lock().await.running {
+    loop {
+        let state = fake.lock().await;
+        if !state
+            .running_sessions
+            .iter()
+            .any(|session| session.as_str() == SECOND)
+        {
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the interrupt never reached the server"
         );
+        drop(state);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert!(
-        !harness.state(0).lock().await.running,
-        "the interrupt addressed B, not the displayed A"
-    );
+    {
+        let state = fake.lock().await;
+        assert_eq!(
+            state.interrupted_sessions,
+            vec![SECOND.to_owned()],
+            "the interrupt addressed B, not the displayed A"
+        );
+        assert!(
+            state
+                .running_sessions
+                .iter()
+                .any(|session| session == THIRD),
+            "interrupting B left C's running turn alone"
+        );
+    }
 
     harness.select_key(&second_key);
     harness.open(0, &second_key).await;
