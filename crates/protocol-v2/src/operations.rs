@@ -183,6 +183,16 @@ pub const OPERATIONS: &[Operation] = &[
         "/api/experimental/mcp/{server}/disconnect",
     ),
     operation("skill.list", "GET", "/api/skill"),
+    operation(
+        "experimental.skill.file",
+        "GET",
+        "/api/experimental/skill/{skillID}/file/*",
+    ),
+    operation(
+        "experimental.session.skill",
+        "POST",
+        "/api/experimental/session/{sessionID}/skill",
+    ),
     operation("agent.get", "GET", "/api/agent/{agentID}"),
     operation("worktree.list", "GET", "/api/worktree"),
     operation("worktree.create", "POST", "/api/worktree"),

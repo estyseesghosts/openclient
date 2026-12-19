@@ -700,6 +700,19 @@ pub trait ManagementBackend: Send + Sync {
     ) -> Pending<'a, SessionRecord> {
         unsupported("session import")
     }
+    /// Activates a published skill in a session.
+    ///
+    /// `resume` asks the server to resume execution after appending the
+    /// skill message; `None` leaves the server's default. This is a
+    /// mutation, so a lost acknowledgement is never retried blindly.
+    fn activate_skill<'a>(
+        &'a self,
+        _target: &'a OperationTarget,
+        _skill: &'a str,
+        _resume: Option<bool>,
+    ) -> Pending<'a, ()> {
+        unsupported("skill activation")
+    }
 }
 
 /// What a location offers.
@@ -762,6 +775,21 @@ pub trait CatalogBackend: Send + Sync {
     /// Published skills, without their file bodies.
     fn skills<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<SkillSummary>> {
         unsupported("skills")
+    }
+    /// One file of a published skill, bounded by `max_bytes`.
+    ///
+    /// `skill` is the server skill identifier from `skills`, and `path` is
+    /// relative to the skill root in the server's spelling. An empty answer
+    /// is a real empty file; an adapter without this capability fails
+    /// instead.
+    fn skill_file<'a>(
+        &'a self,
+        _directory: &'a str,
+        _skill: &'a str,
+        _path: &'a str,
+        _max_bytes: usize,
+    ) -> Pending<'a, FsFileContent> {
+        unsupported("skill files")
     }
 }
 
@@ -1304,7 +1332,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 47] = [
+pub const FEATURES: [Feature; 49] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1352,6 +1380,8 @@ pub const FEATURES: [Feature; 47] = [
     Feature::SessionLog,
     Feature::SessionStats,
     Feature::McpConnection,
+    Feature::SkillFiles,
+    Feature::SkillActivation,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1464,6 +1494,12 @@ pub enum Feature {
     /// CatalogBackend::connect_mcp_server and
     /// CatalogBackend::disconnect_mcp_server.
     McpConnection,
+    /// Reading one file of a published skill, as done by
+    /// CatalogBackend::skill_file.
+    SkillFiles,
+    /// Activating a published skill in a session, as done by
+    /// ManagementBackend::activate_skill.
+    SkillActivation,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1687,7 +1723,7 @@ pub trait Connection: SessionBackend {
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
         let service = !ptr_eq(self.service(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 41] = [
+        let backed: [(Feature, bool); 43] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1729,6 +1765,8 @@ pub trait Connection: SessionBackend {
             (Feature::SessionLog, inspection),
             (Feature::SessionStats, inspection),
             (Feature::McpConnection, catalogs),
+            (Feature::SkillFiles, catalogs),
+            (Feature::SkillActivation, management),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2400,7 +2438,9 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::SessionLog));
         assert!(super::FEATURES.contains(&Feature::SessionStats));
         assert!(super::FEATURES.contains(&Feature::McpConnection));
-        assert_eq!(super::FEATURES.len(), 47);
+        assert!(super::FEATURES.contains(&Feature::SkillFiles));
+        assert!(super::FEATURES.contains(&Feature::SkillActivation));
+        assert_eq!(super::FEATURES.len(), 49);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2493,6 +2533,8 @@ mod tests {
             Feature::SessionLog,
             Feature::SessionStats,
             Feature::McpConnection,
+            Feature::SkillFiles,
+            Feature::SkillActivation,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

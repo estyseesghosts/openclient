@@ -1172,6 +1172,12 @@ impl domain::Connection for CodexConnection {
         ) {
             return false;
         }
+        // Skill files and activation are OpenCode-only capabilities: Codex
+        // exposes a different skills protocol this adapter does not
+        // implement, so they stay unadvertised.
+        if matches!(feature, Feature::SkillFiles | Feature::SkillActivation) {
+            return false;
+        }
         matches!(
             feature,
             Feature::SessionEditing

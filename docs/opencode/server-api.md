@@ -13,7 +13,10 @@
 > rest keep their event kind as `CatalogChangeKind::Other`. `skill.updated`
 > is one of those: the kind is retained for diagnostics and the runtime does
 > not refresh a skills catalog from it yet. `skill.list` has a neutral summary
-> in the OpenCode adapter, but no skill-file read or activation. The deliverables
+> in the OpenCode adapter, `experimental.skill.file` reads one skill file as
+> bounded raw bytes, and `experimental.session.skill` activates a skill in a
+> session. Enable/disable, install/remove and skill-specific reload have no
+> pinned route. The deliverables
 > below are the original contract, not a
 > list of finished work; see [capability-matrix.md](capability-matrix.md) for the
 > per-operation state.

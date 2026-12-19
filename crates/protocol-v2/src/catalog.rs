@@ -173,6 +173,19 @@ pub struct McpResourceCatalog {
     pub templates: Vec<McpResourceTemplate>,
 }
 
+/// Request body that activates one skill in a session.
+///
+/// `resume` is omitted when absent so the server keeps its own default,
+/// which is distinct from an explicit false.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SkillActivation {
+    /// Skill identifier from the catalog.
+    pub id: String,
+    /// Whether the server resumes execution after appending the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<bool>,
+}
+
 /// Skill catalog entry without the SKILL.md body or local path.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SkillSummary {

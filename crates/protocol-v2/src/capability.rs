@@ -71,6 +71,8 @@ const LOCATION_SCOPED_OPERATIONS: &[&str] = &[
     "provider.list",
     "command.list",
     "mcp.list",
+    "skill.list",
+    "experimental.skill.file",
     "form.list",
     "permission.request.list",
     "shell.list",

@@ -379,7 +379,9 @@ async fn shell_rediscovery_and_job_cancel_use_distinct_routes() {
 #[tokio::test]
 async fn discovery_catalogs_are_location_scoped_and_display_safe() {
     let server = FakeServer::start(config()).await.expect("fake server");
-    let client = client_for(&server, ServerId::new(), ConnectionEpoch::new(1));
+    let server_id = ServerId::new();
+    let epoch = ConnectionEpoch::new(1);
+    let client = client_for(&server, server_id, epoch);
     let directory = "/work/project";
 
     let provider = client
@@ -442,6 +444,38 @@ async fn discovery_catalogs_are_location_scoped_and_display_safe() {
     assert!(!skills[0].autoinvoke);
     let rendered = serde_json::to_string(&skills).expect("encode");
     assert!(!rendered.contains("SKILL.md"), "a skill path was retained");
+
+    let file = client
+        .read_skill_file(directory, "sk_1", "SKILL.md", 1024)
+        .await
+        .expect("skill file");
+    assert_eq!(file.bytes, b"# Review\n\nRead the diff before approving.\n");
+    assert_eq!(
+        file.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    let error = client
+        .read_skill_file(directory, "sk_1", "missing.md", 1024)
+        .await
+        .expect_err("no such skill file");
+    assert_eq!(error.kind, ApiErrorKind::NotFound, "{error:?}");
+
+    let key = SessionKey::new(
+        server_id,
+        SessionId::try_new("ses_shared").expect("session id"),
+    );
+    let target = OperationTarget::new(key, BindingRevision::new(1), epoch);
+    client
+        .activate_skill(&target, "sk_1", Some(false))
+        .await
+        .expect("activation");
+    assert_eq!(
+        server.state().lock().await.skill_activations,
+        [(
+            "ses_shared".to_owned(),
+            json!({"id": "sk_1", "resume": false})
+        )]
+    );
 
     server.shutdown();
 

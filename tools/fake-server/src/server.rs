@@ -142,6 +142,9 @@ pub struct FakeConfig {
     pub move_failure: Option<u16>,
     /// Named command catalog returned by `GET /api/command`.
     pub commands: Vec<Value>,
+    /// Skill file bodies keyed by `<skillID>/<path>`, answered by
+    /// `GET /api/experimental/skill/{skillID}/file/*`.
+    pub skill_files: HashMap<String, Vec<u8>>,
     /// Retained shell output keyed by server shell id.
     pub shell_outputs: HashMap<String, String>,
     /// Shell ids whose retained output was cut, reported as truncated.
@@ -343,6 +346,10 @@ impl Default for FakeConfig {
             vcs_failure: None,
             move_failure: None,
             commands: Vec::new(),
+            skill_files: HashMap::from([(
+                "sk_1/SKILL.md".to_owned(),
+                b"# Review\n\nRead the diff before approving.\n".to_vec(),
+            )]),
             shell_outputs: HashMap::new(),
             shell_truncated: Vec::new(),
             request_delay: None,
@@ -861,6 +868,10 @@ pub struct StateData {
     pub mcp_connect_requests: Vec<(String, String)>,
     /// MCP server disconnects received as `(directory, server name)`.
     pub mcp_disconnect_requests: Vec<(String, String)>,
+    /// Skill file reads received as `(directory, skill ID, path)`.
+    pub skill_file_reads: Vec<(String, String, String)>,
+    /// Skill activations received as `(session ID, request body)`.
+    pub skill_activations: Vec<(String, Value)>,
     /// Named command executions received.
     pub command_runs: Vec<Value>,
     /// Inbox reads received, in upstream session order.
@@ -1088,6 +1099,8 @@ impl FakeServer {
                 mcp_remove_requests: Vec::new(),
                 mcp_connect_requests: Vec::new(),
                 mcp_disconnect_requests: Vec::new(),
+                skill_file_reads: Vec::new(),
+                skill_activations: Vec::new(),
                 command_runs: Vec::new(),
                 inbox_reads: Vec::new(),
                 message_reads: Vec::new(),
@@ -1270,6 +1283,14 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route("/api/experimental/usage/limits", get(usage_limits))
         .route("/api/mcp/resource", get(mcp_resource_catalog))
         .route("/api/skill", get(list_skills))
+        .route(
+            "/api/experimental/skill/{skill_id}/file/{*path}",
+            get(read_skill_file),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/skill",
+            post(activate_skill),
+        )
         .route("/api/agent/{agent_id}", get(get_agent))
         .route("/api/session/{session_id}/revert/stage", post(revert_stage))
         .route(
@@ -3007,6 +3028,52 @@ async fn list_skills(
         requested_directory(&query),
         &json!([{"id": "sk_1", "name": "review", "path": "/fake/SKILL.md", "content": ""}]),
     )
+}
+
+async fn read_skill_file(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path((skill_id, path)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.skill_file_reads.push((
+        requested_directory(&query).to_owned(),
+        skill_id.clone(),
+        path.clone(),
+    ));
+    let key = format!("{skill_id}/{path}");
+    let Some(bytes) = state.config.skill_files.get(&key) else {
+        let body = json!({
+            "_tag": "FileNotFoundError",
+            "message": format!("FileNotFoundError: {key}"),
+        });
+        return (StatusCode::NOT_FOUND, Json(body)).into_response();
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        bytes.clone(),
+    )
+        .into_response()
+}
+
+async fn activate_skill(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let mut state = delay_and_relock(&shared, state).await;
+    state.skill_activations.push((session_id, body));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn get_agent(

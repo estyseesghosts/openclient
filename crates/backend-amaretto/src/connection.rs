@@ -2448,6 +2448,12 @@ impl Connection for AmarettoConnection {
         ) {
             return false;
         }
+        // Skill files and activation are OpenCode-only capabilities:
+        // amaretto exposes a session skill tool, not a skill catalog or
+        // lifecycle routes, so they stay unadvertised.
+        if matches!(feature, Feature::SkillFiles | Feature::SkillActivation) {
+            return false;
+        }
         // ServiceReload and ServiceRestart stay false: the daemon protocol
         // documents no configuration reload or restart route, and the
         // daemon is an external process this client does not own.

@@ -947,6 +947,8 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::McpConnection
             | domain::Feature::FormGet
             | domain::Feature::Skills
+            | domain::Feature::SkillFiles
+            | domain::Feature::SkillActivation
             | domain::Feature::SideQuestions
             | domain::Feature::ReadReceipts
             | domain::Feature::Interactions
@@ -1153,6 +1155,15 @@ impl domain::ManagementBackend for OpenCodeConnection {
         })
     }
 
+    fn activate_skill<'a>(
+        &'a self,
+        target: &'a OperationTarget,
+        skill: &'a str,
+        resume: Option<bool>,
+    ) -> Pending<'a, ()> {
+        unit(Box::pin(self.client.activate_skill(target, skill, resume)))
+    }
+
     fn generate<'a>(
         &'a self,
         target: &'a OperationTarget,
@@ -1276,6 +1287,19 @@ impl domain::CatalogBackend for OpenCodeConnection {
         call(self.client.list_skills(directory), |values| {
             Ok(values.iter().map(catalog::skill_summary).collect())
         })
+    }
+    fn skill_file<'a>(
+        &'a self,
+        directory: &'a str,
+        skill: &'a str,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> Pending<'a, domain::FsFileContent> {
+        call(
+            self.client
+                .read_skill_file(directory, skill, path, max_bytes),
+            |file| Ok(fs_file_content(file)),
+        )
     }
 }
 

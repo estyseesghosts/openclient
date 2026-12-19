@@ -64,6 +64,7 @@ use protocol_v2::SessionTransferData;
 use protocol_v2::SessionsPage;
 use protocol_v2::ShellInfo;
 use protocol_v2::ShellOutput;
+use protocol_v2::SkillActivation;
 use protocol_v2::SkillSummary;
 use protocol_v2::UsageLimits;
 use protocol_v2::VcsBase;
@@ -787,6 +788,72 @@ impl OpenCodeClient {
         Ok(envelope.data)
     }
 
+    /// Reads one file of a skill as bounded bytes.
+    ///
+    /// `path` is relative to the skill root in the server's spelling and is
+    /// sent as explicit URL segments. `SKILL.md` returns the body without
+    /// frontmatter. An oversize file is rejected before it is buffered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the remote path is not valid, the request cannot be
+    /// built, the transport fails or times out, the server returns a non-success status, or the
+    /// file exceeds the size limit.
+    pub async fn read_skill_file(
+        &self,
+        directory: &str,
+        skill: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<FileBytes, TransportError> {
+        if !is_valid_remote_path(path) {
+            return Err(TransportError {
+                kind: ApiErrorKind::InvalidRequest,
+                status: None,
+                wire_tag: Some("InvalidRemotePath".into()),
+                message: "the skill file path is not a relative path".into(),
+                retry_after_ms: None,
+            });
+        }
+        let normalized = path.replace('\\', "/");
+        let request = self.request(
+            "experimental.skill.file",
+            &[("skillID", skill), ("path", &normalized)],
+            &[("location[directory]", directory.to_owned())],
+        )?;
+        self.send_bytes(request, max_bytes).await
+    }
+
+    /// Activates one skill in a session.
+    ///
+    /// The server appends a skill message and, when `resume` is set, resumes
+    /// execution. This is a mutation: a lost acknowledgement is never
+    /// retried blindly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the target belongs to another server or was observed on
+    /// another connection epoch, the request cannot be built, the transport fails or times out,
+    /// the server returns a non-success status, or reading the acknowledgement fails.
+    pub async fn activate_skill(
+        &self,
+        target: &OperationTarget,
+        skill: &str,
+        resume: Option<bool>,
+    ) -> Result<(), TransportError> {
+        self.ensure_target(target)?;
+        let request = self.request(
+            "experimental.session.skill",
+            &[("sessionID", target.session().session().as_str())],
+            &[],
+        )?;
+        self.send_empty(request.json(&SkillActivation {
+            id: skill.to_owned(),
+            resume,
+        }))
+        .await
+    }
+
     /// Reads one agent's display-safe identity at a location.
     ///
     /// # Errors
@@ -1325,34 +1392,7 @@ impl OpenCodeClient {
             &[("path", &normalized)],
             &[("location[directory]", directory.to_owned())],
         )?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| TransportError::from_reqwest(&error))?;
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after_ms = retry_after_header(response.headers());
-            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
-            return Err(self.response_error(status, &bytes, retry_after_ms));
-        }
-        let budget = max_bytes.min(self.limits.max_json_bytes);
-        if response
-            .content_length()
-            .is_some_and(|length| length > budget as u64)
-        {
-            return Err(TransportError::response_too_large());
-        }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let bytes = read_bounded(response, budget).await?;
-        Ok(FileBytes {
-            size: bytes.len(),
-            bytes,
-            content_type,
-        })
+        self.send_bytes(request, max_bytes).await
     }
 
     /// Lists read-only file references for composer suggestions.
@@ -2764,6 +2804,41 @@ impl OpenCodeClient {
             TransportError::decode(format!(
                 "response body does not match the pinned v2 contract: {error}"
             ))
+        })
+    }
+
+    async fn send_bytes(
+        &self,
+        request: RequestBuilder,
+        max_bytes: usize,
+    ) -> Result<FileBytes, TransportError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| TransportError::from_reqwest(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after_ms = retry_after_header(response.headers());
+            let bytes = read_error_body(response, status, self.limits.max_error_bytes).await?;
+            return Err(self.response_error(status, &bytes, retry_after_ms));
+        }
+        let budget = max_bytes.min(self.limits.max_json_bytes);
+        if response
+            .content_length()
+            .is_some_and(|length| length > budget as u64)
+        {
+            return Err(TransportError::response_too_large());
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = read_bounded(response, budget).await?;
+        Ok(FileBytes {
+            size: bytes.len(),
+            bytes,
+            content_type,
         })
     }
 

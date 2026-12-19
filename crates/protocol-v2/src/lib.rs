@@ -55,6 +55,7 @@ pub use catalog::McpResourceCatalog;
 pub use catalog::McpResourceTemplate;
 pub use catalog::ProviderActivation;
 pub use catalog::ProviderInfo;
+pub use catalog::SkillActivation;
 pub use catalog::SkillSummary;
 pub use catalog::UsageBudget;
 pub use catalog::UsageLimits;

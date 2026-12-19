@@ -72,8 +72,10 @@ reference source for composer suggestions (OC-P1-8).
 `worktree.create`, `worktree.refresh` and `worktree.remove` have no transport;
 `shell.create` is unexposed. Presence in the schema is not support, and a
 transport method is not an adapter or UI feature. Deferred families (push,
-machine, space, browser tunnel, skill file, feature flags) are documented in the
-ledger and are not planned calls.
+machine, space, browser tunnel, feature flags) are documented in the
+ledger and are not planned calls. Skill files are no longer deferred: the
+bounded byte read is implemented, and the pinned schema has no
+enable/disable, install/remove or reload route for skills.
 
 ### Declared v2.4.3 discovery routes
 
@@ -87,7 +89,7 @@ None claims a live result.
 | Integrations; `integration.list/get` | `IntegrationSummary`, no connections | — | — | Pending approval | T, P | Unverified | **Wire only**; opaque details are not retained |
 | Usage limits; `experimental.usage.limits` | `UsageLimits`, null-preserving, unknown fields kept | `UsageReport` with the location | — | Pending approval | T, R, P | Unverified | **Wire + adapter:** Go/Console only, not general provider quota; absent is not zero |
 | MCP resources; `mcp.resource.catalog` | `McpResourceCatalog`, templates separate | — | — | Pending approval | T, P | Unverified | **Wire only**; metadata, no invocation |
-| Skills; `skill.list` | `SkillSummary`, no file body | — | — | Pending approval | T, A, P | Unverified | **Wire + adapter:** neutral summary only; no local or remote skill-file read, and `skill.updated` stays `CatalogChangeKind::Other` with no runtime refresh |
+| Skills; `skill.list`, `experimental.skill.file`, `experimental.session.skill` | `SkillSummary` without body or path; bounded skill file bytes; activation request | `skill_file`, `activate_skill` (adapter) | — | Pending approval | T, A, P | Unverified | **Wire + adapter:** the list drops the SKILL.md body and local path; `experimental.skill.file` reads one bounded file as raw bytes; `experimental.session.skill` appends a skill message and is a mutation, never auto-retried. `skill.updated` stays `CatalogChangeKind::Other` with no runtime refresh. No enable/disable, install/remove or skill-specific reload route exists in the pinned schema |
 | Agent identity; `agent.get` | `AgentInfo` | — | — | Pending approval | T | Unverified | **Wire only**; existing model/agent precedence unchanged |
 | Shell rediscovery; `shell.list`, `shell.get` | `ShellInfo` + location envelope | `JobBackend::list_shells`, `JobBackend::shell` (adapter) | — | Pending approval | T | Unverified | **Wire + adapter:** `Feature::ShellInventory` is separate from shell execution; final status and exit survive the read, no terminal emulation; no runtime caller yet |
 | Job cancel; `experimental.job.cancel` | typed `204` wrapper, `JobCancelOutcome` | `cancel_job` | `cancel_job`, `prepare_job_cancel` | Pending approval | T, R, C, P | Unverified | **Wire + runtime + portable:** a captured target selects the owning session; accepted/no-op/unknown/stale are distinct and never auto-retried; distinct from shell remove and session interrupt. Desktop action remains pending approval. |
