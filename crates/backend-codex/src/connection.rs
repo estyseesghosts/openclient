@@ -457,6 +457,14 @@ impl CodexConnection {
                     (self.whole_history(&thread, descending).await?, None)
                 }
             }
+            // Codex 0.179 refuses thread/turns/list (-32600) on a thread
+            // with no user message yet, reporting it as not materialized.
+            // Reading the whole thread is positive evidence instead: an
+            // empty thread answers no turns. Only the first page can hit
+            // this, since a cursor implies an earlier successful page.
+            Err(error) if error.kind == ErrorKind::InvalidRequest && query.cursor.is_none() => {
+                (self.whole_history(&thread, descending).await?, None)
+            }
             Err(error) => return Err(error),
         };
         let mut records = Vec::new();

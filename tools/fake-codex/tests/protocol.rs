@@ -245,6 +245,24 @@ fn turns_list_unsupported_knob_restores_the_legacy_refusal() {
 }
 
 #[test]
+fn turns_list_unmaterialized_knob_pins_the_codex_0179_refusal() {
+    let mut fake = Fake::spawn(&[("FAKE_CODEX_TURNS_LIST_UNMATERIALIZED", "1")]);
+    let thread = fake.thread();
+    fake.send(&format!(
+        r#"{{"id":2,"method":"thread/turns/list","params":{{"threadId":"{thread}"}}}}"#
+    ));
+    let page = fake
+        .until("\"id\":2")
+        .pop()
+        .expect("the materialization refusal");
+    assert!(
+        page.contains("\"code\":-32600")
+            && page.contains(&format!("thread {thread} is not materialized yet")),
+        "the knob pins Codex 0.179's refusal before the first user message: {page}"
+    );
+}
+
+#[test]
 fn deleting_an_unknown_thread_is_refused() {
     let mut fake = Fake::spawn(&[]);
     fake.send(r#"{"id":2,"method":"thread/delete","params":{"threadId":"missing"}}"#);

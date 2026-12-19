@@ -17,6 +17,8 @@
 //! `FAKE_CODEX_GOAL_MALFORMED` shape what the capability probes see.
 //! `FAKE_CODEX_TURNS_LIST_UNSUPPORTED` makes `thread/turns/list` refuse an
 //! empty thread with `-32601`, the legacy behavior some tests still pin.
+//! `FAKE_CODEX_TURNS_LIST_UNMATERIALIZED` refuses it with `-32600` instead,
+//! as Codex 0.179 does before a thread's first user message.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -507,6 +509,13 @@ impl Server {
                     if std::env::var_os("FAKE_CODEX_TURNS_LIST_UNSUPPORTED").is_some() {
                         return Err(json!({ "code": -32601,
                             "message": "list_turns is not supported yet" }));
+                    }
+                    if std::env::var_os("FAKE_CODEX_TURNS_LIST_UNMATERIALIZED").is_some() {
+                        let message = format!(
+                            "thread {thread_id} is not materialized yet; \
+                             thread/turns/list is unavailable before first user message"
+                        );
+                        return Err(json!({ "code": -32600, "message": message }));
                     }
                     return Ok(json!({ "data": [], "nextCursor": null }));
                 }

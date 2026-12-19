@@ -800,3 +800,20 @@ async fn an_empty_thread_history_survives_the_legacy_turns_refusal() {
     let fixture = session_with_environment(&[("FAKE_CODEX_TURNS_LIST_UNSUPPORTED", "1")]).await;
     assert!(fixture.history().await.is_empty());
 }
+
+#[tokio::test]
+async fn an_unmaterialized_empty_thread_reads_as_empty_history_and_still_takes_a_prompt() {
+    // Codex 0.179 refuses turns/list (-32600) before a thread's first user
+    // message. The first read must still succeed as empty history, and the
+    // same connection must accept a prompt afterwards instead of wedging.
+    let mut fixture =
+        session_with_environment(&[("FAKE_CODEX_TURNS_LIST_UNMATERIALIZED", "1")]).await;
+    assert!(fixture.history().await.is_empty());
+
+    fixture.send("hello unmaterialized").await;
+    fixture.idle().await;
+    assert!(
+        answers(&fixture.history().await).contains("echo: hello unmaterialized"),
+        "the prompted turn is readable after the empty-thread fallback"
+    );
+}
