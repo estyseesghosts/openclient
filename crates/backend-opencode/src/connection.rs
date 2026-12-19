@@ -696,10 +696,10 @@ impl domain::Connection for OpenCodeConnection {
     fn supports(&self, feature: domain::Feature) -> bool {
         // Exhaustive on purpose: a future Feature variant must fail
         // to compile here instead of silently defaulting to true.
-        // HistoryRevert, UsageLimits and NativeReview are not
-        // implemented by this adapter. OpenCode reports no
-        // permission policy through this contract; the default
-        // inspection method stays unsupported rather than guessing one.
+        // HistoryRevert and NativeReview are not implemented by this
+        // adapter. OpenCode reports no permission policy through this
+        // contract; the default inspection method stays unsupported
+        // rather than guessing one.
         match feature {
             domain::Feature::SessionEditing
             | domain::Feature::Fork
@@ -722,9 +722,9 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Rewind
             | domain::Feature::Diff
             | domain::Feature::FileSearch
+            | domain::Feature::UsageLimits
             | domain::Feature::Goals => true,
             domain::Feature::HistoryRevert
-            | domain::Feature::UsageLimits
             | domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
@@ -1126,6 +1126,11 @@ impl domain::RewindBackend for OpenCodeConnection {
 }
 
 impl domain::InspectionBackend for OpenCodeConnection {
+    fn usage_limits<'a>(&'a self, directory: &'a str) -> Pending<'a, Option<domain::UsageReport>> {
+        call(self.client.usage_limits(directory), |limits| {
+            Ok(limits.map(|limits| session_values::usage_report(limits, directory)))
+        })
+    }
     fn goal_model(&self) -> domain::GoalModel {
         domain::GoalModel::Rounds
     }

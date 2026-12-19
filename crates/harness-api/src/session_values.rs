@@ -428,18 +428,6 @@ pub struct JobInfo {
     pub child_session_id: Option<String>,
 }
 
-/// One usage window of an account, as reported. Absent values are unknown,
-/// not zero.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UsageLimit {
-    /// Length of the window in minutes.
-    pub window_minutes: Option<u64>,
-    /// Share used, from 0 to 100.
-    pub used_percent: u8,
-    /// When it resets, in seconds since the epoch.
-    pub resets_at: Option<i64>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::PromptFileAttachment;

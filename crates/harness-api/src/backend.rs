@@ -8,7 +8,7 @@
 //! The futures are boxed so an adapter can be injected as `Arc<dyn Connection>`.
 //! The cost is one allocation per request, small beside a network round trip.
 
-use crate::session_values::UsageLimit;
+use crate::usage_report::UsageReport;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -931,8 +931,13 @@ pub trait InspectionBackend: Send + Sync {
     ) -> Pending<'a, Vec<FileDiff>> {
         unsupported("diffs")
     }
-    /// The account's usage limits as the server reports them.
-    fn usage_limits<'a>(&'a self) -> Pending<'a, Vec<UsageLimit>> {
+    /// The account's usage limits at one location.
+    ///
+    /// `directory` is the location in the server's own spelling. The report
+    /// captures it, and preserves figures the harness leaves absent as
+    /// `None` rather than zero. `None` as the result means the harness
+    /// answered with no limits at all, which is distinct from an empty report.
+    fn usage_limits<'a>(&'a self, _directory: &'a str) -> Pending<'a, Option<UsageReport>> {
         unsupported("usage limits")
     }
     /// The permission policy the harness applies at one location. Read only;
@@ -1934,9 +1939,9 @@ mod tests {
         );
         // Real adapters return themselves from every getter while
         // supports() publishes a subset (OpenCode: inspection is
-        // present but UsageLimits/PermissionPolicy are not; Codex:
-        // Goals tracks the live version). The reverse direction is
-        // not a violation, so both patterns must pass clean.
+        // present but PermissionPolicy is not; Codex: Goals tracks
+        // the live version). The reverse direction is not a
+        // violation, so both patterns must pass clean.
         for goals_by_version in [true, false] {
             let subset = SubsetConnection {
                 inspection: FakeInspection,
@@ -1944,7 +1949,7 @@ mod tests {
             };
             assert!(
                 subset.supports_coherence_violations().is_empty(),
-                "present inspection behind unsupported UsageLimits/PermissionPolicy, and version-gated Goals, are coherent: {:?}",
+                "present inspection behind unsupported PermissionPolicy, and version-gated Goals, are coherent: {:?}",
                 subset.supports_coherence_violations()
             );
         }

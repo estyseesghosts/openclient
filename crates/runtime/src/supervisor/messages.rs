@@ -90,8 +90,8 @@ pub(super) enum SessionMutationKind {
 /// another conversation.
 pub(super) enum Completion {
     UsageLimits {
-        completion: oneshot::Sender<Result<Vec<harness_api::UsageLimit>, String>>,
-        result: Result<Vec<harness_api::UsageLimit>, BackendError>,
+        completion: oneshot::Sender<Result<Option<harness_api::UsageReport>, String>>,
+        result: Result<Option<harness_api::UsageReport>, BackendError>,
     },
     PermissionPolicy {
         completion: oneshot::Sender<Result<harness_api::PermissionPolicy, String>>,

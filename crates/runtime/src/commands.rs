@@ -724,10 +724,12 @@ pub enum ServerCommand {
         /// Durable result.
         completion: oneshot::Sender<QueueRecallOutcome>,
     },
-    /// Read the account's usage limits.
+    /// Read the account's usage limits at one location.
     UsageLimits {
+        /// Location in the server's spelling.
+        directory: String,
         /// The limits, or why they are unavailable.
-        completion: oneshot::Sender<Result<Vec<harness_api::UsageLimit>, String>>,
+        completion: oneshot::Sender<Result<Option<harness_api::UsageReport>, String>>,
     },
     /// Read the harness's effective permission policy at one location.
     PermissionPolicy {

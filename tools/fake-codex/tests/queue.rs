@@ -336,7 +336,13 @@ async fn revert_and_usage_work_through_the_runtime() {
     })
     .await;
 
-    assert_eq!(handle.usage_limits().await.unwrap().unwrap().len(), 1);
+    let limits = handle
+        .usage_limits("/work".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a report");
+    assert_eq!(limits.accounts[0].meters.len(), 1);
 
     let before = handle.snapshot().active.as_ref().unwrap().items[0]
         .message

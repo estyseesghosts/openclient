@@ -5,8 +5,11 @@
 //! connections, and skill file bodies are never decoded into stored state:
 //! they can carry credentials or arbitrary prompt content.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::LocationPublicRef;
 
@@ -69,6 +72,9 @@ pub struct UsageBudget {
     /// Milliseconds since the Unix epoch when the budget resets.
     #[serde(rename = "resetsAt")]
     pub resets_at: f64,
+    /// Fields this projection does not name, preserved as reported.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// One allowance meter for OpenCode Go.
@@ -81,6 +87,9 @@ pub struct UsageMeter {
     /// Milliseconds since the Unix epoch when the meter resets.
     #[serde(rename = "resetsAt")]
     pub resets_at: f64,
+    /// Fields this projection does not name, preserved as reported.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// The three OpenCode Go allowance windows.
@@ -92,10 +101,13 @@ pub struct GoLimits {
     pub weekly: UsageMeter,
     /// Monthly allowance.
     pub monthly: UsageMeter,
+    /// Fields this projection does not name, preserved as reported.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// OpenCode Console workspace identity, when present.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct UsageWorkspace {
     /// Workspace identifier.
     pub id: String,
@@ -105,6 +117,9 @@ pub struct UsageWorkspace {
     /// User-facing usage URL.
     #[serde(rename = "usageURL")]
     pub usage_url: String,
+    /// Fields this projection does not name, preserved as reported.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// Allowances and budgets. This is not a general provider quota.
@@ -119,6 +134,9 @@ pub struct UsageLimits {
     /// Console workspace budgets.
     #[serde(default)]
     pub budgets: Vec<UsageBudget>,
+    /// Fields this projection does not name, preserved as reported.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// A real MCP resource, distinct from a URI template.

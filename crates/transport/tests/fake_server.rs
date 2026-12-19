@@ -395,7 +395,17 @@ async fn discovery_catalogs_are_location_scoped_and_display_safe() {
     let limits = client.usage_limits(directory).await.expect("usage limits");
     let limits = limits.expect("present limits");
     assert_eq!(limits.go.expect("go").monthly.percent, 30.0);
-    assert!(limits.budgets.is_empty());
+    assert_eq!(limits.budgets.len(), 1);
+    assert_eq!(limits.budgets[0].id, "budget_1");
+    assert_eq!(
+        limits.budgets[0].extra["futureBudgetField"],
+        serde_json::json!("kept"),
+        "an unnamed wire field must survive the projection"
+    );
+    assert_eq!(
+        limits.extra["futureTopLevel"],
+        serde_json::json!({"kept": true})
+    );
 
     let catalog = client
         .mcp_resource_catalog(directory)

@@ -24,6 +24,7 @@ mod models;
 mod policy;
 mod server_events;
 mod session_values;
+mod usage_report;
 
 pub use catalog::{
     AgentId, Availability, CollaborationModeId, ModelId, ModelIdentity, ModelOption,
@@ -147,4 +148,6 @@ pub use session_values::RewindFiles;
 pub use session_values::SessionOutcome;
 pub use session_values::SessionStatusDetail;
 pub use session_values::SessionWait;
-pub use session_values::UsageLimit;
+pub use usage_report::UsageAccount;
+pub use usage_report::UsageMeter;
+pub use usage_report::UsageReport;

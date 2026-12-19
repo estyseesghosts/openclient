@@ -1004,7 +1004,10 @@ impl Actor {
                 before,
                 completion,
             } => self.revert_history(target, before, completion),
-            ServerCommand::UsageLimits { completion } => self.usage_limits(completion),
+            ServerCommand::UsageLimits {
+                directory,
+                completion,
+            } => self.usage_limits(directory, completion),
             ServerCommand::PermissionPolicy {
                 directory,
                 completion,

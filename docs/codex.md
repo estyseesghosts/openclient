@@ -137,8 +137,10 @@ changed, so confirm with `client_core::PendingHistoryRevert` and say so. It is
 not OpenCode's staged rewind, which Codex does not offer. The resident
 transcript is discarded and read again, and the client queue stops.
 
-`ServerHandle::usage_limits` returns only the windows Codex reports. A provider
-without account limits returns none or an error. No cost is derived from tokens.
+`ServerHandle::usage_limits` returns only the windows Codex reports, as a
+`UsageReport`. Codex has no location-scoped limits, so the report's location is
+`None` and its single account is unnamed. A provider without account limits
+returns no meters or an error. No cost is derived from tokens.
 
 Codex 0.168.0 exposes `Feature::NativeReview`. Confirm the selected changes
 before calling `ServerHandle::start_confirmed_review` on the captured session.

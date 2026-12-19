@@ -2527,13 +2527,23 @@ async fn usage_limits(
     location_envelope(
         requested_directory(&query),
         &json!({
-            "workspace": {"id": "ws_1", "usageURL": "https://example.test/usage"},
+            "workspace": {
+                "id": "ws_1", "name": "Example",
+                "usageURL": "https://example.test/usage",
+                "futureWorkspaceField": true
+            },
             "go": {
                 "rolling": {"percent": 10, "limited": false, "resetsAt": 0},
                 "weekly": {"percent": 20, "limited": false, "resetsAt": 0},
                 "monthly": {"percent": 30, "limited": true, "resetsAt": 0}
             },
-            "budgets": []
+            "budgets": [{
+                "id": "budget_1", "limit": 100, "spent": 12.5,
+                "scope": "each", "per": "set", "coverage": "all",
+                "models": [], "vendors": [], "picked": true, "shared": false,
+                "resetsAt": 0, "futureBudgetField": "kept"
+            }],
+            "futureTopLevel": {"kept": true}
         }),
     )
 }

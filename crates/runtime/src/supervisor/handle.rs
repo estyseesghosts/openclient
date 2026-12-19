@@ -802,16 +802,21 @@ impl ServerHandle {
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 
-    /// Reads the account's usage limits.
+    /// Reads the account's usage limits at one location.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
     pub async fn usage_limits(
         &self,
-    ) -> Result<Result<Vec<harness_api::UsageLimit>, String>, RuntimeError> {
+        directory: String,
+    ) -> Result<Result<Option<harness_api::UsageReport>, String>, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
-        self.send(ServerCommand::UsageLimits { completion }).await?;
+        self.send(ServerCommand::UsageLimits {
+            directory,
+            completion,
+        })
+        .await?;
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 

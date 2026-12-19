@@ -807,12 +807,18 @@ async fn only_reported_usage_windows_are_returned() {
     let limits = fixture
         .connection
         .inspection()
-        .usage_limits()
+        .usage_limits("/work")
         .await
-        .unwrap();
-    assert_eq!(limits.len(), 1);
-    assert_eq!(limits[0].used_percent, 42);
-    assert_eq!(limits[0].window_minutes, Some(300));
+        .unwrap()
+        .expect("a report, even without a location");
+    // The regression: the mapped values are the ones Codex reported before the
+    // report grew a location and generic meters.
+    assert_eq!(limits.location, None);
+    assert_eq!(limits.accounts.len(), 1);
+    assert_eq!(limits.accounts[0].meters.len(), 1);
+    assert_eq!(limits.accounts[0].meters[0].kind, "primary");
+    assert_eq!(limits.accounts[0].meters[0].used_percent, Some(42.0));
+    assert_eq!(limits.accounts[0].meters[0].window_minutes, Some(300));
 }
 
 #[tokio::test]

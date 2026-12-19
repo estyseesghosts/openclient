@@ -3,6 +3,7 @@
 //! The process starts with the first request and is killed when the connection
 //! is dropped. Each mutation is sent once; a lost answer stays unknown.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1083,13 +1084,23 @@ impl domain::InspectionBackend for CodexConnection {
         })
     }
 
-    fn usage_limits<'a>(&'a self) -> Pending<'a, Vec<domain::UsageLimit>> {
+    fn usage_limits<'a>(&'a self, _directory: &'a str) -> Pending<'a, Option<domain::UsageReport>> {
         Box::pin(async move {
             let answer = self.call("account/rateLimits/read", Value::Null).await?;
-            Ok(["primary", "secondary"]
-                .into_iter()
-                .filter_map(|name| limit(answer.get("rateLimits")?.get(name)?))
-                .collect())
+            let mut account = domain::UsageAccount::default();
+            if let Some(rate_limits) = answer.get("rateLimits") {
+                account.meters = ["primary", "secondary"]
+                    .into_iter()
+                    .filter_map(|name| limit(name, rate_limits.get(name)?))
+                    .collect();
+                account.extra = unknown_fields(rate_limits, &["primary", "secondary"]);
+            }
+            // Codex has no location-scoped limits, so the report carries none.
+            Ok(Some(domain::UsageReport {
+                location: None,
+                accounts: vec![account],
+                extra: BTreeMap::new(),
+            }))
         })
     }
 
@@ -1308,13 +1319,36 @@ fn policy(answer: &Value) -> Result<domain::PermissionPolicy, BackendError> {
 }
 
 /// A reported window; one without a usage figure says nothing.
-fn limit(window: &Value) -> Option<domain::UsageLimit> {
+fn limit(kind: &str, window: &Value) -> Option<domain::UsageMeter> {
     let used = window.get("usedPercent")?.as_f64()?;
-    Some(domain::UsageLimit {
+    Some(domain::UsageMeter {
+        kind: kind.to_owned(),
+        label: None,
         window_minutes: window.get("windowDurationMins").and_then(Value::as_u64),
-        used_percent: used.clamp(0.0, 100.0).round() as u8,
-        resets_at: window.get("resetsAt").and_then(Value::as_i64),
+        // Codex reported a whole percent before the report grew meters; keep
+        // that value so the mapping changes shape without changing figures.
+        used_percent: Some(used.clamp(0.0, 100.0).round()),
+        limited: None,
+        resets_at: window
+            .get("resetsAt")
+            .and_then(Value::as_i64)
+            .map(|at| at as f64),
+        extra: unknown_fields(window, &["usedPercent", "windowDurationMins", "resetsAt"]),
     })
+}
+
+/// Fields of `value` that the named keys do not cover.
+fn unknown_fields(value: &Value, known: &[&str]) -> BTreeMap<String, Value> {
+    value
+        .as_object()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|(key, _)| !known.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

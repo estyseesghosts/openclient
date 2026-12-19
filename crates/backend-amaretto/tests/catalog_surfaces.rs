@@ -928,7 +928,7 @@ async fn usage_limits_stay_unadvertised_because_amaretto_tracks_no_windows() {
     assert!(!connection.supports(Feature::UsageLimits));
     let error = connection
         .inspection()
-        .usage_limits()
+        .usage_limits("/work")
         .await
         .expect_err("usage limits");
     assert_eq!(error.kind, ErrorKind::Incompatible);

@@ -323,7 +323,8 @@ impl Actor {
 
     pub(super) fn usage_limits(
         &mut self,
-        completion: oneshot::Sender<Result<Vec<harness_api::UsageLimit>, String>>,
+        directory: String,
+        completion: oneshot::Sender<Result<Option<harness_api::UsageReport>, String>>,
     ) {
         let Some(client) = self.connection.client.clone() else {
             // The requester may have stopped waiting; a lost reply is not an error.
@@ -337,7 +338,7 @@ impl Actor {
         };
         let id = self.next_request();
         self.spawn_scenario_request(id, slot, async move {
-            let result = client.inspection().usage_limits().await;
+            let result = client.inspection().usage_limits(&directory).await;
             Completion::UsageLimits { completion, result }
         });
     }

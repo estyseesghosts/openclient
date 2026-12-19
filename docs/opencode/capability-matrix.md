@@ -81,7 +81,7 @@ None claims a live result.
 | Transient `/btw`; `session.generate` | Typed `GenerateResponse` + `generate` | `SideQuestion` with generation-aware settlement | `prepare_side_question`, `parse_side_question` | Pending approval | T, R, C, P | Unverified | **Portable complete**; no admitted turn |
 | Provider availability; `provider.get` | `ProviderInfo`, safe fields only | — | — | Pending approval | T, P | Unverified | **Wire only**; activation is authoritative, never inferred from a model string |
 | Integrations; `integration.list/get` | `IntegrationSummary`, no connections | — | — | Pending approval | T, P | Unverified | **Wire only**; opaque details are not retained |
-| Usage limits; `experimental.usage.limits` | `UsageLimits`, null-preserving | — | — | Pending approval | T, P | Unverified | **Wire only**; Go/Console only, not general provider quota |
+| Usage limits; `experimental.usage.limits` | `UsageLimits`, null-preserving, unknown fields kept | `UsageReport` with the location | — | Pending approval | T, R, P | Unverified | **Wire + adapter:** Go/Console only, not general provider quota; absent is not zero |
 | MCP resources; `mcp.resource.catalog` | `McpResourceCatalog`, templates separate | — | — | Pending approval | T, P | Unverified | **Wire only**; metadata, no invocation |
 | Skills; `skill.list` | `SkillSummary`, no file body | — | — | Pending approval | T, P | Unverified | **Wire only**; no local or remote skill-file read |
 | Agent identity; `agent.get` | `AgentInfo` | — | — | Pending approval | T | Unverified | **Wire only**; existing model/agent precedence unchanged |

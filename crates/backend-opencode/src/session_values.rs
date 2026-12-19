@@ -1,5 +1,7 @@
 //! Translation of prompt attachments, delivery, goals, diffs and rewinds.
 
+use std::collections::BTreeMap;
+
 use harness_api as domain;
 use protocol_v2 as wire;
 use serde_json::Value;
@@ -39,6 +41,76 @@ pub fn file_diff(value: &wire::FileDiff) -> domain::FileDiff {
             wire::FileStatus::Unknown => domain::FileStatus::Unknown,
         },
         more: value.more,
+    }
+}
+
+/// Translates a usage limits answer into the neutral report.
+///
+/// The location is captured on the report. A Go window becomes a meter named
+/// for its window; a Console budget becomes a `budget` meter carrying its
+/// amounts in `extra`, because a budget reports money, not a percentage.
+#[must_use]
+pub(crate) fn usage_report(value: wire::UsageLimits, location: &str) -> domain::UsageReport {
+    let workspace = value.workspace;
+    let mut account = domain::UsageAccount {
+        id: workspace.as_ref().map(|workspace| workspace.id.clone()),
+        name: workspace
+            .as_ref()
+            .and_then(|workspace| workspace.name.clone()),
+        usage_url: workspace
+            .as_ref()
+            .map(|workspace| workspace.usage_url.clone()),
+        meters: Vec::new(),
+        extra: workspace
+            .map(|workspace| workspace.extra)
+            .unwrap_or_default(),
+    };
+    if let Some(go) = value.go {
+        account.meters.push(go_meter("rolling", go.rolling));
+        account.meters.push(go_meter("weekly", go.weekly));
+        account.meters.push(go_meter("monthly", go.monthly));
+        account.extra.extend(go.extra);
+    }
+    for budget in value.budgets {
+        account.meters.push(budget_meter(&budget));
+    }
+    domain::UsageReport {
+        location: Some(location.to_owned()),
+        accounts: vec![account],
+        extra: value.extra,
+    }
+}
+
+fn go_meter(kind: &str, meter: wire::UsageMeter) -> domain::UsageMeter {
+    domain::UsageMeter {
+        kind: kind.to_owned(),
+        label: None,
+        window_minutes: None,
+        used_percent: Some(meter.percent),
+        limited: Some(meter.limited),
+        resets_at: Some(meter.resets_at / 1000.0),
+        extra: meter.extra,
+    }
+}
+
+fn budget_meter(budget: &wire::UsageBudget) -> domain::UsageMeter {
+    let id = budget.id.clone();
+    let resets_at = Some(budget.resets_at / 1000.0);
+    let mut extra: BTreeMap<String, Value> = match serde_json::to_value(budget) {
+        Ok(Value::Object(fields)) => fields.into_iter().collect(),
+        _ => BTreeMap::new(),
+    };
+    // The label carries the identifier and resets_at carries the reset instant.
+    extra.remove("id");
+    extra.remove("resetsAt");
+    domain::UsageMeter {
+        kind: "budget".to_owned(),
+        label: Some(id),
+        window_minutes: None,
+        used_percent: None,
+        limited: None,
+        resets_at,
+        extra,
     }
 }
 
