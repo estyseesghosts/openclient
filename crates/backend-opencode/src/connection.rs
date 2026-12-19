@@ -156,6 +156,20 @@ fn unit(
     call(future, Ok)
 }
 
+fn fs_entry(entry: transport::FsEntry) -> domain::FsEntry {
+    domain::FsEntry {
+        path: entry.path,
+        kind: entry.kind,
+    }
+}
+
+fn fs_file_content(file: transport::FileBytes) -> domain::FsFileContent {
+    domain::FsFileContent {
+        bytes: file.bytes,
+        content_type: file.content_type,
+    }
+}
+
 fn session_record(info: protocol_v2::SessionInfo) -> domain::SessionRecord {
     domain::SessionRecord {
         revert: info.revert.as_ref().map(session_values::revert_state),
@@ -722,6 +736,8 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Rewind
             | domain::Feature::Diff
             | domain::Feature::FileSearch
+            | domain::Feature::FileList
+            | domain::Feature::FileRead
             | domain::Feature::UsageLimits
             | domain::Feature::Goals => true,
             domain::Feature::HistoryRevert
@@ -1154,13 +1170,26 @@ impl domain::InspectionBackend for OpenCodeConnection {
         limit: u32,
     ) -> Pending<'a, Vec<domain::FsEntry>> {
         call(self.client.find_files(directory, query, limit), |entries| {
-            Ok(entries
-                .into_iter()
-                .map(|entry| domain::FsEntry {
-                    path: entry.path,
-                    kind: entry.kind,
-                })
-                .collect())
+            Ok(entries.into_iter().map(fs_entry).collect())
+        })
+    }
+    fn list_files<'a>(
+        &'a self,
+        directory: &'a str,
+        path: &'a str,
+    ) -> Pending<'a, Vec<domain::FsEntry>> {
+        call(self.client.list_files(directory, path), |entries| {
+            Ok(entries.into_iter().map(fs_entry).collect())
+        })
+    }
+    fn read_file<'a>(
+        &'a self,
+        directory: &'a str,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> Pending<'a, domain::FsFileContent> {
+        call(self.client.read_file(directory, path, max_bytes), |file| {
+            Ok(fs_file_content(file))
         })
     }
     fn goal<'a>(

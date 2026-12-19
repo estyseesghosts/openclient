@@ -58,9 +58,11 @@ pub enum Capability {
 /// The capability masks hold one bit per [`Feature`] in a `u32`. Adding a
 /// variant past the thirty-second would shift by thirty-two or more, which
 /// panics in debug builds and aliases silently in release ones, so the count
-/// is a compile-time obligation here rather than a runtime surprise.
+/// is a compile-time obligation here rather than a runtime surprise. Exactly
+/// thirty-two variants still fit: their discriminants run from zero to
+/// thirty-one.
 const _: () = assert!(
-    harness_api::FEATURES.len() < u32::BITS as usize,
+    harness_api::FEATURES.len() <= u32::BITS as usize,
     "capability bitmask overflow: Feature variants must fit in a u32 mask"
 );
 

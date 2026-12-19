@@ -44,6 +44,7 @@ use crate::server_events::ServerEvent;
 use crate::session_values::Delivery;
 use crate::session_values::FileDiff;
 use crate::session_values::FsEntry;
+use crate::session_values::FsFileContent;
 use crate::session_values::GoalState;
 use crate::session_values::InboxCompaction;
 use crate::session_values::InboxUser;
@@ -967,6 +968,25 @@ pub trait InspectionBackend: Send + Sync {
     ) -> Pending<'a, Vec<FsEntry>> {
         unsupported("file search")
     }
+    /// Lists one remote directory. The path is relative to `directory` in the
+    /// server's spelling. An empty result is a real answer, distinct from
+    /// unsupported.
+    fn list_files<'a>(&'a self, _directory: &'a str, _path: &'a str) -> Pending<'a, Vec<FsEntry>> {
+        unsupported("file list")
+    }
+    /// Reads one remote file, keeping content as bytes.
+    ///
+    /// The path is validated before the request and must stay inside its
+    /// root. The result never exceeds `max_bytes`; an oversize file is an
+    /// error, not a truncated read.
+    fn read_file<'a>(
+        &'a self,
+        _directory: &'a str,
+        _path: &'a str,
+        _max_bytes: usize,
+    ) -> Pending<'a, FsFileContent> {
+        unsupported("file read")
+    }
     /// The session's goal.
     fn goal<'a>(
         &'a self,
@@ -1032,7 +1052,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 30] = [
+pub const FEATURES: [Feature; 32] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1054,6 +1074,8 @@ pub const FEATURES: [Feature; 30] = [
     Feature::Rewind,
     Feature::Diff,
     Feature::FileSearch,
+    Feature::FileList,
+    Feature::FileRead,
     Feature::Goals,
     Feature::NativeReview,
     Feature::HistoryRevert,
@@ -1110,6 +1132,10 @@ pub enum Feature {
     Diff,
     /// File search.
     FileSearch,
+    /// Listing remote files, as reported by InspectionBackend::list_files.
+    FileList,
+    /// Reading remote file bytes, as reported by InspectionBackend::read_file.
+    FileRead,
     /// Session goals.
     Goals,
     /// A native review of explicit changes in a session's working tree.
@@ -1341,7 +1367,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 30 features in FEATURES names its backing sub-backend
+    /// the 32 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1353,7 +1379,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 26] = [
+        let backed: [(Feature, bool); 28] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1380,6 +1406,8 @@ pub trait Connection: SessionBackend {
             (Feature::Rewind, rewind),
             (Feature::Diff, inspection),
             (Feature::FileSearch, inspection),
+            (Feature::FileList, inspection),
+            (Feature::FileRead, inspection),
         ];
         let mut violations: Vec<Feature> = backed
             .into_iter()
@@ -2002,7 +2030,9 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::PermissionPolicy));
         assert!(super::FEATURES.contains(&Feature::PermissionPolicySet));
         assert!(super::FEATURES.contains(&Feature::PermissionRules));
-        assert_eq!(super::FEATURES.len(), 30);
+        assert!(super::FEATURES.contains(&Feature::FileList));
+        assert!(super::FEATURES.contains(&Feature::FileRead));
+        assert_eq!(super::FEATURES.len(), 32);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2033,6 +2063,8 @@ mod tests {
             Feature::Rewind,
             Feature::Diff,
             Feature::FileSearch,
+            Feature::FileList,
+            Feature::FileRead,
             Feature::Goals,
             Feature::NativeReview,
             Feature::HistoryRevert,

@@ -19,6 +19,7 @@ pub use auth::Credential;
 pub use auth::SecretString;
 pub use client::ClientLimits;
 pub use client::EventStream;
+pub use client::FileBytes;
 pub use client::FsEntry;
 pub use client::JobInfo;
 pub use client::MessageQuery;

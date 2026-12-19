@@ -1031,29 +1031,15 @@ impl OpenCodeClient {
                 retry_after_ms: None,
             });
         }
-        let mut url = self.endpoint.base().clone();
-        url.set_query(None);
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|()| TransportError::transport("cannot build a remote file URL"))?;
-            segments.pop_if_empty();
-            segments.push("api");
-            segments.push("fs");
-            segments.push("read");
-            for part in remote_path.split(['/', '\\']) {
-                if !part.is_empty() {
-                    segments.push(part);
-                }
-            }
-        }
-        url.query_pairs_mut()
-            .append_pair("location[directory]", directory);
-        let request = self.http.get(url).timeout(self.limits.request_timeout);
-        let request = match &self.credential {
-            Some(credential) => credential.apply(request),
-            None => request,
-        };
+        // The declared operation owns the URL shape, including the
+        // catch-all path. Backslashes are separators in the server's
+        // spelling, so normalize them before the catch-all splits on '/'.
+        let normalized = remote_path.replace('\\', "/");
+        let request = self.request(
+            "fs.read",
+            &[("path", &normalized)],
+            &[("location[directory]", directory.to_owned())],
+        )?;
         let response = request
             .send()
             .await

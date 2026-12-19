@@ -2134,13 +2134,17 @@ async fn list_files_route(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    location_envelope(
-        requested_directory(&query),
-        &json!([
+    // The path `empty` answers with no entries so tests can prove an empty
+    // listing is a real answer and not the unsupported sentinel.
+    let entries = if query.get("path").map(String::as_str) == Some("empty") {
+        json!([])
+    } else {
+        json!([
             {"path": "src/main.rs", "type": "file"},
             {"path": "src", "type": "directory"}
-        ]),
-    )
+        ])
+    };
+    location_envelope(requested_directory(&query), &entries)
 }
 
 async fn read_file_route(

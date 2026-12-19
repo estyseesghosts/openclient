@@ -80,7 +80,9 @@ impl ServerEndpoint {
     /// Builds a request URL from an OpenAPI path template and query pairs.
     ///
     /// Every `{name}` placeholder must occupy a whole path segment. Values are
-    /// percent-encoded as segment content. Query values are encoded by `url`.
+    /// percent-encoded as segment content. A `*` segment is a catch-all for the
+    /// `path` parameter: its value is split on `/` and each part becomes one
+    /// segment. Query values are encoded by `url`.
     ///
     /// # Errors
     ///
@@ -124,6 +126,29 @@ impl ServerEndpoint {
                         });
                     }
                     segments.push(value);
+                } else if segment == "*" {
+                    let value = params
+                        .iter()
+                        .find_map(|(candidate, value)| (*candidate == "path").then_some(*value))
+                        .ok_or_else(|| EndpointError::MissingParameter {
+                            name: "path".to_string(),
+                        })?;
+                    if value.is_empty() {
+                        return Err(EndpointError::EmptyParameter {
+                            name: "path".to_string(),
+                        });
+                    }
+                    for part in value.split('/') {
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if matches!(part, "." | "..") {
+                            return Err(EndpointError::DotSegment {
+                                segment: part.to_string(),
+                            });
+                        }
+                        segments.push(part);
+                    }
                 } else if matches!(segment, "." | "..") {
                     return Err(EndpointError::DotSegment {
                         segment: segment.to_string(),
@@ -346,5 +371,60 @@ mod tests {
             endpoint.request_url("/api/prefix-{sessionID}/x", &[("sessionID", "ses_1")], &[]),
             Err(EndpointError::UnsupportedPlaceholder { .. })
         ));
+    }
+
+    #[test]
+    fn a_catch_all_parameter_fills_the_wildcard_segments() {
+        let url = https("https://host/prefix")
+            .request_url("/api/fs/read/*", &[("path", "src/main.rs")], &[])
+            .expect("build url");
+
+        assert_eq!(url.path(), "/prefix/api/fs/read/src/main.rs");
+    }
+
+    #[test]
+    fn a_catch_all_rejects_missing_empty_and_dot_values() {
+        let endpoint = https("https://host");
+
+        assert!(matches!(
+            endpoint.request_url("/api/fs/read/*", &[], &[]),
+            Err(EndpointError::MissingParameter { .. })
+        ));
+        assert!(matches!(
+            endpoint.request_url("/api/fs/read/*", &[("path", "")], &[]),
+            Err(EndpointError::EmptyParameter { .. })
+        ));
+        for value in ["../secret", "src/../secret", "src/./main.rs"] {
+            assert!(
+                matches!(
+                    endpoint.request_url("/api/fs/read/*", &[("path", value)], &[]),
+                    Err(EndpointError::DotSegment { .. })
+                ),
+                "{value:?} must not collapse the route"
+            );
+        }
+    }
+
+    #[test]
+    fn every_declared_operation_builds_a_request_url() {
+        for operation in protocol_v2::OPERATIONS {
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            for segment in operation.path.trim_start_matches('/').split('/') {
+                if let Some(name) = placeholder_name(segment) {
+                    params.push((name, "value"));
+                } else if segment == "*" {
+                    params.push(("path", "dir/file"));
+                }
+            }
+            let url = https("https://host")
+                .request_url(operation.path, &params, &[])
+                .unwrap_or_else(|error| panic!("{}: {error}", operation.id));
+            assert!(
+                !url.path().contains('*'),
+                "{} kept its wildcard: {}",
+                operation.id,
+                url.path()
+            );
+        }
     }
 }

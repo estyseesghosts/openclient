@@ -7,7 +7,7 @@
 //!
 //! Exhaustiveness policy (OC-13#17): most public enums here are
 //! deliberately exhaustive. They are the versioned wire and domain
-//! vocabulary of the pinned protocols (the 30-entry FEATURES list,
+//! vocabulary of the pinned protocols (the 32-entry FEATURES list,
 //! delivery and file states, tool states), and frontends matching
 //! them exhaustively is the point: a new variant should be a compile
 //! error in every consumer until it is handled. The exceptions are
@@ -130,6 +130,7 @@ pub use session_values::Delivery;
 pub use session_values::FileDiff;
 pub use session_values::FileStatus;
 pub use session_values::FsEntry;
+pub use session_values::FsFileContent;
 pub use session_values::GoalState;
 pub use session_values::GoalStatus;
 pub use session_values::InboxCompaction;

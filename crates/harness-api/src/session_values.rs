@@ -331,6 +331,32 @@ pub struct FsEntry {
     pub kind: String,
 }
 
+/// The bounded bytes of one remote file.
+///
+/// Content stays bytes. A caller that wants text decodes it itself and owns
+/// the lossy or strict choice; the harness never guesses an encoding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FsFileContent {
+    /// Captured bytes, never larger than the caller's budget.
+    pub bytes: Vec<u8>,
+    /// Content type the harness reported, when present.
+    pub content_type: Option<String>,
+}
+
+impl FsFileContent {
+    /// Number of captured bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the file was empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
 /// Live background-work counts of a session, as reported.
 /// Absent detail is represented by a missing SessionStatusDetail,
 /// never by invented counts.
