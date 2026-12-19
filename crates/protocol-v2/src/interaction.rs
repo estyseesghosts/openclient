@@ -32,6 +32,35 @@ pub struct PermissionRequest {
     pub metadata: serde_json::Value,
 }
 
+/// Server-reported timestamps for one saved permission rule.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SavedPermissionTime {
+    /// Creation time in milliseconds since the Unix epoch.
+    pub created: f64,
+    /// Last update time in milliseconds since the Unix epoch.
+    pub updated: f64,
+}
+
+/// One saved permission rule from `permission.saved.list`.
+///
+/// The pinned v2.4.4 schema reports identity, project, action, resource and
+/// timestamps only. It never reports an effect, so none is invented here: the
+/// neutral mapping keeps the effect absent instead of reading it as allow.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SavedPermission {
+    /// Saved-rule identity, unique within its project.
+    pub id: String,
+    /// Owning project identity.
+    #[serde(rename = "projectID")]
+    pub project_id: String,
+    /// Action the rule governs.
+    pub action: String,
+    /// Resource the rule applies to.
+    pub resource: String,
+    /// Server-reported timestamps.
+    pub time: SavedPermissionTime,
+}
+
 /// Exact permission reply values documented by OpenCode v2.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -87,6 +87,8 @@ pub struct FakeConfig {
     pub messages: HashMap<String, Vec<Value>>,
     /// Permission requests keyed by upstream session ID.
     pub permissions: HashMap<String, Vec<Value>>,
+    /// Saved permission rules returned by `GET /api/permission/saved`.
+    pub saved_permissions: Vec<Value>,
     /// Forms keyed by upstream session ID.
     pub forms: HashMap<String, Vec<Value>>,
     /// Location-owned forms keyed by directory.
@@ -254,6 +256,7 @@ impl Default for FakeConfig {
             sessions: Vec::new(),
             messages: HashMap::new(),
             permissions: HashMap::new(),
+            saved_permissions: Vec::new(),
             forms: HashMap::new(),
             location_forms: HashMap::new(),
             dead_locations: Vec::new(),
@@ -1110,6 +1113,7 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route("/api/session", get(list_sessions).post(create_session))
         .route("/api/project", get(list_projects_route))
         .route("/api/permission/request", get(list_location_permissions))
+        .route("/api/permission/saved", get(list_saved_permissions))
         .route("/api/location", get(get_location))
         .route("/api/worktree", get(list_worktrees_route))
         .route("/api/vcs", get(vcs_info_route))
@@ -2339,6 +2343,29 @@ async fn list_location_permissions(
             "action": "bash", "resources": ["echo disposable"]
         }]),
     )
+}
+
+async fn list_saved_permissions(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    let project = query.get("projectID");
+    let saved: Vec<&Value> = state
+        .config
+        .saved_permissions
+        .iter()
+        .filter(|entry| {
+            project.is_none_or(|project| {
+                entry.get("projectID").and_then(Value::as_str) == Some(project.as_str())
+            })
+        })
+        .collect();
+    Json(json!({ "data": saved })).into_response()
 }
 
 async fn list_projects_route(

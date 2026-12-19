@@ -94,6 +94,8 @@ pub use interaction::FormInfo;
 pub use interaction::InboxUser;
 pub use interaction::PermissionReply;
 pub use interaction::PermissionRequest;
+pub use interaction::SavedPermission;
+pub use interaction::SavedPermissionTime;
 pub use job::JobInfo;
 pub use job::JobKind;
 pub use job::JobList;

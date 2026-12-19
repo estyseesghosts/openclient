@@ -151,6 +151,7 @@ pub const OPERATIONS: &[Operation] = &[
     operation("fs.read", "GET", "/api/fs/read/*"),
     operation("reference.list", "GET", "/api/reference"),
     operation("permission.request.list", "GET", "/api/permission/request"),
+    operation("permission.saved.list", "GET", "/api/permission/saved"),
     operation("provider.get", "GET", "/api/provider/{providerID}"),
     operation("integration.list", "GET", "/api/integration"),
     operation("integration.get", "GET", "/api/integration/{integrationID}"),

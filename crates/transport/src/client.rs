@@ -49,6 +49,7 @@ use protocol_v2::PromptAgentAttachment;
 use protocol_v2::PromptFileAttachment;
 use protocol_v2::ProviderInfo;
 use protocol_v2::ReferenceInfo;
+use protocol_v2::SavedPermission;
 use protocol_v2::ServerInfo;
 use protocol_v2::SessionActiveKind;
 use protocol_v2::SessionInfo;
@@ -685,6 +686,29 @@ impl OpenCodeClient {
         let query = [("location[directory]", directory.to_owned())];
         let request = self.request("permission.request.list", &[], &query)?;
         let envelope: LocationEnvelope<Vec<PermissionRequest>> = self.send_json(request).await?;
+        Ok(envelope.data)
+    }
+
+    /// Lists saved permission rules, optionally for one project.
+    ///
+    /// The route carries no location parameter, so a caller that has a
+    /// directory resolves its project first and passes that identity here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the transport fails or times
+    /// out, the server returns a non-success status, the response exceeds the size limit, or the
+    /// body does not match the pinned v2 contract.
+    pub async fn list_saved_permissions(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<SavedPermission>, TransportError> {
+        let query: Vec<(&str, String)> = match project {
+            Some(project) => vec![("projectID", project.to_owned())],
+            None => Vec::new(),
+        };
+        let request = self.request("permission.saved.list", &[], &query)?;
+        let envelope: ItemsEnvelope<SavedPermission> = self.send_json(request).await?;
         Ok(envelope.data)
     }
 

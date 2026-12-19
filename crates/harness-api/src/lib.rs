@@ -113,6 +113,7 @@ pub use models::SkillSummary;
 pub use permission_rules::PermissionEffect;
 pub use permission_rules::PermissionRule;
 pub use permission_rules::PermissionRuleset;
+pub use permission_rules::SavedPermissionRule;
 pub use policy::ApprovalPolicy;
 pub use policy::PermissionMode;
 pub use policy::PermissionPolicy;

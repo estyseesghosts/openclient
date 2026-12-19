@@ -13,10 +13,11 @@ use serde::Serialize;
 
 /// What a matching rule decides.
 ///
-/// The three effects this build names are `allow`, `deny` and `ask`. Any
-/// other spelling is kept verbatim as [`PermissionEffect::Unknown`]: a future
-/// effect is never guessed into one of the three, because guessing `allow`
-/// would widen access.
+/// The wire effects this build names are `allow`, `deny` and `ask`.
+/// [`PermissionEffect::Unspecified`] is the neutral state for a payload that
+/// reported no effect at all. Any other spelling is kept verbatim as
+/// [`PermissionEffect::Unknown`]: a future effect is never guessed into one
+/// of the named effects, because guessing `allow` would widen access.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PermissionEffect {
@@ -26,6 +27,9 @@ pub enum PermissionEffect {
     Deny,
     /// The harness asks a person first.
     Ask,
+    /// The harness reported no effect. This is not `allow`: a caller must
+    /// stay conservative until an effect is known.
+    Unspecified,
     /// An effect this build does not interpret, preserved exactly.
     Unknown(String),
 }
@@ -39,6 +43,7 @@ impl PermissionEffect {
             "allow" => Self::Allow,
             "deny" => Self::Deny,
             "ask" => Self::Ask,
+            "unspecified" => Self::Unspecified,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -50,6 +55,7 @@ impl PermissionEffect {
             Self::Allow => "allow",
             Self::Deny => "deny",
             Self::Ask => "ask",
+            Self::Unspecified => "unspecified",
             Self::Unknown(other) => other,
         }
     }
@@ -173,11 +179,80 @@ impl<'a> IntoIterator for &'a PermissionRuleset {
     }
 }
 
+/// One saved rule with the identity and provenance the server reported.
+///
+/// A saved rule is a rule plus the handle needed to name it later. The handle
+/// is server-owned and stays a string: it is not a session or project
+/// identity, and only the server that issued it can interpret it.
+///
+/// `effect` stays optional because the pinned saved-rule payload carries no
+/// effect. Absence is preserved here and projects to
+/// [`PermissionEffect::Unspecified`], never to `Allow`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SavedPermissionRule {
+    /// Server-owned saved-rule identity.
+    pub id: String,
+    /// Project the rule belongs to.
+    pub project: String,
+    /// What the rule governs, in the harness's spelling.
+    pub action: String,
+    /// Which instance of that action, in the harness's spelling.
+    pub resource: String,
+    /// The reported effect, or `None` when the payload carried none.
+    pub effect: Option<PermissionEffect>,
+    /// Creation time in milliseconds since the Unix epoch.
+    pub created: f64,
+    /// Last update time in milliseconds since the Unix epoch.
+    pub updated: f64,
+}
+
+impl SavedPermissionRule {
+    /// Builds one saved rule from its reported parts.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        project: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        effect: Option<PermissionEffect>,
+        created: f64,
+        updated: f64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            project: project.into(),
+            action: action.into(),
+            resource: resource.into(),
+            effect,
+            created,
+            updated,
+        }
+    }
+
+    /// Drops the saved identity and projects the rule.
+    ///
+    /// An absent effect becomes [`PermissionEffect::Unspecified`], which is
+    /// distinct from `Allow`.
+    #[must_use]
+    pub fn into_rule(self) -> PermissionRule {
+        let effect = self.effect.unwrap_or(PermissionEffect::Unspecified);
+        PermissionRule::new(self.action, self.resource, effect)
+    }
+}
+
+impl From<SavedPermissionRule> for PermissionRule {
+    fn from(saved: SavedPermissionRule) -> Self {
+        saved.into_rule()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::PermissionEffect;
     use super::PermissionRule;
     use super::PermissionRuleset;
+    use super::SavedPermissionRule;
 
     #[test]
     fn every_named_effect_round_trips_through_its_wire_spelling() {
@@ -220,6 +295,52 @@ mod tests {
         assert!(rules.is_empty());
         assert_eq!(rules.len(), 0);
         assert_eq!(rules, PermissionRuleset::default());
+    }
+
+    #[test]
+    fn an_absent_effect_projects_to_unspecified_not_allow() {
+        let saved = SavedPermissionRule::new("psv_1", "prj_1", "bash", "*", None, 1.0, 2.0);
+        assert_eq!(
+            saved.into_rule().effect,
+            PermissionEffect::Unspecified,
+            "absence must never be read as permission"
+        );
+    }
+
+    #[test]
+    fn absence_and_explicit_allow_are_distinguishable() {
+        let absent =
+            SavedPermissionRule::new("psv_1", "prj_1", "bash", "*", None, 1.0, 2.0).into_rule();
+        let allowed = SavedPermissionRule::new(
+            "psv_2",
+            "prj_1",
+            "bash",
+            "*",
+            Some(PermissionEffect::Allow),
+            1.0,
+            2.0,
+        )
+        .into_rule();
+        assert_ne!(absent.effect, allowed.effect);
+        assert_eq!(absent.effect, PermissionEffect::Unspecified);
+        assert_eq!(allowed.effect, PermissionEffect::Allow);
+    }
+
+    #[test]
+    fn a_saved_unknown_effect_survives_projection() {
+        let saved = SavedPermissionRule::new(
+            "psv_1",
+            "prj_1",
+            "bash",
+            "*",
+            Some(PermissionEffect::Unknown("audit".to_owned())),
+            1.0,
+            2.0,
+        );
+        assert_eq!(
+            saved.into_rule().effect,
+            PermissionEffect::Unknown("audit".to_owned())
+        );
     }
 
     #[test]

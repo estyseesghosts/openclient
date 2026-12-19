@@ -790,8 +790,8 @@ impl domain::Connection for OpenCodeConnection {
         // to compile here instead of silently defaulting to true.
         // HistoryRevert and NativeReview are not implemented by this
         // adapter. OpenCode reports no permission policy through this
-        // contract; the default inspection method stays unsupported
-        // rather than guessing one.
+        // contract, and its saved permission rules are read-only; the
+        // policy default stays unsupported rather than guessing one.
         match feature {
             domain::Feature::SessionEditing
             | domain::Feature::Fork
@@ -822,12 +822,12 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::VcsRead
             | domain::Feature::UsageLimits
             | domain::Feature::Goals
-            | domain::Feature::Projects => true,
+            | domain::Feature::Projects
+            | domain::Feature::PermissionRules => true,
             domain::Feature::HistoryRevert
             | domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
-            | domain::Feature::PermissionRules
             | domain::Feature::FileUndo
             | domain::Feature::PermissionMode => false,
         }
@@ -1368,6 +1368,28 @@ impl domain::InspectionBackend for OpenCodeConnection {
         })
     }
 
+    fn permission_rules<'a>(
+        &'a self,
+        directory: &'a str,
+    ) -> Pending<'a, domain::PermissionRuleset> {
+        // The saved-rule route has no location parameter in the pin, so the
+        // directory is resolved to its server-owned project first. An empty
+        // saved list is a real ruleset, not a missing capability.
+        Box::pin(async move {
+            let location = self
+                .client
+                .location(directory)
+                .await
+                .map_err(backend_error)?;
+            let saved = self
+                .client
+                .list_saved_permissions(Some(location.project.id.as_str()))
+                .await
+                .map_err(backend_error)?;
+            Ok(session_values::permission_ruleset(saved))
+        })
+    }
+
     fn change_native_goal<'a>(
         &'a self,
         target: &'a OperationTarget,
@@ -1536,9 +1558,9 @@ mod tests {
             "{:?}",
             connection.supports_coherence_violations()
         );
-        // The v2 surface has no saved-rule read yet, so both stay
-        // unadvertised rather than guessed from pending requests.
+        // The saved-rule read exists; the policy is still not reported
+        // rather than guessed from pending requests.
         assert!(!connection.supports(harness_api::Feature::PermissionPolicy));
-        assert!(!connection.supports(harness_api::Feature::PermissionRules));
+        assert!(connection.supports(harness_api::Feature::PermissionRules));
     }
 }

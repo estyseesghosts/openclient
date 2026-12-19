@@ -169,6 +169,32 @@ pub fn goal_state(value: &wire::GoalState) -> domain::GoalState {
     }
 }
 
+/// Translates one saved permission rule.
+///
+/// The pinned saved-rule schema carries no effect. It stays absent here and
+/// projects to `PermissionEffect::Unspecified`, never to `Allow`.
+#[must_use]
+pub(crate) fn saved_permission_rule(value: wire::SavedPermission) -> domain::SavedPermissionRule {
+    domain::SavedPermissionRule::new(
+        value.id,
+        value.project_id,
+        value.action,
+        value.resource,
+        None,
+        value.time.created,
+        value.time.updated,
+    )
+}
+
+/// Projects a saved-rule list onto the ordered neutral ruleset.
+#[must_use]
+pub(crate) fn permission_ruleset(saved: Vec<wire::SavedPermission>) -> domain::PermissionRuleset {
+    saved
+        .into_iter()
+        .map(|value| saved_permission_rule(value).into_rule())
+        .collect()
+}
+
 /// Translates a staged rewind whose files mode was chosen by the
 /// caller at stage time. The wire state carries no mode, so the
 /// stage-time choice is the only honest source for it: a
