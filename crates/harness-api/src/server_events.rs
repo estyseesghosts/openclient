@@ -210,6 +210,8 @@ pub enum CatalogChangeKind {
     /// today: the runtime caches MCP server status but no per-location
     /// resource catalog, so a distinct kind would have no consumer yet.
     Mcp,
+    /// The per-location skill catalog.
+    Skills,
     /// A catalog-shaped event this build does not refresh. The string is the
     /// server's event kind, retained for diagnostics.
     Other(String),

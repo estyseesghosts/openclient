@@ -1,4 +1,4 @@
-//! Model, agent, command and MCP catalogs, cached per location.
+//! Model, agent, command, MCP and skill catalogs, cached per location.
 //!
 //! OpenCode answers each catalog for one directory, and two projects on the
 //! same server can differ. Every read, in-flight marker and failure is kept
@@ -14,6 +14,7 @@ use harness_api::AgentInfo;
 use harness_api::CommandInfo;
 use harness_api::McpServerInfo;
 use harness_api::ModelInfo;
+use harness_api::SkillSummary;
 
 use crate::snapshot::CatalogStatus;
 use crate::snapshot::CatalogView;
@@ -123,6 +124,7 @@ pub(super) struct Entry {
     pub(super) agents: Slot<AgentInfo>,
     pub(super) commands: Slot<CommandInfo>,
     pub(super) mcp: Slot<McpServerInfo>,
+    pub(super) skills: Slot<SkillSummary>,
 }
 
 /// Which per-location catalog a read fills.
@@ -132,6 +134,7 @@ pub(super) enum CatalogKind {
     Agents,
     Commands,
     Mcp,
+    Skills,
 }
 
 impl Entry {
@@ -143,6 +146,7 @@ impl Entry {
             CatalogKind::Agents => self.agents.invalidate(),
             CatalogKind::Commands => self.commands.invalidate(),
             CatalogKind::Mcp => self.mcp.invalidate(),
+            CatalogKind::Skills => self.skills.invalidate(),
         }
     }
 
@@ -151,6 +155,7 @@ impl Entry {
             || self.agents.in_flight
             || self.commands.in_flight
             || self.mcp.in_flight
+            || self.skills.in_flight
     }
 }
 
@@ -225,6 +230,7 @@ impl LocationCatalogs {
             entry.agents.forget_connection();
             entry.commands.forget_connection();
             entry.mcp.forget_connection();
+            entry.skills.forget_connection();
         }
         self.changed = true;
     }
@@ -237,6 +243,7 @@ impl LocationCatalogs {
             reaped |= entry.agents.reap(request);
             reaped |= entry.commands.reap(request);
             reaped |= entry.mcp.reap(request);
+            reaped |= entry.skills.reap(request);
         }
         if reaped {
             self.changed = true;
@@ -262,6 +269,7 @@ impl LocationCatalogs {
                     agents: entry.agents.view(),
                     commands: entry.commands.view(),
                     mcp_servers: entry.mcp.view(),
+                    skills: entry.skills.view(),
                 })
             })
             .collect();

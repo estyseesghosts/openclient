@@ -1516,6 +1516,24 @@ fn models_of(
         .map(|catalog| catalog.models.clone())
 }
 
+fn skills_of(
+    snapshot: &ServerSnapshot,
+    key: &SessionKey,
+) -> Option<runtime::CatalogView<harness_api::SkillSummary>> {
+    snapshot
+        .catalog_for(key)
+        .map(|catalog| catalog.skills.clone())
+}
+
+fn skill_json(name: &str) -> Value {
+    json!({
+        "id": name,
+        "name": name,
+        "path": format!("/fake/{name}/SKILL.md"),
+        "content": ""
+    })
+}
+
 #[tokio::test]
 async fn sessions_in_two_projects_choose_models_from_their_own_location() {
     let fake = FakeServer::start(two_project_config()).await.expect("fake");
@@ -1724,6 +1742,67 @@ async fn a_catalog_event_refreshes_the_loaded_catalog_and_coalesces() {
         .map(|model| model.model_id().to_owned())
         .collect();
     assert_eq!(ids, vec!["gamma".to_owned()]);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
+#[tokio::test]
+async fn a_skill_updated_event_refreshes_once_and_a_duplicate_does_not_corrupt() {
+    let fake = FakeServer::start(two_project_config()).await.expect("fake");
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&fake, server, &a));
+    let mut updates = handle.subscribe();
+    wait_for(&mut updates, |snapshot| {
+        skills_of(snapshot, &a).is_some_and(|skills| skills.loaded().is_some())
+    })
+    .await;
+
+    // Hold the next skill-list read so a second change can arrive mid-read.
+    let gate = MessageGate::default();
+    fake.state().lock().await.config.skill_list_gate = Some(gate.clone());
+    let entered = gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    fake.state().lock().await.config.skills = vec![skill_json("beta")];
+    emit(&fake, "evt_skill_1", "skill.updated", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("the refresh read reached the server");
+
+    // A duplicate change while the first read is in flight coalesces into
+    // one follow-up read instead of a concurrent duplicate.
+    fake.state().lock().await.config.skills = vec![skill_json("gamma")];
+    emit(&fake, "evt_skill_2", "skill.updated", json!({})).await;
+
+    gate.release.add_permits(2);
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        skills_of(snapshot, &a).is_some_and(|skills| {
+            skills.loaded().is_some() && skills.items.iter().any(|skill| skill.name == "gamma")
+        })
+    })
+    .await;
+    let ids: Vec<_> = skills_of(&snapshot, &a)
+        .expect("catalog")
+        .items
+        .iter()
+        .map(|skill| skill.id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["gamma".to_owned()],
+        "the superseded beta read must not survive beside the newer catalog"
+    );
+    assert_eq!(
+        fake.state().lock().await.skill_list_reads,
+        3,
+        "one initial read, the in-flight read, and exactly one coalesced follow-up"
+    );
 
     handle
         .send(ServerCommand::Shutdown)

@@ -541,10 +541,13 @@ impl EventEnvelope {
                     kind: self.kind.clone(),
                 }),
             },
+            "skill.updated" => Ok(DecodedEvent::CatalogChanged {
+                kind: CatalogChangeKind::Skills,
+                server: None,
+            }),
             "provider.updated"
             | "project.updated"
             | "experimental.job.updated"
-            | "skill.updated"
             | "config.updated"
             | "credential.updated"
             | "worktree.updated"
@@ -587,6 +590,8 @@ pub enum CatalogChangeKind {
     /// The MCP server catalog. `mcp.resources.changed` shares this kind
     /// today: no consumer caches the resource catalog separately yet.
     Mcp,
+    /// The per-location skill catalog.
+    Skills,
     /// A catalog-shaped event this build does not refresh. The string is the
     /// server's event kind, retained for diagnostics.
     Other(String),
@@ -1707,10 +1712,7 @@ mod tests {
                 "experimental.job.updated",
                 CatalogChangeKind::Other("experimental.job.updated".into()),
             ),
-            (
-                "skill.updated",
-                CatalogChangeKind::Other("skill.updated".into()),
-            ),
+            ("skill.updated", CatalogChangeKind::Skills),
             (
                 "config.updated",
                 CatalogChangeKind::Other("config.updated".into()),

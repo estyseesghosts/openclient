@@ -518,6 +518,7 @@ fn catalog_change_kind(kind: protocol_v2::CatalogChangeKind) -> harness_api::Cat
         protocol_v2::CatalogChangeKind::Agents => harness_api::CatalogChangeKind::Agents,
         protocol_v2::CatalogChangeKind::Commands => harness_api::CatalogChangeKind::Commands,
         protocol_v2::CatalogChangeKind::Mcp => harness_api::CatalogChangeKind::Mcp,
+        protocol_v2::CatalogChangeKind::Skills => harness_api::CatalogChangeKind::Skills,
         protocol_v2::CatalogChangeKind::Other(kind) => harness_api::CatalogChangeKind::Other(kind),
     }
 }
@@ -1007,10 +1008,7 @@ mod audit_regressions {
                 "experimental.job.updated",
                 harness_api::CatalogChangeKind::Other("experimental.job.updated".into()),
             ),
-            (
-                "skill.updated",
-                harness_api::CatalogChangeKind::Other("skill.updated".into()),
-            ),
+            ("skill.updated", harness_api::CatalogChangeKind::Skills),
             (
                 "config.updated",
                 harness_api::CatalogChangeKind::Other("config.updated".into()),

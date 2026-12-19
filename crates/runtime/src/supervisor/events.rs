@@ -674,6 +674,7 @@ impl Actor {
                     harness_api::CatalogChangeKind::Agents => Some(CatalogKind::Agents),
                     harness_api::CatalogChangeKind::Commands => Some(CatalogKind::Commands),
                     harness_api::CatalogChangeKind::Mcp => Some(CatalogKind::Mcp),
+                    harness_api::CatalogChangeKind::Skills => Some(CatalogKind::Skills),
                     harness_api::CatalogChangeKind::Other(_) => None,
                 };
                 if let Some(kind) = kind {

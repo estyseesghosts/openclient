@@ -248,6 +248,11 @@ pub(super) enum Completion {
         location: String,
         result: Result<Vec<harness_api::McpServerInfo>, BackendError>,
     },
+    SkillsCatalog {
+        epoch: ConnectionEpoch,
+        location: String,
+        result: Result<Vec<harness_api::SkillSummary>, BackendError>,
+    },
     Sessions {
         epoch: ConnectionEpoch,
         /// Catalog generation when the list request began. Local observations

@@ -1418,6 +1418,11 @@ impl Actor {
                 location,
                 result,
             } => self.complete_mcp_catalog(epoch, &location, result),
+            Completion::SkillsCatalog {
+                epoch,
+                location,
+                result,
+            } => self.complete_skills_catalog(epoch, &location, result),
             completion @ (Completion::Sessions { .. } | Completion::CreateSession { .. }) => {
                 self.complete_sessions(completion).await;
             }

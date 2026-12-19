@@ -11,8 +11,9 @@
 > decode to `DecodedEvent::CatalogChanged` rather than `Unknown`: model, agent,
 > command and MCP changes invalidate just their per-location catalog, and the
 > rest keep their event kind as `CatalogChangeKind::Other`. `skill.updated`
-> is one of those: the kind is retained for diagnostics and the runtime does
-> not refresh a skills catalog from it yet. `skill.list` has a neutral summary
+> is `CatalogChangeKind::Skills`: the runtime re-reads the skills catalog for
+> every cached location, coalescing a burst into one follow-up read.
+> `skill.list` has a neutral summary
 > in the OpenCode adapter, `experimental.skill.file` reads one skill file as
 > bounded raw bytes, and `experimental.session.skill` activates a skill in a
 > session. Enable/disable, install/remove and skill-specific reload have no

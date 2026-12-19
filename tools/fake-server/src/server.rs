@@ -145,6 +145,10 @@ pub struct FakeConfig {
     /// Skill file bodies keyed by `<skillID>/<path>`, answered by
     /// `GET /api/experimental/skill/{skillID}/file/*`.
     pub skill_files: HashMap<String, Vec<u8>>,
+    /// Skill summaries returned by `GET /api/skill`.
+    pub skills: Vec<Value>,
+    /// Gates `GET /api/skill` while a test watches an in-flight refresh.
+    pub skill_list_gate: Option<MessageGate>,
     /// Retained shell output keyed by server shell id.
     pub shell_outputs: HashMap<String, String>,
     /// Shell ids whose retained output was cut, reported as truncated.
@@ -350,6 +354,10 @@ impl Default for FakeConfig {
                 "sk_1/SKILL.md".to_owned(),
                 b"# Review\n\nRead the diff before approving.\n".to_vec(),
             )]),
+            skills: vec![json!({
+                "id": "sk_1", "name": "review", "path": "/fake/SKILL.md", "content": ""
+            })],
+            skill_list_gate: None,
             shell_outputs: HashMap::new(),
             shell_truncated: Vec::new(),
             request_delay: None,
@@ -872,6 +880,8 @@ pub struct StateData {
     pub skill_file_reads: Vec<(String, String, String)>,
     /// Skill activations received as `(session ID, request body)`.
     pub skill_activations: Vec<(String, Value)>,
+    /// Skill-list reads received, counted on arrival before any gate.
+    pub skill_list_reads: usize,
     /// Named command executions received.
     pub command_runs: Vec<Value>,
     /// Inbox reads received, in upstream session order.
@@ -1101,6 +1111,7 @@ impl FakeServer {
                 mcp_disconnect_requests: Vec::new(),
                 skill_file_reads: Vec::new(),
                 skill_activations: Vec::new(),
+                skill_list_reads: 0,
                 command_runs: Vec::new(),
                 inbox_reads: Vec::new(),
                 message_reads: Vec::new(),
@@ -3024,10 +3035,15 @@ async fn list_skills(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    location_envelope(
-        requested_directory(&query),
-        &json!([{"id": "sk_1", "name": "review", "path": "/fake/SKILL.md", "content": ""}]),
-    )
+    let mut state = delay_and_relock(&shared, state).await;
+    state.skill_list_reads += 1;
+    let skills = state.config.skills.clone();
+    if let Some(gate) = state.config.skill_list_gate.clone() {
+        drop(state);
+        gate.entered.notify_waiters();
+        let _permit = gate.release.acquire().await;
+    }
+    location_envelope(requested_directory(&query), &json!(skills))
 }
 
 async fn read_skill_file(

@@ -198,7 +198,8 @@ impl Actor {
         {
             self.refresh_models(location.clone());
             self.refresh_agents(location.clone());
-            self.refresh_commands(location);
+            self.refresh_commands(location.clone());
+            self.refresh_skills(location);
         }
         self.reload_active(inputs).await;
         self.publish();

@@ -26,5 +26,7 @@ blindly; reconcile the session instead.
 
 There is nothing else to map. The pinned schema has no route that enables,
 disables, installs, removes or reloads a skill, so the adapter advertises none.
-`skill.updated` still decodes as `CatalogChangeKind::Other`; the runtime does
-not refresh a skills catalog from it.
+`skill.updated` decodes as `CatalogChangeKind::Skills`. The runtime re-reads
+the skills catalog for every cached location on it; a change that arrives
+while a read is in flight coalesces into exactly one follow-up read, and a
+result from a replaced connection is discarded.

@@ -16,6 +16,7 @@ use harness_api::PermissionRequest;
 use harness_api::PromptPolicy;
 use harness_api::RewindModel;
 use harness_api::SessionOutcome;
+use harness_api::SkillSummary;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::LocationKey;
@@ -952,6 +953,8 @@ pub struct LocationCatalog {
     pub commands: CatalogView<CommandInfo>,
     /// MCP servers.
     pub mcp_servers: CatalogView<McpServerInfo>,
+    /// Published skills.
+    pub skills: CatalogView<SkillSummary>,
 }
 
 impl ServerSnapshot {

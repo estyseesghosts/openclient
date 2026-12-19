@@ -122,6 +122,11 @@ impl Actor {
         self.refresh_catalog(CatalogKind::Commands, location);
     }
 
+    /// Fetches the skill catalog for one location.
+    pub(super) fn refresh_skills(&mut self, location: String) {
+        self.refresh_catalog(CatalogKind::Skills, location);
+    }
+
     /// Fetches MCP server names for the active location so tool prefixes are
     /// only attributed to a server that location actually reports.
     pub(super) fn refresh_mcp(&mut self) {
@@ -138,6 +143,7 @@ impl Actor {
             CatalogKind::Agents,
             CatalogKind::Commands,
             CatalogKind::Mcp,
+            CatalogKind::Skills,
         ] {
             self.refresh_catalog(kind, location.to_owned());
         }
@@ -159,6 +165,7 @@ impl Actor {
             CatalogKind::Agents => harness_api::Feature::Agents,
             CatalogKind::Commands => harness_api::Feature::Commands,
             CatalogKind::Mcp => harness_api::Feature::Mcp,
+            CatalogKind::Skills => harness_api::Feature::Skills,
         }) {
             return;
         }
@@ -173,6 +180,7 @@ impl Actor {
                 CatalogKind::Agents => (entry.agents.in_flight, entry.agents.status.clone()),
                 CatalogKind::Commands => (entry.commands.in_flight, entry.commands.status.clone()),
                 CatalogKind::Mcp => (entry.mcp.in_flight, entry.mcp.status.clone()),
+                CatalogKind::Skills => (entry.skills.in_flight, entry.skills.status.clone()),
             }
         };
         if in_flight || status == CatalogStatus::Loaded {
@@ -186,6 +194,7 @@ impl Actor {
             CatalogKind::Agents => entry.agents.begin(id),
             CatalogKind::Commands => entry.commands.begin(id),
             CatalogKind::Mcp => entry.mcp.begin(id),
+            CatalogKind::Skills => entry.skills.begin(id),
         }
         match kind {
             CatalogKind::Models => self.spawn_bulk_request(id, async move {
@@ -215,6 +224,14 @@ impl Actor {
             CatalogKind::Mcp => self.spawn_bulk_request(id, async move {
                 let result = client.catalogs().mcp_servers(&location).await;
                 Completion::McpCatalog {
+                    epoch,
+                    location,
+                    result,
+                }
+            }),
+            CatalogKind::Skills => self.spawn_bulk_request(id, async move {
+                let result = client.catalogs().skills(&location).await;
+                Completion::SkillsCatalog {
                     epoch,
                     location,
                     result,
@@ -519,6 +536,31 @@ impl Actor {
             self.refresh_catalog(CatalogKind::Mcp, location.to_owned());
         }
         self.sync_active_catalogs();
+        self.publish();
+    }
+
+    /// Applies one skill catalog to its own location.
+    pub(super) fn complete_skills_catalog(
+        &mut self,
+        epoch: identity::ConnectionEpoch,
+        location: &str,
+        result: Result<Vec<harness_api::SkillSummary>, BackendError>,
+    ) {
+        if epoch != self.connection.epoch {
+            return;
+        }
+        let again = {
+            let slot = &mut self.catalogs.locations.entry(location).skills;
+            slot.finish(result.map_err(|error| error.message));
+            slot.take_refresh_again()
+        };
+        if again {
+            self.catalogs
+                .locations
+                .entry(location)
+                .invalidate(CatalogKind::Skills);
+            self.refresh_catalog(CatalogKind::Skills, location.to_owned());
+        }
         self.publish();
     }
 
