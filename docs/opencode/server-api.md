@@ -40,7 +40,7 @@
 | Move session | `POST /api/session/{sessionID}/move` | Project/location binding revision update |
 | Session prompt | `POST /api/session/{sessionID}/prompt` | Durable admission semantics; no blind retry |
 | Session message | `GET /api/session/{sessionID}/message/{messageID}` | Lazy full-message refresh |
-| Session context | `GET /api/session/{sessionID}/context` | Compaction/context inspection |
+| Session context | `GET /api/session/{sessionID}/context` | Compaction/context inspection; wire-only by OC-P1-8, the response carries no caller model |
 | Session diff | `GET /api/session/{sessionID}/diff` | File-oriented diff data |
 | Session inbox | `GET /api/session/{sessionID}/inbox` | Durable pending work; queue order |
 | Change/cancel inbox | `PATCH/DELETE /api/session/{sessionID}/inbox/{inboxID}` | Delivery or cancellation of undelivered work |
