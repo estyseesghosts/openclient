@@ -302,6 +302,11 @@ async fn projects_locations_moves_and_worktrees_keep_distinct_identity() {
         .expect("worktrees");
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0].directory, "D:/Work/repo-feature");
+    assert_eq!(worktrees[0].strategy.as_deref(), Some("clone"));
+    assert_eq!(
+        worktrees[0].extra["futureWorktreeField"],
+        serde_json::json!({"kept": true})
+    );
     assert!(
         client
             .list_worktrees("prj_other")

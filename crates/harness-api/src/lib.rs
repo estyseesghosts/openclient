@@ -120,6 +120,7 @@ pub use policy::PermissionPolicy;
 pub use policy::SandboxPolicy;
 pub use project::ProjectInfo;
 pub use project::ProjectTime;
+pub use project::Worktree;
 pub use server_events::CatalogChangeKind;
 pub use server_events::CommandOutputKind;
 pub use server_events::ContentUpdate;

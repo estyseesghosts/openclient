@@ -187,6 +187,14 @@ fn project_info(info: protocol_v2::ProjectInfo) -> Result<domain::ProjectInfo, B
     })
 }
 
+fn neutral_worktree(worktree: protocol_v2::WorktreeDirectory) -> domain::Worktree {
+    domain::Worktree {
+        directory: worktree.directory,
+        strategy: worktree.strategy,
+        extra: worktree.extra,
+    }
+}
+
 fn neutral_vcs_info(info: protocol_v2::VcsInfo) -> domain::VcsInfo {
     domain::VcsInfo {
         provider: info.provider,
@@ -823,6 +831,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::UsageLimits
             | domain::Feature::Goals
             | domain::Feature::Projects
+            | domain::Feature::Worktrees
             | domain::Feature::PermissionRules => true,
             domain::Feature::HistoryRevert
             | domain::Feature::NativeReview
@@ -1314,6 +1323,11 @@ impl domain::InspectionBackend for OpenCodeConnection {
     fn projects(&self) -> Pending<'_, Vec<domain::ProjectInfo>> {
         call(self.client.list_projects(), |projects| {
             projects.into_iter().map(project_info).collect()
+        })
+    }
+    fn worktrees<'a>(&'a self, project: &'a ProjectId) -> Pending<'a, Vec<domain::Worktree>> {
+        call(self.client.list_worktrees(project.as_str()), |worktrees| {
+            Ok(worktrees.into_iter().map(neutral_worktree).collect())
         })
     }
     fn vcs_info<'a>(&'a self, directory: &'a str) -> Pending<'a, domain::VcsInfo> {

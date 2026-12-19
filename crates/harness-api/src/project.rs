@@ -46,9 +46,27 @@ pub struct ProjectInfo {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// One saved worktree directory belonging to a project.
+///
+/// The directory is kept in the server's spelling and is never interpreted on
+/// the client's operating system. An absent strategy stays `None`: it is
+/// unknown, never an empty string.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Worktree {
+    /// Absolute directory in the server's spelling.
+    pub directory: String,
+    /// Server-selected creation strategy, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    /// Worktree fields the neutral model does not name, preserved as reported.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::ProjectInfo;
+    use super::Worktree;
     use serde_json::json;
 
     #[test]
@@ -74,5 +92,29 @@ mod tests {
             json!({"nested": true}),
             "a preserved field must round-trip, not only decode"
         );
+    }
+
+    #[test]
+    fn a_worktree_keeps_its_directory_and_unnamed_fields() {
+        let raw = json!({
+            "directory": "D:/Work/repo-feature",
+            "strategy": "clone",
+            "futureWorktreeField": {"kept": true}
+        });
+        let worktree: Worktree = serde_json::from_value(raw).expect("worktree");
+        assert_eq!(worktree.directory, "D:/Work/repo-feature");
+        assert_eq!(worktree.strategy.as_deref(), Some("clone"));
+        assert_eq!(worktree.extra["futureWorktreeField"], json!({"kept": true}));
+
+        let encoded = serde_json::to_value(&worktree).expect("encode");
+        assert_eq!(encoded["futureWorktreeField"], json!({"kept": true}));
+    }
+
+    #[test]
+    fn a_worktree_without_a_strategy_is_unknown_not_empty() {
+        let worktree: Worktree =
+            serde_json::from_value(json!({"directory": "/srv/repo"})).expect("worktree");
+        assert_eq!(worktree.strategy, None);
+        assert!(worktree.extra.is_empty());
     }
 }

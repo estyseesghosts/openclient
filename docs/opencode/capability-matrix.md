@@ -64,8 +64,9 @@ and portable (`cancel_job`, `prepare_job_cancel`);
 `fs.list`, `fs.read`, `reference.list`, `shell.list`, `shell.get`,
 `permission.request.list` and `worktree.list` have transport methods. What is
 still open: no runtime caller for `fs.list`, `fs.read`, references,
-shell list/get, location permissions or MCP resource metadata (the file and
-shell reads have adapter methods, but nothing in the runtime calls them).
+shell list/get, the worktree inventory, location permissions or MCP resource
+metadata (the file, shell and worktree reads have adapter methods, but nothing
+in the runtime calls them).
 `reference.list` stays transport-only: `fs.find` is the canonical
 reference source for composer suggestions (OC-P1-8).
 `worktree.create`, `worktree.refresh` and `worktree.remove` have no transport;
@@ -180,7 +181,7 @@ The principal source maps are [`client.rs`](../../crates/transport/src/client.rs
 | Default model; `model.default` | `ModelInfo` | `default_model` | `default_model` | `session_choice` | defaults flow | model resolution | C | Unverified | Precedence is documented in `client_core::model_choice`: explicit, project pin, application pin, server default; recents never become defaults. Pins and recents merge across processes; creation checks the model against the created location's catalog. |
 | Agents; `agent.list`, `session.switchAgent` | `AgentInfo` | `list_agents`, `switch_agent`, `agent` | catalog, `switch_agent` | `prepare_switch_agent` | agent picker | agent catalog | T, R | Unverified | **Reduced:** catalog is a single location slot. `agent.get` has transport (`agent`) but no adapter, runtime or client-core caller. |
 | Providers; `provider.list`, `provider.get` | `ProviderInfo` | `provider` (get only) | — | — | provider ID from model | model selection | None | Unverified | **Wire only (get):** `provider.get` has transport; `provider.list` has no transport, adapter or neutral caller. |
-| Worktrees; `worktree.list/create/refresh/remove` | `WorktreeDirectory` for the saved inventory | `list_worktrees` (list only) | — | Pending approval | — | — | T, P | Unverified | **Wire only (list):** bare-array response, project-scoped; create/refresh/remove and non-force removal confirmation are not implemented. |
+| Worktrees; `worktree.list/create/refresh/remove` | `WorktreeDirectory` on the wire, `Worktree` neutral for the saved inventory | `list_worktrees` (list only) | — | Pending approval | — | — | T, P | Unverified | **Wire + adapter read (list):** bare-array response, project-scoped, exposed as `Feature::Worktrees`; no runtime caller or UI. Create/refresh/remove and non-force removal confirmation are not implemented. |
 | File search/read; `fs.find`, `fs.list`, `fs.read` | `FsEntry`, `FileBytes` | `find_files`, `list_files`, `read_file` | `find_files` | mention parser | server file search | project files | T, C | Unverified | **Wire + reduced:** list and bounded byte read exist with explicit remote paths and byte budget; cancellation and range reads remain open. `fs.find` is the canonical composer reference source (OC-P1-8); `reference.list` stays transport-only and adds no second neutral API. |
 | Mentions/attachments; `session.prompt` | prompt file/agent types | `send_prompt` | `submit_prompt` | `mention`, composer intent | composer | paste/completion, project files | T, P | Unverified | **Reduced:** no separate upload endpoint identified; mention/attachment policies remain partly desktop-owned. |
 | Diff; `session.diff` | `FileDiff` | `session_diff` | `session_diff`, diff cache | `diff_review` | changes reviewer | diff/inspection | T, R | Unverified | **Active:** inspection and current view integration still require migration. |

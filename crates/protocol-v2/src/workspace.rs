@@ -63,13 +63,17 @@ pub struct LocationPublicInfo {
 }
 
 /// A saved worktree directory.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct WorktreeDirectory {
     /// Absolute directory in the server's spelling.
     pub directory: String,
     /// Optional server-selected creation strategy.
     #[serde(default)]
     pub strategy: Option<String>,
+    /// Fields this build does not name, preserved exactly as reported so a
+    /// newer server field survives a decode and re-encode.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[cfg(test)]
@@ -117,9 +121,31 @@ mod tests {
 
     #[test]
     fn a_worktree_is_not_a_project() {
-        let raw = br#"{"directory": "D:/Work/feature", "strategy": "clone"}"#;
+        let raw = br#"{
+            "directory": "D:/Work/feature", "strategy": "clone",
+            "futureWorktreeField": {"kept": true}
+        }"#;
         let worktree: WorktreeDirectory = serde_json::from_slice(raw).expect("worktree");
         assert_eq!(worktree.directory, "D:/Work/feature");
         assert_eq!(worktree.strategy.as_deref(), Some("clone"));
+        assert_eq!(
+            worktree.extra["futureWorktreeField"],
+            serde_json::json!({"kept": true}),
+            "an unnamed worktree field is preserved, not dropped"
+        );
+        let encoded = serde_json::to_value(&worktree).expect("encode");
+        assert_eq!(
+            encoded["futureWorktreeField"],
+            serde_json::json!({"kept": true}),
+            "a preserved field must round-trip, not only decode"
+        );
+    }
+
+    #[test]
+    fn a_worktree_without_unknown_fields_has_an_empty_extra_map() {
+        let raw = br#"{"directory": "/srv/repo-feature"}"#;
+        let worktree: WorktreeDirectory = serde_json::from_slice(raw).expect("worktree");
+        assert!(worktree.extra.is_empty());
+        assert_eq!(worktree.strategy, None);
     }
 }

@@ -107,6 +107,9 @@ pub struct FakeConfig {
     pub agents: Vec<Value>,
     /// Project records returned by `GET /api/project`.
     pub projects: Vec<Value>,
+    /// Saved worktree directories keyed by project id, returned by
+    /// `GET /api/worktree`. An absent project answers an empty array.
+    pub worktrees: HashMap<String, Vec<Value>>,
     /// Server-reported diffs keyed by session ID or `sessionID:fromMessageID`.
     pub diffs: HashMap<String, Vec<Value>>,
     /// If set, a diff read answers with this HTTP status.
@@ -269,6 +272,13 @@ impl Default for FakeConfig {
                 "id": "prj_shared", "canonical": "C:/Work/repo", "name": "Repo",
                 "time": {"created": 1, "updated": 2, "active": 3}, "sandboxes": []
             })],
+            worktrees: HashMap::from([(
+                "prj_shared".to_owned(),
+                vec![json!({
+                    "directory": "D:/Work/repo-feature", "strategy": "clone",
+                    "futureWorktreeField": {"kept": true}
+                })],
+            )]),
             diffs: HashMap::new(),
             diffs_failure: None,
             vcs_info: json!({
@@ -2408,10 +2418,14 @@ async fn list_worktrees_route(
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
     }
-    if query.get("projectID").map(String::as_str) != Some("prj_shared") {
-        return Json(json!([])).into_response();
-    }
-    Json(json!([{"directory": "D:/Work/repo-feature", "strategy": "clone"}])).into_response()
+    let project = query.get("projectID").map(String::as_str).unwrap_or("");
+    let worktrees = state
+        .config
+        .worktrees
+        .get(project)
+        .cloned()
+        .unwrap_or_default();
+    Json(worktrees).into_response()
 }
 
 async fn vcs_info_route(

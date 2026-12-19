@@ -43,6 +43,7 @@ use crate::models::SkillSummary;
 use crate::permission_rules::PermissionRuleset;
 use crate::policy::PermissionPolicy;
 use crate::project::ProjectInfo;
+use crate::project::Worktree;
 use crate::server_events::ServerEvent;
 use crate::session_values::Delivery;
 use crate::session_values::FileDiff;
@@ -1036,6 +1037,15 @@ pub trait InspectionBackend: Send + Sync {
     fn projects(&self) -> Pending<'_, Vec<ProjectInfo>> {
         unsupported("projects")
     }
+    /// The saved worktree inventory for one project.
+    ///
+    /// `project` is the server-owned project id, never a directory-derived
+    /// group. Each directory stays in the server's spelling. An empty list is
+    /// a project with no saved worktrees, distinct from the unsupported
+    /// default; this read never creates, refreshes or removes one.
+    fn worktrees<'a>(&'a self, _project: &'a ProjectId) -> Pending<'a, Vec<Worktree>> {
+        unsupported("worktrees")
+    }
     /// Repository state at one location: provider and branches.
     ///
     /// `directory` is the location in the harness's own spelling. The read
@@ -1146,7 +1156,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 37] = [
+pub const FEATURES: [Feature; 38] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1182,6 +1192,7 @@ pub const FEATURES: [Feature; 37] = [
     Feature::PermissionMode,
     Feature::PermissionRules,
     Feature::Projects,
+    Feature::Worktrees,
     Feature::McpResources,
     Feature::VcsRead,
 ];
@@ -1267,6 +1278,9 @@ pub enum Feature {
     /// The server's authoritative project inventory, as reported by
     /// InspectionBackend::projects.
     Projects,
+    /// Saved worktree directories for a project, as reported by
+    /// InspectionBackend::worktrees.
+    Worktrees,
     /// Repository state, branches and diffs at one location, as reported by
     /// InspectionBackend's VCS reads.
     VcsRead,
@@ -1480,7 +1494,7 @@ pub trait Connection: SessionBackend {
     /// reverse (a present sub-backend behind an unsupported feature)
     /// is not listed: presence says nothing about individual
     /// methods, and features may be gated per version. Every one of
-    /// the 37 features in FEATURES names its backing sub-backend
+    /// the 38 features in FEATURES names its backing sub-backend
     /// here, side questions included: they are ManagementBackend
     /// operations, not session operations.
     fn supports_coherence_violations(&self) -> Vec<Feature> {
@@ -1492,7 +1506,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 33] = [
+        let backed: [(Feature, bool); 34] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1525,6 +1539,7 @@ pub trait Connection: SessionBackend {
             (Feature::FileList, inspection),
             (Feature::FileRead, inspection),
             (Feature::Projects, inspection),
+            (Feature::Worktrees, inspection),
             (Feature::VcsRead, inspection),
         ];
         let mut violations: Vec<Feature> = backed
@@ -2176,11 +2191,12 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::FileList));
         assert!(super::FEATURES.contains(&Feature::FileRead));
         assert!(super::FEATURES.contains(&Feature::Projects));
+        assert!(super::FEATURES.contains(&Feature::Worktrees));
         assert!(super::FEATURES.contains(&Feature::McpResources));
         assert!(super::FEATURES.contains(&Feature::Skills));
         assert!(super::FEATURES.contains(&Feature::ShellInventory));
         assert!(super::FEATURES.contains(&Feature::VcsRead));
-        assert_eq!(super::FEATURES.len(), 37);
+        assert_eq!(super::FEATURES.len(), 38);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2225,6 +2241,7 @@ mod tests {
             Feature::PermissionMode,
             Feature::PermissionRules,
             Feature::Projects,
+            Feature::Worktrees,
             Feature::McpResources,
             Feature::VcsRead,
         ];
