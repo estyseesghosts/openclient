@@ -204,6 +204,15 @@ pub enum ParentFilter {
     Of(SessionId),
 }
 
+/// How `experimental.session.log` reads a session's durable event log.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionLogMode {
+    /// Read the stored log and end at its current tail.
+    Snapshot,
+    /// Keep the stream open for live items after the stored ones.
+    Follow,
+}
+
 /// Filters for `GET /api/session`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionQuery {
@@ -2497,8 +2506,9 @@ impl OpenCodeClient {
 
     /// Reads a session's durable event log as a server-sent event stream.
     ///
-    /// `after` is an exclusive aggregate sequence. `follow` keeps the stream
-    /// open for live events after the stored ones.
+    /// `after` is an exclusive aggregate sequence. `mode` chooses whether the
+    /// stream ends at the stored tail ([SessionLogMode::Snapshot]) or stays open
+    /// for live events after it ([SessionLogMode::Follow]).
     ///
     /// # Errors
     ///
@@ -2509,7 +2519,7 @@ impl OpenCodeClient {
         &self,
         key: &SessionKey,
         after: Option<u64>,
-        follow: bool,
+        mode: SessionLogMode,
     ) -> Result<SessionLogStream, TransportError> {
         self.ensure_session(key)?;
         let operation = Operation::find("experimental.session.log").ok_or_else(|| {
@@ -2521,7 +2531,7 @@ impl OpenCodeClient {
         if let Some(after) = after {
             query.push(("after", after.to_string()));
         }
-        if follow {
+        if matches!(mode, SessionLogMode::Follow) {
             query.push(("follow", "true".to_owned()));
         }
         let url = self

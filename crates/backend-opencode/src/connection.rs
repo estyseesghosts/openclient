@@ -24,6 +24,7 @@ use transport::ClientLimits;
 use transport::Credential;
 use transport::OpenCodeClient;
 use transport::ServerEndpoint;
+use transport::SessionLogMode;
 use transport::TransportError;
 
 use crate::catalog;
@@ -1665,9 +1666,14 @@ impl domain::InspectionBackend for OpenCodeConnection {
         follow: bool,
     ) -> Pending<'a, Box<dyn domain::SessionLogSource>> {
         Box::pin(async move {
+            let mode = if follow {
+                SessionLogMode::Follow
+            } else {
+                SessionLogMode::Snapshot
+            };
             let stream = self
                 .client
-                .session_log(session, after, follow)
+                .session_log(session, after, mode)
                 .await
                 .map_err(backend_error)?;
             Ok(Box::new(LogSource { stream }) as Box<dyn domain::SessionLogSource>)

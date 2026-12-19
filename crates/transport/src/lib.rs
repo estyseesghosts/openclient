@@ -28,6 +28,7 @@ pub use client::OpenCodeClient;
 pub use client::ParentFilter;
 pub use client::PromptDraft;
 pub use client::RawMessagePage;
+pub use client::SessionLogMode;
 pub use client::SessionLogStream;
 pub use client::SessionOrder;
 pub use client::SessionQuery;

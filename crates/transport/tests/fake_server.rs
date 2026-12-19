@@ -27,6 +27,7 @@ use transport::OpenCodeClient;
 use transport::PromptDraft;
 use transport::SecretString;
 use transport::ServerEndpoint;
+use transport::SessionLogMode;
 use transport::SessionQuery;
 use transport::TransportSecurity;
 
@@ -1760,7 +1761,10 @@ async fn session_transfer_log_and_stats_read_the_documented_routes() {
         assert_eq!(query["tools"], "detail");
     }
 
-    let mut log = client.session_log(&key, Some(0), false).await.expect("log");
+    let mut log = client
+        .session_log(&key, Some(0), SessionLogMode::Snapshot)
+        .await
+        .expect("log");
     let first = log.next().await.expect("first frame").expect("item");
     assert_eq!(first.kind, "session.created");
     assert_eq!(first.sequence(), Some(1));
