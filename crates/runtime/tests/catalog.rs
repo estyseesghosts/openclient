@@ -494,7 +494,7 @@ async fn an_unknown_creation_does_not_block_other_commands_while_reconciling() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -714,7 +714,7 @@ async fn a_move_during_a_list_response_survives_the_older_catalog() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -792,7 +792,7 @@ async fn a_delete_during_a_list_response_is_not_resurrected() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -824,7 +824,7 @@ async fn a_delete_during_a_list_response_is_not_resurrected() {
     let lists_before = fake.state().lock().await.session_list_reads;
     let retired_through_stale = handle.request_stats().retired;
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -869,7 +869,7 @@ async fn an_archive_during_a_list_response_is_not_undone() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -942,7 +942,7 @@ async fn a_rename_during_a_list_response_keeps_the_new_title() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -1030,7 +1030,7 @@ async fn a_repeated_equal_status_still_marks_the_session_fresh() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -1128,7 +1128,7 @@ async fn an_activity_change_during_a_list_response_wins() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -1214,7 +1214,7 @@ async fn a_list_response_from_a_replaced_connection_is_discarded() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
@@ -1304,7 +1304,7 @@ async fn a_move_does_not_disturb_a_running_sibling_session() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)

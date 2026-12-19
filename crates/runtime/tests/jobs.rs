@@ -649,8 +649,10 @@ async fn a_headless_consumer_navigates_and_interrupts_children_of_an_unfocused_p
     let handle = runtime::spawn(config(&fake, server, &a));
     ready(&handle).await;
 
-    let runtime::ChildrenOutcome::Loaded { children } =
-        handle.list_children(b.clone()).await.expect("children")
+    let runtime::ChildrenOutcome::Loaded { children } = handle
+        .list_children(b.clone(), harness_api::SessionFilter::default())
+        .await
+        .expect("children")
     else {
         panic!("children were not listed");
     };
@@ -1219,8 +1221,10 @@ async fn children_admitted_from_a_child_listing_survive_a_root_refresh() {
     let handle = runtime::spawn(config(&fake, server, &a));
     ready(&handle).await;
 
-    let runtime::ChildrenOutcome::Loaded { .. } =
-        handle.list_children(b.clone()).await.expect("children")
+    let runtime::ChildrenOutcome::Loaded { .. } = handle
+        .list_children(b.clone(), harness_api::SessionFilter::default())
+        .await
+        .expect("children")
     else {
         panic!("children were not listed");
     };
@@ -1229,7 +1233,7 @@ async fn children_admitted_from_a_child_listing_survive_a_root_refresh() {
 
     let lists_before = fake.state().lock().await.session_list_reads;
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh requested");
     // Driven by observables: the fake saw the list request, and the
@@ -1292,8 +1296,10 @@ async fn a_complete_child_listing_that_omits_a_child_removes_it() {
     let handle = runtime::spawn(config(&fake, server, &a));
     ready(&handle).await;
 
-    let runtime::ChildrenOutcome::Loaded { .. } =
-        handle.list_children(b.clone()).await.expect("children")
+    let runtime::ChildrenOutcome::Loaded { .. } = handle
+        .list_children(b.clone(), harness_api::SessionFilter::default())
+        .await
+        .expect("children")
     else {
         panic!("children were not listed");
     };
@@ -1307,8 +1313,10 @@ async fn a_complete_child_listing_that_omits_a_child_removes_it() {
         .config
         .sessions
         .retain(|session| session["id"] != "ses_c1");
-    let runtime::ChildrenOutcome::Loaded { children } =
-        handle.list_children(b.clone()).await.expect("children")
+    let runtime::ChildrenOutcome::Loaded { children } = handle
+        .list_children(b.clone(), harness_api::SessionFilter::default())
+        .await
+        .expect("children")
     else {
         panic!("children were not listed");
     };
@@ -1357,8 +1365,10 @@ async fn a_deleted_child_stays_gone_after_a_root_refresh() {
     let handle = runtime::spawn(config(&fake, server, &a));
     ready(&handle).await;
 
-    let runtime::ChildrenOutcome::Loaded { .. } =
-        handle.list_children(b.clone()).await.expect("children")
+    let runtime::ChildrenOutcome::Loaded { .. } = handle
+        .list_children(b.clone(), harness_api::SessionFilter::default())
+        .await
+        .expect("children")
     else {
         panic!("children were not listed");
     };
@@ -1382,7 +1392,7 @@ async fn a_deleted_child_stays_gone_after_a_root_refresh() {
 
     let lists_before = fake.state().lock().await.session_list_reads;
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh requested");
     // Driven by observables: the fake saw the list request, and the

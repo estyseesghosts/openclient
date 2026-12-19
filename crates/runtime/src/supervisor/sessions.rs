@@ -176,6 +176,7 @@ impl Actor {
     pub(super) fn list_children(
         &mut self,
         parent: SessionKey,
+        filter: harness_api::SessionFilter,
         target: Option<OperationTarget>,
         completion: oneshot::Sender<ChildrenOutcome>,
     ) {
@@ -205,7 +206,6 @@ impl Actor {
         let started_generation = self.sessions.generation;
         let id = self.next_request();
         self.spawn_bulk_request(id, async move {
-            let filter = harness_api::SessionFilter::default();
             let result = fetch_children(client.as_ref(), server, &parent, &filter).await;
             Completion::Children {
                 target,
@@ -585,9 +585,11 @@ impl Actor {
         let started_generation = self.next_catalog_generation();
         let id = self.next_request();
         self.sessions.refresh_request = Some(id);
+        // The listing keeps the catalog's current filter, so a follow-up
+        // refresh after an event does not silently widen a filtered view.
+        let filter = self.sessions.refresh_filter.clone();
         self.spawn_bulk_request(id, async move {
             let deadline = std::time::Instant::now() + ACTOR_NETWORK_TIMEOUT;
-            let filter = harness_api::SessionFilter::default();
             let result = fetch_sessions(client.as_ref(), server, deadline, &filter).await;
             Completion::Sessions {
                 epoch,
@@ -1369,6 +1371,7 @@ mod tests {
             refresh_pending: true,
             refresh_request: Some(RequestId(7)),
             refresh_again: true,
+            refresh_filter: harness_api::SessionFilter::default(),
         };
         assert!(
             !catalog.reap_refresh(RequestId(8)),

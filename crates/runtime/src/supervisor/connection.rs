@@ -118,7 +118,9 @@ impl Actor {
             );
         }
 
-        let filter = harness_api::SessionFilter::default();
+        // A reconnect replays the catalog request the reader last made,
+        // so a filtered view survives a dropped connection.
+        let filter = self.sessions.refresh_filter.clone();
         match fetch_sessions(client.as_ref(), self.config.server, deadline, &filter).await {
             Ok(listing) => {
                 let mut sessions = listing.sessions;

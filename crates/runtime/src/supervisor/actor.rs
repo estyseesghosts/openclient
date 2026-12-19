@@ -98,6 +98,7 @@ impl Actor {
                 refresh_pending: false,
                 refresh_request: None,
                 refresh_again: false,
+                refresh_filter: harness_api::SessionFilter::default(),
             },
             catalogs: CatalogState {
                 models: Arc::from(Vec::new()),
@@ -782,7 +783,10 @@ impl Actor {
                 self.connection.spec = spec;
                 self.connect(inputs).await;
             }
-            ServerCommand::Refresh => self.refresh(inputs).await,
+            ServerCommand::Refresh { filter } => {
+                self.sessions.refresh_filter = filter;
+                self.refresh(inputs).await;
+            }
             ServerCommand::OpenSession(key) => {
                 if key.server() != self.config.server {
                     self.connection.last_error =
@@ -965,12 +969,16 @@ impl Actor {
                 session,
                 completion,
             } => self.session_parent(session, completion),
-            ServerCommand::ListChildren { parent, completion } => {
-                self.list_children(parent, None, completion)
-            }
-            ServerCommand::ListChildrenAt { target, completion } => {
-                self.list_children(target.session().clone(), Some(target), completion)
-            }
+            ServerCommand::ListChildren {
+                parent,
+                filter,
+                completion,
+            } => self.list_children(parent, filter, None, completion),
+            ServerCommand::ListChildrenAt {
+                target,
+                filter,
+                completion,
+            } => self.list_children(target.session().clone(), filter, Some(target), completion),
             ServerCommand::InterruptChild { target, completion } => {
                 self.interrupt_child(&target, completion)
             }

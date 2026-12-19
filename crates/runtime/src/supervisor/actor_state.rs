@@ -8,6 +8,7 @@ use harness_api::CommandInfo;
 use harness_api::Connection;
 use harness_api::InboxUser;
 use harness_api::ModelInfo;
+use harness_api::SessionFilter;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::MessageId;
@@ -258,6 +259,9 @@ pub(super) struct SessionCatalog {
     /// cleared instead of wedging every later refresh.
     pub(super) refresh_request: Option<RequestId>,
     pub(super) refresh_again: bool,
+    /// Filter of the catalog listing, kept across refreshes so an event-driven
+    /// refresh does not silently widen a filtered view.
+    pub(super) refresh_filter: SessionFilter,
 }
 
 impl SessionCatalog {

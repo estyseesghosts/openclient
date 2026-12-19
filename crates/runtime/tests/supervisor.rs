@@ -2162,7 +2162,7 @@ async fn failed_history_refresh_keeps_the_last_successful_conversation() {
     }
 
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
 
@@ -2274,7 +2274,10 @@ async fn event_during_failed_history_read_is_reconciled_after_failure() {
     let entered = gate.entered.notified();
     tokio::pin!(entered);
     entered.as_mut().enable();
-    handle.send(ServerCommand::Refresh).await.expect("refresh");
+    handle
+        .send(ServerCommand::refresh())
+        .await
+        .expect("refresh");
     tokio::time::timeout(Duration::from_secs(5), entered)
         .await
         .expect("failed history request reaches its gate");
@@ -2597,7 +2600,10 @@ async fn settled_pending_input_disappears_after_authoritative_refresh() {
         let mut locked = state.lock().await;
         locked.config.permissions.clear();
     }
-    handle.send(ServerCommand::Refresh).await.expect("refresh");
+    handle
+        .send(ServerCommand::refresh())
+        .await
+        .expect("refresh");
 
     let snapshot = wait_for(&mut updates, |snapshot| snapshot.permissions.is_empty()).await;
     assert!(
@@ -2658,7 +2664,7 @@ async fn a_streamed_delta_during_history_loading_is_merged_not_duplicated() {
     entered.as_mut().enable();
 
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     entered.await;
@@ -2705,7 +2711,7 @@ async fn a_streamed_delta_during_history_loading_is_merged_not_duplicated() {
         locked.config.messages_gate = None;
     }
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
 
@@ -2984,7 +2990,10 @@ async fn deleting_a_session_cancels_its_in_flight_history_refresh() {
     let entered = gate.entered.notified();
     tokio::pin!(entered);
     entered.as_mut().enable();
-    handle.send(ServerCommand::Refresh).await.expect("refresh");
+    handle
+        .send(ServerCommand::refresh())
+        .await
+        .expect("refresh");
     tokio::time::timeout(Duration::from_secs(5), entered)
         .await
         .expect("history refresh reaches the gate");
@@ -3366,7 +3375,7 @@ async fn an_interrupt_is_served_while_a_history_request_is_pending() {
     entered.as_mut().enable();
 
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh starts a held history request");
     entered.await;
@@ -3651,7 +3660,10 @@ async fn a_text_delta_only_advances_the_transcript_revision() {
 
     // A refresh with an unchanged session list keeps that revision stable.
     let sessions_before = after.sessions_revision;
-    handle.send(ServerCommand::Refresh).await.expect("refresh");
+    handle
+        .send(ServerCommand::refresh())
+        .await
+        .expect("refresh");
     let after_refresh = wait_for(&mut updates, |snapshot| {
         snapshot.active.as_ref().is_some_and(|active| {
             active
@@ -3788,7 +3800,10 @@ async fn streamed_messages_are_cached_and_match_the_authoritative_transcript() {
     .await;
 
     // A reconnect-style authoritative reload must not lose the streamed text.
-    handle.send(ServerCommand::Refresh).await.expect("refresh");
+    handle
+        .send(ServerCommand::refresh())
+        .await
+        .expect("refresh");
     wait_for(&mut updates, |snapshot| {
         snapshot.active.as_ref().is_some_and(|active| {
             active
@@ -4336,11 +4351,14 @@ async fn child_sessions_are_lazy_loaded_by_parent_filter() {
         identity::ConnectionEpoch::new(target.expected_connection().get().wrapping_add(1)),
     );
     assert!(matches!(
-        handle.list_children_at(stale).await.expect("stale request"),
+        handle
+            .list_children_at(stale, harness_api::SessionFilter::default())
+            .await
+            .expect("stale request"),
         runtime::ChildrenOutcome::Unavailable { .. }
     ));
     let outcome = handle
-        .list_children_at(target)
+        .list_children_at(target, harness_api::SessionFilter::default())
         .await
         .expect("list children");
     match outcome {
@@ -4368,7 +4386,7 @@ async fn child_sessions_are_lazy_loaded_by_parent_filter() {
     );
     assert!(matches!(
         handle
-            .list_children(wrong_server)
+            .list_children(wrong_server, harness_api::SessionFilter::default())
             .await
             .expect("list children"),
         runtime::ChildrenOutcome::Unavailable { .. }
@@ -4943,7 +4961,7 @@ async fn an_unchanged_authoritative_refresh_does_not_wake_subscribers() {
     let lists_before = fake.state().lock().await.session_list_reads;
     for _ in 0..3 {
         handle
-            .send(ServerCommand::Refresh)
+            .send(ServerCommand::refresh())
             .await
             .expect("refresh enqueued");
     }
@@ -5603,7 +5621,7 @@ async fn a_late_session_list_cannot_roll_back_a_newer_status_event() {
     let issued_before = handle.request_stats().issued;
 
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh enqueued");
     // The list request is provably in flight before the status event is
@@ -8533,7 +8551,7 @@ async fn a_dead_location_is_queried_once_per_connection() {
 
     for _ in 0..3 {
         handle
-            .send(ServerCommand::Refresh)
+            .send(ServerCommand::refresh())
             .await
             .expect("refresh the catalog");
         tokio::time::timeout(Duration::from_secs(10), async {

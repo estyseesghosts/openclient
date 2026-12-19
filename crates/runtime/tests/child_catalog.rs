@@ -86,7 +86,7 @@ async fn a_root_refresh_that_omits_listed_children_keeps_them() {
     .await;
 
     let ChildrenOutcome::Loaded { .. } = handle
-        .list_children(parent.clone())
+        .list_children(parent.clone(), harness_api::SessionFilter::default())
         .await
         .expect("children")
     else {
@@ -98,7 +98,7 @@ async fn a_root_refresh_that_omits_listed_children_keeps_them() {
     .await;
 
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh requested");
     // Settled proves receipt, not application. A following refresh
@@ -108,7 +108,7 @@ async fn a_root_refresh_that_omits_listed_children_keeps_them() {
     wait::wait_settled(&handle, Duration::from_secs(15)).await;
     let retired_through_refresh = handle.request_stats().retired;
     handle
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh requested");
     wait::wait_retired(&handle, retired_through_refresh, Duration::from_secs(15)).await;

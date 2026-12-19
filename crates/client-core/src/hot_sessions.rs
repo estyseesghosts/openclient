@@ -140,7 +140,11 @@ impl HotSessions {
         &mut self,
         parent: &SessionKey,
     ) -> Result<PrewarmReport, PrewarmError> {
-        let children = match self.handle.list_children(parent.clone()).await {
+        let children = match self
+            .handle
+            .list_children(parent.clone(), harness_api::SessionFilter::default())
+            .await
+        {
             Ok(ChildrenOutcome::Loaded { children }) => children,
             Ok(ChildrenOutcome::Unavailable { reason }) => {
                 return Err(PrewarmError::Unavailable { reason })

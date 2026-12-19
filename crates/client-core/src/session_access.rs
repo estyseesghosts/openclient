@@ -73,7 +73,9 @@ impl SessionAccess {
     ///
     /// Returns [`RuntimeError`] if the runtime fails the request.
     pub async fn list_children(self) -> Result<ChildrenOutcome, RuntimeError> {
-        self.handle.list_children_at(self.target).await
+        self.handle
+            .list_children_at(self.target, harness_api::SessionFilter::default())
+            .await
     }
 
     /// Interrupts the captured child session.

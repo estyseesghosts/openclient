@@ -545,7 +545,7 @@ pub(crate) async fn compaction_follows_the_server() {
     }
     harness
         .handle(1)
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh");
     harness
@@ -634,7 +634,7 @@ pub(crate) async fn location_forms_follow_their_directory() {
     );
     harness
         .handle(0)
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh");
     let snapshot = harness
@@ -761,7 +761,7 @@ pub(crate) async fn native_goal_is_only_read() {
     harness.state(0).lock().await.config.goal_failure = true;
     harness
         .handle(0)
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh");
     harness
@@ -873,7 +873,7 @@ pub(crate) async fn an_unconfirmed_stage_is_never_resent() {
     harness.state(0).lock().await.config.fail_revert_reply = false;
     harness
         .handle(0)
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh");
     harness

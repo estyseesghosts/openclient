@@ -8,6 +8,7 @@ use harness_api::PermissionReply;
 use harness_api::PromptAgentAttachment;
 use harness_api::PromptDraft;
 use harness_api::PromptFileAttachment;
+use harness_api::SessionFilter;
 use identity::MessageId;
 use identity::OperationTarget;
 use identity::SessionKey;
@@ -658,7 +659,11 @@ pub enum ServerCommand {
         spec: crate::ConnectionSpec,
     },
     /// Re-fetch the session list and pending interactions.
-    Refresh,
+    Refresh {
+        /// Filter applied to the session list. It replaces the filter of
+        /// every later catalog refresh until another one is requested.
+        filter: SessionFilter,
+    },
     /// Open a session and fetch its authoritative page.
     OpenSession(SessionKey),
     /// Opt in to (or out of) bounded running-child activity facts for one
@@ -1039,6 +1044,8 @@ pub enum ServerCommand {
     ListChildren {
         /// Qualified parent session.
         parent: SessionKey,
+        /// Filter beyond the parent, which the listing always sets.
+        filter: SessionFilter,
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<ChildrenOutcome>,
     },
@@ -1046,6 +1053,8 @@ pub enum ServerCommand {
     ListChildrenAt {
         /// Captured parent and connection binding.
         target: OperationTarget,
+        /// Filter beyond the parent, which the listing always sets.
+        filter: SessionFilter,
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<ChildrenOutcome>,
     },
@@ -1127,6 +1136,16 @@ pub enum ServerCommand {
     },
     /// Stop this supervisor and its event pump.
     Shutdown,
+}
+
+impl ServerCommand {
+    /// A catalog refresh with the default session filter.
+    #[must_use]
+    pub fn refresh() -> Self {
+        Self::Refresh {
+            filter: SessionFilter::default(),
+        }
+    }
 }
 
 /// A typed change to one session that the harness applies in place.

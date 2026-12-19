@@ -403,7 +403,7 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::PermissionPolicy { .. }
         | ServerCommand::ReplyLocationForm { .. }
         | ServerCommand::CancelLocationForm { .. }
-        | ServerCommand::Refresh
+        | ServerCommand::Refresh { .. }
         | ServerCommand::Shutdown => None,
     }
 }
@@ -463,7 +463,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::DefaultModel { .. }
         | ServerCommand::ReplyLocationForm { .. }
         | ServerCommand::CancelLocationForm { .. }
-        | ServerCommand::Refresh
+        | ServerCommand::Refresh { .. }
         | ServerCommand::Shutdown => None,
     }
 }
@@ -608,7 +608,7 @@ mod tests {
             publication_revision: 0,
         };
 
-        let error = validate_target(&target, &ServerCommand::Refresh, &snapshot)
+        let error = validate_target(&target, &ServerCommand::refresh(), &snapshot)
             .expect_err("an absent session has no binding to validate");
         assert!(matches!(
             error,

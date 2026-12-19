@@ -722,10 +722,18 @@ impl ServerHandle {
     /// # Errors
     ///
     /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
-    pub async fn list_children(&self, parent: SessionKey) -> Result<ChildrenOutcome, RuntimeError> {
+    pub async fn list_children(
+        &self,
+        parent: SessionKey,
+        filter: harness_api::SessionFilter,
+    ) -> Result<ChildrenOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
-        self.send(ServerCommand::ListChildren { parent, completion })
-            .await?;
+        self.send(ServerCommand::ListChildren {
+            parent,
+            filter,
+            completion,
+        })
+        .await?;
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 
@@ -737,10 +745,15 @@ impl ServerHandle {
     pub async fn list_children_at(
         &self,
         target: OperationTarget,
+        filter: harness_api::SessionFilter,
     ) -> Result<ChildrenOutcome, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
-        self.send(ServerCommand::ListChildrenAt { target, completion })
-            .await?;
+        self.send(ServerCommand::ListChildrenAt {
+            target,
+            filter,
+            completion,
+        })
+        .await?;
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 

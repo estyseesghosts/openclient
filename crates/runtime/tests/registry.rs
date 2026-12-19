@@ -319,7 +319,7 @@ async fn commands_for_an_older_connection_are_refused() {
     );
 
     let error = registry
-        .send(&stale, ServerCommand::Refresh)
+        .send(&stale, ServerCommand::refresh())
         .await
         .expect_err("stale connection");
     assert!(matches!(error, RegistryError::StaleTarget { .. }));
@@ -331,7 +331,7 @@ async fn commands_for_an_older_connection_are_refused() {
         active.target.expected_connection(),
     );
     let error = registry
-        .send(&stale_binding, ServerCommand::Refresh)
+        .send(&stale_binding, ServerCommand::refresh())
         .await
         .expect_err("stale binding");
     assert!(matches!(error, RegistryError::StaleBinding { .. }));
@@ -541,7 +541,7 @@ async fn shutdown_finishes_while_a_request_is_held_in_flight() {
     tokio::pin!(entered);
     entered.as_mut().enable();
     registry
-        .send(&target, ServerCommand::Refresh)
+        .send(&target, ServerCommand::refresh())
         .await
         .expect("refresh");
     tokio::time::timeout(Duration::from_secs(2), entered)

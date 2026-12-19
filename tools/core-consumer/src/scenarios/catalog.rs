@@ -149,7 +149,7 @@ pub(crate) async fn session_move_during_list_refresh() {
     let retired = harness.handle(0).request_stats().retired;
     harness
         .handle(0)
-        .send(ServerCommand::Refresh)
+        .send(ServerCommand::refresh())
         .await
         .expect("refresh command");
     tokio::time::timeout(Duration::from_secs(2), entered)
