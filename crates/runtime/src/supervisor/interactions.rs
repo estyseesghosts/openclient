@@ -360,6 +360,37 @@ impl Actor {
         });
     }
 
+    /// Reads one form by identity without answering it.
+    pub(super) fn form_get(
+        &mut self,
+        key: &FormKey,
+        completion: oneshot::Sender<Result<harness_api::FormInfo, String>>,
+    ) {
+        if key.session().server() != self.config.server {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("the form belongs to another server".into())));
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; the form cannot be read".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::FormGet) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err(
+                "this server does not support reading a form by identity".into(),
+            )));
+            return;
+        }
+        let key = key.clone();
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.interactions().form(key.session(), key.id()).await;
+            Completion::FormGet { completion, result }
+        });
+    }
+
     pub(super) fn reply_form(
         &mut self,
         key: &FormKey,

@@ -294,6 +294,63 @@ impl Actor {
         });
     }
 
+    /// Lists one directory at a location.
+    ///
+    /// An empty list is a real answer. A harness that cannot list files
+    /// refuses with its reason instead.
+    pub(super) fn list_files(
+        &mut self,
+        directory: String,
+        path: String,
+        completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; files are unavailable".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::FileList) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support listing files".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client.inspection().list_files(&directory, &path).await;
+            Completion::ListFiles { completion, result }
+        });
+    }
+
+    /// Reads one file at a location, bounded by `max_bytes`.
+    ///
+    /// An oversize file is the server's error, never a truncated read.
+    pub(super) fn read_file(
+        &mut self,
+        directory: String,
+        path: String,
+        max_bytes: usize,
+        completion: oneshot::Sender<Result<harness_api::FsFileContent, String>>,
+    ) {
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("offline; files are unavailable".into())));
+            return;
+        };
+        if !client.supports(harness_api::Feature::FileRead) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(Err("this server does not support reading files".into())));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = client
+                .inspection()
+                .read_file(&directory, &path, max_bytes)
+                .await;
+            Completion::ReadFile { completion, result }
+        });
+    }
+
     /// Reads the unbounded text for one tool or shell row.
     pub(super) fn inspect_item(
         &mut self,

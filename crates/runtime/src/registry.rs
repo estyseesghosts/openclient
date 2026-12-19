@@ -409,6 +409,10 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::ReloadService { .. }
         | ServerCommand::RestartService { .. }
         | ServerCommand::FindFiles { .. }
+        | ServerCommand::ListFiles { .. }
+        | ServerCommand::ReadFile { .. }
+        | ServerCommand::FormGet { .. }
+        | ServerCommand::ImportSessionDocument { .. }
         | ServerCommand::DefaultModel { .. }
         | ServerCommand::UsageLimits { .. }
         | ServerCommand::PermissionPolicy { .. }
@@ -435,6 +439,7 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         ServerCommand::WatchChildren { parent, .. } => Some(parent),
         ServerCommand::SessionParent { session, .. } => Some(session),
         ServerCommand::SessionLog { session, .. } => Some(session),
+        ServerCommand::FormGet { key, .. } => Some(key.session()),
         ServerCommand::LoadCatalogs { .. } => None,
         ServerCommand::McpResources { .. }
         | ServerCommand::AddMcpServer { .. }
@@ -496,6 +501,9 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::ReloadService { .. }
         | ServerCommand::RestartService { .. }
         | ServerCommand::FindFiles { .. }
+        | ServerCommand::ListFiles { .. }
+        | ServerCommand::ReadFile { .. }
+        | ServerCommand::ImportSessionDocument { .. }
         | ServerCommand::DefaultModel { .. }
         | ServerCommand::ReplyLocationForm { .. }
         | ServerCommand::CancelLocationForm { .. }

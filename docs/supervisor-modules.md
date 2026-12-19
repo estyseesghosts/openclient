@@ -14,14 +14,14 @@ ownership and capabilities**, not separate locks or actors.
 | `supervisor/history.rs` | first/older history pages, delivery fetches and history completions |
 | `supervisor/events.rs` | SSE event application and activity/outcome events |
 | `supervisor/prompts.rs` | prompt admission, named commands, steering and submission outcomes |
-| `supervisor/interactions.rs` | permission/form tickets, replies and pending reloads |
+| `supervisor/interactions.rs` | permission/form tickets, form reads, replies and pending reloads |
 | `supervisor/inbox.rs` | durable inbox reads/mutations and the active queue projection |
 | `supervisor/session_inbox.rs` | bounded per-session inbox freshness, ticket coalescing and invalidation |
 | `supervisor/session_view.rs` | resident detailed `ConversationView`s by session, explicit acquire/ensure-resident/release, reader leases and the released-session ledger |
 | `supervisor/shells.rs` | shell watch/poll, live tails and shell inventory reads |
 | `supervisor/persistence.rs` | session/message cache offers and turn flush |
 | `supervisor/publish.rs` | projection refresh, revisions, session resource records and snapshot publication |
-| `supervisor/inspection.rs` | diff, item inspection, export, session statistics and log, permission rules, VCS reads and child listing |
+| `supervisor/inspection.rs` | diff, item inspection, export, file list and bounded file read, session statistics and log, permission rules, VCS reads and child listing |
 | `supervisor/child_activity.rs` | the bounded opt-in watch on running child sessions and its published activity facts |
 | `supervisor/client_queue.rs` | the client-owned prompt queue for harnesses without a server queue |
 | `supervisor/compaction.rs` | compaction requests and what the server has proved about them |

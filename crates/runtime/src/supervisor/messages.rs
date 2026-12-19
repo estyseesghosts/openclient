@@ -355,6 +355,27 @@ pub(super) enum Completion {
         completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
         result: Result<Vec<harness_api::FsEntry>, BackendError>,
     },
+    /// One directory listed at a location.
+    ListFiles {
+        completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
+        result: Result<Vec<harness_api::FsEntry>, BackendError>,
+    },
+    /// One bounded file read at a location.
+    ReadFile {
+        completion: oneshot::Sender<Result<harness_api::FsFileContent, String>>,
+        result: Result<harness_api::FsFileContent, BackendError>,
+    },
+    /// One session import document, read and parsed off the actor thread.
+    ImportDocument {
+        location: Option<identity::LocationKey>,
+        completion: oneshot::Sender<crate::commands::SessionMutationOutcome>,
+        result: Result<harness_api::SessionExportDocument, String>,
+    },
+    /// One form read by identity.
+    FormGet {
+        completion: oneshot::Sender<Result<harness_api::FormInfo, String>>,
+        result: Result<harness_api::FormInfo, BackendError>,
+    },
     JobsProbe {
         epoch: ConnectionEpoch,
         session: SessionKey,

@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 
 use crate::export::ExportFormat;
 use crate::export::ExportOutcome;
+use crate::import::SessionImportSource;
 
 /// Identity of one prompt submission attempt.
 ///
@@ -947,6 +948,31 @@ pub enum ServerCommand {
         /// Completion channel.
         completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
     },
+    /// Lists one directory on the server.
+    ///
+    /// An empty list is a real answer: the directory has no entries. A
+    /// harness that cannot list files refuses with its reason instead.
+    ListFiles {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Path relative to the location, in the server's spelling.
+        path: String,
+        /// Completion channel.
+        completion: oneshot::Sender<Result<Vec<harness_api::FsEntry>, String>>,
+    },
+    /// Reads one file on the server, bounded by `max_bytes`.
+    ///
+    /// An oversize file is an error, never a truncated read.
+    ReadFile {
+        /// Location in the server's spelling.
+        directory: String,
+        /// Path relative to the location, in the server's spelling.
+        path: String,
+        /// Most bytes to read.
+        max_bytes: usize,
+        /// Completion channel.
+        completion: oneshot::Sender<Result<harness_api::FsFileContent, String>>,
+    },
     /// Runs a shell command on the server.
     Shell {
         /// Target captured by the UI.
@@ -1065,6 +1091,16 @@ pub enum ServerCommand {
         target: OperationTarget,
         /// Completion channel; a dropped receiver is harmless.
         completion: oneshot::Sender<InteractionReplyOutcome>,
+    },
+    /// Read one form by identity.
+    ///
+    /// This is read only and never answers the form. A harness that cannot
+    /// report one form by identity refuses with its reason.
+    FormGet {
+        /// Qualified form.
+        key: FormKey,
+        /// Completion channel; `Err` carries the failure reason.
+        completion: oneshot::Sender<Result<harness_api::FormInfo, String>>,
     },
     /// Load the active session's durable inbox.
     LoadInbox {
@@ -1194,6 +1230,19 @@ pub enum ServerCommand {
     ImportSession {
         /// The export document to import.
         export: Box<harness_api::SessionExport>,
+        /// Target directory overriding the document's own location.
+        location: Option<identity::LocationKey>,
+        /// What the server proved about the import.
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    },
+    /// Imports one server export document read from a path or text.
+    ///
+    /// The document is parsed before dispatch, and a read or parse failure is
+    /// a refusal, not a server attempt. The mutation is never retried
+    /// automatically: a lost acknowledgement is reported as unknown.
+    ImportSessionDocument {
+        /// Where the document comes from.
+        source: SessionImportSource,
         /// Target directory overriding the document's own location.
         location: Option<identity::LocationKey>,
         /// What the server proved about the import.

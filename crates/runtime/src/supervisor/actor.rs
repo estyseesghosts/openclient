@@ -907,6 +907,7 @@ impl Actor {
                 target,
                 completion,
             } => self.cancel_form(&key, &target, completion),
+            ServerCommand::FormGet { key, completion } => self.form_get(&key, completion),
             ServerCommand::LoadInbox { target, completion } => {
                 self.load_inbox(&target, completion);
             }
@@ -1148,6 +1149,22 @@ impl Actor {
                 query,
                 completion,
             } => self.find_files(directory, query, completion),
+            ServerCommand::ListFiles {
+                directory,
+                path,
+                completion,
+            } => self.list_files(directory, path, completion),
+            ServerCommand::ReadFile {
+                directory,
+                path,
+                max_bytes,
+                completion,
+            } => self.read_file(directory, path, max_bytes, completion),
+            ServerCommand::ImportSessionDocument {
+                source,
+                location,
+                completion,
+            } => self.import_session_document(source, location, completion),
             ServerCommand::Shell {
                 target,
                 command,
@@ -1450,6 +1467,23 @@ impl Actor {
                 // The requester may have stopped waiting; a lost reply is not an error.
                 drop(completion.send(result.map_err(|error| error.message)));
             }
+            Completion::ListFiles { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::ReadFile { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::FormGet { completion, result } => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::ImportDocument {
+                location,
+                completion,
+                result,
+            } => self.complete_import_document(location, completion, result),
             Completion::Jobs {
                 epoch,
                 session,

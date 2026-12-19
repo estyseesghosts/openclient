@@ -64,6 +64,7 @@ use crate::session_values::SessionOutcome;
 use crate::session_values::ShellRecord;
 use crate::transfer::ExportRedaction;
 use crate::transfer::SessionExport;
+use crate::transfer::SessionExportDocument;
 use crate::transfer::SessionLogSource;
 use crate::transfer::SessionStats;
 use crate::transfer::StatsQuery;
@@ -698,6 +699,19 @@ pub trait ManagementBackend: Send + Sync {
     fn import_session<'a>(
         &'a self,
         _export: &'a SessionExport,
+        _location: Option<&'a LocationKey>,
+    ) -> Pending<'a, SessionRecord> {
+        unsupported("session import")
+    }
+    /// Imports one server export document exactly as the server wrote it.
+    ///
+    /// The document is the neutral shape of a server transfer: the summary,
+    /// the message rows and any envelope fields this build does not name. A
+    /// harness that imports a [`SessionExport`] can import this too; the
+    /// default refuses because the rows are the harness's own.
+    fn import_session_document<'a>(
+        &'a self,
+        _document: &'a SessionExportDocument,
         _location: Option<&'a LocationKey>,
     ) -> Pending<'a, SessionRecord> {
         unsupported("session import")

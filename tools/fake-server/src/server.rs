@@ -185,6 +185,9 @@ pub struct FakeConfig {
     pub permissions_failures: HashMap<String, u16>,
     /// HTTP statuses `GET /form` answers with, by upstream session ID.
     pub forms_failures: HashMap<String, u16>,
+    /// If set, `POST /api/experimental/session/import` records the attempt and
+    /// fails with this status.
+    pub import_failure: Option<u16>,
     /// Sessions answered by `GET /api/session/{id}` but omitted from the
     /// session list, imitating a bounded catalog page that lacks an ancestor.
     pub unlisted_sessions: Vec<Value>,
@@ -370,6 +373,7 @@ impl Default for FakeConfig {
             session_prompt_gates: HashMap::new(),
             permissions_failures: HashMap::new(),
             forms_failures: HashMap::new(),
+            import_failure: None,
             unlisted_sessions: Vec::new(),
             location_models: HashMap::new(),
             session_jobs: HashMap::new(),
@@ -952,6 +956,8 @@ pub struct StateData {
     pub vcs_last_query: Option<HashMap<String, String>>,
     /// Import bodies the server received, in arrival order.
     pub session_imports: Vec<Value>,
+    /// Import requests attempted, including refused ones.
+    pub session_import_attempts: usize,
     /// Session ids of export reads, in arrival order.
     pub session_export_reads: Vec<String>,
     /// Query parameters of the last statistics read.
@@ -1148,6 +1154,7 @@ impl FakeServer {
                 auth_revoked,
                 vcs_last_query: None,
                 session_imports: Vec::new(),
+                session_import_attempts: 0,
                 session_export_reads: Vec::new(),
                 session_stats_query: None,
             })),
@@ -2592,6 +2599,12 @@ async fn import_session_route(
     let mut state = shared.lock().await;
     if let Err(response) = authorize(&state, &headers).await {
         return *response;
+    }
+    state.session_import_attempts += 1;
+    if let Some(status) = state.config.import_failure {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
     }
     let Some(info) = body.get("info").cloned() else {
         return StatusCode::BAD_REQUEST.into_response();

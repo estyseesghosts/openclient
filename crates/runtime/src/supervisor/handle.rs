@@ -21,6 +21,7 @@ use crate::commands::ShellOutputOutcome;
 use crate::commands::SubmissionOutcome;
 use crate::commands::VcsReadOutcome;
 use crate::commands::VcsReadRequest;
+use crate::import::SessionImportSource;
 use crate::snapshot::Capabilities;
 use crate::snapshot::ConnectionStatus;
 use crate::snapshot::ServerSnapshot;
@@ -445,6 +446,24 @@ impl ServerHandle {
         outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
     }
 
+    /// Reads one form by identity.
+    ///
+    /// This is read only and never answers the form. A harness that cannot
+    /// report one form refuses with its reason instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn form_get(
+        &self,
+        key: FormKey,
+    ) -> Result<Result<harness_api::FormInfo, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::FormGet { key, completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
     /// Answers one location-owned form and waits for the typed reply outcome.
     ///
     /// # Errors
@@ -823,6 +842,31 @@ impl ServerHandle {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::ImportSession {
             export: Box::new(export),
+            location,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Imports one server export document read from a path or text.
+    ///
+    /// The document is parsed before dispatch, and a read or parse failure is
+    /// a refusal, not a server attempt. This is a mutation: it is sent at most
+    /// once, and a lost acknowledgement is reported as
+    /// [`SessionMutationOutcome::Unknown`], never retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies.
+    pub async fn import_session_document(
+        &self,
+        source: SessionImportSource,
+        location: Option<LocationKey>,
+    ) -> Result<SessionMutationOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ImportSessionDocument {
+            source,
             location,
             completion,
         })
@@ -1494,6 +1538,54 @@ impl ServerHandle {
         self.send(ServerCommand::FindFiles {
             directory,
             query,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Lists one directory on the server, never on this machine.
+    ///
+    /// An empty list is a real answer: the directory has no entries. A
+    /// harness that cannot list files refuses with its reason instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn list_files(
+        &self,
+        directory: String,
+        path: String,
+    ) -> Result<Result<Vec<harness_api::FsEntry>, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ListFiles {
+            directory,
+            path,
+            completion,
+        })
+        .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Reads one server file, bounded by `max_bytes`.
+    ///
+    /// An oversize file is an error, never a truncated read. A harness that
+    /// cannot read files refuses with its reason instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops before it accepts the command or before it replies. The inner `Err` is the supervisor's own failure message for the request.
+    pub async fn read_file(
+        &self,
+        directory: String,
+        path: String,
+        max_bytes: usize,
+    ) -> Result<Result<harness_api::FsFileContent, String>, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReadFile {
+            directory,
+            path,
+            max_bytes,
             completion,
         })
         .await?;

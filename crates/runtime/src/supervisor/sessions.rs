@@ -496,6 +496,115 @@ impl Actor {
         });
     }
 
+    /// Reads one server export document from a path or text.
+    ///
+    /// Reading and parsing happen off the actor thread. A bad document is
+    /// refused by [`Self::complete_import_document`] and never reaches the
+    /// server.
+    pub(super) fn import_session_document(
+        &mut self,
+        source: crate::import::SessionImportSource,
+        location: Option<identity::LocationKey>,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        if !self.supports(harness_api::Feature::SessionImport) {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("this server does not support session import")));
+            return;
+        }
+        if self.connection.client.is_none() {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the session was not imported")));
+            return;
+        }
+        let id = self.next_request();
+        self.spawn_bulk_request(id, async move {
+            let result = crate::import::read_document(&source).await;
+            Completion::ImportDocument {
+                location,
+                completion,
+                result,
+            }
+        });
+    }
+
+    /// Settles one document read, dispatching the import only when it parsed.
+    pub(super) fn complete_import_document(
+        &mut self,
+        location: Option<identity::LocationKey>,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+        result: Result<harness_api::SessionExportDocument, String>,
+    ) {
+        match result {
+            Ok(document) => self.dispatch_import_document(document, location, completion),
+            Err(reason) => {
+                // The requester may have stopped waiting; a lost reply is not an error.
+                drop(completion.send(SessionMutationOutcome::Failed { reason }));
+            }
+        }
+    }
+
+    /// Imports one parsed server export document.
+    ///
+    /// This is a mutation, so a lost acknowledgement is reported as unknown
+    /// and never resent.
+    fn dispatch_import_document(
+        &mut self,
+        document: harness_api::SessionExportDocument,
+        location: Option<identity::LocationKey>,
+        completion: oneshot::Sender<SessionMutationOutcome>,
+    ) {
+        let failed = |reason: &str| SessionMutationOutcome::Failed {
+            reason: reason.into(),
+        };
+        let Some(session_id) = document.session_id() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("the import document names no valid session")));
+            return;
+        };
+        let Some(client) = self.connection.client.clone() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(failed("offline; the session was not imported")));
+            return;
+        };
+        let Some(slot) = self.admit_scenario() else {
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(SessionMutationOutcome::LocalOverload {
+                reason: "the local control queue is full; the session was not imported".into(),
+            }));
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let session = SessionKey::new(self.config.server, session_id);
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            failed("the import was cancelled before dispatch"),
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the import was known".into(),
+            },
+        );
+        self.spawn_durable_scenario_request(id, slot, async move {
+            settle.mark_dispatched();
+            let result = client
+                .management()
+                .import_session_document(&document, location.as_ref())
+                .await
+                .map(Some);
+            let completion = settle.take_sender();
+            Completion::SessionMutation {
+                epoch,
+                session,
+                kind: SessionMutationKind::Import,
+                completion,
+                result: Box::new(result),
+            }
+        });
+    }
+
     pub(super) fn fork_session(
         &mut self,
         target: OperationTarget,

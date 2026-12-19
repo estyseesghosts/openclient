@@ -1218,6 +1218,21 @@ impl domain::ManagementBackend for OpenCodeConnection {
             Ok(session_record(info))
         })
     }
+
+    fn import_session_document<'a>(
+        &'a self,
+        document: &'a domain::SessionExportDocument,
+        location: Option<&'a LocationKey>,
+    ) -> Pending<'a, domain::SessionRecord> {
+        Box::pin(async move {
+            let info = self
+                .client
+                .import_session(&document.info, &document.messages, location)
+                .await
+                .map_err(backend_error)?;
+            Ok(session_record(info))
+        })
+    }
 }
 
 impl domain::CatalogBackend for OpenCodeConnection {

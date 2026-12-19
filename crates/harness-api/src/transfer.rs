@@ -75,6 +75,34 @@ pub enum ExportRecord {
     Diagnostic(Diagnostic),
 }
 
+/// One server export document exactly as the server wrote it.
+///
+/// The summary and message rows stay raw so an import can send them back
+/// unchanged. This is the document a frontend stores and hands to the
+/// runtime; it never needs the wire type behind it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SessionExportDocument {
+    /// Session summary, preserved exactly as the server sent it.
+    pub info: Value,
+    /// Message rows, preserved exactly as the server sent them.
+    pub messages: Vec<Value>,
+    /// Envelope fields this build does not name, kept verbatim.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl SessionExportDocument {
+    /// The session the summary names, when it names a valid one.
+    ///
+    /// An absent or invalid id is `None`: the caller must refuse rather than
+    /// guess a target.
+    #[must_use]
+    pub fn session_id(&self) -> Option<identity::SessionId> {
+        let raw = self.info.get("id")?.as_str()?;
+        identity::SessionId::try_new(raw).ok()
+    }
+}
+
 /// One exported session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionExport {
@@ -371,6 +399,38 @@ mod tests {
         );
         let decoded: Vec<ExportRecord> = serde_json::from_value(encoded).expect("decode");
         assert_eq!(decoded, records);
+    }
+
+    #[test]
+    fn a_server_export_document_round_trips_its_raw_rows() {
+        let document = SessionExportDocument {
+            info: json!({"id": "ses_1", "projectID": "prj_1", "futureInfoField": 1}),
+            messages: vec![json!({"type": "user", "futureMessageField": true})],
+            extra: BTreeMap::from([("futureTransferField".into(), json!("kept"))]),
+        };
+        let encoded = serde_json::to_string(&document).expect("encode");
+        let decoded: SessionExportDocument = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, document);
+        assert_eq!(
+            decoded.session_id().map(|id| id.as_str().to_owned()),
+            Some("ses_1".into())
+        );
+        assert_eq!(decoded.extra["futureTransferField"], json!("kept"));
+    }
+
+    #[test]
+    fn a_document_without_a_valid_session_id_names_none() {
+        let absent = SessionExportDocument {
+            info: json!({"projectID": "prj_1"}),
+            messages: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(absent.session_id(), None, "absent is not a guessed id");
+        let invalid = SessionExportDocument {
+            info: json!({"id": ""}),
+            ..absent
+        };
+        assert_eq!(invalid.session_id(), None, "an invalid id is refused");
     }
 
     #[test]

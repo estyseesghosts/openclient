@@ -182,6 +182,7 @@ pub use transfer::ExportRedaction;
 pub use transfer::ExportSource;
 pub use transfer::NextSessionLog;
 pub use transfer::SessionExport;
+pub use transfer::SessionExportDocument;
 pub use transfer::SessionLogItem;
 pub use transfer::SessionLogSource;
 pub use transfer::SessionStats;
