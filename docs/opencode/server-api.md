@@ -2,13 +2,14 @@
 
 **Status:** implement against the current **v2** OpenAPI reference, pinned and hashed in M0. Do not infer request shapes from v1 or from a stale Margarita fixture. The JavaScript `@opencode/client` is a useful known-good network behavior oracle, **not** a required Rust runtime. Primary sources: [API reference](https://opencode.ai/docs/api), [network-client guide](https://opencode.ai/docs/build/client), [OpenCode repo](https://github.com/anomalyco/opencode).
 
-> **Current tree (0.1.8):** the pinned snapshot and generated inventory are
+> **Current tree (0.2.3):** the pinned snapshot and generated inventory are
 > `fixtures/opencode-v2/` and `crates/protocol-v2/src/operations.rs`; typed calls
 > are in `crates/transport/src/client.rs`. Pairing-code redemption
-> (`server.connect`) is declared in the inventory but has no Rust transport
-> method, and `project`/`model`/`config`/`credential` event kinds decode to
-> `Unknown`. The deliverables below are the original contract, not a list of
-> finished work; see [capability-matrix.md](capability-matrix.md) for the
+> (`server.connect`) is implemented by `OpenCodeClient::redeem_pairing_code`,
+> and `profiles::pair` uses it for one-use pairing links; `server.pair` has no
+> transport method. The `project`/`model`/`config`/`credential` event kinds
+> decode to `Unknown`. The deliverables below are the original contract, not a
+> list of finished work; see [capability-matrix.md](capability-matrix.md) for the
 > per-operation state.
 
 ## Deliverables

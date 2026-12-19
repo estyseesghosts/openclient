@@ -47,13 +47,14 @@ retry with three bounded attempts. Tail reconciliation preserves already loaded
 older pages. Malformed or repeated cursors stop pagination and
 leave the last confirmed rows visible with `Stale` state and a readable reason.
 
-> **Current tree (0.1.8):** the stored record is
-> `crates/storage-redb/src/record.rs:98` with `session_id`, `project_id`,
+> **Current tree (0.2.3):** the stored record is `SessionRecord` in
+> `crates/storage-redb/src/record.rs` with `session_id`, `project_id`,
 > `location`, `title`, `parent_session_id`, `updated_ms`, `archived` and
 > `revision`; there is no `binding_revision` or `freshness` column. `session.moved`
 > updates the in-memory binding in `crates/runtime/src/supervisor/events.rs`;
 > the `session_by_project` index is rewritten later by `Store::upsert_session`.
-> `session.move` has no transport method and is not exposed.
+> `session.move` has transport (`OpenCodeClient::move_session`) but no adapter
+> method, runtime command or frontend command.
 
 ## Deliverables
 

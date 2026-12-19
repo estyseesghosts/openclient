@@ -50,20 +50,26 @@ rewritten:
 
 | Row | Correction | Status after correction |
 |---|---|---|
-| Authentication, pairing | `OpenCodeClient::redeem_pairing_code` exists (`transport/src/client.rs:373`) | **Reduced:** wire wrapper exists; runtime/portable one-use flow is not established. |
-| Location | `runtime::supervisor::location_catalogs` has per-location `Slot` / `Entry`, eviction and stale-on-failure | **Reduced:** cache exists; no `location.get` transport caller or portable selector. |
+| Authentication, pairing | `OpenCodeClient::redeem_pairing_code` exists (`crates/transport/src/client.rs`) and `profiles::pair` calls it (`crates/profiles/src/pairing.rs`) | **Reduced:** the transport and the profile pairing path exist; `server.pair` has no transport, and no frontend adopts a one-use code flow. |
+| Location | `OpenCodeClient::location` exists (`crates/transport/src/client.rs`), and `runtime::supervisor::location_catalogs` has per-location `Slot` / `Entry`, eviction and stale-on-failure | **Reduced:** the transport and cache exist; a runtime caller and a portable selector are unproven. |
 | Continue/open | `ServerHandle::subscribe_session` and `supervisor::session_view::lease` exist | **Active/Reduced:** keyed reader infrastructure exists; independent reader scenarios remain to prove. |
-| Shell output / remove | `OpenCodeClient::remove_shell`, `ServerHandle::remove_shell` and `supervisor::shells::remove_shell` exist | **Active:** kills a running command; `shell.list` / `shell.get` have no transport caller. |
-| Jobs | `supervisor::shell.rs` calls `OpenCodeClient::list_jobs` | **Active/Reduced:** runtime caller exists; late registration and `experimental.job.cancel` remain open. |
+| Shell output / remove | `OpenCodeClient::remove_shell`, `ServerHandle::remove_shell` and `supervisor::shells::remove_shell` exist | **Active:** kills a running command. `shell.list` and `shell.get` have transport (`list_shells`, `get_shell`) with no runtime caller; `shell.create` is unexposed. |
+| Jobs | `supervisor::shell.rs` calls `OpenCodeClient::list_jobs` | **Active/Reduced:** runtime caller exists; late registration remains open. `experimental.job.cancel` is wire, runtime and portable (`cancel_job`, `prepare_job_cancel`); only the desktop action awaits approval. |
 | Mark viewed | `OpenCodeClient::mark_viewed`, `ServerHandle::mark_viewed` | **Active:** receipts name one observed idle transition; new idle state is never marked by an older view. |
 
-New v2.4.3 routes needed by the remaining tasks are **declared in the pin but
-not implemented**: `experimental.job.cancel`, `worktree.*`,
-`permission.request.list`, `fs.list`, `fs.read`, `reference.list`, `shell.list`,
-`shell.get` and `experimental.automation.*`. They are not marked supported by
-their presence in the schema. Deferred families (push, machine, space, browser
-tunnel, skill file, feature flags) are documented in the ledger and are not
-planned calls.
+New v2.4.3 routes needed by the remaining tasks are declared in the pin, and
+their local state is per-operation. `experimental.job.cancel` is wire, runtime
+and portable (`cancel_job`, `prepare_job_cancel`);
+`experimental.automation.*` has typed transport read and transition wrappers;
+`fs.list`, `fs.read`, `reference.list`, `shell.list`, `shell.get`,
+`permission.request.list` and `worktree.list` have transport methods. What is
+still open: no runtime or neutral caller for `fs.list`, `fs.read`, references,
+shell list/get, location permissions or MCP resource metadata;
+`worktree.create`, `worktree.refresh` and `worktree.remove` have no transport;
+`shell.create` is unexposed. Presence in the schema is not support, and a
+transport method is not an adapter or UI feature. Deferred families (push,
+machine, space, browser tunnel, skill file, feature flags) are documented in the
+ledger and are not planned calls.
 
 ### Declared v2.4.3 discovery routes
 
@@ -132,15 +138,15 @@ The principal source maps are [`client.rs`](../../crates/transport/src/client.rs
 | Capability; upstream operation / event | DTO | Transport | Runtime | client-core | Sandcat use | Margarita behavior | Fixture | Live | Status / unsupported reason |
 |---|---|---|---|---|---|---|---|---|---|
 | Discovery, version, info; `server.info` | `ServerInfo` | `info` | connect and `ServerSnapshot` status/version | `ServerSet`, overview | setup and connection status | bootstrap | T, R | Unverified here | Discovery uses a local service record or explicit profile; v2 compatibility is probed. |
-| Authentication, pairing; `server.pair`, `server.connect` | profile/secret types | authenticated client; no pair/connect method | connection replacement | server attachment | manual profile setup | manual pairing tests | P | Unverified | **Reduced:** profile pairing is not the pinned one-use pair/connect flow. |
-| Location; `location.get`, `location.reload` | `LocationPublicInfo` with server-owned project identity | — | — | Pending approval | grouped projects | bootstrap | T, P | Unverified | **Wire only:** a validated path is never used to invent project identity; `location.reload` is not implemented. |
+| Authentication, pairing; `server.pair`, `server.connect` | profile/secret types | `redeem_pairing_code`; no `server.pair` method | connection replacement | server attachment | manual profile setup | manual pairing tests | P | Unverified | **Reduced:** `profiles::pair` redeems a one-use link through `server.connect`; `server.pair` has no transport and no frontend adopts the code flow. |
+| Location; `location.get`, `location.reload` | `LocationPublicInfo` with server-owned project identity | `location` | — | Pending approval | grouped projects | bootstrap | T, P | Unverified | **Wire only:** a validated path is never used to invent project identity; a runtime caller and a portable selector are unproven, and `location.reload` is not implemented. |
 | Projects; `project.list`, `project.update` | `ProjectInfo` | — | session-derived locations (fallback) | overview grouping | project sidebar | session index | T, C | Unverified | **Wire + fallback:** authoritative list exists in transport; `project.update` is not implemented. |
 | Session listing/paging; `session.list` | `SessionsPage`, `SessionInfo` | `list_sessions` | catalog, cursor paging, resources | overview and `SessionIndex` | sidebar | paged session index | T, R, C | Unverified | Catalog metadata is separate from leased detail. |
 | Create; `session.create` | `SessionInfo`, `NewSession` | `create_session` | `create_session_at` | `prepare_create_session` | new session | creation/admission | R, C | L | Creates at captured location. |
 | Continue/open; `session.get`, `session.message.list` | `SessionInfo`, `MessagePage` | `get_session`, `list_messages` | `OpenSession`, `subscribe_session` | selection | restore/open transcript | transcript repository | R, C | Unverified | **Reduced:** keyed detail is available; the desktop selected-detail subscription is being migrated and is not yet verified. Other overview resources still include active-session-only state. |
 | Foreground drains; `session.active` | `ActiveSessions`, `SessionActiveKind` | `active_sessions` | — | Pending approval | activity from session summaries/events | worker status | T, P | Unverified | **Wire only:** a missing ID means idle at that snapshot; unknown states are never running. Runtime reconciliation and bounded refresh remain open. |
 | Fork; `session.fork` | `SessionInfo`, `ForkChoice` | `fork_session` | `fork_session` | `prepare_session_mutation`, `fork_choice`, `select_boundary` | Pending approval | — | R, C, P | Unverified | **Portable decision:** a `Before` fork carries the exact canonical message boundary and is refused without one; synthetic/empty/out-of-range boundaries are rejected. Runtime settlement and desktop picker remain open. |
-| Move; `session.move` | typed directory and delivery request | — | — | Pending approval | — | — | T | Unverified | **Wire only:** sends the captured target and an explicit delivery boundary; no local-only relocation. |
+| Move; `session.move` | typed directory and delivery request | `move_session` | — | Pending approval | — | — | T | Unverified | **Wire only:** sends the captured target and an explicit delivery boundary; no adapter, runtime command or frontend command, and no local-only relocation. |
 | Rename/archive; `session.update` | update request, empty response | `update_session` | `rename_session`, `archive_session` | `prepare_session_mutation` | session menu | session control | R, C | L for rename | Archive live behavior unverified. |
 | Delete; `session.remove` | empty response | `delete_session` | `delete_session` | `prepare_session_mutation` | confirmation/menu | session control | R, C | L | Delete is scoped to captured session. |
 | Mark viewed; `session.view` | empty response, `SessionSummary::idle_ms` | `mark_viewed`, `ServerCommand::MarkViewed` | `ViewCandidate`, `view_eligibility`, `PreparedMarkView`, `prepare_mark_view` | Pending approval | status indicators | — | T, R, C, P | Unverified | **Wire + runtime + portable:** a receipt names the observed idle transition and settles once; already-viewed and never-idle candidates are refused locally; stale connection settles as stale. Desktop indicator consumption remains pending approval. |
@@ -170,8 +176,8 @@ The principal source maps are [`client.rs`](../../crates/transport/src/client.rs
 | Model/variant; `model.list`, `session.switchModel` | `ModelInfo` | `list_models`, `switch_model` | catalog, `switch_model` | `prepare_switch_model`, `session_choice` | model/effort sheet | model selection | T, R, C | Unverified | **Reduced:** catalogs are not independently cached per location. |
 | Default model; `model.default` | `ModelInfo` | `default_model` | `default_model` | `session_choice` | defaults flow | model resolution | C | Unverified | Precedence is documented in `client_core::model_choice`: explicit, project pin, application pin, server default; recents never become defaults. Pins and recents merge across processes; creation checks the model against the created location's catalog. |
 | Agents; `agent.list`, `session.switchAgent` | `AgentInfo` | `list_agents`, `switch_agent` | catalog, `switch_agent` | `prepare_switch_agent` | agent picker | agent catalog | T, R | Unverified | **Reduced:** catalog is a single location slot. `agent.get` has no identified transport. |
-| Providers; `provider.list`, `provider.get` | — | — | — | — | provider ID from model | model selection | None | Unverified | **Missing:** pinned provider routes have no identified transport. |
-| Worktrees; `worktree.list/create/refresh/remove` | `WorktreeDirectory` for the saved inventory | — | — | Pending approval | — | — | T, P | Unverified | **Wire only (list):** bare-array response, project-scoped; create/refresh/remove and non-force removal confirmation are not implemented. |
+| Providers; `provider.list`, `provider.get` | `ProviderInfo` | `provider` (get only) | — | — | provider ID from model | model selection | None | Unverified | **Wire only (get):** `provider.get` has transport; `provider.list` has no transport, adapter or neutral caller. |
+| Worktrees; `worktree.list/create/refresh/remove` | `WorktreeDirectory` for the saved inventory | `list_worktrees` (list only) | — | Pending approval | — | — | T, P | Unverified | **Wire only (list):** bare-array response, project-scoped; create/refresh/remove and non-force removal confirmation are not implemented. |
 | File search/read; `fs.find`, `fs.list`, `fs.read` | `FsEntry`, `FileBytes` | `find_files`, `list_files`, `read_file` | `find_files` | mention parser | server file search | project files | T, C | Unverified | **Wire + reduced:** list and bounded byte read exist with explicit remote paths and byte budget; reference insertion, cancellation and range reads remain open. |
 | Mentions/attachments; `session.prompt` | prompt file/agent types | `send_prompt` | `submit_prompt` | `mention`, composer intent | composer | paste/completion, project files | T, P | Unverified | **Reduced:** no separate upload endpoint identified; mention/attachment policies remain partly desktop-owned. |
 | Diff; `session.diff` | `FileDiff` | `session_diff` | `session_diff`, diff cache | `diff_review` | changes reviewer | diff/inspection | T, R | Unverified | **Active:** inspection and current view integration still require migration. |
@@ -192,7 +198,7 @@ The principal source maps are [`client.rs`](../../crates/transport/src/client.rs
 | Jobs; `experimental.job.list` | `JobInfo` | `list_jobs` | `JobsState` | — | activity indicators | worker/shell job status | R, C | Unverified | **Active/Reduced:** observed-session lifecycle and late job registration remain open. |
 | Automations; `experimental.automation.list/get/pause/resume/delete` | `AutomationSummary`, no instructions or output | full typed read + transition wrappers | — | Pending approval | — | — | T, P | Unverified | **Wire only:** pauses/resumes/deletes are explicit requests, return authoritative state, and retain no script, state or last output. Creation and execution remain deferred. |
 | Run shell; `session.shell` | shell message types | `run_shell` | `run_shell` | `prepare_shell` | `!` command | shell job | R, C | L | Timed-out command does not prove whether background work continues. |
-| Shell output; `shell.output` | `ShellOutput` | `shell_output` | `read_shell_output`, polling | — | shell row/inspector | shell job | T, R | Unverified | **Active/Reduced:** polling follows selected session; timeout currently projects as failure. `shell.remove` (`DELETE /api/shell/{id}`) is `remove_shell` in transport and `ServerHandle::remove_shell` (`ServerCommand::RemoveShell`) in runtime: it kills a running command, which then exits as `killed`. `shell.list/create/get` have no identified transport. |
+| Shell output; `shell.output` | `ShellOutput` | `shell_output` | `read_shell_output`, polling | — | shell row/inspector | shell job | T, R | Unverified | **Active/Reduced:** polling follows selected session; timeout currently projects as failure. `shell.remove` (`DELETE /api/shell/{id}`) is `remove_shell` in transport and `ServerHandle::remove_shell` (`ServerCommand::RemoveShell`) in runtime: it kills a running command, which then exits as `killed`. `shell.list` and `shell.get` have transport (`list_shells`, `get_shell`) but no runtime caller; `shell.create` has no identified transport. |
 | Background; `session.background` | empty response | `background_tools` | `background_tools` | command dispatch | background controls | worker/shell job | R | Unverified | Captured target exists; background confirmation needs job reconciliation. |
 | Terminal service; `pty.list/create/get/update/remove/connect.token/connect` | — | — | — | — | — | PTY smoke is frontend evidence only | None | Unverified | **Missing:** pinned PTY routes need typed transport and portable control; no terminal UI is implied. |
 | SSE/reconnect; `event.subscribe` and the event families listed below | `EventEnvelope`, `DecodedEvent` | `event_stream` | event pump, per-session routing and reconciliation | server snapshots | streaming | event admission/reconnect | T, R, C | Unverified | **Reduced:** independent consumer recovery and complete event coverage remain to prove. |
