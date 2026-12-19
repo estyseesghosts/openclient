@@ -39,6 +39,7 @@ use crate::models::McpResourceCatalog;
 use crate::models::McpServerInfo;
 use crate::models::ModelInfo;
 use crate::models::ModelRef;
+use crate::models::SkillSummary;
 use crate::permission_rules::PermissionRuleset;
 use crate::policy::PermissionPolicy;
 use crate::project::ProjectInfo;
@@ -683,6 +684,10 @@ pub trait CatalogBackend: Send + Sync {
     fn mcp_resources<'a>(&'a self, _directory: &'a str) -> Pending<'a, McpResourceCatalog> {
         unsupported("MCP resources")
     }
+    /// Published skills, without their file bodies.
+    fn skills<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<SkillSummary>> {
+        unsupported("skills")
+    }
 }
 
 /// Pending permissions and forms. Replies are authoritative only once listed.
@@ -1068,7 +1073,7 @@ fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 34] = [
+pub const FEATURES: [Feature; 35] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1077,6 +1082,7 @@ pub const FEATURES: [Feature; 34] = [
     Feature::Agents,
     Feature::Commands,
     Feature::Mcp,
+    Feature::Skills,
     Feature::SideQuestions,
     Feature::ReadReceipts,
     Feature::Interactions,
@@ -1127,6 +1133,8 @@ pub enum Feature {
     /// MCP resource and URI-template metadata, as reported by
     /// CatalogBackend::mcp_resources.
     McpResources,
+    /// Published skills, as reported by CatalogBackend::skills.
+    Skills,
     /// Transient side questions.
     SideQuestions,
     /// Marking a session viewed.
@@ -1403,7 +1411,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
-        let backed: [(Feature, bool); 30] = [
+        let backed: [(Feature, bool); 31] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
             (Feature::ModelSelection, management),
@@ -1419,6 +1427,7 @@ pub trait Connection: SessionBackend {
             (Feature::Agents, catalogs),
             (Feature::Mcp, catalogs),
             (Feature::McpResources, catalogs),
+            (Feature::Skills, catalogs),
             (Feature::Commands, catalogs),
             (Feature::Interactions, interactions),
             (Feature::LocationForms, interactions),
@@ -2085,7 +2094,8 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::FileRead));
         assert!(super::FEATURES.contains(&Feature::Projects));
         assert!(super::FEATURES.contains(&Feature::McpResources));
-        assert_eq!(super::FEATURES.len(), 34);
+        assert!(super::FEATURES.contains(&Feature::Skills));
+        assert_eq!(super::FEATURES.len(), 35);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2103,6 +2113,7 @@ mod tests {
             Feature::Agents,
             Feature::Commands,
             Feature::Mcp,
+            Feature::Skills,
             Feature::SideQuestions,
             Feature::ReadReceipts,
             Feature::Interactions,

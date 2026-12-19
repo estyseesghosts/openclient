@@ -426,6 +426,11 @@ async fn discovery_catalogs_are_location_scoped_and_display_safe() {
 
     let skills = client.list_skills(directory).await.expect("skills");
     assert_eq!(skills[0].name, "review");
+    assert_eq!(
+        skills[0].description, None,
+        "a missing description is unknown, not an empty string"
+    );
+    assert!(!skills[0].autoinvoke);
     let rendered = serde_json::to_string(&skills).expect("encode");
     assert!(!rendered.contains("SKILL.md"), "a skill path was retained");
 

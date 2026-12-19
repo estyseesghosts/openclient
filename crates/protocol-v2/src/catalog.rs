@@ -258,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_skill_description_stays_unknown() {
+        let raw = br#"{"id": "sk_1", "name": "review"}"#;
+        let skill: SkillSummary = serde_json::from_slice(raw).expect("skill summary");
+        assert_eq!(skill.description, None, "absent is unknown, not empty");
+        assert!(!skill.autoinvoke);
+    }
+
+    #[test]
     fn integration_details_are_not_retained() {
         let raw = br#"{
             "id": "int_1", "name": "Example",

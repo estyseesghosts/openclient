@@ -741,6 +741,7 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Commands
             | domain::Feature::Mcp
             | domain::Feature::McpResources
+            | domain::Feature::Skills
             | domain::Feature::SideQuestions
             | domain::Feature::ReadReceipts
             | domain::Feature::Interactions
@@ -926,6 +927,11 @@ impl domain::CatalogBackend for OpenCodeConnection {
     fn mcp_resources<'a>(&'a self, directory: &'a str) -> Pending<'a, domain::McpResourceCatalog> {
         call(self.client.mcp_resource_catalog(directory), |value| {
             Ok(catalog::mcp_resource_catalog(&value))
+        })
+    }
+    fn skills<'a>(&'a self, directory: &'a str) -> Pending<'a, Vec<domain::SkillSummary>> {
+        call(self.client.list_skills(directory), |values| {
+            Ok(values.iter().map(catalog::skill_summary).collect())
         })
     }
 }

@@ -108,6 +108,7 @@ pub use models::ModelLimit;
 pub use models::ModelRef;
 pub use models::ModelUnavailable;
 pub use models::ModelVariant;
+pub use models::SkillSummary;
 pub use permission_rules::PermissionEffect;
 pub use permission_rules::PermissionRule;
 pub use permission_rules::PermissionRuleset;

@@ -104,6 +104,17 @@ pub fn mcp_resource_catalog(value: &wire::McpResourceCatalog) -> domain::McpReso
     }
 }
 
+/// Translates one listed skill, dropping any file body or path the wire
+/// carried alongside it.
+#[must_use]
+pub(crate) fn skill_summary(value: &wire::SkillSummary) -> domain::SkillSummary {
+    domain::SkillSummary {
+        id: value.id.clone(),
+        name: value.name.clone(),
+        description: value.description.clone(),
+        autoinvoke: value.autoinvoke,
+    }
+}
 /// Translates one listed tool server.
 #[must_use]
 pub fn mcp_server(value: &wire::McpServerInfo) -> domain::McpServerInfo {

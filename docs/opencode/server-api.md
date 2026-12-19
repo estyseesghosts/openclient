@@ -10,7 +10,10 @@
 > transport method. The `project`/`model`/`config`/`credential` event kinds
 > decode to `DecodedEvent::CatalogChanged` rather than `Unknown`: model, agent,
 > command and MCP changes invalidate just their per-location catalog, and the
-> rest keep their event kind as `CatalogChangeKind::Other`. The deliverables
+> rest keep their event kind as `CatalogChangeKind::Other`. `skill.updated`
+> is one of those: the kind is retained for diagnostics and the runtime does
+> not refresh a skills catalog from it yet. `skill.list` has a neutral summary
+> in the OpenCode adapter, but no skill-file read or activation. The deliverables
 > below are the original contract, not a
 > list of finished work; see [capability-matrix.md](capability-matrix.md) for the
 > per-operation state.

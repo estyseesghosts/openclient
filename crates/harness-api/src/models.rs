@@ -240,6 +240,25 @@ impl McpResourceCatalog {
     }
 }
 
+/// One published skill, without its file body or local path.
+///
+/// A skill is an instruction bundle the server advertises. Reading its
+/// `SKILL.md` and activating it are separate operations, so this summary
+/// carries identity and display metadata only. A description the server did
+/// not publish stays `None`; it is never flattened to an empty string.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SkillSummary {
+    /// Server skill identifier.
+    pub id: String,
+    /// Skill name.
+    pub name: String,
+    /// Description, when the server published one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the server invokes it automatically.
+    #[serde(default)]
+    pub autoinvoke: bool,
+}
 /// Tool server connection state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum McpStatus {
