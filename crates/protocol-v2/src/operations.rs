@@ -51,6 +51,7 @@ pub const OPERATIONS: &[Operation] = &[
     operation("server.info", "GET", "/api/info"),
     operation("event.subscribe", "GET", "/api/event"),
     operation("location.get", "GET", "/api/location"),
+    operation("location.reload", "POST", "/api/location/reload"),
     operation("project.list", "GET", "/api/project"),
     operation("session.list", "GET", "/api/session"),
     operation("session.active", "GET", "/api/session/active"),

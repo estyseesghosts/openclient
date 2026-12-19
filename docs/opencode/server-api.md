@@ -35,6 +35,7 @@
 | Server info | `GET /api/info` | Endpoint readiness/capabilities; pairing trust context |
 | Redeem pairing code | `GET /auth/connect/{code}` | Single-use token flow; sensitive path, log nothing |
 | Location | `GET /api/location` | Server filesystem context; no local-path assumption |
+| Location reload | `POST /api/location/reload` | Rebuilds every loaded location and re-reads configuration; not a reconnect |
 | List/create sessions | `GET/POST /api/session` | Paging/filtering; creation location; parent linkage |
 | Get/update/delete session | `GET/PATCH/DELETE /api/session/{sessionID}` | Exact qualified target; destructive confirmation |
 | Move session | `POST /api/session/{sessionID}/move` | Project/location binding revision update |

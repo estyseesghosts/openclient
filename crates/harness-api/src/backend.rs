@@ -1160,6 +1160,68 @@ pub trait InspectionBackend: Send + Sync {
     }
 }
 
+/// One operation against the backend service itself.
+///
+/// These act on the process or configuration behind a connection, not on a
+/// session. They are deliberately separate from reconnecting: a reconnect
+/// redials whatever is already running, while a reload asks the running
+/// service to re-read its configuration and a restart replaces the process.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ServiceOperation {
+    /// Re-read configuration without replacing the process.
+    Reload,
+    /// Stop the process and start it again with the same configuration.
+    Restart,
+}
+
+impl ServiceOperation {
+    /// The feature that publishes whether an adapter offers this operation.
+    #[must_use]
+    pub const fn feature(self) -> Feature {
+        match self {
+            Self::Reload => Feature::ServiceReload,
+            Self::Restart => Feature::ServiceRestart,
+        }
+    }
+}
+
+/// Lifecycle of the backend service behind a connection.
+///
+/// An adapter that does not implement this reports no support, and the
+/// default methods refuse. Reload is only offered when the harness documents
+/// a route that rebuilds its configuration; restart is only offered when this
+/// client owns the process. An attached server is somebody else's process:
+/// refuse its restart with the reason instead of reconnecting in its place.
+pub trait ServiceBackend: Send + Sync {
+    /// Whether this client owns the process behind the service.
+    ///
+    /// Ownership is what makes a restart possible. It is false for an
+    /// attached daemon or HTTP server even when the socket is on the same
+    /// machine.
+    fn owns_service(&self) -> bool {
+        false
+    }
+
+    /// Asks the running service to re-read its configuration.
+    ///
+    /// The connection keeps its generation. The service may cancel pending
+    /// interactions and rebuild its workers, so the caller reconciles
+    /// afterwards. Nothing is reported as reloaded unless the service
+    /// acknowledged it.
+    fn reload_service(&self) -> Pending<'_, ()> {
+        unsupported("service reload")
+    }
+
+    /// Stops the service and starts it again with the same configuration.
+    ///
+    /// Only an owned service can do this. The new process uses the
+    /// configuration the adapter was built with, never a guess from the
+    /// current session.
+    fn restart_service(&self) -> Pending<'_, ()> {
+        unsupported("service restart")
+    }
+}
+
 /// An adapter's absent capability: every method reports unsupported.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Unsupported;
@@ -1171,13 +1233,14 @@ impl InboxBackend for Unsupported {}
 impl JobBackend for Unsupported {}
 impl RewindBackend for Unsupported {}
 impl InspectionBackend for Unsupported {}
+impl ServiceBackend for Unsupported {}
 
 fn unsupported<'a, T: Send + 'a>(operation: &'static str) -> Pending<'a, T> {
     Box::pin(async move { Err(BackendError::unsupported(operation)) })
 }
 
 /// Every [`Feature`], for adapters and snapshots that enumerate them.
-pub const FEATURES: [Feature; 40] = [
+pub const FEATURES: [Feature; 42] = [
     Feature::SessionEditing,
     Feature::Fork,
     Feature::ModelSelection,
@@ -1218,6 +1281,8 @@ pub const FEATURES: [Feature; 40] = [
     Feature::VcsRead,
     Feature::McpMutation,
     Feature::FormGet,
+    Feature::ServiceReload,
+    Feature::ServiceRestart,
 ];
 
 /// One optional behavior an adapter may offer beyond sessions and turns.
@@ -1312,6 +1377,12 @@ pub enum Feature {
     McpMutation,
     /// Reading one form by identity, as done by InteractionBackend::form.
     FormGet,
+    /// Reloading the backend service's configuration, as done by
+    /// ServiceBackend::reload_service.
+    ServiceReload,
+    /// Restarting the backend service's process, as done by
+    /// ServiceBackend::restart_service.
+    ServiceRestart,
 }
 
 /// One kind of attachment a harness admits in a prompt.
@@ -1534,6 +1605,7 @@ pub trait Connection: SessionBackend {
         let jobs = !ptr_eq(self.jobs(), &UNSUPPORTED_BACKEND);
         let rewind = !ptr_eq(self.rewind(), &UNSUPPORTED_BACKEND);
         let inspection = !ptr_eq(self.inspection(), &UNSUPPORTED_BACKEND);
+        let service = !ptr_eq(self.service(), &UNSUPPORTED_BACKEND);
         let backed: [(Feature, bool); 36] = [
             (Feature::SessionEditing, management),
             (Feature::Fork, management),
@@ -1579,13 +1651,16 @@ pub trait Connection: SessionBackend {
             .collect();
         // Goals, UsageLimits, PermissionPolicy and PermissionRules are
         // inspection backed too; the same one-directional rule applies.
-        for feature in [
-            Feature::UsageLimits,
-            Feature::Goals,
-            Feature::PermissionPolicy,
-            Feature::PermissionRules,
+        // Service operations have their own sub-backend.
+        for (feature, present) in [
+            (Feature::UsageLimits, inspection),
+            (Feature::Goals, inspection),
+            (Feature::PermissionPolicy, inspection),
+            (Feature::PermissionRules, inspection),
+            (Feature::ServiceReload, service),
+            (Feature::ServiceRestart, service),
         ] {
-            if self.supports(feature) && !inspection {
+            if self.supports(feature) && !present {
                 violations.push(feature);
             }
         }
@@ -1617,6 +1692,10 @@ pub trait Connection: SessionBackend {
     }
     /// Workspace inspection.
     fn inspection(&self) -> &dyn InspectionBackend {
+        &UNSUPPORTED_BACKEND
+    }
+    /// Lifecycle of the backend service behind this connection.
+    fn service(&self) -> &dyn ServiceBackend {
         &UNSUPPORTED_BACKEND
     }
     /// Whether a steer should also move running tools to the background, as
@@ -2228,7 +2307,9 @@ mod tests {
         assert!(super::FEATURES.contains(&Feature::VcsRead));
         assert!(super::FEATURES.contains(&Feature::McpMutation));
         assert!(super::FEATURES.contains(&Feature::FormGet));
-        assert_eq!(super::FEATURES.len(), 40);
+        assert!(super::FEATURES.contains(&Feature::ServiceReload));
+        assert!(super::FEATURES.contains(&Feature::ServiceRestart));
+        assert_eq!(super::FEATURES.len(), 42);
         let mut listed = super::FEATURES.to_vec();
         listed.sort_by_key(|feature| format!("{feature:?}"));
         listed.dedup();
@@ -2278,6 +2359,8 @@ mod tests {
             Feature::VcsRead,
             Feature::McpMutation,
             Feature::FormGet,
+            Feature::ServiceReload,
+            Feature::ServiceRestart,
         ];
         assert_eq!(listed.len(), super::FEATURES.len());
         for feature in listed {

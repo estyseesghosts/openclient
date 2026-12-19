@@ -777,6 +777,23 @@ impl OpenCodeClient {
         self.send_json(request).await
     }
 
+    /// Asks the server to shut down and rebuild every loaded location.
+    ///
+    /// The server re-reads its configuration in place; this is not a
+    /// reconnect and the connection stays valid. Pending permissions and
+    /// forms are cancelled, and running sessions continue at their next
+    /// step boundary. The call succeeds only once the replacements settle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the request cannot be built, the
+    /// transport fails or times out, or the server returns a non-success
+    /// status.
+    pub async fn reload_location(&self) -> Result<(), TransportError> {
+        let request = self.request("location.reload", &[], &[])?;
+        self.send_empty(request).await
+    }
+
     /// Moves a captured session to an explicitly validated directory.
     ///
     /// The delivery boundary is sent only when the caller selected one. This

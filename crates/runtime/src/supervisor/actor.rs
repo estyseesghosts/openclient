@@ -783,6 +783,12 @@ impl Actor {
                 self.connection.spec = spec;
                 self.connect(inputs).await;
             }
+            ServerCommand::ReloadService { completion } => {
+                self.service_operation(harness_api::ServiceOperation::Reload, completion);
+            }
+            ServerCommand::RestartService { completion } => {
+                self.service_operation(harness_api::ServiceOperation::Restart, completion);
+            }
             ServerCommand::Refresh { filter } => {
                 self.sessions.refresh_filter = filter;
                 self.refresh(inputs).await;
@@ -1334,6 +1340,15 @@ impl Actor {
             Completion::RemoveShell { completion, result } => {
                 // The requester may have stopped waiting; a lost reply is not an error.
                 drop(completion.send(result.map_err(|error| error.message)));
+            }
+            Completion::Service {
+                epoch,
+                operation,
+                completion,
+                result,
+            } => {
+                self.complete_service(epoch, operation, completion, result, inputs)
+                    .await;
             }
             Completion::UsageLimits { completion, result } => {
                 // The requester may have stopped waiting; a lost reply is not an error.

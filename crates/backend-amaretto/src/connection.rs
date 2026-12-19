@@ -2445,6 +2445,9 @@ impl Connection for AmarettoConnection {
         if matches!(feature, Feature::McpMutation | Feature::FormGet) {
             return false;
         }
+        // ServiceReload and ServiceRestart stay false: the daemon protocol
+        // documents no configuration reload or restart route, and the
+        // daemon is an external process this client does not own.
         matches!(
             feature,
             Feature::Models

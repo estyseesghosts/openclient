@@ -216,6 +216,38 @@ impl ServerHandle {
         self.send(ServerCommand::ReplaceConnection { spec }).await
     }
 
+    /// Asks the running backend service to re-read its configuration.
+    ///
+    /// This does not reconnect. The connection generation is unchanged, and a
+    /// backend without a documented reload route refuses with its reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops
+    /// before it accepts the command or before it replies.
+    pub async fn reload_service(&self) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::ReloadService { completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
+    /// Stops and starts the backend service with the same configuration.
+    ///
+    /// Only a service whose process this client owns can restart. An attached
+    /// server is refused with its reason; reconnecting is a separate call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SupervisorStopped`] if the supervisor stops
+    /// before it accepts the command or before it replies.
+    pub async fn restart_service(&self) -> Result<CommandOutcome, RuntimeError> {
+        let (completion, outcome) = oneshot::channel();
+        self.send(ServerCommand::RestartService { completion })
+            .await?;
+        outcome.await.map_err(|_| RuntimeError::SupervisorStopped)
+    }
+
     /// Submits one prompt and waits for the server-proved outcome.
     ///
     /// This never retries. A dropped completion means the supervisor stopped

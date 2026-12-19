@@ -658,6 +658,23 @@ pub enum ServerCommand {
         /// New connection material from the local lifecycle manager.
         spec: crate::ConnectionSpec,
     },
+    /// Ask the running backend service to re-read its configuration.
+    ///
+    /// This is not a reconnect: the connection and its generation stay the
+    /// same. A backend without a documented reload route refuses instead of
+    /// redialling.
+    ReloadService {
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
+    /// Stop and start the backend service with the same configuration.
+    ///
+    /// Only a backend whose process this client owns can restart. An
+    /// attached server refuses; reconnecting is a separate operation.
+    RestartService {
+        /// Completion channel; a dropped receiver is harmless.
+        completion: oneshot::Sender<CommandOutcome>,
+    },
     /// Re-fetch the session list and pending interactions.
     Refresh {
         /// Filter applied to the session list. It replaces the filter of

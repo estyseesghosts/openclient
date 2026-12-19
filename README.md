@@ -53,6 +53,7 @@ their own repositories against a reviewed OpenClient revision.
 - [Server API](docs/opencode/server-api.md) and
   [capability matrix](docs/opencode/capability-matrix.md)
 - [Persistence](docs/redb.md) and [platform trust](docs/platform-api.md)
+- [Service reload and restart](docs/service-lifecycle.md)
 - [Testing](docs/testing.md)
 - [Compatibility](docs/compatibility.md): persistent data and established
   interface names

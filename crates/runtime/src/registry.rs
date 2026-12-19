@@ -397,6 +397,8 @@ fn command_target(command: &ServerCommand) -> Option<&OperationTarget> {
         | ServerCommand::SessionParent { .. }
         | ServerCommand::LoadCatalogs { .. }
         | ServerCommand::ReplaceConnection { .. }
+        | ServerCommand::ReloadService { .. }
+        | ServerCommand::RestartService { .. }
         | ServerCommand::FindFiles { .. }
         | ServerCommand::DefaultModel { .. }
         | ServerCommand::UsageLimits { .. }
@@ -459,6 +461,8 @@ fn command_session(command: &ServerCommand) -> Option<&SessionKey> {
         | ServerCommand::RunCommand { .. }
         | ServerCommand::CreateSession { .. }
         | ServerCommand::ReplaceConnection { .. }
+        | ServerCommand::ReloadService { .. }
+        | ServerCommand::RestartService { .. }
         | ServerCommand::FindFiles { .. }
         | ServerCommand::DefaultModel { .. }
         | ServerCommand::ReplyLocationForm { .. }

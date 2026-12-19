@@ -1141,6 +1141,11 @@ impl domain::InspectionBackend for CodexConnection {
 
 impl domain::Connection for CodexConnection {
     fn supports(&self, feature: Feature) -> bool {
+        // ServiceReload and ServiceRestart stay false: the app-server
+        // protocol documents no configuration reload or restart. A private
+        // stdio app-server is a child this client owns, but it is closed
+        // with its connection, and reconnecting is the separate operation
+        // that replaces it.
         if matches!(feature, Feature::Goals | Feature::NativeReview) {
             return self.live.get().is_some_and(|live| match feature {
                 Feature::Goals => live.native_goals,

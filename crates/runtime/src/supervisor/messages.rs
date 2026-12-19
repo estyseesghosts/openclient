@@ -90,6 +90,12 @@ pub(super) enum SessionMutationKind {
 /// issued under, so a late reply cannot apply to a replacement connection or
 /// another conversation.
 pub(super) enum Completion {
+    Service {
+        epoch: ConnectionEpoch,
+        operation: harness_api::ServiceOperation,
+        completion: oneshot::Sender<crate::commands::CommandOutcome>,
+        result: Result<(), BackendError>,
+    },
     UsageLimits {
         completion: oneshot::Sender<Result<Option<harness_api::UsageReport>, String>>,
         result: Result<Option<harness_api::UsageReport>, BackendError>,

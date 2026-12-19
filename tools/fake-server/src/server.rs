@@ -889,6 +889,8 @@ pub struct StateData {
     pub command_list_reads: usize,
     /// Whether the credential has been revoked for all subsequent requests.
     pub auth_revoked: bool,
+    /// Configuration reloads the server received.
+    pub location_reloads: usize,
     /// Query parameters of the last VCS read, in arrival order.
     pub vcs_last_query: Option<HashMap<String, String>>,
 }
@@ -1054,6 +1056,7 @@ impl FakeServer {
                 interrupted_sessions: Vec::new(),
                 session_reads: Vec::new(),
                 session_list_reads: 0,
+                location_reloads: 0,
                 compact_requests: 0,
                 generate_requests: 0,
                 job_cancels: 0,
@@ -1140,6 +1143,7 @@ fn router(state: FakeServerState, address: SocketAddr) -> Router {
         .route("/api/permission/request", get(list_location_permissions))
         .route("/api/permission/saved", get(list_saved_permissions))
         .route("/api/location", get(get_location))
+        .route("/api/location/reload", post(reload_location))
         .route("/api/worktree", get(list_worktrees_route))
         .route("/api/vcs", get(vcs_info_route))
         .route("/api/vcs/status", get(vcs_status_route))
@@ -2425,6 +2429,18 @@ async fn get_location(
         }
     }))
     .into_response()
+}
+
+async fn reload_location(
+    State((shared, _)): State<(FakeServerState, SocketAddr)>,
+    headers: HeaderMap,
+) -> Response {
+    let mut state = shared.lock().await;
+    if let Err(response) = authorize(&state, &headers).await {
+        return *response;
+    }
+    state.location_reloads += 1;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn list_worktrees_route(

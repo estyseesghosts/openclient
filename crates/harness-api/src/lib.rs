@@ -73,6 +73,8 @@ pub use backend::PromptPolicy;
 pub use backend::RewindBackend;
 pub use backend::RewindModel;
 pub use backend::RewindOptions;
+pub use backend::ServiceBackend;
+pub use backend::ServiceOperation;
 pub use backend::SessionBackend;
 pub use backend::SessionFilter;
 pub use backend::SessionFilterSupport;

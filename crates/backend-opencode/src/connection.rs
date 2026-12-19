@@ -807,6 +807,10 @@ impl domain::Connection for OpenCodeConnection {
         // Rewind. OpenCode reports no permission policy through this
         // contract, and its saved permission rules are read-only; the
         // policy default stays unsupported rather than guessing one.
+        // ServiceReload is the documented `location.reload` route. There
+        // is no documented restart: the server is an external process this
+        // client does not own, so ServiceRestart stays off rather than
+        // reconnecting under another name.
         match feature {
             domain::Feature::SessionEditing
             | domain::Feature::Fork
@@ -842,12 +846,14 @@ impl domain::Connection for OpenCodeConnection {
             | domain::Feature::Goals
             | domain::Feature::Projects
             | domain::Feature::Worktrees
-            | domain::Feature::PermissionRules => true,
+            | domain::Feature::PermissionRules
+            | domain::Feature::ServiceReload => true,
             domain::Feature::NativeReview
             | domain::Feature::PermissionPolicy
             | domain::Feature::PermissionPolicySet
             | domain::Feature::FileUndo
-            | domain::Feature::PermissionMode => false,
+            | domain::Feature::PermissionMode
+            | domain::Feature::ServiceRestart => false,
         }
     }
     fn management(&self) -> &dyn domain::ManagementBackend {
@@ -869,6 +875,9 @@ impl domain::Connection for OpenCodeConnection {
         self
     }
     fn inspection(&self) -> &dyn domain::InspectionBackend {
+        self
+    }
+    fn service(&self) -> &dyn domain::ServiceBackend {
         self
     }
     fn backgrounds_tools_after_steer(&self) -> bool {
@@ -1486,6 +1495,25 @@ impl domain::InspectionBackend for OpenCodeConnection {
         action: &'a domain::NativeGoalAction,
     ) -> Pending<'a, Option<domain::NativeGoal>> {
         Box::pin(goal_action::change(&self.client, target, action))
+    }
+}
+
+impl domain::ServiceBackend for OpenCodeConnection {
+    fn reload_service(&self) -> Pending<'_, ()> {
+        // The documented route rebuilds every loaded location and answers
+        // once the replacements settle. A failure is passed on unchanged;
+        // the caller never hears that a reload happened when it did not.
+        unit(Box::pin(self.client.reload_location()))
+    }
+
+    fn restart_service(&self) -> Pending<'_, ()> {
+        // The server is an external process. The pin documents no restart
+        // route, and reconnecting would only redial the same process.
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "service restart: OpenCode runs as an external server; restart it where it was started",
+            ))
+        })
     }
 }
 
