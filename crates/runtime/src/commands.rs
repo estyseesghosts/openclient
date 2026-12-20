@@ -1218,8 +1218,8 @@ pub enum ServerCommand {
         session: SessionKey,
         /// Exclusive sequence to start after; `None` starts at the beginning.
         after: Option<u64>,
-        /// Keep the stream open for live items after the stored ones.
-        follow: bool,
+        /// Stored tail or a stream that stays open for live items.
+        mode: harness_api::SessionLogMode,
         /// The pulled source, or why it is unavailable.
         completion: oneshot::Sender<Result<SessionLogHandle, String>>,
     },

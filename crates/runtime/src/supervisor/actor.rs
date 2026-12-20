@@ -974,9 +974,9 @@ impl Actor {
             ServerCommand::SessionLog {
                 session,
                 after,
-                follow,
+                mode,
                 completion,
-            } => self.session_log(session, after, follow, completion),
+            } => self.session_log(session, after, mode, completion),
             ServerCommand::ImportSession {
                 export,
                 location,

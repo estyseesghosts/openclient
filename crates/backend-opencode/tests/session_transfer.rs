@@ -13,6 +13,7 @@ use harness_api::ExportRedaction;
 use harness_api::ExportSource;
 use harness_api::Feature;
 use harness_api::InspectionBackend;
+use harness_api::SessionLogMode;
 use harness_api::StatsQuery;
 use harness_api::StatsToolDetail;
 use harness_api::StatsTools;
@@ -216,7 +217,7 @@ async fn log_items_keep_kind_sequence_and_unnamed_fields() {
 
     let mut log = connection
         .inspection()
-        .session_log(&key(server_id), Some(0), false)
+        .session_log(&key(server_id), Some(0), SessionLogMode::Snapshot)
         .await
         .expect("log");
     let first = log.next().await.expect("first").expect("item");

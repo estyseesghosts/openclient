@@ -1727,13 +1727,12 @@ impl domain::InspectionBackend for OpenCodeConnection {
         &'a self,
         session: &'a SessionKey,
         after: Option<u64>,
-        follow: bool,
+        mode: domain::SessionLogMode,
     ) -> Pending<'a, Box<dyn domain::SessionLogSource>> {
         Box::pin(async move {
-            let mode = if follow {
-                SessionLogMode::Follow
-            } else {
-                SessionLogMode::Snapshot
+            let mode = match mode {
+                domain::SessionLogMode::Snapshot => SessionLogMode::Snapshot,
+                domain::SessionLogMode::Follow => SessionLogMode::Follow,
             };
             let stream = self
                 .client

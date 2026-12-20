@@ -188,7 +188,7 @@ impl Actor {
         &mut self,
         session: SessionKey,
         after: Option<u64>,
-        follow: bool,
+        mode: harness_api::SessionLogMode,
         completion: oneshot::Sender<Result<crate::commands::SessionLogHandle, String>>,
     ) {
         if session.server() != self.config.server {
@@ -208,10 +208,7 @@ impl Actor {
         }
         let id = self.next_request();
         self.spawn_bulk_request(id, async move {
-            let result = client
-                .inspection()
-                .session_log(&session, after, follow)
-                .await;
+            let result = client.inspection().session_log(&session, after, mode).await;
             Completion::SessionLog { completion, result }
         });
     }

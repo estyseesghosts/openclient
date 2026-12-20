@@ -65,6 +65,7 @@ use crate::session_values::ShellRecord;
 use crate::transfer::ExportRedaction;
 use crate::transfer::SessionExport;
 use crate::transfer::SessionExportDocument;
+use crate::transfer::SessionLogMode;
 use crate::transfer::SessionLogSource;
 use crate::transfer::SessionStats;
 use crate::transfer::StatsQuery;
@@ -1273,12 +1274,13 @@ pub trait InspectionBackend: Send + Sync {
     /// Reads a session's durable event log.
     ///
     /// `after` is an exclusive sequence; `None` starts at the beginning.
-    /// `follow` keeps the stream open for live items after the stored ones.
+    /// The mode chooses the stored tail or a stream that stays open for live
+    /// items after it.
     fn session_log<'a>(
         &'a self,
         _session: &'a SessionKey,
         _after: Option<u64>,
-        _follow: bool,
+        _mode: SessionLogMode,
     ) -> Pending<'a, Box<dyn SessionLogSource>> {
         unsupported("session log")
     }
@@ -2523,7 +2525,7 @@ mod tests {
             .expect_err("no export");
         assert_eq!(export.kind, ErrorKind::Incompatible);
         let log = unsupported
-            .session_log(&session, None, false)
+            .session_log(&session, None, crate::SessionLogMode::Snapshot)
             .await
             .err()
             .expect("no log");

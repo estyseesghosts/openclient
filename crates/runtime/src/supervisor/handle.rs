@@ -802,8 +802,9 @@ impl ServerHandle {
     /// Opens one session's durable event log.
     ///
     /// The returned source is pulled by its owner. `after` is an exclusive
-    /// sequence and `follow` keeps the stream open past the stored items. A
-    /// failed pull is the server's own error; nothing is retried.
+    /// sequence and the mode chooses the stored tail or a stream that stays
+    /// open past it. A failed pull is the server's own error; nothing is
+    /// retried.
     ///
     /// # Errors
     ///
@@ -812,13 +813,13 @@ impl ServerHandle {
         &self,
         session: SessionKey,
         after: Option<u64>,
-        follow: bool,
+        mode: harness_api::SessionLogMode,
     ) -> Result<Result<crate::commands::SessionLogHandle, String>, RuntimeError> {
         let (completion, outcome) = oneshot::channel();
         self.send(ServerCommand::SessionLog {
             session,
             after,
-            follow,
+            mode,
             completion,
         })
         .await?;

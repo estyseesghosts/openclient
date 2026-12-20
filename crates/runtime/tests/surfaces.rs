@@ -25,6 +25,7 @@ use runtime::ConnectionStatus;
 use runtime::ServerHandle;
 use runtime::ServerSnapshot;
 use runtime::SessionImportSource;
+use runtime::SessionLogMode;
 use runtime::SessionMutationOutcome;
 use runtime::SupervisorConfig;
 use runtime::VcsReadOutcome;
@@ -206,7 +207,7 @@ async fn every_read_surface_answers_from_the_adapter() {
     assert_eq!(stats.range.from_ms, 10.0);
 
     let mut log = handle
-        .session_log(a.clone(), None, false)
+        .session_log(a.clone(), None, SessionLogMode::Snapshot)
         .await
         .expect("log")
         .expect("log supported");
@@ -398,7 +399,7 @@ async fn empty_answers_are_real_and_not_refusals() {
     assert_eq!(stats.prompts, 0);
 
     let mut log = handle
-        .session_log(a.clone(), None, false)
+        .session_log(a.clone(), None, SessionLogMode::Snapshot)
         .await
         .expect("log")
         .expect("log supported");
@@ -673,7 +674,7 @@ async fn unsupported(handle: &ServerHandle) {
     assert!(stats.is_err(), "a harness without stats refuses: {stats:?}");
 
     let log = handle
-        .session_log(shared.clone(), None, false)
+        .session_log(shared.clone(), None, SessionLogMode::Snapshot)
         .await
         .expect("log");
     assert!(log.is_err(), "a harness without a log refuses: {log:?}");

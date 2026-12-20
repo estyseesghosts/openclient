@@ -64,6 +64,7 @@ pub use harness_api::PlanStepStatus;
 pub use harness_api::PromptPolicy;
 pub use harness_api::RewindModel;
 pub use harness_api::SessionFilter;
+pub use harness_api::SessionLogMode;
 pub use harness_api::UsageAccount;
 pub use harness_api::UsageMeter;
 pub use harness_api::UsageReport;

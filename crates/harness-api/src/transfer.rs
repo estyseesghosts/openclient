@@ -285,6 +285,24 @@ pub struct SessionLogItem {
 pub type NextSessionLog<'a> =
     Pin<Box<dyn Future<Output = Option<Result<SessionLogItem, BackendError>>> + Send + 'a>>;
 
+/// How much of a session log to open.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SessionLogMode {
+    /// The stored log only, ending cleanly at its last item.
+    #[default]
+    Snapshot,
+    /// The stored log, then live items as they arrive.
+    Follow,
+}
+
+impl SessionLogMode {
+    /// Whether the stream stays open for live items after the stored ones.
+    #[must_use]
+    pub const fn follows(self) -> bool {
+        matches!(self, Self::Follow)
+    }
+}
+
 /// A live session log subscription.
 ///
 /// This is intentionally pull-based: the owner drains it so a slow consumer
