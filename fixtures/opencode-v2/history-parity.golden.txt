@@ -165,13 +165,13 @@ row 11111111-1111-4111-8111-111111111111:ses_parity:msg_15/compaction message=So
   diffs=[]
   inspect=None
 row 11111111-1111-4111-8111-111111111111:ses_parity:msg_16/compaction message=Some("msg_16") kind=Compaction status=Marker heading="Context compacted"
-  body="completed"
+  body="Context compacted"
   full=true truncated=false shell=None model=None
   created=None duration=None exit=None end=None
   diffs=[]
   inspect=None
 row 11111111-1111-4111-8111-111111111111:ses_parity:msg_17/compaction message=Some("msg_17") kind=Compaction status=Marker heading="Context compacted"
-  body="failed"
+  body="Context compaction failed · nope"
   full=true truncated=false shell=None model=None
   created=None duration=None exit=None end=None
   diffs=[]

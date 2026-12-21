@@ -701,6 +701,10 @@ pub fn decode_history_entry(
                 error: m.error.as_ref().map(error),
                 cost: m.cost,
                 usage: m.tokens.as_ref().map(usage),
+                tokens_before: None,
+                tokens_after: None,
+                restored: domain::CompactionRestored::default(),
+                interrupted: false,
                 extra: m
                     .extra
                     .into_iter()

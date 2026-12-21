@@ -518,6 +518,24 @@ fn derived_part_ids(
         .collect()
 }
 
+/// Counts of working context restored by a completed compaction.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CompactionRestored {
+    pub files: u32,
+    pub skills: u32,
+}
+
+impl CompactionRestored {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.files == 0 && self.skills == 0
+    }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Details of a native context compaction.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CompactionContent {
@@ -527,6 +545,18 @@ pub struct CompactionContent {
     pub error: Option<ContentError>,
     pub cost: Option<f64>,
     pub usage: Option<Usage>,
+    /// Context size before the compaction, in tokens, when the harness reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<u64>,
+    /// Estimated context size after the compaction, in tokens, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_after: Option<u64>,
+    /// Files and skills restored into the compacted context.
+    #[serde(default, skip_serializing_if = "CompactionRestored::is_empty")]
+    pub restored: CompactionRestored,
+    /// The compaction was interrupted before it could finish.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interrupted: bool,
     /// Harness fields with no typed home here, kept as provenance for an
     /// inspection view. No renderer reads this map, and no visible output may
     /// depend on it; a field that becomes visible needs a typed field instead.
@@ -1133,6 +1163,29 @@ mod tests {
 
     fn session() -> SessionKey {
         SessionKey::new(ServerId::new(), SessionId::try_new("same").unwrap())
+    }
+
+    #[test]
+    fn old_compaction_record_decodes_with_default_new_fields() {
+        let saved = serde_json::json!({
+            "Compaction": {
+                "status": "Completed",
+                "reason": "Manual",
+                "summary": null,
+                "error": null,
+                "cost": null,
+                "usage": null,
+                "extra": {}
+            }
+        });
+        let content: EntryContent = serde_json::from_value(saved).unwrap();
+        let EntryContent::Compaction(compaction) = content else {
+            panic!("expected a compaction entry");
+        };
+        assert_eq!(compaction.tokens_before, None);
+        assert_eq!(compaction.tokens_after, None);
+        assert_eq!(compaction.restored, CompactionRestored::default());
+        assert!(!compaction.interrupted);
     }
 
     #[test]

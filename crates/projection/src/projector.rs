@@ -646,13 +646,14 @@ fn project_message(
             items.push(row);
         }
         EntryContent::Compaction(compaction) => {
+            let body = compaction_row_text(compaction);
             let mut row = plain_item(
                 TranscriptItemId::entry(item, message, "compaction"),
                 entry,
                 ItemKind::Compaction,
-                fingerprint(&[compaction_status_word(compaction.status)]),
+                fingerprint(&[&body]),
                 "Context compacted".into(),
-                compaction_status_word(compaction.status).to_owned(),
+                body,
                 ItemStatus::Marker,
             );
             row.has_full_content = true;
@@ -1123,14 +1124,69 @@ fn bound(text: &str) -> (String, bool) {
     text_preview(text, INLINE_PREVIEW_CHARS)
 }
 
-/// The server's lifecycle word for one compaction. An unrecognised state is
-/// named as unknown rather than shown as finished.
-const fn compaction_status_word(status: CompactionStatus) -> &'static str {
-    match status {
-        CompactionStatus::Running => "running",
-        CompactionStatus::Completed => "completed",
-        CompactionStatus::Failed => "failed",
-        CompactionStatus::Unknown => "unknown",
+/// The one-line text for a compaction row. Running and unknown keep the
+/// server's lifecycle word; a settled outcome reports what happened.
+fn compaction_row_text(compaction: &harness_api::CompactionContent) -> String {
+    match compaction.status {
+        CompactionStatus::Running => "running".to_owned(),
+        CompactionStatus::Unknown => "unknown".to_owned(),
+        CompactionStatus::Completed => {
+            let mut text = match (compaction.tokens_before, compaction.tokens_after) {
+                (Some(before), Some(after)) => format!(
+                    "Context compacted · {} → {} tokens",
+                    compaction_tokens(before),
+                    compaction_tokens(after)
+                ),
+                (Some(before), None) => format!(
+                    "Context compacted · from {} tokens",
+                    compaction_tokens(before)
+                ),
+                (None, _) => "Context compacted".to_owned(),
+            };
+            let restored = &compaction.restored;
+            if !restored.is_empty() {
+                let mut parts = Vec::new();
+                if restored.files > 0 {
+                    parts.push(count_label(restored.files, "file"));
+                }
+                if restored.skills > 0 {
+                    parts.push(count_label(restored.skills, "skill"));
+                }
+                text.push_str(" · restored ");
+                text.push_str(&parts.join(", "));
+            }
+            text
+        }
+        CompactionStatus::Failed if compaction.interrupted => {
+            "Context compaction interrupted · context unchanged".to_owned()
+        }
+        CompactionStatus::Failed => match compaction
+            .error
+            .as_ref()
+            .map(|error| error.message.as_str())
+            .filter(|message| !message.is_empty())
+        {
+            Some(message) => format!("Context compaction failed · {message}"),
+            None => "Context compaction failed".to_owned(),
+        },
+    }
+}
+
+/// Context sizes below one thousand read as plain token counts; larger sizes
+/// round to the nearest thousand, matching how people read a context budget.
+fn compaction_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else {
+        format!("{}k", tokens.saturating_add(500) / 1_000)
+    }
+}
+
+fn count_label(count: u32, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
     }
 }
 
@@ -2326,6 +2382,287 @@ mod tests {
         let mut items = Vec::new();
         project_message(&session, &entry, &mut items);
         items
+    }
+
+    fn project_compaction(
+        status: CompactionStatus,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+        restored: harness_api::CompactionRestored,
+        interrupted: bool,
+        message: Option<&str>,
+    ) -> TranscriptItem {
+        let content = EntryContent::Compaction(Box::new(harness_api::CompactionContent {
+            status,
+            reason: harness_api::CompactionReason::Manual,
+            summary: None,
+            error: message.map(|message| harness_api::ContentError {
+                kind: "compaction".into(),
+                message: message.into(),
+                status: None,
+                response_body: None,
+                retry_after_ms: None,
+            }),
+            cost: None,
+            usage: None,
+            tokens_before,
+            tokens_after,
+            restored,
+            interrupted,
+            extra: std::collections::BTreeMap::new(),
+        }));
+        let mut items = project_entry(content);
+        assert_eq!(items.len(), 1);
+        items.remove(0)
+    }
+
+    #[test]
+    fn compaction_completed_with_sizes_and_restored_counts_reads_as_one_line() {
+        let row = project_compaction(
+            CompactionStatus::Completed,
+            Some(106_000),
+            Some(9_000),
+            harness_api::CompactionRestored {
+                files: 5,
+                skills: 3,
+            },
+            false,
+            None,
+        );
+        assert_eq!(row.heading, "Context compacted");
+        assert_eq!(
+            row.body,
+            "Context compacted · 106k → 9k tokens · restored 5 files, 3 skills"
+        );
+    }
+
+    #[test]
+    fn compaction_completed_with_only_before_size_reads_from_tokens() {
+        let row = project_compaction(
+            CompactionStatus::Completed,
+            Some(106_000),
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            None,
+        );
+        assert_eq!(row.body, "Context compacted · from 106k tokens");
+    }
+
+    #[test]
+    fn compaction_completed_without_sizes_reads_plainly() {
+        let row = project_compaction(
+            CompactionStatus::Completed,
+            None,
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            None,
+        );
+        assert_eq!(row.body, "Context compacted");
+    }
+
+    #[test]
+    fn compaction_completed_rounds_sizes_at_thousand_token_boundaries() {
+        for (tokens, expected) in [
+            (999, "Context compacted · 999 → 999 tokens"),
+            (1_000, "Context compacted · 1k → 1k tokens"),
+            (1_499, "Context compacted · 1k → 1k tokens"),
+            (1_500, "Context compacted · 2k → 2k tokens"),
+        ] {
+            let row = project_compaction(
+                CompactionStatus::Completed,
+                Some(tokens),
+                Some(tokens),
+                harness_api::CompactionRestored::default(),
+                false,
+                None,
+            );
+            assert_eq!(row.body, expected, "tokens {tokens}");
+        }
+    }
+
+    #[test]
+    fn compaction_restored_uses_singular_for_one_and_omits_zero_counts() {
+        let one_file = project_compaction(
+            CompactionStatus::Completed,
+            Some(1_000),
+            Some(999),
+            harness_api::CompactionRestored {
+                files: 1,
+                skills: 0,
+            },
+            false,
+            None,
+        );
+        assert_eq!(
+            one_file.body,
+            "Context compacted · 1k → 999 tokens · restored 1 file"
+        );
+        let one_skill = project_compaction(
+            CompactionStatus::Completed,
+            None,
+            None,
+            harness_api::CompactionRestored {
+                files: 0,
+                skills: 1,
+            },
+            false,
+            None,
+        );
+        assert_eq!(one_skill.body, "Context compacted · restored 1 skill");
+        let none = project_compaction(
+            CompactionStatus::Completed,
+            None,
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            None,
+        );
+        assert_eq!(none.body, "Context compacted");
+    }
+
+    #[test]
+    fn compaction_failed_reads_reason_and_interruption() {
+        let with_message = project_compaction(
+            CompactionStatus::Failed,
+            None,
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            Some("the summary request was cut off"),
+        );
+        assert_eq!(
+            with_message.body,
+            "Context compaction failed · the summary request was cut off"
+        );
+        let without_message = project_compaction(
+            CompactionStatus::Failed,
+            None,
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            None,
+        );
+        assert_eq!(without_message.body, "Context compaction failed");
+        let interrupted = project_compaction(
+            CompactionStatus::Failed,
+            None,
+            None,
+            harness_api::CompactionRestored::default(),
+            true,
+            Some("cancelled"),
+        );
+        assert_eq!(
+            interrupted.body,
+            "Context compaction interrupted · context unchanged"
+        );
+    }
+
+    #[test]
+    fn compaction_running_and_unknown_keep_their_existing_words() {
+        let running = project_compaction(
+            CompactionStatus::Running,
+            Some(106_000),
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            None,
+        );
+        assert_eq!(running.body, "running");
+        let unknown = project_compaction(
+            CompactionStatus::Unknown,
+            None,
+            None,
+            harness_api::CompactionRestored::default(),
+            false,
+            None,
+        );
+        assert_eq!(unknown.body, "unknown");
+    }
+
+    #[test]
+    fn compaction_fingerprint_covers_every_visible_value() {
+        let base = project_compaction(
+            CompactionStatus::Completed,
+            Some(106_000),
+            Some(9_000),
+            harness_api::CompactionRestored {
+                files: 5,
+                skills: 3,
+            },
+            false,
+            None,
+        );
+        let variants = [
+            project_compaction(
+                CompactionStatus::Failed,
+                Some(106_000),
+                Some(9_000),
+                harness_api::CompactionRestored {
+                    files: 5,
+                    skills: 3,
+                },
+                false,
+                None,
+            ),
+            project_compaction(
+                CompactionStatus::Completed,
+                Some(107_000),
+                Some(9_000),
+                harness_api::CompactionRestored {
+                    files: 5,
+                    skills: 3,
+                },
+                false,
+                None,
+            ),
+            project_compaction(
+                CompactionStatus::Completed,
+                Some(106_000),
+                Some(10_000),
+                harness_api::CompactionRestored {
+                    files: 5,
+                    skills: 3,
+                },
+                false,
+                None,
+            ),
+            project_compaction(
+                CompactionStatus::Completed,
+                Some(106_000),
+                Some(9_000),
+                harness_api::CompactionRestored {
+                    files: 6,
+                    skills: 3,
+                },
+                false,
+                None,
+            ),
+            project_compaction(
+                CompactionStatus::Completed,
+                Some(106_000),
+                Some(9_000),
+                harness_api::CompactionRestored {
+                    files: 5,
+                    skills: 4,
+                },
+                false,
+                None,
+            ),
+            project_compaction(
+                CompactionStatus::Failed,
+                None,
+                None,
+                harness_api::CompactionRestored::default(),
+                true,
+                Some("cancelled"),
+            ),
+        ];
+        for variant in &variants {
+            assert_ne!(variant.body, base.body);
+            assert_ne!(variant.content_rev, base.content_rev);
+        }
     }
 
     #[test]

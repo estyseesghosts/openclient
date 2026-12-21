@@ -1588,6 +1588,10 @@ impl<'a> Projector<'a> {
                         error: None,
                         cost: None,
                         usage: Some(usage(&payload.usage)),
+                        tokens_before: None,
+                        tokens_after: None,
+                        restored: harness_api::CompactionRestored::default(),
+                        interrupted: false,
                         extra,
                     })),
                 );
