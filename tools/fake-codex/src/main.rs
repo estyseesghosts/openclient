@@ -157,6 +157,22 @@ fn send(message: &Value) {
     }
 }
 
+/// Appends one received message to `FAKE_CODEX_METHOD_LOG`, when set, so a
+/// test can assert on every method a connection sent.
+fn record_method(method: &str, params: &Value) {
+    let Some(path) = std::env::var_os("FAKE_CODEX_METHOD_LOG") else {
+        return;
+    };
+    let line = json!({ "method": method, "params": params });
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        drop(writeln!(file, "{line}"));
+    }
+}
+
 fn notify(method: &str, params: &Value) {
     send(&json!({ "method": method, "params": params }));
 }
@@ -933,6 +949,10 @@ fn main() {
         let Some(message) = parse_line(&bytes) else {
             continue;
         };
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            record_method(method, &params);
+        }
         let id = message.get("id").cloned();
         match (message.get("method").and_then(Value::as_str), id) {
             (Some(method), Some(id)) => {

@@ -599,9 +599,12 @@ async fn an_unverified_release_attaches_after_essentials_with_probed_capabilitie
     let mut fixture = session_with_environment(&[("FAKE_CODEX_VERSION", "0.180.0")]).await;
     assert_eq!(fixture.connection.info().await.unwrap().version, "0.180.0");
     assert!(fixture.connection.supports(harness_api::Feature::Goals));
-    assert!(fixture
-        .connection
-        .supports(harness_api::Feature::NativeReview));
+    assert!(
+        !fixture
+            .connection
+            .supports(harness_api::Feature::NativeReview),
+        "an unknown release cannot prove a review probe is free of effects"
+    );
 
     fixture.send("hello 0.180").await;
     let events = fixture.idle().await;
@@ -629,9 +632,56 @@ async fn an_unverified_release_without_the_optional_contracts_keeps_them_off() {
     ])
     .await;
     assert!(!malformed.connection.supports(harness_api::Feature::Goals));
-    assert!(malformed
+    assert!(!malformed
         .connection
         .supports(harness_api::Feature::NativeReview));
+}
+
+#[tokio::test]
+async fn connecting_to_an_unknown_release_sends_no_effectful_method() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let log = directory.path().join("methods.jsonl");
+    let (_, connection) = connect(&[
+        ("FAKE_CODEX_VERSION", "0.180.0"),
+        ("FAKE_CODEX_EXISTING_TURN", "1"),
+        ("FAKE_CODEX_METHOD_LOG", log.to_str().expect("utf-8 path")),
+    ]);
+    assert_eq!(connection.info().await.unwrap().version, "0.180.0");
+    assert!(!connection.supports(harness_api::Feature::NativeReview));
+
+    let contents = std::fs::read_to_string(&log).expect("the fake recorded its methods");
+    let received: Vec<serde_json::Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one recorded message"))
+        .collect();
+    let methods: Vec<&str> = received
+        .iter()
+        .filter_map(|message| message["method"].as_str())
+        .collect();
+    for method in &methods {
+        assert!(
+            matches!(
+                *method,
+                "initialize"
+                    | "initialized"
+                    | "account/read"
+                    | "thread/list"
+                    | "thread/goal/get"
+                    | "skills/list"
+            ),
+            "connecting sent an effectful method {method}: {contents}"
+        );
+    }
+    assert!(
+        !methods.contains(&"review/start"),
+        "connecting must not probe review/start: {contents}"
+    );
+    for required in ["initialize", "account/read", "thread/list", "skills/list"] {
+        assert!(
+            methods.contains(&required),
+            "the fake did not receive {required}: {contents}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -20,11 +20,6 @@ struct ReviewStart {
     turn: Turn,
 }
 
-/// Whether a `review/start` answer has the shape this adapter reads.
-pub(crate) fn decodes_review_start(value: &serde_json::Value) -> bool {
-    serde_json::from_value::<ReviewStart>(value.clone()).is_ok()
-}
-
 impl CodexConnection {
     pub(crate) async fn start_native_review(
         &self,

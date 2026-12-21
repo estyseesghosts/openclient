@@ -183,11 +183,12 @@ pub(crate) async fn start(
             profile.mcp_inventory,
             profile.native_skills,
         ),
-        // No probe resolves the MCP inventory for an unverified release, so
-        // it stays off there rather than being assumed present.
+        // No probe resolves the MCP inventory or native review for an
+        // unverified release, so both stay off there rather than being
+        // assumed present. A review probe cannot be shown free of effects.
         None => {
-            let (goals, review, skills) = probed(&rpc, &threads).await;
-            (goals, review, false, skills)
+            let (goals, skills) = probed(&rpc, &threads).await;
+            (goals, false, false, skills)
         }
     };
     // If another caller set the cell first, the value already stored stays.
@@ -230,7 +231,7 @@ fn essential(error: BackendError, version: &str, expectation: &str) -> BackendEr
 ///
 /// An answer that exists but cannot be read leaves the feature off: a
 /// capability is enabled only on evidence, never by optimism.
-async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool, bool) {
+async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool) {
     let thread = threads
         .data
         .first()
@@ -242,19 +243,9 @@ async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool, b
         Ok(answer) => crate::goals::decodes_goal_read(&answer),
         Err(error) => answered(&error),
     };
-    // An empty target fails parameter validation before a review can start,
-    // so this invocation is harmless even though review/start is effectful.
-    let review = match rpc
-        .call(
-            "review/start",
-            json!({ "threadId": thread, "delivery": "inline", "target": {} }),
-            BUDGET,
-        )
-        .await
-    {
-        Ok(answer) => crate::review::decodes_review_start(&answer),
-        Err(error) => answered(&error),
-    };
+    // `review/start` is effectful and starts a paid turn. No argument has been
+    // shown to make an unknown release refuse it before that effect, so it is
+    // never probed and native review stays off for an unverified release.
     // The listing is a read, so probing it has no side effect. Configuration
     // writes and extra roots share this release surface and are advertised
     // with it, never separately guessed.
@@ -262,7 +253,7 @@ async fn probed(rpc: &Rpc, threads: &wire::Page<wire::Thread>) -> (bool, bool, b
         Ok(answer) => serde_json::from_value::<crate::wire::SkillsListResponse>(answer).is_ok(),
         Err(error) => answered(&error),
     };
-    (goals, review, skills)
+    (goals, skills)
 }
 
 /// Whether a probe error still proves the method exists. Only a method-not-
