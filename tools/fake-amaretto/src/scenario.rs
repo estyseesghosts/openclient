@@ -163,6 +163,7 @@ impl SessionScenario {
             state: SessionState {
                 core: CorePresence::Ready,
                 turn: TurnState::Idle,
+                compacting: false,
             },
             status: None,
             commands: Vec::new(),

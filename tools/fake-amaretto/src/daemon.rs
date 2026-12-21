@@ -1346,6 +1346,7 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         state: SessionState {
             core: CorePresence::Ready,
             turn: TurnState::Idle,
+            compacting: false,
         },
         status: None,
         commands: Vec::new(),
@@ -1471,6 +1472,7 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
             // normalises to idle; awaiting-anything with no prompt
             // would refuse delete/archive forever.
             turn: TurnState::Idle,
+            compacting: false,
         },
         status,
         commands,
@@ -2063,6 +2065,7 @@ fn handle_input(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text: 
     let running = SessionState {
         core: CorePresence::Ready,
         turn: TurnState::Running,
+        compacting: false,
     };
     broadcast_to(&senders, &state_notif(sid, running));
     for event in &events {
@@ -2072,6 +2075,7 @@ fn handle_input(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text: 
         let idle = SessionState {
             core: CorePresence::Ready,
             turn: TurnState::Idle,
+            compacting: false,
         };
         broadcast_to(&senders, &state_notif(sid, idle));
     }
@@ -2102,6 +2106,7 @@ fn handle_command(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text
                 focus: None,
                 rehydration: Vec::new(),
                 tokens_before_est: 0,
+                tokens_after_est: None,
                 provider: "fake".to_owned(),
                 model: "test-model".to_owned(),
                 usage: Usage::default(),
@@ -2250,6 +2255,7 @@ fn handle_interrupt(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
         let idle = SessionState {
             core: CorePresence::Ready,
             turn: TurnState::Idle,
+            compacting: false,
         };
         broadcast_to(&senders, &state_notif(sid, idle));
     }

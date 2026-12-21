@@ -257,6 +257,7 @@ fn attach_res(
         state: SessionState {
             core: CorePresence::Ready,
             turn,
+            compacting: false,
         },
         status: None,
         commands,

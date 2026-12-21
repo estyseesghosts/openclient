@@ -837,12 +837,14 @@ fn subagent_scenario() -> Scenario {
         .state(SessionState {
             core: CorePresence::Ready,
             turn: TurnState::Running,
+            compacting: false,
         })
         .active_turn("t-run");
     let cancel = SessionScenario::new(child_meta(CANCEL, "scan the cache"))
         .state(SessionState {
             core: CorePresence::Ready,
             turn: TurnState::Running,
+            compacting: false,
         })
         .active_turn("t-cancel");
     let done = SessionScenario::new(child_meta(DONE, "summarize the log"))
@@ -964,6 +966,7 @@ async fn a_running_child_that_finishes_is_relisted_as_completed() {
         SessionState {
             core: CorePresence::Ready,
             turn: TurnState::Idle,
+            compacting: false,
         },
     );
     let second = jobs.list(&session).await.expect("relist");

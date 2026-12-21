@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use amaretto_proto::client::ViewFrame;
 use amaretto_proto::events::AssistantMessagePayload;
 use amaretto_proto::events::CheckpointPayload;
+use amaretto_proto::events::CompactionFailedPayload;
 use amaretto_proto::events::CompactionPayload;
 use amaretto_proto::events::ConfigChangedPayload;
 use amaretto_proto::events::Event;
@@ -981,6 +982,42 @@ fn suppressed_seqs(events: &[Event]) -> HashSet<i64> {
     suppressed
 }
 
+fn compaction_failed_entry(
+    session: &SessionKey,
+    event: &Event,
+    payload: &CompactionFailedPayload,
+) -> ConversationEntry {
+    let reason = match payload.reason.as_str() {
+        "auto" => CompactionReason::Auto,
+        "manual" => CompactionReason::Manual,
+        _ => CompactionReason::Unknown,
+    };
+    entry(
+        session,
+        &format!("compaction-{}", event.seq),
+        event,
+        EntryContent::Compaction(Box::new(CompactionContent {
+            status: CompactionStatus::Failed,
+            reason,
+            summary: None,
+            error: Some(ContentError {
+                kind: "compaction_failed".to_owned(),
+                message: payload.detail.clone(),
+                status: None,
+                response_body: None,
+                retry_after_ms: None,
+            }),
+            cost: None,
+            usage: None,
+            tokens_before: None,
+            tokens_after: None,
+            restored: harness_api::CompactionRestored::default(),
+            interrupted: payload.outcome == "interrupted",
+            extra: BTreeMap::new(),
+        })),
+    )
+}
+
 /// Batch projector over one session's committed events.
 struct Projector<'a> {
     session: &'a SessionKey,
@@ -1577,6 +1614,16 @@ impl<'a> Projector<'a> {
                         .join("\n\n");
                     extra.insert("rehydration".to_owned(), DataValue::Text(text));
                 }
+                let files = payload
+                    .rehydration
+                    .iter()
+                    .filter(|item| matches!(item.kind.as_str(), "file" | "file_ref"))
+                    .count();
+                let skills = payload
+                    .rehydration
+                    .iter()
+                    .filter(|item| item.kind == "skill")
+                    .count();
                 let entry = entry(
                     self.session,
                     &format!("compaction-{}", event.seq),
@@ -1588,13 +1635,26 @@ impl<'a> Projector<'a> {
                         error: None,
                         cost: None,
                         usage: Some(usage(&payload.usage)),
-                        tokens_before: None,
-                        tokens_after: None,
-                        restored: harness_api::CompactionRestored::default(),
+                        tokens_before: u64::try_from(payload.tokens_before_est).ok(),
+                        tokens_after: payload
+                            .tokens_after_est
+                            .and_then(|tokens| u64::try_from(tokens).ok()),
+                        restored: harness_api::CompactionRestored {
+                            files: u32::try_from(files).unwrap_or(u32::MAX),
+                            skills: u32::try_from(skills).unwrap_or(u32::MAX),
+                        },
                         interrupted: false,
                         extra,
                     })),
                 );
+                self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
+            }
+            amaretto_proto::events::COMPACTION_FAILED => {
+                let Some(payload) = payload_of::<CompactionFailedPayload>(event) else {
+                    self.diagnostic(event, "compaction-failed", "");
+                    return;
+                };
+                let entry = compaction_failed_entry(self.session, event, &payload);
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
             }
             amaretto_proto::events::APPROVAL_REQUESTED => {
@@ -3018,6 +3078,22 @@ impl LiveTranslator {
                     _ => plain(ServerChange::Other),
                 }
             }
+            amaretto_proto::events::COMPACTION_FAILED => {
+                let Some(payload) = payload_of::<CompactionFailedPayload>(event) else {
+                    return plain(ServerChange::Undecodable(event.kind.clone()));
+                };
+                let reason = payload.detail.clone();
+                let entry = compaction_failed_entry(session, event, &payload);
+                checked_server_event(
+                    created,
+                    ServerChange::CompactionFailed {
+                        session: sid,
+                        reason,
+                        input: None,
+                    },
+                    Some(self.entry_update(session, event, entry)),
+                )
+            }
             // A child session's spawn and end are the same kind of
             // re-read hint an OpenCode tool call or finish gives: the
             // parent's job list gains or settles the child on the next
@@ -3645,6 +3721,7 @@ mod tests {
                 focus: None,
                 rehydration: Vec::new(),
                 tokens_before_est: 900,
+                tokens_after_est: None,
                 provider: "p".to_owned(),
                 model: "m".to_owned(),
                 usage: ProtoUsage::default(),
@@ -4598,6 +4675,258 @@ mod tests {
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+-01:00"), None);
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+-5:00"), None);
         assert_eq!(parse_ts_ms("2026-01-01T00:00:00+01:-30"), None);
+    }
+    fn compaction_content(event: &Event) -> CompactionContent {
+        let key = session();
+        let records = decode_events(&key, std::slice::from_ref(event));
+        records
+            .into_iter()
+            .find_map(|record| match record.record {
+                HistoryRecord::Entry(entry) => match entry.content {
+                    EntryContent::Compaction(content) => Some(*content),
+                    _ => None,
+                },
+                HistoryRecord::Diagnostic(_) => None,
+            })
+            .expect("compaction entry")
+    }
+
+    fn rehydration(kind: &str) -> amaretto_proto::events::RehydrationEntry {
+        amaretto_proto::events::RehydrationEntry {
+            kind: kind.to_owned(),
+            title: kind.to_owned(),
+            text: kind.to_owned(),
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn compaction_payload_fills_sizes_and_restored_counts() {
+        let event = event(
+            1,
+            amaretto_proto::events::COMPACTION,
+            CompactionPayload {
+                v: Some(2),
+                mode: Some("full".to_owned()),
+                range: None,
+                summary: "summary".to_owned(),
+                cut_seq: None,
+                focus: None,
+                rehydration: vec![
+                    rehydration("file"),
+                    rehydration("file_ref"),
+                    rehydration("skill"),
+                    rehydration("skill"),
+                    rehydration("git_status"),
+                    rehydration("note"),
+                ],
+                tokens_before_est: 106_000,
+                tokens_after_est: Some(9_000),
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                usage: ProtoUsage::default(),
+            },
+        );
+        let content = compaction_content(&event);
+        assert_eq!(content.tokens_before, Some(106_000));
+        assert_eq!(content.tokens_after, Some(9_000));
+        assert_eq!(
+            content.restored,
+            harness_api::CompactionRestored {
+                files: 2,
+                skills: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn old_compaction_payload_without_tokens_after_est_still_projects_sizes() {
+        let old = Event {
+            seq: 1,
+            ts: "2026-01-01T00:00:00.000Z".to_owned(),
+            kind: amaretto_proto::events::COMPACTION.to_owned(),
+            payload: serde_json::json!({
+                "summary": "old",
+                "cut_seq": 1,
+                "tokens_before_est": 12_345,
+                "provider": "p",
+                "model": "m",
+                "usage": {}
+            }),
+        };
+        let content = compaction_content(&old);
+        assert_eq!(content.tokens_before, Some(12_345));
+        assert_eq!(content.tokens_after, None);
+        assert_eq!(content.restored, harness_api::CompactionRestored::default());
+    }
+
+    #[test]
+    fn negative_compaction_sizes_become_none() {
+        let payload = |tokens_before_est, tokens_after_est| {
+            event(
+                1,
+                amaretto_proto::events::COMPACTION,
+                CompactionPayload {
+                    v: Some(2),
+                    mode: None,
+                    range: None,
+                    summary: "s".to_owned(),
+                    cut_seq: None,
+                    focus: None,
+                    rehydration: Vec::new(),
+                    tokens_before_est,
+                    tokens_after_est,
+                    provider: "p".to_owned(),
+                    model: "m".to_owned(),
+                    usage: ProtoUsage::default(),
+                },
+            )
+        };
+        let both = compaction_content(&payload(-1, Some(-2)));
+        assert_eq!(both.tokens_before, None);
+        assert_eq!(both.tokens_after, None);
+        let before = compaction_content(&payload(500, Some(-2)));
+        assert_eq!(before.tokens_before, Some(500));
+        assert_eq!(before.tokens_after, None);
+    }
+
+    #[test]
+    fn compaction_failed_projects_failed_and_interrupted_rows_without_suppressing() {
+        let key = session();
+        let user = |seq: i64, text: &str| {
+            event(
+                seq,
+                amaretto_proto::events::USER_MESSAGE,
+                UserMessagePayload {
+                    content: vec![IrBlock::Text {
+                        text: text.to_owned(),
+                    }],
+                    steer: false,
+                },
+            )
+        };
+        let events = vec![
+            user(1, "keep before"),
+            event(
+                2,
+                amaretto_proto::events::COMPACTION_FAILED,
+                amaretto_proto::events::CompactionFailedPayload {
+                    v: 1,
+                    reason: "manual".to_owned(),
+                    outcome: "failed".to_owned(),
+                    detail: "the summary request was cut off".to_owned(),
+                },
+            ),
+            event(
+                3,
+                amaretto_proto::events::COMPACTION_FAILED,
+                amaretto_proto::events::CompactionFailedPayload {
+                    v: 1,
+                    reason: "auto".to_owned(),
+                    outcome: "interrupted".to_owned(),
+                    detail: "the session core exited".to_owned(),
+                },
+            ),
+            user(4, "keep after"),
+        ];
+        let records = decode_events(&key, &events);
+        let mut compactions = Vec::new();
+        let mut users = Vec::new();
+        for record in records {
+            let HistoryRecord::Entry(entry) = record.record else {
+                panic!("unexpected diagnostic")
+            };
+            match entry.content {
+                EntryContent::Compaction(content) => compactions.push(*content),
+                EntryContent::User { text, .. } => users.push(text),
+                other => panic!("unexpected entry: {other:?}"),
+            }
+        }
+        assert_eq!(users, vec!["keep before", "keep after"]);
+        assert_eq!(compactions.len(), 2);
+        assert_eq!(compactions[0].status, CompactionStatus::Failed);
+        assert_eq!(compactions[0].reason, CompactionReason::Manual);
+        assert!(!compactions[0].interrupted);
+        assert_eq!(
+            compactions[0]
+                .error
+                .as_ref()
+                .map(|error| error.message.as_str()),
+            Some("the summary request was cut off")
+        );
+        assert_eq!(compactions[1].status, CompactionStatus::Failed);
+        assert_eq!(compactions[1].reason, CompactionReason::Auto);
+        assert!(compactions[1].interrupted);
+        assert_eq!(
+            compactions[1]
+                .error
+                .as_ref()
+                .map(|error| error.message.as_str()),
+            Some("the session core exited")
+        );
+    }
+
+    #[test]
+    fn compaction_failed_live_frame_and_durable_event_make_one_row_and_one_failed_change() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let live = translator.translate_live(
+            &key,
+            LiveFrame::CompactionFailed {
+                reason: "the summary request was cut off".to_owned(),
+            },
+        );
+        assert_eq!(
+            live.change,
+            ServerChange::CompactionFailed {
+                session: key.session().clone(),
+                reason: "the summary request was cut off".to_owned(),
+                input: None,
+            }
+        );
+        assert!(
+            live.content.is_none(),
+            "the live frame has no durable row of its own"
+        );
+
+        let durable = translator.translate(
+            &key,
+            &event(
+                5,
+                amaretto_proto::events::COMPACTION_FAILED,
+                amaretto_proto::events::CompactionFailedPayload {
+                    v: 1,
+                    reason: "manual".to_owned(),
+                    outcome: "failed".to_owned(),
+                    detail: "the summary request was cut off".to_owned(),
+                },
+            ),
+        );
+        assert_eq!(
+            durable.change,
+            ServerChange::CompactionFailed {
+                session: key.session().clone(),
+                reason: "the summary request was cut off".to_owned(),
+                input: None,
+            }
+        );
+        let updates: Vec<&harness_api::ContentUpdate> = [&live, &durable]
+            .into_iter()
+            .filter_map(|event| event.content.as_ref())
+            .collect();
+        assert_eq!(updates.len(), 1, "exactly one content update makes one row");
+        let ConversationChange::EntryStarted(entry) = content_change(&durable) else {
+            panic!("the durable event must create the row")
+        };
+        let EntryContent::Compaction(content) = &entry.content else {
+            panic!("the row must be a compaction")
+        };
+        assert_eq!(content.status, CompactionStatus::Failed);
+        assert!(!content.interrupted);
+        assert_eq!(
+            content.error.as_ref().map(|error| error.message.as_str()),
+            Some("the summary request was cut off")
+        );
     }
 }
 

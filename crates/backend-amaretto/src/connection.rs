@@ -298,12 +298,59 @@ impl DeferredAgents {
 /// One compact request awaiting its compaction event: the
 /// session it ran in, the last seq seen when it was sent, and
 /// when it was sent. The event that settles it is the first
-/// compaction event with a seq past `after_seq`.
+/// compaction outcome event with a seq past `after_seq`.
 #[derive(Debug, Clone)]
 pub(crate) struct CompactRequest {
     pub(crate) sid: String,
     after_seq: i64,
     created_ms: f64,
+}
+
+/// What a session's reported `compacting` flag means for the runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactionStateSignal {
+    /// A compaction became running.
+    Started,
+    /// A compaction stopped without an outcome event or frame reaching us.
+    EndedWithoutOutcome,
+}
+
+/// Tracks `SessionState.compacting` across attach replies and state frames so
+/// the runtime learns a compaction started midway, and so a stop with no
+/// outcome on this connection makes it re-read the evidence instead of keeping
+/// a stale running phase.
+#[derive(Debug, Default)]
+struct CompactionWatch {
+    compacting: HashMap<String, bool>,
+    outcome_seen: HashMap<String, bool>,
+    attach_events: std::collections::VecDeque<ServerEvent>,
+}
+
+impl CompactionWatch {
+    fn note_started(&mut self, sid: &str) {
+        self.compacting.insert(sid.to_owned(), true);
+        self.outcome_seen.insert(sid.to_owned(), false);
+    }
+
+    fn note_outcome(&mut self, sid: &str) {
+        self.compacting.insert(sid.to_owned(), false);
+        self.outcome_seen.insert(sid.to_owned(), true);
+    }
+
+    fn note_compacting(&mut self, sid: &str, compacting: bool) -> Option<CompactionStateSignal> {
+        let was = self.compacting.get(sid).copied().unwrap_or(false);
+        if compacting {
+            self.compacting.insert(sid.to_owned(), true);
+            if !was {
+                self.outcome_seen.insert(sid.to_owned(), false);
+                return Some(CompactionStateSignal::Started);
+            }
+            return None;
+        }
+        self.compacting.insert(sid.to_owned(), false);
+        let saw_outcome = self.outcome_seen.get(sid).copied().unwrap_or(false);
+        (was && !saw_outcome).then_some(CompactionStateSignal::EndedWithoutOutcome)
+    }
 }
 
 /// One Amaretto connection. The stream is taken on first use, when a
@@ -348,17 +395,20 @@ pub struct AmarettoConnection {
     /// alias id `compact` returned. The daemon names no
     /// compaction queue and the history entry carries its own
     /// seq-derived id, so the alias is resolved here against
-    /// the first compaction event past the request point.
-    /// An entry leaves the map when that resolution happens,
-    /// when a later compact finds it already completed, or when
-    /// the live compaction.failed frame settles it as failed:
-    /// that frame is live-only, so no history event ever lands
-    /// for a failed compaction. Shared with the live event
-    /// source, which is where that frame arrives.
+    /// the first compaction outcome event past the request point,
+    /// successful or failed. An entry leaves the map when that
+    /// resolution happens, when a later compact finds it already
+    /// settled, or when a live compaction.failed frame or durable
+    /// compaction-failed event settles it as failed. Shared with
+    /// the live event source, which is where those arrive.
     pub(crate) compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
     /// Live state of each session's latest attach snapshot, drained by the
     /// live event source so a stream already in flight seeds its parts.
     pub(crate) stream_seeds: Arc<Mutex<HashMap<String, amaretto_proto::live::LiveState>>>,
+    /// Session compacting state shared with the live event source.
+    compaction_watch: Arc<Mutex<CompactionWatch>>,
+    /// Wakes the live event source when an attach reply queues a state change.
+    compaction_notify: Arc<tokio::sync::Notify>,
     reconnect_lock: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     pending_hello: Mutex<Option<Arc<PendingHello>>>,
@@ -481,6 +531,8 @@ impl AmarettoConnection {
             deferred_agents,
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
             stream_seeds: Arc::new(Mutex::new(HashMap::new())),
+            compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
+            compaction_notify: Arc::new(tokio::sync::Notify::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(None),
             stream: Mutex::new(Some(stream)),
@@ -512,6 +564,8 @@ impl AmarettoConnection {
             deferred_agents,
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
             stream_seeds: Arc::new(Mutex::new(HashMap::new())),
+            compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
+            compaction_notify: Arc::new(tokio::sync::Notify::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             pending_hello: Mutex::new(Some(pending)),
             stream: Mutex::new(None),
@@ -883,7 +937,45 @@ impl AmarettoConnection {
                 BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
             })?
             .insert(sid.to_owned());
+        self.note_attached_compaction_state(sid, attach.state.compacting);
         Ok(attach)
+    }
+
+    /// Surfaces the compacting flag from an attach reply on the event stream:
+    /// a running compaction becomes `CompactionStarted`, and one that stopped
+    /// without an outcome event asks the runtime to re-read evidence.
+    fn note_attached_compaction_state(&self, sid: &str, compacting: bool) {
+        let Ok(session_id) = SessionId::try_new(sid) else {
+            return;
+        };
+        let mut queued = false;
+        if let Ok(mut watch) = self.compaction_watch.lock() {
+            match watch.note_compacting(sid, compacting) {
+                Some(CompactionStateSignal::Started) => {
+                    watch.attach_events.push_back(checked_server_event(
+                        None,
+                        ServerChange::CompactionStarted {
+                            session: session_id,
+                            input: None,
+                        },
+                        None,
+                    ));
+                    queued = true;
+                }
+                Some(CompactionStateSignal::EndedWithoutOutcome) => {
+                    watch.attach_events.push_back(checked_server_event(
+                        None,
+                        ServerChange::Reload,
+                        None,
+                    ));
+                    queued = true;
+                }
+                None => {}
+            }
+        }
+        if queued {
+            self.compaction_notify.notify_one();
+        }
     }
 
     /// The pending prompts of one session, refreshed by an attach
@@ -960,9 +1052,10 @@ impl AmarettoConnection {
         }
     }
 
-    /// The first compaction event of `sid` past `after_seq`,
-    /// paging history forward from the request point. `None`
-    /// when the log past the point carries no compaction.
+    /// The first compaction outcome event of `sid` past `after_seq`,
+    /// paging history forward from the request point. A failed or interrupted
+    /// compaction is an outcome too, so it settles the request exactly like a
+    /// successful compaction. `None` when the log past the point carries none.
     async fn compaction_event_after(
         &self,
         sid: &str,
@@ -987,11 +1080,10 @@ impl AmarettoConnection {
             let reply: amaretto_proto::client::SessionHistoryRes = transport
                 .request_typed(amaretto_proto::client::SESSION_HISTORY, Some(sid), body)
                 .await?;
-            if let Some(event) = reply
-                .events
-                .iter()
-                .find(|event| event.kind == amaretto_proto::events::COMPACTION)
-            {
+            if let Some(event) = reply.events.iter().find(|event| {
+                event.kind == amaretto_proto::events::COMPACTION
+                    || event.kind == amaretto_proto::events::COMPACTION_FAILED
+            }) {
                 return Ok(Some(event.clone()));
             }
             let Some(last) = reply.events.last() else {
@@ -1526,6 +1618,10 @@ struct LiveEvents {
     compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
     /// Attach snapshots' live state, shared with the connection.
     stream_seeds: Arc<Mutex<HashMap<String, amaretto_proto::live::LiveState>>>,
+    /// Session compacting state shared with the connection.
+    compaction_watch: Arc<Mutex<CompactionWatch>>,
+    /// Wakes this stream when an attach reply queues a state change.
+    compaction_notify: Arc<tokio::sync::Notify>,
 }
 
 impl LiveEvents {
@@ -1536,18 +1632,21 @@ impl LiveEvents {
     }
 
     /// Drops the oldest tracked compact request for this
-    /// session: the live failure settled it, and keeping it
-    /// would report the compaction pending forever (its alias
-    /// resolving NotFound on every read, the map growing, and
-    /// every pending check rescanning history for an event
-    /// that will never land). The failure itself still reaches
-    /// the runtime as the CompactionFailed change this frame
-    /// translated to, so dropping here loses nothing.
-    fn settle_failed_compaction(&self, sid: &str) {
+    /// session that the failure can settle: a durable event must
+    /// be past the request point, while a live frame names no seq
+    /// and settles the oldest. Keeping it would report the
+    /// compaction pending forever (its alias resolving NotFound
+    /// on every read, the map growing, and every pending check
+    /// rescanning history for an event that will never land). The
+    /// failure itself still reaches the runtime as the
+    /// CompactionFailed change, so dropping here loses nothing.
+    fn settle_failed_compaction(&self, sid: &str, seq: Option<i64>) {
         if let Ok(mut map) = self.compact_requests.lock() {
             let oldest = map
                 .iter()
-                .filter(|(_, request)| request.sid == sid)
+                .filter(|(_, request)| {
+                    request.sid == sid && seq.is_none_or(|seq| request.after_seq < seq)
+                })
                 .min_by(|(_, left), (_, right)| {
                     left.after_seq.cmp(&right.after_seq).then_with(|| {
                         left.created_ms
@@ -1559,6 +1658,18 @@ impl LiveEvents {
             if let Some(alias) = oldest {
                 map.remove(&alias);
             }
+        }
+    }
+
+    fn note_compaction_started(&self, sid: &str) {
+        if let Ok(mut watch) = self.compaction_watch.lock() {
+            watch.note_started(sid);
+        }
+    }
+
+    fn note_compaction_outcome(&self, sid: &str) {
+        if let Ok(mut watch) = self.compaction_watch.lock() {
+            watch.note_outcome(sid);
         }
     }
 
@@ -1575,7 +1686,16 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<EventNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
-                self.translator.translate(&key, &notif.event)
+                let event = self.translator.translate(&key, &notif.event);
+                match &event.change {
+                    ServerChange::CompactionEnded { .. } => self.note_compaction_outcome(sid),
+                    ServerChange::CompactionFailed { .. } => {
+                        self.note_compaction_outcome(sid);
+                        self.settle_failed_compaction(sid, Some(notif.event.seq));
+                    }
+                    _ => {}
+                }
+                event
             }
             amaretto_proto::client::PROMPT => {
                 let Ok(notif) = serde_json::from_value::<PromptNotif>(raw.body) else {
@@ -1662,15 +1782,38 @@ impl LiveEvents {
                 let Ok(session_id) = SessionId::try_new(sid) else {
                     return plain(ServerChange::Other);
                 };
-                if notif.state.turn == TurnState::Idle {
-                    plain(ServerChange::SessionIdle {
-                        session: session_id,
-                    })
+                let turn_change = if notif.state.turn == TurnState::Idle {
+                    ServerChange::SessionIdle {
+                        session: session_id.clone(),
+                    }
                 } else {
-                    plain(ServerChange::SessionStatus {
-                        session: session_id,
+                    ServerChange::SessionStatus {
+                        session: session_id.clone(),
                         status: SessionStatus::Busy,
-                    })
+                    }
+                };
+                let signal = self
+                    .compaction_watch
+                    .lock()
+                    .ok()
+                    .and_then(|mut watch| watch.note_compacting(sid, notif.state.compacting));
+                match signal {
+                    Some(CompactionStateSignal::Started) => {
+                        // The turn change arrives first, so a settled idle turn
+                        // cannot cancel the compaction that just started.
+                        self.pending.push_back(plain(turn_change));
+                        plain(ServerChange::CompactionStarted {
+                            session: session_id,
+                            input: None,
+                        })
+                    }
+                    Some(CompactionStateSignal::EndedWithoutOutcome) => {
+                        if notif.state.turn != TurnState::Idle {
+                            self.pending.push_back(plain(ServerChange::Reload));
+                        }
+                        plain(turn_change)
+                    }
+                    None => plain(turn_change),
                 }
             }
             amaretto_proto::client::VIEW => {
@@ -1772,8 +1915,13 @@ impl LiveEvents {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
                 let event = self.translator.translate_live(&key, notif.live);
-                if matches!(event.change, ServerChange::CompactionFailed { .. }) {
-                    self.settle_failed_compaction(sid);
+                match &event.change {
+                    ServerChange::CompactionStarted { .. } => self.note_compaction_started(sid),
+                    ServerChange::CompactionFailed { .. } => {
+                        self.note_compaction_outcome(sid);
+                        self.settle_failed_compaction(sid, None);
+                    }
+                    _ => {}
                 }
                 event
             }
@@ -1826,24 +1974,62 @@ impl EventSource for LiveEvents {
                     self.pending.extend(events);
                 }
             }
+            let attached = match self.compaction_watch.lock() {
+                Ok(mut watch) => std::mem::take(&mut watch.attach_events),
+                Err(_) => {
+                    return Some(Err(BackendError::new(
+                        ErrorKind::Transport,
+                        "amaretto connection lock poisoned",
+                    )))
+                }
+            };
+            self.pending.extend(attached);
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
             }
-            match self.receiver.recv().await {
-                Ok(raw) => {
-                    let event = self.translate(raw);
-                    self.pending.push_back(event);
-                    self.pending.extend(self.translator.take_pending());
-                    Some(Ok(self
+            loop {
+                let notify = Arc::clone(&self.compaction_notify);
+                let notified = notify.notified();
+                let attached = match self.compaction_watch.lock() {
+                    Ok(mut watch) => std::mem::take(&mut watch.attach_events),
+                    Err(_) => {
+                        return Some(Err(BackendError::new(
+                            ErrorKind::Transport,
+                            "amaretto connection lock poisoned",
+                        )))
+                    }
+                };
+                if !attached.is_empty() {
+                    self.pending.extend(attached);
+                    return Some(Ok(self
                         .pending
                         .pop_front()
-                        .expect("pending was just extended")))
+                        .expect("attach events were just queued")));
                 }
-                Err(broadcast::error::RecvError::Lagged(lagged)) => Some(Err(BackendError::new(
-                    ErrorKind::Transport,
-                    format!("amaretto event stream lagged by {lagged} frames; re-read history"),
-                ))),
-                Err(broadcast::error::RecvError::Closed) => None,
+                tokio::select! {
+                    biased;
+                    () = notified => continue,
+                    result = self.receiver.recv() => match result {
+                        Ok(raw) => {
+                            let event = self.translate(raw);
+                            self.pending.push_back(event);
+                            self.pending.extend(self.translator.take_pending());
+                            return Some(Ok(self
+                                .pending
+                                .pop_front()
+                                .expect("pending was just extended")));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(lagged)) => {
+                            return Some(Err(BackendError::new(
+                                ErrorKind::Transport,
+                                format!(
+                                    "amaretto event stream lagged by {lagged} frames; re-read history"
+                                ),
+                            )));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
             }
         })
     }
@@ -1950,6 +2136,8 @@ impl SessionBackend for AmarettoConnection {
                 queue_counts: HashMap::new(),
                 compact_requests: Arc::clone(&self.compact_requests),
                 stream_seeds: Arc::clone(&self.stream_seeds),
+                compaction_watch: Arc::clone(&self.compaction_watch),
+                compaction_notify: Arc::clone(&self.compaction_notify),
             }) as Box<dyn EventSource>)
         })
     }
@@ -3221,6 +3409,7 @@ mod tests {
     }
 
     use super::*;
+    use amaretto_proto::client::SessionState;
     use fake_amaretto::session_meta;
     use fake_amaretto::user_message_event;
     use fake_amaretto::FakeDaemon;
@@ -3241,6 +3430,8 @@ mod tests {
             queue_counts: HashMap::new(),
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
             stream_seeds: Arc::new(Mutex::new(HashMap::new())),
+            compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
+            compaction_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -3378,6 +3569,190 @@ mod tests {
             tracked.contains_key("amaretto-compact-9"),
             "a newer request the failure did not finish stays tracked"
         );
+    }
+
+    #[test]
+    fn a_durable_compaction_failed_event_settles_the_tracked_request() {
+        let mut events = live_events();
+        events.compact_requests.lock().expect("lock").insert(
+            "amaretto-compact-7".to_owned(),
+            CompactRequest {
+                sid: SID.to_owned(),
+                after_seq: 3,
+                created_ms: 1.0,
+            },
+        );
+        let event = events.translate(RawNotif {
+            t: amaretto_proto::client::EVENT.to_owned(),
+            sid: Some(SID.to_owned()),
+            body: serde_json::json!({
+                "event": {
+                    "seq": 4,
+                    "ts": "2026-01-01T00:00:01.000Z",
+                    "kind": "compaction-failed",
+                    "payload": {
+                        "v": 1,
+                        "reason": "manual",
+                        "outcome": "failed",
+                        "detail": "boom"
+                    }
+                }
+            }),
+        });
+        assert_eq!(
+            event.change,
+            ServerChange::CompactionFailed {
+                session: SessionId::try_new(SID).expect("valid sid"),
+                reason: "boom".to_owned(),
+                input: None,
+            }
+        );
+        assert!(
+            !events
+                .compact_requests
+                .lock()
+                .expect("lock")
+                .contains_key("amaretto-compact-7"),
+            "a durable failure settles the request even when the live frame was missed"
+        );
+    }
+
+    #[test]
+    fn compacting_state_frames_start_and_settle_without_an_outcome_event() {
+        let mut events = live_events();
+        let session = SessionId::try_new(SID).expect("valid sid");
+        let state = |compacting: bool| RawNotif {
+            t: amaretto_proto::client::STATE.to_owned(),
+            sid: Some(SID.to_owned()),
+            body: serde_json::json!({
+                "state": {
+                    "core": "ready",
+                    "turn": "running",
+                    "compacting": compacting
+                }
+            }),
+        };
+        let started = events.translate(state(true));
+        assert_eq!(
+            started.change,
+            ServerChange::CompactionStarted {
+                session: session.clone(),
+                input: None,
+            }
+        );
+        let mut changes: Vec<ServerChange> = std::mem::take(&mut events.pending)
+            .into_iter()
+            .map(|event| event.change)
+            .collect();
+        let stopped = events.translate(state(false));
+        changes.push(stopped.change);
+        changes.extend(
+            std::mem::take(&mut events.pending)
+                .into_iter()
+                .map(|event| event.change),
+        );
+        assert!(
+            changes.contains(&ServerChange::Reload),
+            "a compacting state that ends without an outcome event asks the runtime to re-read evidence: {changes:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_with_compacting_true_reports_a_running_compaction() {
+        let session = SessionScenario::new(session_meta(SID)).state(SessionState {
+            core: amaretto_proto::client::CorePresence::Ready,
+            turn: TurnState::Idle,
+            compacting: true,
+        });
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        let mut source = connection.events().await.expect("events");
+        drop(
+            connection
+                .history(&key, &HistoryQuery::default())
+                .await
+                .expect("attach"),
+        );
+        let event = tokio::time::timeout(StdDuration::from_secs(5), source.next())
+            .await
+            .expect("event timeout")
+            .expect("stream open")
+            .expect("event ok");
+        assert_eq!(
+            event.change,
+            ServerChange::CompactionStarted {
+                session: SessionId::try_new(SID).expect("valid sid"),
+                input: None,
+            },
+            "attaching mid-compaction must tell the runtime a compaction is running"
+        );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missed_live_failure_is_settled_by_the_durable_event() {
+        let session = SessionScenario::new(session_meta(SID)).event(fake_amaretto::event(
+            5,
+            amaretto_proto::events::COMPACTION_FAILED,
+            serde_json::json!({
+                "v": 1,
+                "reason": "manual",
+                "outcome": "failed",
+                "detail": "boom"
+            }),
+        ));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection.compact_requests.lock().expect("lock").insert(
+            "amaretto-compact-7".to_owned(),
+            CompactRequest {
+                sid: SID.to_owned(),
+                after_seq: 3,
+                created_ms: 1.0,
+            },
+        );
+        let pending = connection
+            .inbox()
+            .pending_compactions(&key)
+            .await
+            .expect("pending");
+        assert!(
+            pending.is_empty(),
+            "a durable compaction-failed past the request point settles it"
+        );
+        let record = connection
+            .message(&MessageKey::new(
+                key,
+                identity::MessageId::try_new("amaretto-compact-7").expect("message id"),
+            ))
+            .await
+            .expect("alias resolves to the durable failure");
+        let HistoryRecord::Entry(entry) = record else {
+            panic!("expected an entry");
+        };
+        match entry.content {
+            harness_api::EntryContent::Compaction(content) => {
+                assert_eq!(content.status, harness_api::CompactionStatus::Failed);
+                assert_eq!(
+                    content.error.as_ref().map(|error| error.message.as_str()),
+                    Some("boom")
+                );
+            }
+            other => panic!("expected a compaction entry, got {other:?}"),
+        }
+        daemon.shutdown().await;
     }
 
     fn raw(t: &str, body: serde_json::Value) -> RawNotif {
@@ -4018,6 +4393,7 @@ mod tests {
             state: amaretto_proto::client::SessionState {
                 core: amaretto_proto::client::CorePresence::Ready,
                 turn: amaretto_proto::client::TurnState::Idle,
+                compacting: false,
             },
             status: None,
             commands: Vec::new(),

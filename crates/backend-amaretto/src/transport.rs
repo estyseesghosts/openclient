@@ -261,6 +261,7 @@ fn is_known_event_kind(kind: &str) -> bool {
             | e::TOOL_RESULT
             | e::TURN_ENDED
             | e::COMPACTION
+            | e::COMPACTION_FAILED
             | e::CONFIG_CHANGED
             | e::NOTICE
             | e::TURN_NOTE
