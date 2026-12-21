@@ -1306,6 +1306,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn absent_compaction_evidence_clears_the_phase_instead_of_claiming_success() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::CompactionStarted {
+                    session: session.clone(),
+                    input: None,
+                }),
+                &mut inputs,
+            )
+            .await;
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::SessionIdle {
+                    session: session.clone(),
+                }),
+                &mut inputs,
+            )
+            .await;
+        assert_eq!(
+            actor.compactions.phase(&key),
+            Some(crate::snapshot::CompactionPhase::Unknown)
+        );
+        actor.complete_compaction_evidence(
+            super::super::messages::Completion::CompactionEvidence {
+                epoch: actor.connection.epoch,
+                session: key.clone(),
+                result: Ok(super::super::compaction::CompactionEvidence::Absent),
+            },
+        );
+        assert_eq!(
+            actor.compactions.phase(&key),
+            None,
+            "evidence that names no compaction leaves no phase, not success"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_live_publish_never_shows_before_an_earlier_deferred_transcript_change() {
         let (mut actor, key, session) = actor_with_busy_session();
         actor.sessions.active_key = Some(key.clone());

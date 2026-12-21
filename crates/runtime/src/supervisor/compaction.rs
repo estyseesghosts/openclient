@@ -541,7 +541,9 @@ impl Actor {
                 };
                 self.compactions.set(session, phase, None);
             }
-            Ok(CompactionEvidence::Absent) => {}
+            Ok(CompactionEvidence::Absent) => {
+                self.compactions.forget(&session);
+            }
             Err(error) => self.connection.last_error = Some(error.message),
         }
         self.publish();
