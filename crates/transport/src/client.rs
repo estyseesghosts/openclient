@@ -3046,7 +3046,7 @@ async fn read_error_body(
 
 fn decode_envelope(event: &SseEvent) -> Result<EventEnvelope, TransportError> {
     serde_json::from_str(&event.data).map_err(|error| {
-        TransportError::decode(format!(
+        TransportError::stream_payload_decode(format!(
             "event payload does not match the pinned v2 contract: {error}"
         ))
     })
@@ -3056,12 +3056,12 @@ fn decode_envelope(event: &SseEvent) -> Result<EventEnvelope, TransportError> {
 /// string holding the item, so the string is unwrapped before the item decode.
 fn decode_log_item(event: &SseEvent) -> Result<SessionLogItem, TransportError> {
     let encoded: String = serde_json::from_str(&event.data).map_err(|error| {
-        TransportError::decode(format!(
+        TransportError::stream_payload_decode(format!(
             "session log frame is not an encoded string: {error}"
         ))
     })?;
     serde_json::from_str(&encoded).map_err(|error| {
-        TransportError::decode(format!(
+        TransportError::stream_payload_decode(format!(
             "session log item does not match the pinned v2 contract: {error}"
         ))
     })

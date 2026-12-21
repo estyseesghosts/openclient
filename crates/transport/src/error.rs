@@ -93,6 +93,25 @@ impl TransportError {
         }
     }
 
+    /// Builds a decode failure for one streamed event payload.
+    ///
+    /// The marker is a local wire tag rather than a message comparison so a
+    /// stream consumer can tell a bad event, which leaves the stream usable,
+    /// from a framing or transport failure, which ends it.
+    #[must_use]
+    pub fn stream_payload_decode(message: impl Into<String>) -> Self {
+        let mut error = Self::decode(message);
+        error.wire_tag = Some("StreamPayloadDecode".into());
+        error
+    }
+
+    /// Whether this failure rejected one streamed event payload while the
+    /// stream itself stayed usable.
+    #[must_use]
+    pub fn is_stream_payload_decode(&self) -> bool {
+        self.wire_tag.as_deref() == Some("StreamPayloadDecode")
+    }
+
     /// Builds a failure for a response body that crossed the client budget.
     ///
     /// The marker is a local wire tag rather than a message comparison so

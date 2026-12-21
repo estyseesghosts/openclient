@@ -1101,7 +1101,7 @@ impl FakeServer {
     pub async fn start(config: FakeConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
-        let (event_bus, _) = broadcast::channel(256);
+        let (event_bus, _) = broadcast::channel(4096);
         let auth_revoked = config.auth_revoked;
         let usage_limits_null = config.usage_limits_null;
         let session_seed = config.sessions.len();

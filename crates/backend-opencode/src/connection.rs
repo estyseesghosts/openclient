@@ -597,6 +597,10 @@ struct Events {
     /// Server events translated from one envelope but not yet
     /// handed out: one envelope can carry more than one change.
     pending: std::collections::VecDeque<domain::ServerEvent>,
+    /// A run of consecutive undecodable envelopes reports once: every
+    /// Undecodable makes the supervisor refresh, so a stream of them
+    /// must not become a refresh per frame.
+    undecodable_burst: bool,
 }
 
 impl Events {
@@ -703,26 +707,34 @@ impl domain::EventSource for Events {
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
             }
-            let mut next = self.stream.next().await?;
-            if let Ok(envelope) = &next {
-                self.preprocess_envelope(envelope);
-            }
             // Loop rather than expect: a translator that ever
             // yields no event for an envelope must not panic the
             // event task; the next envelope is read instead.
             loop {
-                match next.map(|envelope| self.translator.server_event(self.server, &envelope)) {
-                    Ok(events) => {
-                        self.pending.extend(events);
-                        if let Some(event) = self.pending.pop_front() {
-                            return Some(Ok(event));
-                        }
-                        next = self.stream.next().await?;
-                        if let Ok(envelope) = &next {
-                            self.preprocess_envelope(envelope);
-                        }
+                let events = match self.stream.next().await? {
+                    Ok(envelope) => {
+                        self.preprocess_envelope(&envelope);
+                        self.translator.server_event(self.server, &envelope)
+                    }
+                    Err(error) if error.is_stream_payload_decode() => {
+                        vec![server_events::undecodable_event(error.message)]
                     }
                     Err(error) => return Some(Err(backend_error(error))),
+                };
+                let undecodable = events
+                    .iter()
+                    .any(|event| matches!(event.change, domain::ServerChange::Undecodable(_)));
+                if undecodable {
+                    if self.undecodable_burst {
+                        continue;
+                    }
+                    self.undecodable_burst = true;
+                } else {
+                    self.undecodable_burst = false;
+                }
+                self.pending.extend(events);
+                if let Some(event) = self.pending.pop_front() {
+                    return Some(Ok(event));
                 }
             }
         })
@@ -802,6 +814,7 @@ impl domain::SessionBackend for OpenCodeConnection {
                 stream,
                 translator: server_events::ServerEventTranslator::new(),
                 pending: std::collections::VecDeque::new(),
+                undecodable_burst: false,
             }) as Box<dyn domain::EventSource>)
         })
     }

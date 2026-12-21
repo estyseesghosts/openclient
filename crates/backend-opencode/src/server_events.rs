@@ -66,6 +66,11 @@ fn checked_content_update(
 /// The owner OpenCode names on forms that belong to a location.
 const LOCATION_OWNER: &str = "global";
 
+/// One event that could not be decoded into the pinned envelope shape.
+pub(crate) fn undecodable_event(message: String) -> ServerEvent {
+    checked_server_event(None, ServerChange::Undecodable(message), None)
+}
+
 /// Translates one envelope with a fresh, stateless translator. A
 /// payload that does not match the pinned schema becomes
 /// [`ServerChange::Undecodable`] rather than a partial mutation.
