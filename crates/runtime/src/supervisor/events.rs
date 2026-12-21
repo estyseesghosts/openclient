@@ -605,6 +605,7 @@ impl Actor {
                 self.apply_session_activity(session_id, SessionActivity::Idle, created_ms);
                 let idle = SessionKey::new(self.config.server, session_id.clone());
                 self.live.forget(&idle);
+                self.settle_compaction_after_idle(&idle);
                 self.dispatch_queued(&idle);
                 if self
                     .sessions
@@ -1077,6 +1078,231 @@ mod tests {
             Some(content),
         )
         .expect("server event")
+    }
+
+    /// A connection that offers compaction and records requests.
+    #[derive(Debug)]
+    struct CompactionConnection;
+
+    fn ready<'a, T: Send + 'a>(value: Result<T, BackendError>) -> harness_api::Pending<'a, T> {
+        Box::pin(async move { value })
+    }
+
+    impl harness_api::SessionBackend for CompactionConnection {
+        fn info(&self) -> harness_api::Pending<'_, harness_api::BackendInfo> {
+            ready(Ok(harness_api::BackendInfo {
+                version: "test".into(),
+            }))
+        }
+        fn events(&self) -> harness_api::Pending<'_, Box<dyn harness_api::EventSource>> {
+            ready(Err(BackendError::unsupported("events")))
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            _filter: &'a harness_api::SessionFilter,
+        ) -> harness_api::Pending<'a, harness_api::SessionPage> {
+            ready(Err(BackendError::unsupported("sessions")))
+        }
+        fn session<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+        ) -> harness_api::Pending<'a, SessionRecord> {
+            ready(Err(BackendError::unsupported("session")))
+        }
+        fn create_session<'a>(
+            &'a self,
+            _new: &'a harness_api::NewSession,
+        ) -> harness_api::Pending<'a, SessionRecord> {
+            ready(Err(BackendError::unsupported("create")))
+        }
+        fn history<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _query: &'a harness_api::HistoryQuery,
+        ) -> harness_api::Pending<'a, harness_api::HistoryPage> {
+            ready(Err(BackendError::unsupported("history")))
+        }
+        fn message<'a>(
+            &'a self,
+            _message: &'a identity::MessageKey,
+        ) -> harness_api::Pending<'a, harness_api::HistoryRecord> {
+            ready(Err(BackendError::unsupported("message")))
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            _target: &'a identity::OperationTarget,
+            _draft: &'a harness_api::PromptDraft,
+        ) -> harness_api::Pending<'a, harness_api::InboxUser> {
+            ready(Err(BackendError::unsupported("prompt")))
+        }
+        fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> harness_api::Pending<'a, bool> {
+            ready(Err(BackendError::unsupported("interrupt")))
+        }
+    }
+
+    impl Connection for CompactionConnection {
+        fn supports(&self, feature: harness_api::Feature) -> bool {
+            feature == harness_api::Feature::Compaction
+        }
+        fn inbox(&self) -> &dyn harness_api::InboxBackend {
+            self
+        }
+    }
+
+    impl harness_api::InboxBackend for CompactionConnection {
+        fn pending_compactions<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+        ) -> harness_api::Pending<'a, Vec<harness_api::InboxCompaction>> {
+            ready(Ok(Vec::new()))
+        }
+        fn compact<'a>(
+            &'a self,
+            target: &'a identity::OperationTarget,
+        ) -> harness_api::Pending<'a, harness_api::InboxCompaction> {
+            ready(Ok(harness_api::InboxCompaction {
+                id: identity::MessageId::try_new("msg_compact").expect("message id"),
+                session_id: target.session().session().clone(),
+                time: harness_api::InboxTime { created: 1.0 },
+                delivery: harness_api::Delivery::Queue,
+            }))
+        }
+    }
+
+    fn compaction_event(change: ServerChange) -> ServerEvent {
+        ServerEvent::new(None, change, None).expect("compaction event")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_running_compaction_settled_by_idle_admits_a_new_request() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        actor.connection.client = Some(Arc::new(CompactionConnection));
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+        let target = identity::OperationTarget::new(
+            key.clone(),
+            actor.binding_for(&key),
+            actor.connection.epoch,
+        );
+        let input = identity::MessageId::try_new("msg_compaction").expect("message id");
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::CompactionStarted {
+                    session: session.clone(),
+                    input: Some(input),
+                }),
+                &mut inputs,
+            )
+            .await;
+        assert_eq!(
+            actor.compactions.phase(&key),
+            Some(crate::snapshot::CompactionPhase::Running)
+        );
+
+        let (reply, mut refused) = tokio::sync::oneshot::channel();
+        actor.compact(target.clone(), reply);
+        assert!(matches!(
+            refused.try_recv(),
+            Ok(crate::commands::CommandOutcome::NotAdmitted { .. })
+        ));
+
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::SessionIdle {
+                    session: session.clone(),
+                }),
+                &mut inputs,
+            )
+            .await;
+        assert_eq!(
+            actor.compactions.phase(&key),
+            Some(crate::snapshot::CompactionPhase::Unknown)
+        );
+
+        let (reply, mut admitted) = tokio::sync::oneshot::channel();
+        actor.compact(target, reply);
+        assert!(
+            admitted.try_recv().is_err(),
+            "after the turn ends, the stale running phase must not refuse a new request"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_outcome_after_idle_wins_over_unknown() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::CompactionStarted {
+                    session: session.clone(),
+                    input: None,
+                }),
+                &mut inputs,
+            )
+            .await;
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::SessionIdle {
+                    session: session.clone(),
+                }),
+                &mut inputs,
+            )
+            .await;
+        assert_eq!(
+            actor.compactions.phase(&key),
+            Some(crate::snapshot::CompactionPhase::Unknown)
+        );
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::CompactionFailed {
+                    session: session.clone(),
+                    reason: "cancelled".into(),
+                    input: None,
+                }),
+                &mut inputs,
+            )
+            .await;
+        assert_eq!(
+            actor.compactions.phase(&key),
+            Some(crate::snapshot::CompactionPhase::Failed {
+                reason: "cancelled".into()
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_compaction_started_after_idle_sets_running_again() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::CompactionStarted {
+                    session: session.clone(),
+                    input: None,
+                }),
+                &mut inputs,
+            )
+            .await;
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::SessionIdle {
+                    session: session.clone(),
+                }),
+                &mut inputs,
+            )
+            .await;
+        actor
+            .apply_server_event(
+                compaction_event(ServerChange::CompactionStarted {
+                    session: session.clone(),
+                    input: None,
+                }),
+                &mut inputs,
+            )
+            .await;
+        assert_eq!(
+            actor.compactions.phase(&key),
+            Some(crate::snapshot::CompactionPhase::Running)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

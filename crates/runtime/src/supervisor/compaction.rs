@@ -150,6 +150,20 @@ impl Compactions {
         );
     }
 
+    /// A turn ending while a compaction still reads as running means its
+    /// outcome was missed. Move it to unknown so a fresh request is admitted,
+    /// and return the input the evidence read should look for.
+    fn settle_running_after_idle(&mut self, session: &SessionKey) -> Option<Option<MessageId>> {
+        let tracked = self.sessions.get_mut(session)?;
+        if tracked.phase != CompactionPhase::Running {
+            return None;
+        }
+        tracked.phase = CompactionPhase::Unknown;
+        tracked.request = None;
+        tracked.progress.clear();
+        Some(tracked.input.clone())
+    }
+
     fn begin_request(&mut self, session: SessionKey, request: super::RequestId) {
         self.sessions.insert(
             session,
@@ -469,6 +483,16 @@ impl Actor {
         }
     }
 
+    /// A finished turn cannot still be compacting: if the phase still reads
+    /// Running, its outcome was missed, so mark it unknown and re-read.
+    pub(super) fn settle_compaction_after_idle(&mut self, session: &SessionKey) {
+        let Some(input) = self.compactions.settle_running_after_idle(session) else {
+            return;
+        };
+        self.publish();
+        self.request_compaction_evidence(session.clone(), input);
+    }
+
     fn request_compaction_evidence(&mut self, session: SessionKey, input: Option<MessageId>) {
         let Some(client) = self.connection.client.clone() else {
             return;
@@ -537,6 +561,8 @@ mod tests {
     use identity::SessionId;
     use identity::SessionKey;
 
+    use identity::MessageId;
+
     use super::{Compactions, MAX_PROGRESS_BYTES};
     use crate::snapshot::CompactionPhase;
 
@@ -561,6 +587,39 @@ mod tests {
         // Progress after the outcome is stale: nothing is stored.
         assert!(!compactions.append_progress(key.clone(), "late"));
         assert_eq!(compactions.progress(&key), Some(""));
+    }
+
+    #[test]
+    fn a_running_compaction_settles_to_unknown_when_the_turn_ends() {
+        let key = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_idle_running").expect("session id"),
+        );
+        let input = MessageId::try_new("msg_compaction").expect("message id");
+        let mut compactions = Compactions::default();
+        compactions.set(key.clone(), CompactionPhase::Running, Some(input.clone()));
+        assert!(compactions.outstanding(&key));
+        assert_eq!(
+            compactions.settle_running_after_idle(&key),
+            Some(Some(input))
+        );
+        assert_eq!(compactions.phase(&key), Some(CompactionPhase::Unknown));
+        // Unknown is not outstanding, so a new compaction request is admitted.
+        assert!(!compactions.outstanding(&key));
+    }
+
+    #[test]
+    fn a_requested_compaction_stays_outstanding_when_the_turn_ends() {
+        let key = SessionKey::new(
+            ServerId::new(),
+            SessionId::try_new("ses_idle_requested").expect("session id"),
+        );
+        let request = super::super::requests::RequestId(9);
+        let mut compactions = Compactions::default();
+        compactions.begin_request(key.clone(), request);
+        assert_eq!(compactions.settle_running_after_idle(&key), None);
+        assert_eq!(compactions.phase(&key), Some(CompactionPhase::Requested));
+        assert!(compactions.outstanding(&key));
     }
 
     #[test]
