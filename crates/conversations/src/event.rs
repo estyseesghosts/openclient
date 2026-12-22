@@ -111,6 +111,28 @@ pub(crate) fn append_tool_output(output: &mut Option<ToolOutput>, delta: &str) -
 }
 
 impl ConversationStore {
+    /// Records whether `item` exists only as a live stream after `event`.
+    ///
+    /// A fragment without a native event id is a live frame: the server keeps
+    /// no record of it. Any whole entry is a record, so it ends the state.
+    fn track_live_only(&mut self, event: &ConversationEvent, item: &ItemId, existed: bool) {
+        match event.change() {
+            ConversationChange::EntryStarted(_)
+            | ConversationChange::EntryReplaced(_)
+            | ConversationChange::EntryRemoved(_) => {
+                self.live_only.remove(item);
+            }
+            _ => {
+                if event.native_event().is_some() || !self.index.contains_key(item) {
+                    return;
+                }
+                if !existed || self.live_only.contains_key(item) {
+                    self.live_only.insert(item.clone(), true);
+                }
+            }
+        }
+    }
+
     /// Apply a qualified event. Native event identity is independent of local
     /// revision and snapshot tickets. Foreign targets never enter dedup history.
     ///
@@ -420,6 +442,7 @@ impl ConversationStore {
         if let Some(event_id) = &pending_event_id {
             self.remember_event(event_id);
         }
+        self.track_live_only(event, id, existed_before);
         if changed {
             match event.change() {
                 ConversationChange::TextStarted { .. }

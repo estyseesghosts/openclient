@@ -94,7 +94,8 @@ impl ConversationStore {
                 continue;
             }
             let in_prefix = first_overlap.is_some_and(|first| index < first);
-            if in_prefix || entry.content_rev > ticket.revision {
+            let streaming = self.live_only.get(id).copied().unwrap_or(false);
+            if in_prefix || entry.content_rev > ticket.revision || streaming {
                 preserved_newer |= entry.content_rev > ticket.revision;
                 preserved.push(entry.clone());
             }
@@ -161,11 +162,21 @@ impl ConversationStore {
                 || self.entries.iter().zip(&incoming).any(|(old, new)| {
                     old.message != new.message || old.content_rev != new.content_rev
                 });
+        // An entry whose message did not change keeps the part identities its
+        // stream gave it. Deriving them again would name them differently, and
+        // the next fragment would open a second copy of the part.
+        let unchanged: HashSet<ItemId> = incoming
+            .iter()
+            .filter(|entry| self.message(entry.message.item()) == Some(&entry.message))
+            .map(|entry| entry.message.item().clone())
+            .collect();
         self.entries = incoming;
         self.rebuild_index();
         let current_ids: HashSet<ItemId> = self.index.keys().cloned().collect();
         self.part_ordinals
             .retain(|(id, _), _| current_ids.contains(id));
+        self.part_slots.retain(|id, _| current_ids.contains(id));
+        self.live_only.retain(|id, _| current_ids.contains(id));
         if changed {
             self.record_full_rebuild();
         }
@@ -173,6 +184,7 @@ impl ConversationStore {
             .entries
             .iter()
             .map(|entry| entry.message.item().clone())
+            .filter(|id| !unchanged.contains(id) || !self.part_slots.contains_key(id))
             .collect();
         for id in &ordinal_items {
             self.rebuild_part_slots(id);
@@ -181,6 +193,9 @@ impl ConversationStore {
         // server state; entries outside the page keep fail-closed append
         // protection until a page carries them too.
         let carried: Vec<ItemId> = incoming_ids.into_iter().collect();
+        for id in &carried {
+            self.live_only.remove(id);
+        }
         self.reconcile_seen_overflow(carried);
         if preserved_newer {
             self.requires_reconciliation = true;
@@ -258,12 +273,9 @@ impl ConversationStore {
             self.entries = older;
             self.rebuild_index();
             self.reconcile_seen_overflow(carried);
-            let ordinal_items: Vec<ItemId> = self
-                .entries
-                .iter()
-                .map(|entry| entry.message.item().clone())
-                .collect();
-            for id in &ordinal_items {
+            // Only the new rows need part identities. The loaded ones keep
+            // theirs, which a stream may still be writing to.
+            for id in &new_ids {
                 self.rebuild_part_slots(id);
             }
         }

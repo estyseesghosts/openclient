@@ -387,6 +387,96 @@ fn a_delta_to_an_existing_row_is_newer_than_a_stale_page() {
     assert_eq!(assistant_text(&store), Some("answer more"));
     assert!(store.requires_reconciliation());
 }
+fn live_delta(session: &SessionKey, value: &str) -> ConversationEvent {
+    ConversationEvent::new(
+        None,
+        ConversationChange::TextDelta {
+            target: target(session, "text", 0),
+            kind: TextKind::Answer,
+            delta: value.into(),
+        },
+    )
+    .unwrap()
+}
+/// A server that records only finished messages answers a read made during a
+/// turn without the message being written. The text on screen must stay.
+#[test]
+fn a_page_without_the_message_being_streamed_keeps_it() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    let question = user(&s, "q", "q");
+    store.apply_event(&live_delta(&s, "hel")).unwrap();
+    // The read starts after the text arrived, so the ticket is newer than it.
+    assert_eq!(
+        store
+            .apply_snapshot(store.snapshot_ticket(), vec![question.clone()])
+            .unwrap(),
+        SnapshotOutcome::Applied
+    );
+    assert!(!store.requires_reconciliation());
+    store.apply_event(&live_delta(&s, "lo")).unwrap();
+    assert_eq!(assistant_text(&store), Some("hello"));
+
+    // Once a page has carried the finished message, pages decide again.
+    let finished = assistant(&s, "msg_1", "hello there");
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![question.clone(), finished])
+        .unwrap();
+    assert_eq!(assistant_text(&store), Some("hello there"));
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![question])
+        .unwrap();
+    assert_eq!(assistant_text(&store), None);
+}
+/// A stream names its parts itself. Merging a page must not rename them, or
+/// the next fragment starts a second copy of the text.
+#[test]
+fn merging_a_page_keeps_the_parts_of_a_message_still_streaming() {
+    let s = session();
+    let fragment = |value: &str| {
+        ConversationEvent::new(
+            None,
+            ConversationChange::TextDelta {
+                target: PartTarget::new(
+                    item(&s, "msg_1"),
+                    Some(message(&s, "msg_1")),
+                    part_id("msg_1/block/0"),
+                    0,
+                )
+                .unwrap(),
+                kind: TextKind::Answer,
+                delta: value.into(),
+            },
+        )
+        .unwrap()
+    };
+    let mut store = ConversationStore::new(s.clone());
+    store.apply_event(&fragment("a")).unwrap();
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![user(&s, "q", "q")])
+        .unwrap();
+    store.apply_event(&fragment("b")).unwrap();
+    store
+        .prepend_history(store.snapshot_ticket(), vec![user(&s, "older", "older")])
+        .unwrap();
+    store.apply_event(&fragment("c")).unwrap();
+    let entry = store.message(&item(&s, "msg_1")).unwrap();
+    let EntryContent::Assistant(assistant) = &entry.content else {
+        panic!("expected an assistant entry");
+    };
+    assert_eq!(assistant.parts, vec![ContentPart::Text("abc".into())]);
+}
+#[test]
+fn a_stream_that_can_no_longer_finish_yields_to_the_next_page() {
+    let s = session();
+    let mut store = ConversationStore::new(s.clone());
+    store.apply_event(&live_delta(&s, "half")).unwrap();
+    store.end_live_streams();
+    store
+        .apply_snapshot(store.snapshot_ticket(), vec![user(&s, "q", "q")])
+        .unwrap();
+    assert_eq!(assistant_text(&store), None);
+}
 #[test]
 fn delayed_snapshot_cannot_overwrite_newer_streamed_text() {
     let s = session();

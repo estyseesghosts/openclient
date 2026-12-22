@@ -25,6 +25,7 @@ impl Actor {
         }
         for key in self.conversation.resident_keys() {
             if let Some(view) = self.conversation.view_for_mut(&key) {
+                view.store.end_live_streams();
                 view.history_error =
                     Some("connection changed; history needs reconciliation".into());
             }
@@ -337,6 +338,7 @@ impl Actor {
         }
         for key in self.conversation.resident_keys() {
             if let Some(view) = self.conversation.view_for_mut(&key) {
+                view.store.end_live_streams();
                 view.history_error =
                     Some("event stream disconnected; history needs reconciliation".into());
             }

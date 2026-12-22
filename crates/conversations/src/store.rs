@@ -55,6 +55,13 @@ pub struct ConversationStore {
     pub(crate) removal_order: VecDeque<(ItemId, ConversationRevision)>,
     pub(crate) oldest_safe_ticket: ConversationRevision,
     pub(crate) requires_reconciliation: bool,
+    /// Entries built only from live stream fragments. A server whose history
+    /// holds finished messages cannot mention them yet, so their absence from
+    /// a page says nothing while the value is true. An entry leaves this map
+    /// when it is committed, carried by a page or removed. The value turns
+    /// false when its stream can no longer finish, and true again if another
+    /// fragment arrives after all.
+    pub(crate) live_only: HashMap<ItemId, bool>,
     /// Per-kind ordinal -> index into the entry's parts, for entries built
     /// from streamed events. Some servers number text and reasoning
     /// fragments with independent counters, so both kinds can legitimately
@@ -91,6 +98,7 @@ impl ConversationStore {
             removal_order: VecDeque::new(),
             oldest_safe_ticket: ConversationRevision::INITIAL,
             requires_reconciliation: false,
+            live_only: HashMap::new(),
             part_ordinals: HashMap::new(),
             part_slots: HashMap::new(),
             changes: StoreChanges::default(),
@@ -116,6 +124,16 @@ impl ConversationStore {
     #[must_use]
     pub const fn requires_reconciliation(&self) -> bool {
         self.requires_reconciliation
+    }
+    /// Stops protecting entries that exist only as a live stream.
+    ///
+    /// Call this when the turn or the connection that streamed them has
+    /// ended: nothing will finish them, so the next page decides whether they
+    /// stay.
+    pub fn end_live_streams(&mut self) {
+        for streaming in self.live_only.values_mut() {
+            *streaming = false;
+        }
     }
     pub fn messages(&self) -> impl Iterator<Item = &ConversationEntry> {
         self.entries.iter().map(|entry| &entry.message)

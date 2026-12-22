@@ -619,6 +619,9 @@ impl Actor {
                 self.apply_session_activity(session_id, SessionActivity::Idle, created_ms);
                 let idle = SessionKey::new(self.config.server, session_id.clone());
                 self.live.forget(&idle);
+                if let Some(view) = self.conversation.view_for_mut(&idle) {
+                    view.store.end_live_streams();
+                }
                 self.settle_compaction_after_idle(&idle);
                 // An idle notification does not release the queue's hold:
                 // Codex also sends it for thread/compacted and thread/reverted
@@ -873,10 +876,12 @@ impl Actor {
     ///
     /// The request task and the SSE pump feed two channels; this drains the
     /// event channel first so a delta the page already contains is in the
-    /// store when the snapshot ticket is compared.
+    /// store when the snapshot ticket is compared. The event stays queued for
+    /// its other effects, without the content: a live fragment has no native id
+    /// to recognise it by, so applying it again would repeat its text.
     pub(super) fn absorb_queued_events(&mut self, inputs: &mut mpsc::Receiver<Input>) {
-        while let Ok(input) = inputs.try_recv() {
-            if let Input::Event { epoch, event } = &input {
+        while let Ok(mut input) = inputs.try_recv() {
+            if let Input::Event { epoch, event } = &mut input {
                 if *epoch == self.connection.epoch {
                     if let Some(session_id) = event.history_hint() {
                         let key = SessionKey::new(self.config.server, session_id.clone());
@@ -886,8 +891,8 @@ impl Actor {
                             self.requests.history_dirty.insert(key);
                         }
                     }
-                    if let Some(content) = &event.content {
-                        self.apply_content_update(content);
+                    if let Some(content) = event.content.take() {
+                        self.apply_content_update(&content);
                     }
                 }
             }
@@ -1095,6 +1100,71 @@ mod tests {
             Some(content),
         )
         .expect("server event")
+    }
+
+    /// A live fragment has no native id, so nothing downstream can tell a
+    /// second application from new text.
+    #[tokio::test]
+    async fn an_event_absorbed_before_a_history_page_applies_once() {
+        use harness_api::ConversationChange;
+        use harness_api::ConversationEvent;
+        use harness_api::ItemId;
+        use harness_api::MessageId;
+        use harness_api::PartTarget;
+
+        let (mut actor, key, session) = actor_with_busy_session();
+        let epoch = actor.connection.epoch;
+        let binding = actor.binding_for(&key);
+        actor.conversation.ensure_resident(&key, epoch, binding);
+        let (sender, mut inputs) = mpsc::channel(4);
+        for text in ["hel", "lo"] {
+            let change = ConversationChange::TextDelta {
+                target: PartTarget::new(
+                    ItemId::try_new(key.clone(), None, "msg_1").expect("item id"),
+                    Some(MessageId::try_new(key.clone(), "msg_1").expect("message id")),
+                    harness_api::PartId::try_new("msg_1/block/0").expect("part id"),
+                    0,
+                )
+                .expect("target"),
+                kind: harness_api::TextKind::Answer,
+                delta: text.into(),
+            };
+            let content = ContentUpdate::new(
+                session.clone(),
+                identity::MessageId::try_new("msg_1").expect("message id"),
+                harness_api::PartDelivery::Streamed,
+                Ok(Some(
+                    ConversationEvent::new(None, change).expect("conversation event"),
+                )),
+            )
+            .expect("content update");
+            let event = ServerEvent::new(None, ServerChange::Other, Some(content)).expect("event");
+            sender
+                .try_send(super::super::Input::Event {
+                    epoch,
+                    event: Box::new(event),
+                })
+                .expect("queue the event");
+        }
+
+        actor.absorb_queued_events(&mut inputs);
+        while let Some(input) = actor.deferred_inputs.pop_front() {
+            actor.handle_input(input, &mut inputs).await;
+        }
+
+        let view = actor.conversation.view_for(&key).expect("view");
+        let texts: Vec<_> = view
+            .store
+            .messages()
+            .filter_map(|entry| match &entry.content {
+                harness_api::EntryContent::Assistant(assistant) => Some(assistant.parts.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [vec![harness_api::ContentPart::Text("hello".into())]]
+        );
     }
 
     /// A connection that offers compaction and records requests.
