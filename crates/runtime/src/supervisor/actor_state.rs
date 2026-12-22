@@ -327,6 +327,8 @@ pub(super) struct CatalogState {
     /// Authoritative per-location catalogs.
     pub(super) locations: location_catalogs::LocationCatalogs,
     pub(super) locations_shared: Arc<[crate::snapshot::LocationCatalog]>,
+    /// Bounds how many catalog reads run at once across every location.
+    pub(super) refresh_budget: Arc<tokio::sync::Semaphore>,
     pub(super) capabilities: Capabilities,
 }
 

@@ -219,6 +219,9 @@ impl Actor {
         if let Some(client) = self.connection.client.clone() {
             self.spawn_location_pending(&client);
         }
+        // Every cached location was marked unloaded when the epoch advanced;
+        // read them all again, not only the active one.
+        self.refresh_cached_catalogs();
         self.refresh_mcp();
         self.publish();
     }

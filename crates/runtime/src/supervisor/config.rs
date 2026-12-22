@@ -74,6 +74,10 @@ pub(super) const ACTOR_STORAGE_TIMEOUT: std::time::Duration = std::time::Duratio
 /// settle its request instead of holding a permit and its caller forever.
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Most per-location catalog reads that may run at once during a refresh of
+/// every cached location, so a reconnect does not crowd out other reads.
+pub(super) const MAX_CONCURRENT_CATALOG_REFRESHES: usize = 4;
+
 /// Deadline for the whole inline connect sequence (dial, info, session
 /// listing and event-stream open). Each step keeps its own per-call bound,
 /// but a slow server must not be able to spend one full bound per step and

@@ -112,6 +112,9 @@ impl Actor {
                 mcp_shared: Arc::from(Vec::new()),
                 locations: super::location_catalogs::LocationCatalogs::default(),
                 locations_shared: Arc::from(Vec::new()),
+                refresh_budget: Arc::new(tokio::sync::Semaphore::new(
+                    super::config::MAX_CONCURRENT_CATALOG_REFRESHES,
+                )),
                 capabilities: Capabilities::default(),
             },
             interactions: InteractionState {

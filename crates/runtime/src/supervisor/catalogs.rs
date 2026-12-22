@@ -37,6 +37,16 @@ impl Actor {
         if let Some(client) = self.connection.client.clone() {
             self.spawn_location_pending(&client);
         }
+        // A Reload can change every catalog, not only the displayed location's.
+        for kind in [
+            CatalogKind::Models,
+            CatalogKind::Agents,
+            CatalogKind::Commands,
+            CatalogKind::Mcp,
+            CatalogKind::Skills,
+        ] {
+            self.refresh_catalog_kind(kind);
+        }
         self.refresh_mcp();
         self.publish();
     }
@@ -149,6 +159,15 @@ impl Actor {
         }
     }
 
+    /// Requests every catalog for every cached location. Used after a
+    /// reconnect, where every slot was forgotten, so switching projects does
+    /// not show a stale or unloaded catalog.
+    pub(super) fn refresh_cached_catalogs(&mut self) {
+        for location in self.catalogs.locations.cached_locations() {
+            self.load_location_catalogs(&location);
+        }
+    }
+
     /// Re-reads one catalog kind for every cached location after the server
     /// reported it changed. A read already in flight coalesces: its slot
     /// records one follow-up instead of a second request.
@@ -196,8 +215,13 @@ impl Actor {
             CatalogKind::Mcp => entry.mcp.begin(id),
             CatalogKind::Skills => entry.skills.begin(id),
         }
+        let budget = self.catalogs.refresh_budget.clone();
         match kind {
             CatalogKind::Models => self.spawn_bulk_request(id, async move {
+                let _permit = budget
+                    .acquire()
+                    .await
+                    .expect("catalog refresh budget never closes");
                 let result = super::bounded_request(client.catalogs().models(&location)).await;
                 Completion::Models {
                     epoch,
@@ -206,6 +230,10 @@ impl Actor {
                 }
             }),
             CatalogKind::Agents => self.spawn_bulk_request(id, async move {
+                let _permit = budget
+                    .acquire()
+                    .await
+                    .expect("catalog refresh budget never closes");
                 let result = super::bounded_request(client.catalogs().agents(&location)).await;
                 Completion::Agents {
                     epoch,
@@ -214,6 +242,10 @@ impl Actor {
                 }
             }),
             CatalogKind::Commands => self.spawn_bulk_request(id, async move {
+                let _permit = budget
+                    .acquire()
+                    .await
+                    .expect("catalog refresh budget never closes");
                 let result = super::bounded_request(client.catalogs().commands(&location)).await;
                 Completion::CommandsCatalog {
                     epoch,
@@ -222,6 +254,10 @@ impl Actor {
                 }
             }),
             CatalogKind::Mcp => self.spawn_bulk_request(id, async move {
+                let _permit = budget
+                    .acquire()
+                    .await
+                    .expect("catalog refresh budget never closes");
                 let result = super::bounded_request(client.catalogs().mcp_servers(&location)).await;
                 Completion::McpCatalog {
                     epoch,
@@ -230,6 +266,10 @@ impl Actor {
                 }
             }),
             CatalogKind::Skills => self.spawn_bulk_request(id, async move {
+                let _permit = budget
+                    .acquire()
+                    .await
+                    .expect("catalog refresh budget never closes");
                 let result = super::bounded_request(client.catalogs().skills(&location)).await;
                 Completion::SkillsCatalog {
                     epoch,

@@ -209,6 +209,11 @@ impl LocationCatalogs {
         self.entries.get(location)
     }
 
+    /// Every cached location, in cache order.
+    pub(super) fn cached_locations(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+
     /// Invalidates one catalog kind for every cached location and returns
     /// those locations in cache order, so the caller can start their reads.
     pub(super) fn invalidate(&mut self, kind: CatalogKind) -> Vec<String> {

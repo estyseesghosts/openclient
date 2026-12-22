@@ -56,6 +56,7 @@ use identity::SessionId;
 use identity::SessionKey;
 use runtime::ConnectionStatus;
 use runtime::RevertAction;
+use runtime::ServerCommand;
 use runtime::ServerSnapshot;
 use runtime::SupervisorConfig;
 use tokio::sync::mpsc;
@@ -106,7 +107,6 @@ impl TestShared {
         })));
     }
 
-    #[allow(dead_code, reason = "used by other liveness tests")]
     fn catalog_seen(&self, conn: usize, kind: &str, location: &str) -> bool {
         self.catalog_calls
             .lock()
@@ -117,7 +117,6 @@ impl TestShared {
             })
     }
 
-    #[allow(dead_code, reason = "used by other liveness tests")]
     fn catalog_count(&self, kind: &str, location: &str) -> usize {
         self.catalog_calls
             .lock()
@@ -127,7 +126,6 @@ impl TestShared {
             .count()
     }
 
-    #[allow(dead_code, reason = "used by other liveness tests")]
     fn shell_calls(&self, conn: usize) -> usize {
         self.shell_output_calls
             .lock()
@@ -797,5 +795,101 @@ async fn shell_output_continues_after_replace_connection() {
         shared.shell_calls(2) > 0,
         "the replacement connection was never polled for the shell"
     );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn catalogs_of_an_inactive_location_refresh_after_reconnect() {
+    let shared = Arc::new(TestShared {
+        sessions: vec![
+            ("ses_a".into(), "/work/a".into()),
+            ("ses_b".into(), "/work/b".into()),
+        ],
+        ..TestShared::default()
+    });
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let b = key(server, "ses_b");
+    let handle = runtime::spawn(config(&shared, server, &a));
+    let mut updates = handle.subscribe();
+    wait_ready(&mut updates).await;
+
+    // Cache the second location's catalogs, then return to the first.
+    handle
+        .send(ServerCommand::OpenSession(b.clone()))
+        .await
+        .expect("open b");
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(5),
+        |snapshot: &Arc<ServerSnapshot>| {
+            snapshot
+                .active
+                .as_ref()
+                .is_some_and(|active| active.key == b)
+        },
+        |_| "never opened session b".to_owned(),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !shared.catalog_seen(1, "models", "/work/b") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "location b catalogs were never cached"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handle
+        .send(ServerCommand::OpenSession(a.clone()))
+        .await
+        .expect("open a");
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(5),
+        |snapshot: &Arc<ServerSnapshot>| {
+            snapshot
+                .active
+                .as_ref()
+                .is_some_and(|active| active.key == a)
+        },
+        |_| "never reopened session a".to_owned(),
+    )
+    .await;
+
+    handle
+        .replace_connection(runtime::ConnectionSpec {
+            connector: Arc::new(TestConnector {
+                shared: Arc::clone(&shared),
+            }),
+        })
+        .await
+        .expect("replace connection accepted");
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(5),
+        |snapshot: &Arc<ServerSnapshot>| snapshot.status == ConnectionStatus::Ready,
+        |snapshot| format!("never reconnected: {:?}", snapshot.status),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !shared.catalog_seen(2, "models", "/work/b") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the inactive location's catalog was not refreshed after reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // A Reload event refreshes every cached location too, not only the active one.
+    let before = shared.catalog_count("models", "/work/b");
+    shared.emit(2, ServerChange::Reload);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while shared.catalog_count("models", "/work/b") <= before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the inactive location's catalog was not refreshed on Reload"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     handle.shutdown().await;
 }
