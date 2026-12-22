@@ -100,11 +100,12 @@ pub(crate) async fn one_server_disconnect_leaves_the_other_operational() {
     .await;
     let first_epoch = harness.snapshot(0).epoch;
     let second_key = harness.key(1, SHARED);
+    let (dead, _refusing) = dead_endpoint();
     harness
         .handle(0)
         .replace_connection(runtime::ConnectionSpec {
             connector: backend_opencode::OpenCodeConnector::shared(
-                dead_endpoint(),
+                dead,
                 None,
                 transport::ClientLimits::default(),
             ),

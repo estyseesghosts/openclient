@@ -21,6 +21,7 @@ use client_core::PromptSettlement;
 use client_core::QueueMutation;
 use client_core::RevertPhase;
 use client_core::RewindReview;
+use fake_opencode::server::MessageGate;
 use harness_api::PromptFileAttachment;
 use runtime::CommandOutcome;
 use runtime::CompactionPhase;
@@ -156,6 +157,9 @@ pub(crate) async fn dropped_dispatches_are_retired() {
     .await;
     let first = harness.key(0, SHARED);
     let second = harness.key(1, SHARED);
+    // The server never answers a prompt here. Otherwise a thread that is
+    // paused inside the single poll below could come back to a real answer.
+    harness.state(0).lock().await.config.prompt_gate = Some(MessageGate::default());
     let mut send = |key: &identity::SessionKey, text: &str| {
         Box::pin(
             harness

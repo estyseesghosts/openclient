@@ -6249,10 +6249,14 @@ async fn delayed_reads_and_event_bursts_keep_two_servers_live_until_shutdown() {
         .await
         .expect("second shutdown");
     // Sending a shutdown only queues it. Wait for the supervisors to finish,
-    // then check that they left nothing behind.
+    // then check that they left nothing behind. An aborted request gives its
+    // permit back when its task is dropped, a moment after it is retired.
     for handle in [&first_handle, &second_handle] {
         let retired = tokio::time::timeout(Duration::from_secs(5), async {
-            while handle.request_stats().in_flight != 0 {
+            let busy = |stats: runtime::RequestStats| {
+                stats.in_flight != 0 || stats.active != 0 || stats.waiting != 0
+            };
+            while busy(handle.request_stats()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
@@ -8470,11 +8474,12 @@ async fn a_decode_failure_redials_instead_of_parking() {
         attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
         "a decode failure must be retried"
     );
-    assert_eq!(
-        handle.snapshot().status,
-        ConnectionStatus::Offline,
-        "decode must never park as terminal Incompatible"
-    );
+    // The redial may still be running, so let it settle. A supervisor parked
+    // as Incompatible would never report Offline again.
+    wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Offline
+    })
+    .await;
     handle
         .send(ServerCommand::Shutdown)
         .await

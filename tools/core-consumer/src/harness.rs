@@ -389,17 +389,21 @@ pub(crate) fn connection_spec(server: &FakeServer) -> runtime::ConnectionSpec {
     }
 }
 
-/// A loopback endpoint that was listening a moment ago and is now closed, so a
-/// replacement connection fails deterministically without a long timeout.
-pub(crate) fn dead_endpoint() -> ServerEndpoint {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve a port");
-    let address = listener.local_addr().expect("reserved address");
-    drop(listener);
-    ServerEndpoint::parse(
+/// A loopback endpoint that refuses every connection for as long as the
+/// returned socket is held. The socket is bound but never listens, so nothing
+/// else can be given its port in the meantime.
+pub(crate) fn dead_endpoint() -> (ServerEndpoint, tokio::net::TcpSocket) {
+    let refusing = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    refusing
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("reserve a port");
+    let address = refusing.local_addr().expect("reserved address");
+    let endpoint = ServerEndpoint::parse(
         &format!("http://{address}"),
         TransportSecurity::AllowPlaintext,
     )
-    .expect("dead test endpoint")
+    .expect("dead test endpoint");
+    (endpoint, refusing)
 }
 
 pub(crate) fn supervisor_config(
