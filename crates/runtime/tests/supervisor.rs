@@ -6248,8 +6248,15 @@ async fn delayed_reads_and_event_bursts_keep_two_servers_live_until_shutdown() {
         .send(ServerCommand::Shutdown)
         .await
         .expect("second shutdown");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Sending a shutdown only queues it. Wait for the supervisors to finish,
+    // then check that they left nothing behind.
     for handle in [&first_handle, &second_handle] {
+        let retired = tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.request_stats().in_flight != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        drop(retired.await);
         let stats = handle.request_stats();
         assert_eq!(stats.in_flight, 0, "shutdown retires every task: {stats:?}");
         assert_eq!(stats.active, 0, "no permit survives shutdown");
