@@ -170,32 +170,6 @@ impl StorageHandle {
         .await
     }
 
-    /// Queues a session cache record without waiting for a queue slot.
-    ///
-    /// A full queue drops the cache write rather than delaying the supervisor;
-    /// the next session-list change offers the whole list again.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StorageError::Invalid`] if a key component is invalid, [`StorageError::QueueFull`] if the queue has no free slot, and [`StorageError::QueueClosed`] if the worker has stopped.
-    pub fn try_cache_session(
-        &self,
-        server: ServerId,
-        record: SessionRecord,
-    ) -> Result<(), StorageError> {
-        let session = validate_session_cache(&record)?;
-        self.commands
-            .try_send(Command::CacheSession {
-                server,
-                session,
-                record,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => StorageError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => StorageError::QueueClosed,
-            })
-    }
-
     /// Queues a message cache record without waiting for a queue slot.
     ///
     /// A full queue drops the cache write rather than delaying a streaming UI.
@@ -1970,58 +1944,6 @@ mod tests {
                 SessionId::try_new("ses_1").expect("session id"),
                 record,
             )
-            .expect_err("a closed queue must not be reported as enqueued");
-        assert!(matches!(error, StorageError::QueueClosed));
-    }
-
-    #[tokio::test]
-    async fn a_full_command_queue_rejects_a_session_cache_write() {
-        let (commands, mut receiver) = mpsc::channel(1);
-        let handle = StorageHandle {
-            commands: commands.clone(),
-            draft_revision: Arc::default(),
-        };
-        let (reply, _response) = oneshot::channel::<Result<WorkerStats, StorageError>>();
-        commands
-            .try_send(Command::Stats { reply })
-            .expect("queue should accept one command");
-        let record = SessionRecord {
-            session_id: "ses_1".into(),
-            project_id: "prj_a".into(),
-            location: "/srv/repo".into(),
-            title: "Session".into(),
-            parent_session_id: None,
-            updated_ms: 1,
-            archived: false,
-            revision: 1,
-        };
-        let error = handle
-            .try_cache_session(ServerId::new(), record)
-            .expect_err("a full queue must not be reported as enqueued");
-        assert!(matches!(error, StorageError::QueueFull));
-        drop(receiver.try_recv());
-    }
-
-    #[tokio::test]
-    async fn a_closed_command_queue_rejects_a_session_cache_write_distinctly() {
-        let (commands, receiver) = mpsc::channel(1);
-        let handle = StorageHandle {
-            commands,
-            draft_revision: Arc::default(),
-        };
-        drop(receiver);
-        let record = SessionRecord {
-            session_id: "ses_1".into(),
-            project_id: "prj_a".into(),
-            location: "/srv/repo".into(),
-            title: "Session".into(),
-            parent_session_id: None,
-            updated_ms: 1,
-            archived: false,
-            revision: 1,
-        };
-        let error = handle
-            .try_cache_session(ServerId::new(), record)
             .expect_err("a closed queue must not be reported as enqueued");
         assert!(matches!(error, StorageError::QueueClosed));
     }
