@@ -272,6 +272,8 @@ mod tests {
     #[test]
     fn a_tool_group_summary_lists_its_children() {
         let child = |name: &str| ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(name),

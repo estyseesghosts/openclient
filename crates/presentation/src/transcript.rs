@@ -425,16 +425,14 @@ fn folded_runs(children: &[ToolChild]) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
-/// Whether a call may fold into a one-line summary. Shell commands and edits
-/// are what the reader checks, so each keeps its own row, as do failures and
-/// delegations. Reads, searches and the like still fold.
+/// Whether a call shares the run's one entry. Shell commands, reads and
+/// searches do: the entry names the current call while the agent works and
+/// sums the run up afterwards. An edit keeps its own row for its diff, and a
+/// failure and a delegation keep theirs.
 fn is_foldable_call(child: &ToolChild) -> bool {
     child.status != ItemStatus::Failed
         && !is_delegate_launch(child)
-        && !matches!(
-            ToolCategory::from(child.kind),
-            ToolCategory::Shell | ToolCategory::Edit
-        )
+        && ToolCategory::from(child.kind) != ToolCategory::Edit
 }
 
 fn is_delegate_launch(child: &ToolChild) -> bool {
@@ -1734,6 +1732,8 @@ fn shell_tail_lines(text: &str) -> Vec<String> {
 fn push_child_material(material: &mut Vec<String>, child: &ToolChild) {
     material.push(child.id.as_str().to_owned());
     material.push(child.label.clone());
+    material.push(child.description.clone().unwrap_or_default());
+    material.push(child.command.clone().unwrap_or_default());
     material.push(format!("{:?}", child.status));
     material.push(child.body.clone());
     material.push(if child.truncated { "truncated" } else { "" }.to_owned());
@@ -1839,6 +1839,8 @@ mod tests {
 
     fn child(id: &str, kind: harness_api::ToolKind, name: &str, status: ItemStatus) -> ToolChild {
         ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
@@ -1856,6 +1858,8 @@ mod tests {
 
     fn edit(id: &str, path: &str, additions: usize) -> ToolChild {
         ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded(id),
@@ -1879,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn every_short_sequence_shows_shells_edits_and_failures_on_their_own_rows() {
+    fn every_short_sequence_folds_all_but_edits_failures_and_launches() {
         use harness_api::ToolKind;
         let variants = [
             (ToolKind::Read, "read", ItemStatus::Completed),
@@ -1899,6 +1903,8 @@ mod tests {
                         let (kind, name, status) =
                             variants[(code / variants.len().pow(position as u32)) % variants.len()];
                         ToolChild {
+                            description: None,
+                            command: None,
                             delegate: None,
                             mcp_server: None,
                             id: TranscriptItemId::from_encoded(format!("call-{position}")),
@@ -1932,9 +1938,9 @@ mod tests {
                     assert_eq!(range.start, next, "length {length}, code {code}: a gap");
                     assert!(!(group && after_group), "neighbouring groups must merge");
                     for call in &children[range.clone()] {
-                        let quiet =
-                            call.kind == ToolKind::Read && call.status != ItemStatus::Failed;
-                        assert_eq!(group, quiet, "length {length}, code {code}: {}", call.label);
+                        let folds = matches!(call.kind, ToolKind::Read | ToolKind::Shell)
+                            && call.status != ItemStatus::Failed;
+                        assert_eq!(group, folds, "length {length}, code {code}: {}", call.label);
                     }
                     next = range.end;
                     after_group = group;
@@ -2191,6 +2197,8 @@ mod tests {
     #[test]
     fn each_file_of_one_call_resolves_to_its_own_change() {
         let child = ToolChild {
+            description: None,
+            command: None,
             delegate: None,
             mcp_server: None,
             id: TranscriptItemId::from_encoded("call"),

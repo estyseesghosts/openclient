@@ -18,6 +18,8 @@ use crate::TranscriptItemId;
 
 /// Longest argument summary shown on one child row.
 const SUBJECT_CHARS: usize = 72;
+/// Characters of a shell command kept for the live transcript entry.
+const COMMAND_CHARS: usize = 1_000;
 /// Longest bounded body retained for a child.
 const BODY_CHARS: usize = 2_400;
 /// Diff lines retained for inline display.
@@ -116,6 +118,10 @@ pub struct ToolChild {
     pub kind: ToolKind,
     /// Short human label, for example `Read src/lib.rs`.
     pub label: String,
+    /// What the call is for, in the agent's own words, when it said.
+    pub description: Option<String>,
+    /// The command a shell call runs, bounded but with its line breaks.
+    pub command: Option<String>,
     /// Lifecycle state.
     pub status: ItemStatus,
     /// Bounded result preview.
@@ -229,7 +235,19 @@ pub(crate) fn build_child(tool: &ToolCall, id: TranscriptItemId) -> ToolChild {
             .join("\n");
         truncated = diffs.iter().any(|diff| diff.hidden > 0);
     }
+    let target = &tool.input_target;
+    let spoken = |text: Option<&str>, limit: usize| {
+        text.map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| sanitize_terminal_text(&clip(text, limit).0))
+    };
+    let description = spoken(target.description.as_deref().map(first_line), SUBJECT_CHARS);
+    let command = (ToolCategory::from(tool.kind) == ToolCategory::Shell)
+        .then(|| spoken(target.command.as_deref(), COMMAND_CHARS))
+        .flatten();
     ToolChild {
+        description,
+        command,
         mcp_server: None,
         delegate: tool.delegate.clone(),
         kind: tool.kind,

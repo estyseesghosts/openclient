@@ -157,6 +157,8 @@ fn bounded_tool_output_is_labelled_by_who_truncated_it() {
     let a = session("ses_a");
     let mut group = row(&a, "g1", "msg_a", ItemKind::ToolGroup, "");
     let child = |id: &str, recoverable: bool, status: ItemStatus| ToolChild {
+        description: None,
+        command: None,
         delegate: None,
         mcp_server: None,
         id: TranscriptItemId::from_encoded(id),
