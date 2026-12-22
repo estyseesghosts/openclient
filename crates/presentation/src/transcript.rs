@@ -485,13 +485,38 @@ pub struct TranscriptState {
     item_cache: Vec<(TranscriptItemId, u64)>,
     /// Presentation mode used to build the cached rows.
     detailed_cache: bool,
-    /// Last rendered signature per shell row: `(shell_id, cursor, size,
-    /// truncated)` for shells the supervisor is watching. Compared on each
-    /// apply so a live shell rebuilds only its own row instead of forcing
-    /// a full transcript rebuild.
-    shell_signatures: HashMap<TranscriptItemId, (String, u64, u64, bool)>,
+    /// Shell items by server shell id, so a live output delta only looks at
+    /// the shells whose view changed instead of walking every row and item.
+    /// Each entry records where the item sits and the signature last rendered
+    /// into its row.
+    shell_index: HashMap<String, Vec<ShellEntry>>,
+    /// Reverse lookup from a shell item's identity to its shell id, so an
+    /// incremental cut removes the replaced suffix without scanning the index.
+    shell_keys: HashMap<TranscriptItemId, String>,
+    /// Shell items whose live view was rendered in the last apply. A view
+    /// that disappears is noticed by checking only these, not every item.
+    watched_shells: HashSet<TranscriptItemId>,
+    /// Latest background-result outcome per child session. Kept with the
+    /// retained prefix so a tail delta does not rescan every canonical item.
+    background_outcomes: HashMap<String, ItemStatus>,
+    /// Per-item background notice entry, parallel to `item_cache`.
+    background_items: Vec<Option<(String, ItemStatus)>>,
+    /// Each session's background notices in transcript order, so replacing a
+    /// suffix can restore the outcome reported by an earlier retained notice.
+    background_history: HashMap<String, Vec<(usize, ItemStatus)>>,
     /// Presentation rows built by the most recent apply, for work accounting.
     last_rebuilt_rows: usize,
+}
+
+/// One shell-bearing canonical item, its position, and the live signature
+/// last rendered into its presentation row.
+#[derive(Clone, Debug)]
+struct ShellEntry {
+    id: TranscriptItemId,
+    session: SessionKey,
+    row: usize,
+    item: usize,
+    signature: Option<ShellSignature>,
 }
 
 /// Cheap signature of everything the row builder observes about an item.
@@ -550,6 +575,50 @@ fn shell_signature(
     Some((shell_id.clone(), view.cursor, view.size, view.truncated))
 }
 
+/// Indexes the shell rows of one row slice that belong to the canonical items
+/// starting at `item_start`. `row_start` is the first row's global index.
+fn shell_entries_for(
+    active: &ActiveConversation,
+    rows: &[std::sync::Arc<PresentationRow>],
+    shell_outputs: &[ShellOutputView],
+    item_start: usize,
+    row_start: usize,
+) -> Vec<(String, ShellEntry)> {
+    let mut shell_items: HashMap<&TranscriptItemId, (usize, &TranscriptItem)> = HashMap::new();
+    for (index, item) in active.items.iter().enumerate().skip(item_start) {
+        if item.kind == ItemKind::Shell && item.shell_id.is_some() {
+            shell_items.insert(&item.id, (index, item));
+        }
+    }
+    let mut entries = Vec::new();
+    for (offset, row) in rows.iter().enumerate() {
+        if row.kind != PresentationKind::Shell {
+            continue;
+        }
+        let Some(item_id) = row.item.as_ref() else {
+            continue;
+        };
+        let Some((item_index, item)) = shell_items.get(item_id) else {
+            continue;
+        };
+        let Some(shell_id) = item.shell_id.clone() else {
+            continue;
+        };
+        let signature = shell_signature(item, shell_outputs);
+        entries.push((
+            shell_id,
+            ShellEntry {
+                id: item.id.clone(),
+                session: item.session.clone(),
+                row: row_start + offset,
+                item: *item_index,
+                signature,
+            },
+        ));
+    }
+    entries
+}
+
 /// A retained row prefix plus the canonical index where rebuilding resumes.
 #[derive(Clone, Copy)]
 struct IncrementalCut {
@@ -579,7 +648,12 @@ impl TranscriptState {
             sources: HashSet::new(),
             item_cache: Vec::new(),
             detailed_cache: false,
-            shell_signatures: HashMap::new(),
+            shell_index: HashMap::new(),
+            shell_keys: HashMap::new(),
+            watched_shells: HashSet::new(),
+            background_outcomes: HashMap::new(),
+            background_items: Vec::new(),
+            background_history: HashMap::new(),
             last_rebuilt_rows: 0,
         }
     }
@@ -728,7 +802,12 @@ impl TranscriptState {
             self.sources.clear();
             self.item_cache.clear();
             self.detailed_cache = detailed;
-            self.shell_signatures.clear();
+            self.shell_index.clear();
+            self.shell_keys.clear();
+            self.watched_shells.clear();
+            self.background_outcomes.clear();
+            self.background_items.clear();
+            self.background_history.clear();
             self.last_rebuilt_rows = 0;
             return ListPlan::Reset {
                 len: 0,
@@ -740,7 +819,7 @@ impl TranscriptState {
                 // Widen the cut to the earliest shell row whose live
                 // signature changed, so only that shell (and what follows)
                 // rebuilds; shells are exactly when updates arrive fastest.
-                if let Some(shell_cut) = self.shell_cut(active, shell_outputs) {
+                if let Some(shell_cut) = self.shell_cut(shell_outputs) {
                     if shell_cut.row < cut.row {
                         cut.row = shell_cut.row;
                     }
@@ -754,7 +833,17 @@ impl TranscriptState {
             None
         };
         if let Some(cut) = cut {
-            let suffix = build_rows_from(active, detailed, shell_outputs, cut.item);
+            self.remove_background_from(cut.item);
+            self.add_background_from(active, cut.item);
+            let suffix = build_rows_from(
+                active,
+                detailed,
+                shell_outputs,
+                cut.item,
+                &self.background_outcomes,
+            );
+            let shell_entries =
+                shell_entries_for(active, &suffix, shell_outputs, cut.item, cut.row);
             self.last_rebuilt_rows = suffix.len();
 
             // Detach the replaced tail and account for it without touching the
@@ -772,6 +861,7 @@ impl TranscriptState {
                     }
                 }
             }
+            self.remove_shell_entries_from(cut.item);
 
             let new_ids: Vec<PresentationId> = suffix.iter().map(|row| row.id.clone()).collect();
             let new_revs: Vec<u64> = suffix.iter().map(|row| row.content_rev).collect();
@@ -797,13 +887,21 @@ impl TranscriptState {
                     .map(|item| (item.id.clone(), item_signature(item))),
             );
             self.detailed_cache = detailed;
-            self.refresh_shell_signatures(active, shell_outputs);
+            self.insert_shell_entries(shell_entries);
             self.expanded.retain(|id| self.sources.contains(id));
             self.collapsed.retain(|id| self.sources.contains(id));
             return plan;
         }
 
-        let rows = build_rows(active, detailed, shell_outputs);
+        self.reset_background_index(active);
+        let rows = build_rows_from(
+            active,
+            detailed,
+            shell_outputs,
+            0,
+            &self.background_outcomes,
+        );
+        let shell_entries = shell_entries_for(active, &rows, shell_outputs, 0, 0);
         self.last_rebuilt_rows = rows.len();
         self.item_cache = active
             .items
@@ -811,7 +909,7 @@ impl TranscriptState {
             .map(|item| (item.id.clone(), item_signature(item)))
             .collect();
         self.detailed_cache = detailed;
-        self.refresh_shell_signatures(active, shell_outputs);
+        self.reset_shell_index(shell_entries);
         let new_ids: Vec<PresentationId> = rows.iter().map(|row| row.id.clone()).collect();
         let new_revs: Vec<u64> = rows.iter().map(|row| row.content_rev).collect();
         let sources = all_sources(active);
@@ -945,52 +1043,151 @@ impl TranscriptState {
 
     /// Earliest shell row whose live signature changed since the last
     /// apply, as an incremental cut. `None` when no watched shell changed.
-    fn shell_cut(
-        &self,
-        active: &ActiveConversation,
-        shell_outputs: &[ShellOutputView],
-    ) -> Option<IncrementalCut> {
+    fn shell_cut(&self, shell_outputs: &[ShellOutputView]) -> Option<IncrementalCut> {
         let mut earliest: Option<(usize, usize)> = None;
-        for (row_index, row) in self.rows.iter().enumerate() {
-            if row.kind != PresentationKind::Shell {
-                continue;
-            }
-            let Some(item_id) = row.item.as_ref() else {
-                continue;
-            };
-            let Some(item) = active.items.iter().find(|item| &item.id == item_id) else {
-                continue;
-            };
-            let current = shell_signature(item, shell_outputs);
-            let previous = self.shell_signatures.get(item_id);
-            if previous == current.as_ref() {
-                continue;
-            }
-            let item_index = active
-                .items
-                .iter()
-                .position(|candidate| &candidate.id == item_id)
-                .unwrap_or(usize::MAX);
-            let candidate = (row_index, item_index);
+        let mut consider = |entry: &ShellEntry| {
+            let candidate = (entry.row, entry.item);
             if earliest.is_none_or(|best| candidate < best) {
                 earliest = Some(candidate);
             }
+        };
+        // Only shells with a view in this apply can have a changed signature.
+        // Keep the first view per session and shell id, matching
+        // `shell_signature`.
+        let mut present: HashSet<(&SessionKey, &str)> = HashSet::new();
+        for view in shell_outputs {
+            if !present.insert((&view.session, view.shell_id.as_str())) {
+                continue;
+            }
+            let Some(entries) = self.shell_index.get(&view.shell_id) else {
+                continue;
+            };
+            let signature = (
+                view.shell_id.clone(),
+                view.cursor,
+                view.size,
+                view.truncated,
+            );
+            for entry in entries {
+                if entry.session != view.session {
+                    continue;
+                }
+                if entry.signature.as_ref() == Some(&signature) {
+                    continue;
+                }
+                consider(entry);
+            }
+        }
+        // A watched view that disappeared also changes the shell's signature
+        // from `Some` to `None`; only previously watched shells need checking.
+        for item_id in &self.watched_shells {
+            let Some(shell_id) = self.shell_keys.get(item_id) else {
+                continue;
+            };
+            let Some(entries) = self.shell_index.get(shell_id) else {
+                continue;
+            };
+            let Some(entry) = entries.iter().find(|entry| &entry.id == item_id) else {
+                continue;
+            };
+            if present.contains(&(&entry.session, shell_id.as_str())) {
+                continue;
+            }
+            consider(entry);
         }
         earliest.map(|(row, item)| IncrementalCut { row, item })
     }
 
-    fn refresh_shell_signatures(
-        &mut self,
-        active: &ActiveConversation,
-        shell_outputs: &[ShellOutputView],
-    ) {
-        self.shell_signatures.clear();
-        for item in active.items.iter() {
-            if item.kind == ItemKind::Shell {
-                if let Some(signature) = shell_signature(item, shell_outputs) {
-                    self.shell_signatures.insert(item.id.clone(), signature);
-                }
+    fn remove_shell_entries_from(&mut self, item_start: usize) {
+        let removed: Vec<TranscriptItemId> = self
+            .item_cache
+            .iter()
+            .skip(item_start)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in removed {
+            self.watched_shells.remove(&id);
+            let Some(shell_id) = self.shell_keys.remove(&id) else {
+                continue;
+            };
+            let mut empty = false;
+            if let Some(entries) = self.shell_index.get_mut(&shell_id) {
+                entries.retain(|entry| entry.id != id);
+                empty = entries.is_empty();
             }
+            if empty {
+                self.shell_index.remove(&shell_id);
+            }
+        }
+    }
+
+    fn insert_shell_entries(&mut self, entries: Vec<(String, ShellEntry)>) {
+        for (shell_id, entry) in entries {
+            if entry.signature.is_some() {
+                self.watched_shells.insert(entry.id.clone());
+            }
+            self.shell_keys.insert(entry.id.clone(), shell_id.clone());
+            self.shell_index.entry(shell_id).or_default().push(entry);
+        }
+    }
+
+    fn reset_shell_index(&mut self, entries: Vec<(String, ShellEntry)>) {
+        self.shell_index.clear();
+        self.shell_keys.clear();
+        self.watched_shells.clear();
+        self.insert_shell_entries(entries);
+    }
+
+    fn reset_background_index(&mut self, active: &ActiveConversation) {
+        self.background_outcomes.clear();
+        self.background_items.clear();
+        self.background_history.clear();
+        for (index, item) in active.items.iter().enumerate() {
+            let entry = background_entry(item);
+            if let Some((session, status)) = &entry {
+                self.background_history
+                    .entry(session.clone())
+                    .or_default()
+                    .push((index, *status));
+                self.background_outcomes.insert(session.clone(), *status);
+            }
+            self.background_items.push(entry);
+        }
+    }
+
+    fn remove_background_from(&mut self, item_start: usize) {
+        let removed = self.background_items.split_off(item_start);
+        for entry in removed.into_iter().rev() {
+            let Some((session, _)) = entry else {
+                continue;
+            };
+            let next_status = if let Some(history) = self.background_history.get_mut(&session) {
+                history.pop();
+                history.last().map(|(_, status)| *status)
+            } else {
+                None
+            };
+            if let Some(status) = next_status {
+                self.background_outcomes.insert(session, status);
+            } else {
+                self.background_history.remove(&session);
+                self.background_outcomes.remove(&session);
+            }
+        }
+    }
+
+    fn add_background_from(&mut self, active: &ActiveConversation, item_start: usize) {
+        for (offset, item) in active.items.iter().skip(item_start).enumerate() {
+            let index = item_start + offset;
+            let entry = background_entry(item);
+            if let Some((session, status)) = &entry {
+                self.background_history
+                    .entry(session.clone())
+                    .or_default()
+                    .push((index, *status));
+                self.background_outcomes.insert(session.clone(), *status);
+            }
+            self.background_items.push(entry);
         }
     }
 
@@ -1188,12 +1385,14 @@ fn reconciliation(
 /// One shared grouping pass feeds both presentations. Only the content of an
 /// activity box changes between Compact and Detailed; its identity and its
 /// chronological position do not.
+#[cfg(test)]
 fn build_rows(
     active: &ActiveConversation,
     detailed: bool,
     shell_outputs: &[ShellOutputView],
 ) -> Vec<std::sync::Arc<PresentationRow>> {
-    build_rows_from(active, detailed, shell_outputs, 0)
+    let outcomes = background_outcomes(&active.items);
+    build_rows_from(active, detailed, shell_outputs, 0, &outcomes)
 }
 
 /// Builds presentation rows starting at one canonical index.
@@ -1207,6 +1406,7 @@ fn build_rows_from(
     detailed: bool,
     shell_outputs: &[ShellOutputView],
     start: usize,
+    outcomes: &HashMap<String, ItemStatus>,
 ) -> Vec<std::sync::Arc<PresentationRow>> {
     fn flush_burst(
         rows: &mut Vec<PresentationRow>,
@@ -1263,9 +1463,6 @@ fn build_rows_from(
         rows.append(held);
     }
     let mut rows: Vec<PresentationRow> = Vec::new();
-    // Child session -> the status its background result reports. Built once
-    // per pass: a background launch row reads its child's state from here.
-    let outcomes = background_outcomes(&active.items);
     // Child -> owning canonical item. Built once per pass so flushing a burst
     // never rescans every canonical item to discover a child's group.
     let mut owners: HashMap<TranscriptItemId, TranscriptItemId> = HashMap::new();
@@ -1296,10 +1493,10 @@ fn build_rows_from(
                 if ToolCategory::from(child.kind) == ToolCategory::Delegate {
                     // Delegation is its own long-lived work stream.
                     match delegates.as_mut() {
-                        Some((_, children)) => children.push(delegate_row(child, &outcomes)),
+                        Some((_, children)) => children.push(delegate_row(child, outcomes)),
                         None => {
                             flush_burst(&mut rows, &mut burst, &owners, detailed);
-                            delegates = Some((item, vec![delegate_row(child, &outcomes)]));
+                            delegates = Some((item, vec![delegate_row(child, outcomes)]));
                         }
                     }
                 } else {
@@ -1345,21 +1542,25 @@ fn build_rows_from(
     rows.into_iter().map(std::sync::Arc::new).collect()
 }
 
+/// One item's background-result outcome, when it reports a child session.
+fn background_entry(item: &TranscriptItem) -> Option<(String, ItemStatus)> {
+    let result = item.background.as_ref()?;
+    let session = result.session.as_ref()?;
+    Some((
+        session.clone(),
+        projection::background_status(&result.outcome),
+    ))
+}
+
 /// The status each child session's latest background result reports. A later
 /// notice replaces an earlier one, since the items are in transcript order.
+#[cfg(test)]
 fn background_outcomes(items: &projection::TranscriptRows) -> HashMap<String, ItemStatus> {
     let mut outcomes = HashMap::new();
     for item in items {
-        let Some(result) = &item.background else {
-            continue;
-        };
-        let Some(session) = &result.session else {
-            continue;
-        };
-        outcomes.insert(
-            session.clone(),
-            projection::background_status(&result.outcome),
-        );
+        if let Some((session, status)) = background_entry(item) {
+            outcomes.insert(session, status);
+        }
     }
     outcomes
 }
@@ -3683,5 +3884,372 @@ mod tests {
         assert!(detailed_state
             .row_index_for(&TranscriptItemId::from_encoded("msg_plain"))
             .is_some());
+    }
+
+    fn output_shell_item(id: &str, shell_id: &str, status: ItemStatus) -> Arc<TranscriptItem> {
+        let mut shell = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        shell.kind = ItemKind::Shell;
+        shell.status = status;
+        shell.heading = format!("shell {shell_id}");
+        shell.shell_id = Some(shell_id.to_owned());
+        shell.body = "one\ntwo\nthree\n".into();
+        Arc::new(shell)
+    }
+
+    fn long_session_with_shells() -> Vec<Arc<TranscriptItem>> {
+        let mut items = Vec::with_capacity(2_000);
+        let mut shells = 0usize;
+        for index in 0..2_000 {
+            if index % 6 == 0 && shells < 300 {
+                items.push(output_shell_item(
+                    &format!("msg_{index}"),
+                    &format!("sh_{index}"),
+                    ItemStatus::Running,
+                ));
+                shells += 1;
+            } else {
+                items.push(item(&format!("msg_{index}"), 1));
+            }
+        }
+        assert_eq!(shells, 300);
+        assert_eq!(
+            items.last().map(|last| last.kind),
+            Some(ItemKind::AssistantText)
+        );
+        items
+    }
+
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn bench_transcript_updates_with_many_shells() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let key = session("ses_a");
+        let items = long_session_with_shells();
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &[],
+        );
+
+        let last_index = items.len() - 1;
+        let base_last = items[last_index].as_ref().clone();
+        let mut text_elapsed = Duration::ZERO;
+        for step in 1..=200u64 {
+            let mut next_items = items.clone();
+            let mut last = base_last.clone();
+            last.body.push_str(&format!(" appending {step}"));
+            last.content_rev = 1 + step;
+            next_items[last_index] = Arc::new(last);
+            let active = conversation(key.clone(), next_items);
+            let started = Instant::now();
+            state.apply(Some(&active), CallDetail::Grouped, &[]);
+            text_elapsed += started.elapsed();
+        }
+        eprintln!(
+            "last-item text update (2,000 items, 300 shells): {:.3} ms/update",
+            text_elapsed.as_secs_f64() * 1000.0 / 200.0
+        );
+        assert_eq!(state.rows_rebuilt_last(), 1);
+
+        let shell_position = 1_794;
+        let shell_item = &items[shell_position];
+        assert_eq!(shell_item.kind, ItemKind::Shell);
+        let shell_id = shell_item.shell_id.clone().expect("shell id");
+        let shell_session = shell_item.session.clone();
+        let mut state = TranscriptState::new();
+        let initial_views = vec![shell_view(&shell_session, &shell_id, 0, "")];
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &initial_views,
+        );
+        let mut shell_elapsed = Duration::ZERO;
+        for cursor in 1..=200u64 {
+            let views = vec![shell_view(
+                &shell_session,
+                &shell_id,
+                cursor,
+                &format!("line {cursor}\n"),
+            )];
+            let active = conversation(key.clone(), items.clone());
+            let started = Instant::now();
+            state.apply(Some(&active), CallDetail::Grouped, &views);
+            shell_elapsed += started.elapsed();
+        }
+        eprintln!(
+            "shell output update near end (2,000 items, 300 shells): {:.3} ms/update",
+            shell_elapsed.as_secs_f64() * 1000.0 / 200.0
+        );
+        assert_eq!(state.rows_rebuilt_last(), 206);
+    }
+
+    struct IncrementalRng(u64);
+
+    impl IncrementalRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value >> 12;
+            value ^= value << 25;
+            value ^= value >> 27;
+            self.0 = value;
+            value.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    fn comparison_item(
+        key: &SessionKey,
+        id: &str,
+        choice: usize,
+        rng: &mut IncrementalRng,
+    ) -> Arc<TranscriptItem> {
+        let mut value = Arc::try_unwrap(item(id, 1)).expect("single owner");
+        value.session = key.clone();
+        match choice {
+            0 => {
+                value.kind = ItemKind::Shell;
+                value.status = if rng.below(2) == 0 {
+                    ItemStatus::Running
+                } else {
+                    ItemStatus::Completed
+                };
+                value.heading = format!("shell {id}");
+                value.shell_id = Some(format!("sh_{}", rng.below(12)));
+                value.body = "output\n".into();
+            }
+            1 => {
+                value.kind = ItemKind::ToolGroup;
+                value.status = ItemStatus::Completed;
+                value.heading = "group".into();
+                value.body.clear();
+                let mut call = child(
+                    &format!("{id}_child"),
+                    harness_api::ToolKind::Delegate,
+                    "task",
+                    ItemStatus::Completed,
+                );
+                call.delegate = Some(harness_api::DelegateLaunch {
+                    child_session: Some(format!("child_{}", rng.below(6))),
+                    background: rng.below(2) == 0,
+                });
+                value.children = vec![call];
+            }
+            2 => {
+                value.kind = ItemKind::System;
+                value.status = ItemStatus::None;
+                value.marker = Some(projection::MarkerKind::BackgroundResult);
+                value.body = "Background agent scout finished.".into();
+                value.background = Some(harness_api::BackgroundResult {
+                    agent: "scout".into(),
+                    session: Some(format!("child_{}", rng.below(6))),
+                    outcome: comparison_outcome(rng),
+                    summary: None,
+                });
+            }
+            _ => {}
+        }
+        Arc::new(value)
+    }
+
+    fn comparison_outcome(rng: &mut IncrementalRng) -> harness_api::BackgroundOutcome {
+        match rng.below(4) {
+            0 => harness_api::BackgroundOutcome::Succeeded,
+            1 => harness_api::BackgroundOutcome::Failed,
+            2 => harness_api::BackgroundOutcome::Running,
+            _ => harness_api::BackgroundOutcome::Cancelled,
+        }
+    }
+
+    fn comparison_items(
+        key: &SessionKey,
+        count: usize,
+        rng: &mut IncrementalRng,
+        next_id: &mut usize,
+    ) -> Vec<Arc<TranscriptItem>> {
+        let mut items = Vec::with_capacity(count);
+        for index in 0..count {
+            let id = format!("msg_{}", *next_id);
+            *next_id += 1;
+            let choice = if index % 5 == 0 {
+                0
+            } else if index % 7 == 3 {
+                1
+            } else if index % 11 == 4 {
+                2
+            } else {
+                3
+            };
+            items.push(comparison_item(key, &id, choice, rng));
+        }
+        items
+    }
+
+    fn presentation_snapshot(state: &TranscriptState) -> (usize, Vec<PresentationId>, Vec<String>) {
+        let rows = (0..state.ids().len())
+            .map(|index| format!("{:?}", state.row(index)))
+            .collect();
+        (state.running_shells(), state.ids().to_vec(), rows)
+    }
+
+    #[test]
+    fn random_updates_match_a_full_rebuild() {
+        let mut rng = IncrementalRng::new(0x5eed_1234_9876_abcd);
+        let mut next_id = 0usize;
+        let mut session_counter = 0usize;
+        let mut key = session("ses_0");
+        let mut items = comparison_items(&key, 80, &mut rng, &mut next_id);
+        let mut views: Vec<runtime::ShellOutputView> = Vec::new();
+        let mut state = TranscriptState::new();
+        state.apply(
+            Some(&conversation(key.clone(), items.clone())),
+            CallDetail::Grouped,
+            &views,
+        );
+        let mut counts = [0usize; 7];
+        for step in 0..300 {
+            let action = rng.below(7);
+            counts[action] += 1;
+            match action {
+                0 => {
+                    if items.is_empty() {
+                        let id = format!("msg_{next_id}");
+                        next_id += 1;
+                        items.push(comparison_item(&key, &id, 2, &mut rng));
+                    }
+                    let last = items.len() - 1;
+                    let mut value = items[last].as_ref().clone();
+                    value.body.push_str(&format!(" tail {step}"));
+                    value.content_rev = value.content_rev.wrapping_add(1);
+                    items[last] = Arc::new(value);
+                }
+                1 => {
+                    let id = format!("msg_{next_id}");
+                    next_id += 1;
+                    let choice = match rng.below(6) {
+                        0 => 0,
+                        1 => 0,
+                        2 => 1,
+                        3 => 1,
+                        4 => 2,
+                        _ => 3,
+                    };
+                    items.push(comparison_item(&key, &id, choice, &mut rng));
+                }
+                2 => {
+                    let shells: Vec<usize> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, value)| {
+                            value.kind == ItemKind::Shell && value.shell_id.is_some()
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    if !shells.is_empty() {
+                        let position = shells[rng.below(shells.len())];
+                        let shell = &items[position];
+                        let shell_id = shell.shell_id.clone().expect("filtered shell");
+                        let shell_session = shell.session.clone();
+                        let existing = views.iter().position(|view| {
+                            view.session == shell_session && view.shell_id == shell_id
+                        });
+                        if rng.below(4) == 0 {
+                            if let Some(found) = existing {
+                                views.remove(found);
+                            }
+                        } else {
+                            let cursor = existing.map_or(0, |index| views[index].cursor)
+                                + 1
+                                + rng.next() % 5;
+                            let view = runtime::ShellOutputView {
+                                session: shell_session,
+                                shell_id,
+                                tail: format!("output {cursor}\n"),
+                                cursor,
+                                size: cursor + rng.next() % 3,
+                                truncated: rng.below(5) == 0,
+                            };
+                            if let Some(found) = existing {
+                                views[found] = view;
+                            } else {
+                                views.push(view);
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    let running: Vec<usize> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, value)| {
+                            value.kind == ItemKind::Shell && value.status == ItemStatus::Running
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    if !running.is_empty() {
+                        let position = running[rng.below(running.len())];
+                        let mut value = items[position].as_ref().clone();
+                        value.status = ItemStatus::Completed;
+                        value.content_rev = value.content_rev.wrapping_add(1);
+                        if let Some(shell_id) = &value.shell_id {
+                            if let Some(found) = views.iter().position(|view| {
+                                view.session == value.session && &view.shell_id == shell_id
+                            }) {
+                                views.remove(found);
+                            }
+                        }
+                        items[position] = Arc::new(value);
+                    }
+                }
+                4 => {
+                    if !items.is_empty() {
+                        let position = rng.below(items.len());
+                        let mut value = items[position].as_ref().clone();
+                        value.body = format!("changed at {step}");
+                        value.content_rev = value.content_rev.wrapping_add(7);
+                        if let Some(result) = &mut value.background {
+                            result.outcome = comparison_outcome(&mut rng);
+                        }
+                        items[position] = Arc::new(value);
+                    }
+                }
+                5 => {
+                    if items.len() > 4 {
+                        let count = 1 + rng.below(3);
+                        let keep = items.len().saturating_sub(count).max(1);
+                        items.truncate(keep);
+                    }
+                }
+                _ => {
+                    session_counter += 1;
+                    key = session(&format!("ses_{session_counter}"));
+                    let count = 10 + rng.below(20);
+                    items = comparison_items(&key, count, &mut rng, &mut next_id);
+                    views.clear();
+                }
+            }
+            let active = conversation(key.clone(), items.clone());
+            state.apply(Some(&active), CallDetail::Grouped, &views);
+            let mut fresh = TranscriptState::new();
+            fresh.apply(Some(&active), CallDetail::Grouped, &views);
+            assert_eq!(
+                presentation_snapshot(&state),
+                presentation_snapshot(&fresh),
+                "update {step} (action {action}) diverged from a full rebuild"
+            );
+        }
+        assert!(
+            counts.iter().all(|count| *count > 0),
+            "every update kind must be exercised: {counts:?}"
+        );
     }
 }
