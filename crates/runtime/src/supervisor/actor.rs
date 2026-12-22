@@ -178,7 +178,7 @@ impl Actor {
         mut completions: mpsc::Receiver<TrackedCompletion>,
         mut advisories: mpsc::Receiver<TrackedCompletion>,
     ) {
-        self.connect(&mut inputs).await;
+        self.connect();
         let mut shell_tick = tokio::time::interval(Duration::from_millis(250));
         shell_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -782,7 +782,7 @@ impl Actor {
             ServerCommand::Shutdown => return false,
             ServerCommand::ReplaceConnection { spec } => {
                 self.connection.spec = spec;
-                self.connect(inputs).await;
+                self.connect();
             }
             ServerCommand::ReloadService { completion } => {
                 self.service_operation(harness_api::ServiceOperation::Reload, completion);
@@ -1193,7 +1193,7 @@ impl Actor {
         match input {
             Input::Reconnect => {
                 self.connection.reconnect_pending = false;
-                self.connect(inputs).await;
+                self.connect();
             }
             Input::Event { epoch, event } => {
                 if epoch != self.connection.epoch {
@@ -1407,6 +1407,15 @@ impl Actor {
         // no entry; it must still dispatch so oneshot callers settle.
         self.retire_request(id);
         match completion {
+            Completion::Connected { epoch, result } => {
+                self.complete_connected(epoch, result, inputs).await;
+            }
+            completion @ Completion::CacheSequence { .. } => {
+                self.complete_cache_sequence(completion, inputs).await;
+            }
+            completion @ Completion::RevertReread { .. } => {
+                self.complete_revert_reread(completion);
+            }
             completion @ (Completion::HistoryTail { .. }
             | Completion::HistoryOlder { .. }
             | Completion::HistoryRetry { .. }

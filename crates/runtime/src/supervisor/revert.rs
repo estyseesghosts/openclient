@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use harness_api::BackendError;
 use harness_api::RevertState;
+use identity::ConnectionEpoch;
 use identity::OperationTarget;
 use identity::SessionKey;
 use tokio::sync::mpsc;
@@ -262,18 +263,76 @@ impl Actor {
         }
     }
 
-    /// Replaces the staged state with what a direct read returns.
-    async fn reread_revert(&mut self, session: &SessionKey) -> bool {
+    /// Starts the reconciliation read after an uncertain revert step.
+    ///
+    /// The read is a tracked request so the actor keeps serving every other
+    /// session while it runs. The caller's `Unknown` outcome is settled only
+    /// after the read settles (or the request is cancelled), never earlier.
+    fn spawn_revert_reread(
+        &mut self,
+        session: SessionKey,
+        epoch: ConnectionEpoch,
+        completion: oneshot::Sender<RevertOutcome>,
+        outcome: RevertOutcome,
+    ) {
         let Some(client) = self.connection.client.clone() else {
-            return false;
+            // The requester may have stopped waiting; a lost reply is not an error.
+            drop(completion.send(outcome));
+            return;
         };
-        match tokio::time::timeout(super::ACTOR_NETWORK_TIMEOUT, client.session(session)).await {
-            Ok(Ok(info)) => {
-                self.set_staged(session, info.revert);
-                true
+        let id = self.next_request();
+        let mut settle = CallerSettlement::new(completion, outcome.clone(), outcome.clone());
+        self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
+            let result =
+                match tokio::time::timeout(super::ACTOR_NETWORK_TIMEOUT, client.session(&session))
+                    .await
+                {
+                    Ok(Ok(info)) => Ok(info.revert),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(BackendError::new(
+                        harness_api::ErrorKind::Timeout,
+                        "reading the session after an uncertain revert timed out",
+                    )),
+                };
+            let completion = settle.take_sender();
+            Completion::RevertReread {
+                epoch,
+                session,
+                completion,
+                outcome,
+                result,
             }
-            _ => false,
+        });
+    }
+
+    /// Applies one revert reconciliation read and settles its caller.
+    pub(super) fn complete_revert_reread(&mut self, completion: Completion) {
+        let Completion::RevertReread {
+            epoch,
+            session,
+            completion,
+            outcome,
+            result,
+        } = completion
+        else {
+            unreachable!("complete_revert_reread received another completion");
+        };
+        if epoch == self.connection.epoch {
+            if let Ok(staged) = result {
+                // Only an entry still waiting on this read may be updated; a
+                // refresh that reconciled the doubt let a newer step start.
+                if matches!(
+                    self.reverts.phase(&session),
+                    Some(RevertPhase::Unknown { .. })
+                ) {
+                    self.set_staged(&session, staged);
+                }
+            }
         }
+        self.publish();
+        // The requester may have stopped waiting; a lost reply is not an error.
+        drop(completion.send(outcome));
     }
 
     pub(super) async fn complete_revert(
@@ -341,8 +400,16 @@ impl Actor {
                     // finds it staged.
                     let conflicts = error.conflicts.clone();
                     let mut outcome =
-                        RevertOutcome::new(self.revert_failed(session, &error, current).await);
+                        RevertOutcome::new(self.revert_failed(&session, &error, current));
                     outcome.conflicts = conflicts;
+                    if current
+                        && self.revert_reread_needed(&error)
+                        && self.connection.client.is_some()
+                    {
+                        let epoch = self.connection.epoch;
+                        self.spawn_revert_reread(session, epoch, completion, outcome);
+                        return;
+                    }
                     outcome
                 }
             }
@@ -352,17 +419,20 @@ impl Actor {
         drop(completion.send(outcome));
     }
 
-    async fn revert_failed(
+    /// Whether this failure is uncertain enough to need a reconciliation read.
+    fn revert_reread_needed(&self, error: &BackendError) -> bool {
+        // The server may have restored some files before failing, so a server
+        // error is as uncertain as a lost reply.
+        error.kind.admission_unknown() || error.status.is_some_and(|status| status >= 500)
+    }
+
+    fn revert_failed(
         &mut self,
-        session: SessionKey,
+        session: &SessionKey,
         error: &BackendError,
         current: bool,
     ) -> CommandOutcome {
-        // The server may have restored some files before failing, so a server
-        // error is as uncertain as a lost reply.
-        let uncertain =
-            error.kind.admission_unknown() || error.status.is_some_and(|status| status >= 500);
-        if uncertain {
+        if self.revert_reread_needed(error) {
             let reason = format!(
                 "The result is unknown ({}). Files may have changed.",
                 error.message
@@ -377,13 +447,12 @@ impl Actor {
                         request: None,
                     },
                 );
-                self.reread_revert(&session).await;
             }
             CommandOutcome::Unknown { reason }
         } else {
             if current {
                 self.reverts.sessions.insert(
-                    session,
+                    session.clone(),
                     RevertEntry {
                         phase: RevertPhase::Failed {
                             reason: error.message.clone(),

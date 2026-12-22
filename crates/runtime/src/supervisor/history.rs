@@ -164,30 +164,53 @@ impl Actor {
         self.publish_inbox();
 
         if let Some(storage) = self.storage.clone() {
-            match tokio::time::timeout(
-                super::ACTOR_STORAGE_TIMEOUT,
-                storage.latest_message_revision(key.server(), key.session().clone()),
-            )
-            .await
-            {
-                Ok(Ok(latest)) => {
-                    if let Some(view) = self
-                        .conversation
-                        .view_for_mut(&key)
-                        .filter(|view| view.generation == view_generation)
-                    {
-                        view.cache_sequence = seed.max(latest);
-                    }
+            // The cache-sequence read decodes the session's cached transcript,
+            // so it runs off the actor loop like every other storage wait. The
+            // rest of the open continues from its completion, keeping the same
+            // order of applied state.
+            let id = self.next_request();
+            let session = key.clone();
+            self.spawn_internal_request(id, async move {
+                let result = match tokio::time::timeout(
+                    super::ACTOR_STORAGE_TIMEOUT,
+                    storage.latest_message_revision(session.server(), session.session().clone()),
+                )
+                .await
+                {
+                    Ok(Ok(latest)) => Ok(latest),
+                    Ok(Err(error)) => Err(format!("could not read the cache sequence: {error}")),
+                    Err(_) => Err("reading the cache sequence timed out".into()),
+                };
+                Completion::CacheSequence {
+                    epoch,
+                    session,
+                    generation: view_generation,
+                    seed,
+                    result,
                 }
-                Ok(Err(error)) => {
-                    self.connection.last_error =
-                        Some(format!("could not read the cache sequence: {error}"));
-                }
-                Err(_) => {
-                    self.connection.last_error =
-                        Some("reading the cache sequence timed out".into());
-                }
-            }
+            });
+            return;
+        }
+        self.finish_load_session(key, epoch, view_generation, inputs)
+            .await;
+    }
+
+    /// Continues a session open once its cache sequence (when any) is known.
+    pub(super) async fn finish_load_session(
+        &mut self,
+        key: SessionKey,
+        epoch: ConnectionEpoch,
+        view_generation: identity::ViewGeneration,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        if epoch != self.connection.epoch
+            || self.sessions.active_key.as_ref() != Some(&key)
+            || self
+                .conversation
+                .view_for(&key)
+                .is_none_or(|view| view.generation != view_generation)
+        {
+            return;
         }
         if let Some(location) = self
             .sessions
@@ -203,6 +226,40 @@ impl Actor {
         }
         self.reload_active(inputs).await;
         self.publish();
+    }
+
+    /// Applies a finished cache-sequence read and continues the session open.
+    pub(super) async fn complete_cache_sequence(
+        &mut self,
+        completion: Completion,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        let Completion::CacheSequence {
+            epoch,
+            session,
+            generation,
+            seed,
+            result,
+        } = completion
+        else {
+            unreachable!("complete_cache_sequence received another completion");
+        };
+        if epoch != self.connection.epoch {
+            return;
+        }
+        let current = self
+            .conversation
+            .view_for_mut(&session)
+            .filter(|view| view.generation == generation);
+        let Some(view) = current else {
+            return;
+        };
+        match result {
+            Ok(latest) => view.cache_sequence = seed.max(latest),
+            Err(message) => self.connection.last_error = Some(message),
+        }
+        self.finish_load_session(session, epoch, generation, inputs)
+            .await;
     }
 
     pub(super) async fn reload_active(&mut self, _inputs: &mut mpsc::Receiver<Input>) {

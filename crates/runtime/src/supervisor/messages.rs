@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 
 use super::client_queue;
 use super::compaction;
+use super::connection::Connected;
 use super::history::MessagePageRead;
 use super::listing::ChildListing;
 use super::listing::SessionListing;
@@ -91,6 +92,27 @@ pub(super) enum SessionMutationKind {
 /// issued under, so a late reply cannot apply to a replacement connection or
 /// another conversation.
 pub(super) enum Completion {
+    /// One connection attempt finished off the actor loop.
+    Connected {
+        epoch: ConnectionEpoch,
+        result: Result<Connected, BackendError>,
+    },
+    /// One storage cache-sequence read finished off the actor loop.
+    CacheSequence {
+        epoch: ConnectionEpoch,
+        session: SessionKey,
+        generation: identity::ViewGeneration,
+        seed: u64,
+        result: Result<u64, String>,
+    },
+    /// The reconciliation read after an uncertain revert step.
+    RevertReread {
+        epoch: ConnectionEpoch,
+        session: SessionKey,
+        completion: oneshot::Sender<crate::commands::RevertOutcome>,
+        outcome: crate::commands::RevertOutcome,
+        result: Result<Option<harness_api::RevertState>, BackendError>,
+    },
     Service {
         epoch: ConnectionEpoch,
         operation: harness_api::ServiceOperation,

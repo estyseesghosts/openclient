@@ -1,12 +1,14 @@
 //! Connection lifecycle: connect, reconnect scheduling and the event pump.
 
-use super::{fetch_sessions, AbortScope, Actor, Input, ACTOR_CONNECT_TIMEOUT};
+use super::{fetch_sessions, AbortScope, Actor, Completion, Input, ACTOR_CONNECT_TIMEOUT};
 use crate::snapshot::ConnectionStatus;
+use crate::snapshot::SessionSummary;
 use crate::snapshot::Support;
 use harness_api::BackendError;
 use harness_api::Connection;
 use harness_api::ErrorKind;
 use harness_api::EventSource;
+use harness_api::PromptPolicy;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use std::sync::Arc;
@@ -14,8 +16,17 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+/// One completed connection sequence, handed back to the actor to install.
+pub(super) struct Connected {
+    pub(super) client: Arc<dyn Connection>,
+    pub(super) events: Box<dyn EventSource>,
+    pub(super) version: String,
+    pub(super) prompt_policy: PromptPolicy,
+    pub(super) sessions: Vec<SessionSummary>,
+}
+
 impl Actor {
-    pub(super) async fn connect(&mut self, inputs: &mut mpsc::Receiver<Input>) {
+    pub(super) fn connect(&mut self) {
         self.connection.status = ConnectionStatus::Connecting;
         self.connection.prompt_policy = harness_api::PromptPolicy::default();
         for summary in &self.sessions.all {
@@ -59,59 +70,94 @@ impl Actor {
             .invalidate_epoch(self.connection.epoch);
         self.publish_inbox();
 
-        // The whole inline sequence shares one deadline: a slow server may
-        // spend its per-call bound once, not once per step.
-        let deadline = Instant::now() + ACTOR_CONNECT_TIMEOUT;
+        // The connection sequence runs as a tracked request so a slow dial,
+        // handshake, listing or stream open never freezes command, event and
+        // completion handling for every session. The actor already advanced
+        // its epoch, so any late event or answer from the old connection is
+        // ignored by that epoch.
+        self.connection.client = None;
         let connector = self.connection.spec.connector.clone();
         let server = self.config.server;
         let epoch = self.connection.epoch;
         let dial_permits = self.connection.dial_permits.clone();
-        let client = match Self::dial(dial_permits, connector, server, epoch, deadline).await {
-            Ok(client) => client,
-            Err(error) => {
-                // Surface the connector's real failure (for an
-                // Amaretto profile, the dial error naming its socket)
-                // and let its kind decide terminal vs. retry:
-                // handle_connect_failure maps unauthorized and
-                // incompatible failures to terminal statuses and
-                // schedules reconnect-with-backoff for the rest.
-                self.handle_connect_failure(&error);
-                return;
+        let filter = self.sessions.refresh_filter.clone();
+        let id = self.next_request();
+        self.spawn_internal_request(id, async move {
+            let deadline = Instant::now() + ACTOR_CONNECT_TIMEOUT;
+            let result = async {
+                let client = Self::dial(dial_permits, connector, server, epoch, deadline).await?;
+                let info = match tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    client.info(),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(BackendError::new(
+                            ErrorKind::Timeout,
+                            "connecting timed out while reading server info",
+                        ));
+                    }
+                };
+                // The reported rewind and goal models win over the policy's
+                // own fields, so an adapter reporting either accessor directly
+                // (and not via `prompt_policy`) is still published faithfully.
+                let prompt_policy = client
+                    .prompt_policy()
+                    .with_rewind_model(client.rewind_model())
+                    .with_goal_model(client.goal_model());
+                let listing = fetch_sessions(client.as_ref(), server, deadline, &filter).await?;
+                let events = match tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    client.events(),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(BackendError::new(
+                            ErrorKind::Timeout,
+                            "connecting timed out while opening the event stream",
+                        ));
+                    }
+                };
+                Ok(Connected {
+                    client,
+                    events,
+                    version: info.version,
+                    prompt_policy,
+                    sessions: listing.sessions,
+                })
             }
-        };
+            .await;
+            Completion::Connected { epoch, result }
+        });
+    }
 
-        let info = match tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            client.info(),
-        )
-        .await
-        {
-            Ok(Ok(info)) => info,
-            Ok(Err(error)) => {
-                self.handle_connect_failure(&error);
-                return;
-            }
-            Err(_) => {
-                let error = BackendError::new(
-                    ErrorKind::Timeout,
-                    "connecting timed out while reading server info",
-                );
+    /// Installs one finished connection sequence, or records its failure.
+    pub(super) async fn complete_connected(
+        &mut self,
+        epoch: ConnectionEpoch,
+        result: Result<Connected, BackendError>,
+        inputs: &mut mpsc::Receiver<Input>,
+    ) {
+        if epoch != self.connection.epoch {
+            return;
+        }
+        let connected = match result {
+            Ok(connected) => connected,
+            Err(error) => {
                 self.handle_connect_failure(&error);
                 return;
             }
         };
-        self.connection.version = Some(info.version.clone());
-        // The reported rewind and goal models win over the policy's own
-        // fields, so an adapter reporting either accessor directly (and
-        // not via `prompt_policy`) is still published faithfully.
-        self.connection.prompt_policy = client
-            .prompt_policy()
-            .with_rewind_model(client.rewind_model())
-            .with_goal_model(client.goal_model());
+        self.connection.version = Some(connected.version);
+        self.connection.prompt_policy = connected.prompt_policy;
         for feature in harness_api::FEATURES {
             self.catalogs.capabilities.declare(
                 feature,
-                if client.supports(feature) {
+                if connected.client.supports(feature) {
                     Support::Supported
                 } else {
                     Support::Unsupported
@@ -119,55 +165,24 @@ impl Actor {
             );
         }
 
-        // A reconnect replays the catalog request the reader last made,
-        // so a filtered view survives a dropped connection.
-        let filter = self.sessions.refresh_filter.clone();
-        match fetch_sessions(client.as_ref(), self.config.server, deadline, &filter).await {
-            Ok(listing) => {
-                let mut sessions = listing.sessions;
-                for summary in &mut sessions {
-                    summary.binding = self
-                        .sessions
-                        .bindings
-                        .get(&summary.key)
-                        .copied()
-                        .unwrap_or(BindingRevision::INITIAL);
-                }
-                self.sessions.all = sessions;
-            }
-            Err(error) => {
-                self.handle_connect_failure(&error);
-                return;
-            }
+        let mut sessions = connected.sessions;
+        for summary in &mut sessions {
+            summary.binding = self
+                .sessions
+                .bindings
+                .get(&summary.key)
+                .copied()
+                .unwrap_or(BindingRevision::INITIAL);
         }
+        self.sessions.all = sessions;
         self.persist_sessions();
 
-        let events = match tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            client.events(),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(BackendError::new(
-                ErrorKind::Timeout,
-                "connecting timed out while opening the event stream",
-            )),
-        };
-        match events {
-            Ok(stream) => {
-                self.spawn_pump(stream);
-                self.connection.client = Some(client);
-                self.connection.status = ConnectionStatus::Ready;
-                self.connection.reconnect_attempt = 0;
-                self.connection.last_error = None;
-                self.connection.inbox_error = None;
-            }
-            Err(error) => {
-                self.handle_connect_failure(&error);
-                return;
-            }
-        }
+        self.spawn_pump(connected.events);
+        self.connection.client = Some(connected.client);
+        self.connection.status = ConnectionStatus::Ready;
+        self.connection.reconnect_attempt = 0;
+        self.connection.last_error = None;
+        self.connection.inbox_error = None;
 
         // The connect path installs the catalog directly, so the bulk status
         // reads that follow a session-list completion run here too: the

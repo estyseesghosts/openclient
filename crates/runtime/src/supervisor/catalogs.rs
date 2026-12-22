@@ -18,7 +18,7 @@ impl Actor {
         // (see the Sessions completion in sessions.rs); a refresh that
         // cannot read must keep blocking further revert steps.
         if self.connection.client.is_none() {
-            self.connect(inputs).await;
+            self.connect();
             return;
         }
         self.refresh_sessions();
