@@ -111,6 +111,11 @@ fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+/// Whether every named protocol-required field is a string.
+fn has_strings(params: &Value, keys: &[&str]) -> bool {
+    keys.iter().all(|key| string(params, key).is_some())
+}
+
 /// The most plan steps kept.
 const MAX_PLAN_STEPS: usize = 100;
 
@@ -322,7 +327,10 @@ impl Shared {
         params: &Value,
         completed: bool,
     ) {
-        let (Some(turn), Some(raw)) = (string(params, "turnId"), params.get("item")) else {
+        let (Some(turn), Some(raw)) = (
+            string(params, "turnId"),
+            params.get("item").filter(|item| item.is_object()),
+        ) else {
             self.malformed(inner, method, key.session());
             return;
         };
@@ -531,21 +539,25 @@ impl Shared {
             }
             "turn/started" | "turn/completed" => return self.turn(inner, &key, method, params),
             "item/agentMessage/delta" | "item/plan/delta" => {
-                match text_delta(&key, params, TextKind::Answer) {
-                    Some(event) => inner.emit(event),
-                    None => self.malformed(inner, method, &session),
+                if !has_strings(params, &["turnId", "itemId", "delta"]) {
+                    self.malformed(inner, method, &session);
+                } else if let Some(event) = text_delta(&key, params, TextKind::Answer) {
+                    inner.emit(event);
                 }
                 return;
             }
             "item/reasoning/summaryTextDelta" => {
-                match text_delta(&key, params, TextKind::Reasoning) {
-                    Some(event) => inner.emit(event),
-                    None => self.malformed(inner, method, &session),
+                if !has_strings(params, &["turnId", "itemId", "delta"]) {
+                    self.malformed(inner, method, &session);
+                } else if let Some(event) = text_delta(&key, params, TextKind::Reasoning) {
+                    inner.emit(event);
                 }
                 return;
             }
             "item/mcpToolCall/progress" => {
-                let event = tool_update(&key, params, |target| {
+                if !has_strings(params, &["turnId", "itemId", "message"]) {
+                    self.malformed(inner, method, &session);
+                } else if let Some(event) = tool_update(&key, params, |target| {
                     let message = items::bounded(string(params, "message")?.to_owned());
                     Some(ConversationChange::ToolProgress {
                         title: None,
@@ -555,49 +567,61 @@ impl Shared {
                         ),
                         changes: Vec::new(),
                     })
-                });
-                match event {
-                    Some(event) => inner.emit(event),
-                    None => self.malformed(inner, method, &session),
+                }) {
+                    inner.emit(event);
                 }
                 return;
             }
             "item/commandExecution/outputDelta" => {
-                let event = tool_update(&key, params, |target| {
+                if !has_strings(params, &["turnId", "itemId", "delta"]) {
+                    self.malformed(inner, method, &session);
+                } else if let Some(event) = tool_update(&key, params, |target| {
                     Some(ConversationChange::ToolOutputDelta {
                         target,
                         delta: items::bounded(string(params, "delta")?.to_owned()),
                     })
-                });
-                match event {
-                    Some(event) => inner.emit(event),
-                    None => self.malformed(inner, method, &session),
+                }) {
+                    inner.emit(event);
                 }
                 return;
             }
-            "turn/plan/updated" => match plan(session.clone(), params) {
-                Some(event) => event,
-                None => {
+            "turn/plan/updated" => {
+                let valid = string(params, "turnId").is_some()
+                    && params
+                        .get("plan")
+                        .and_then(Value::as_array)
+                        .is_some_and(|steps| {
+                            steps.iter().all(|step| {
+                                string(step, "step").is_some() && string(step, "status").is_some()
+                            })
+                        });
+                if !valid {
                     self.malformed(inner, method, &session);
                     return;
                 }
-            },
-            "turn/diff/updated" => match (string(params, "turnId"), string(params, "diff")) {
-                (Some(turn), Some(diff)) => {
-                    // The daemon's aggregate is the turn's best report; an
-                    // unattributed body is kept in the event only.
-                    inner.thread(session.as_str()).diffs.record_live(turn, diff);
-                    ServerChange::TurnDiff {
-                        session,
-                        turn: turn.to_owned(),
-                        diff: items::bounded(diff.to_owned()),
-                    }
+                match plan(session.clone(), params) {
+                    Some(event) => event,
+                    None => return,
                 }
-                _ => {
+            }
+            "turn/diff/updated" => {
+                if !has_strings(params, &["turnId", "diff"]) {
                     self.malformed(inner, method, &session);
                     return;
                 }
-            },
+                let (Some(turn), Some(diff)) = (string(params, "turnId"), string(params, "diff"))
+                else {
+                    return;
+                };
+                // The daemon's aggregate is the turn's best report; an
+                // unattributed body is kept in the event only.
+                inner.thread(session.as_str()).diffs.record_live(turn, diff);
+                ServerChange::TurnDiff {
+                    session,
+                    turn: turn.to_owned(),
+                    diff: items::bounded(diff.to_owned()),
+                }
+            }
             "thread/goal/updated" => {
                 let Some(goal) = params
                     .get("goal")

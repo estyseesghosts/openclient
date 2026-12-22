@@ -126,6 +126,50 @@ fn a_broken_item_completed_leaves_one_diagnostic_and_asks_for_a_refresh() {
 }
 
 #[test]
+fn a_well_formed_delta_refused_by_identity_validation_leaves_no_diagnostic() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    // Every required field is present with the right type; the empty item id
+    // is refused by identity validation, not a malformed payload.
+    incoming.notification(
+        "item/agentMessage/delta",
+        json!({ "threadId": "thread", "turnId": "turn", "itemId": "", "delta": "x" }),
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "a well-formed notification refused later stays silent"
+    );
+}
+
+#[test]
+fn a_delta_missing_a_required_field_leaves_a_diagnostic_and_refresh() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    incoming.notification(
+        "item/agentMessage/delta",
+        json!({ "threadId": "thread", "turnId": "turn", "itemId": "item" }),
+    );
+    let diagnostic = events
+        .try_recv()
+        .expect("one diagnostic")
+        .expect("valid event");
+    assert!(
+        matches!(
+            &diagnostic.change,
+            harness_api::ServerChange::SessionDiagnostic { diagnostic, .. }
+                if diagnostic.excerpt().contains("item/agentMessage/delta")
+        ),
+        "got {:?}",
+        diagnostic.change
+    );
+    let refresh = events
+        .try_recv()
+        .expect("one refresh request")
+        .expect("valid event");
+    assert_eq!(refresh.change, harness_api::ServerChange::Reload);
+}
+
+#[test]
 fn command_output_deltas_reach_the_tool_as_tool_output() {
     let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
     let incoming = Incoming(Arc::new(shared));
