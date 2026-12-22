@@ -1178,22 +1178,40 @@ impl Store {
     /// Highest stored revision for one session's cached messages.
     ///
     /// The caller seeds its durable sequence from this value so a restarted
-    /// process cannot reuse a lower revision after a clock change.
+    /// process cannot reuse a lower revision after a clock change. Only keys
+    /// and revision fields are read; message payloads are not decoded. A
+    /// cached record that cannot be read is skipped rather than failing the
+    /// whole sequence: it is advisory cache state that the server can replace.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Store::messages`].
+    /// Returns transaction, table, or value errors if the message table cannot
+    /// be read.
     pub fn latest_message_revision(
         &self,
         server: ServerId,
         session: &SessionId,
     ) -> Result<u64, StorageError> {
-        Ok(self
-            .messages(server, session)?
-            .into_iter()
-            .map(|message| message.revision)
-            .max()
-            .unwrap_or(0))
+        let prefix = keys::message_prefix(server, session);
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(MESSAGE_RECORDS)?;
+        let mut latest = 0_u64;
+        for entry in table.range(prefix.as_slice()..)? {
+            let (key, value) = entry?;
+            if !key.value().starts_with(&prefix) {
+                break;
+            }
+            match record::decode_message_revision(value.value()) {
+                Ok(revision) => latest = latest.max(revision),
+                Err(
+                    StorageError::Decode(_)
+                    | StorageError::NewerRecord { .. }
+                    | StorageError::Corrupt { .. },
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(latest)
     }
 
     /// Bytes retained by cached message payloads, keys included.

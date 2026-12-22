@@ -158,6 +158,16 @@ fn message(id: &str, session_id: &str, order_ms: i64, revision: u64) -> MessageR
     }
 }
 
+fn message_record_key(server: ServerId, session: &SessionId, message_id: &str) -> Vec<u8> {
+    let mut key = server.as_uuid().as_bytes().to_vec();
+    for component in [session.as_str(), message_id] {
+        let length = u16::try_from(component.len()).expect("component fits");
+        key.extend_from_slice(&length.to_be_bytes());
+        key.extend_from_slice(component.as_bytes());
+    }
+    key
+}
+
 #[test]
 fn profile_roundtrip_stores_no_credentials() {
     let db = TestDb::new();
@@ -681,6 +691,51 @@ fn latest_revision_is_monotonic_across_reopen_and_out_of_order_writes() {
             .latest_message_revision(server, &session)
             .expect("latest"),
         6
+    );
+}
+
+#[test]
+fn latest_revision_reads_only_revisions_and_skips_unreadable_cache_records() {
+    const MESSAGES: redb::TableDefinition<'_, &[u8], &[u8]> =
+        redb::TableDefinition::new("message_records");
+    let db = TestDb::new();
+    let server = ServerId::new();
+    let session = session("ses_1");
+    {
+        let store = db.open();
+        store
+            .put_message(server, &session, &message("msg_ok", "ses_1", 10, 5))
+            .expect("put");
+    }
+
+    let raw = redb::Database::open(&db.path).expect("raw open");
+    let transaction = raw.begin_write().expect("write");
+    {
+        let mut table = transaction.open_table(MESSAGES).expect("table");
+        // A record with only a revision has no decodable message body.
+        let key = message_record_key(server, &session, "msg_revision_only");
+        let mut bytes = vec![0, 1];
+        bytes.extend_from_slice(br#"{"revision":9}"#);
+        table.insert(key.as_slice(), bytes.as_slice()).expect("insert");
+        let key = message_record_key(server, &session, "msg_corrupt");
+        table
+            .insert(key.as_slice(), [0_u8, 1, b'{'].as_slice())
+            .expect("insert");
+    }
+    transaction.commit().expect("commit");
+    drop(raw);
+
+    let store = db.open();
+    assert_eq!(
+        store
+            .latest_message_revision(server, &session)
+            .expect("unreadable cache records are skipped, not fatal"),
+        9,
+        "the revision field is read without decoding the message body"
+    );
+    assert!(
+        store.message(server, &session, "msg_revision_only").is_err(),
+        "the body really was not a complete message record"
     );
 }
 

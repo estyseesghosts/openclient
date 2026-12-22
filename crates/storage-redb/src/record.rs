@@ -382,6 +382,34 @@ pub(crate) fn decode<T: DeserializeOwned>(
     serde_json::from_slice(payload).map_err(StorageError::Decode)
 }
 
+/// Reads only a message record's revision without materializing its payload.
+///
+/// The revision seeds the durable sequence; the body is a large, advisory
+/// transcript snapshot that this caller never needs. Unknown fields are
+/// skipped by the deserializer rather than decoded into a value tree.
+pub(crate) fn decode_message_revision(bytes: &[u8]) -> Result<u64, StorageError> {
+    let (header, payload) = bytes
+        .split_first_chunk::<2>()
+        .ok_or(StorageError::Corrupt {
+            table: "message_records",
+            reason: "record is shorter than its version header",
+        })?;
+    let version = u16::from_be_bytes(*header);
+    if version > MESSAGE_VERSION {
+        return Err(StorageError::NewerRecord {
+            table: "message_records",
+            found: version,
+            supported: MESSAGE_VERSION,
+        });
+    }
+    #[derive(Deserialize)]
+    struct RevisionOnly {
+        revision: u64,
+    }
+    let record: RevisionOnly = serde_json::from_slice(payload).map_err(StorageError::Decode)?;
+    Ok(record.revision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
