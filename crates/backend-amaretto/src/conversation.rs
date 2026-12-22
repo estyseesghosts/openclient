@@ -1834,6 +1834,9 @@ struct ToolLoc {
     item: ItemId,
     message: MessageId,
     input: DataValue,
+    /// Server display title learned from `tool-started`, so the live
+    /// result progress can carry it instead of clearing it.
+    title: Option<String>,
 }
 
 /// Wire `kind` of a `resource-started`/`resource-ended` payload that names a
@@ -1935,6 +1938,19 @@ impl ToolRegistry {
             loc,
         );
         shadowed
+    }
+
+    /// Records the server title `tool-started` gave a registered tool.
+    fn set_title(&mut self, key: &(String, String), title: Option<String>) {
+        let Some(message) = self.by_call.get(key).cloned() else {
+            return;
+        };
+        if let Some(loc) = self
+            .by_message
+            .get_mut(&(key.0.clone(), message, key.1.clone()))
+        {
+            loc.title = title;
+        }
     }
 
     /// Forgets one tool of one message, and its call-id view when that view
@@ -2578,6 +2594,26 @@ impl LiveTranslator {
         Self::addressed_update(session, event, message, change)
     }
 
+    /// A follow-up update for the same committed event that carries no
+    /// native event id: the primary update owns the event's dedup slot, and
+    /// this content is idempotent so redelivery changes nothing.
+    fn extra_content_update(
+        session: &SessionKey,
+        event: &Event,
+        message: &MessageId,
+        change: ConversationChange,
+    ) -> ContentUpdate {
+        let Ok(message) = identity::MessageId::try_new(message.native()) else {
+            let diagnostic_change =
+                ConversationChange::Diagnostic(diagnostic("invalid-native-id", message.native()));
+            return Self::event_slot_update(session, event, diagnostic_change);
+        };
+        let outcome = ConversationEvent::new(None, change)
+            .map(Some)
+            .map_err(|error| ContentUpdateError::new(error.to_string()));
+        checked_content_update(session.session().clone(), message, false, outcome)
+    }
+
     /// An update addressed to this event's own slot. Used when an event's
     /// native message id cannot name a message: the slot is unique to the
     /// event, so no other event can settle into it.
@@ -2665,6 +2701,7 @@ impl LiveTranslator {
             item: item.clone(),
             message: message.clone(),
             input,
+            title: None,
         };
         tools.insert(session.session().as_str(), message.native(), call_id, loc)
     }
@@ -2815,13 +2852,31 @@ impl LiveTranslator {
                         )),
                     );
                 };
-                let change = Self::tool_target(&loc, &payload.tool_call_id).map(|target| {
-                    ConversationChange::ToolCalled {
-                        target,
-                        input: loc.input.clone(),
-                        executed: true,
-                    }
+                let target = Self::tool_target(&loc, &payload.tool_call_id);
+                let title = Some(payload.ui.title.clone()).filter(|value| !value.is_empty());
+                self.tools.set_title(&loc_key, title.clone());
+                let change = target.clone().map(|target| ConversationChange::ToolCalled {
+                    target,
+                    input: loc.input.clone(),
+                    executed: true,
                 });
+                if let (Ok(target), Some(title)) = (&target, title) {
+                    self.pending.push_back(checked_server_event(
+                        created,
+                        ServerChange::Other,
+                        Some(Self::extra_content_update(
+                            session,
+                            event,
+                            &loc.message,
+                            ConversationChange::ToolProgress {
+                                target: target.clone(),
+                                metadata: DataValue::Null,
+                                changes: Vec::new(),
+                                title: Some(title),
+                            },
+                        )),
+                    ));
+                }
                 let message = loc.message.clone();
                 checked_server_event(
                     created,
@@ -3375,7 +3430,7 @@ impl LiveTranslator {
                         target,
                         metadata: result_metadata(payload),
                         changes,
-                        title: None,
+                        title: loc.title.clone(),
                     },
                 )),
             )),
@@ -4291,6 +4346,80 @@ mod tests {
             "session B result still settles"
         );
         assert!(translator.tools.is_empty(), "both locs evicted");
+    }
+
+    #[test]
+    fn live_tool_started_title_matches_reloaded_history_and_survives_result_progress() {
+        let key = session();
+        let started = event(
+            4,
+            amaretto_proto::events::TOOL_STARTED,
+            ToolStartedPayload {
+                tool_call_id: "call_1".to_owned(),
+                name: "execute".to_owned(),
+                ui: amaretto_proto::events::ToolStartedUi {
+                    title: "Read".to_owned(),
+                    summary: "a.rs".to_owned(),
+                },
+            },
+        );
+        let records = decode_events(&key, &[assistant_with_execute(), started.clone()]);
+        let tools = assistant_parts(&records);
+        assert_eq!(tools[0].title.as_deref(), Some("Read"));
+
+        let mut translator = LiveTranslator::default();
+        translator.translate(&key, &assistant_with_execute());
+        let called = translator.translate(&key, &started);
+        assert!(matches!(
+            content_change(&called),
+            ConversationChange::ToolCalled { .. }
+        ));
+        let queued: Vec<ServerEvent> = translator.take_pending().into_iter().collect();
+        assert_eq!(
+            queued.len(),
+            1,
+            "the title rides one follow-up progress update"
+        );
+        let ConversationChange::ToolProgress { title, .. } = content_change(&queued[0]) else {
+            panic!(
+                "expected title progress, got {:?}",
+                content_change(&queued[0])
+            );
+        };
+        assert_eq!(title.as_deref(), Some("Read"));
+
+        let mut result = tool_result(5, false, "edited a.txt");
+        result.payload = serde_json::json!({
+            "tool_call_id": "call_1",
+            "name": "execute",
+            "content": "edited a.txt",
+            "is_error": false,
+            "synthetic": false,
+            "duration_ms": 3,
+            "ui": {
+                "summary": "edited a.txt (+1 −1)", "body_kind": "diff", "body": "",
+                "diff": [{
+                    "path": "a.txt", "status": "modified", "old_path": null,
+                    "binary": false, "additions": 1, "deletions": 1,
+                    "hunks": [{
+                        "old_start": 2, "old_lines": 1, "new_start": 2, "new_lines": 1,
+                        "lines": [
+                            {"kind": "deleted", "text": "b", "old_lineno": 2, "new_lineno": null},
+                            {"kind": "added", "text": "B", "old_lineno": null, "new_lineno": 2}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let settled = translator.translate(&key, &result);
+        let ConversationChange::ToolProgress { title, .. } = content_change(&settled) else {
+            panic!("the result's file changes ride progress first");
+        };
+        assert_eq!(
+            title.as_deref(),
+            Some("Read"),
+            "the result progress keeps the title"
+        );
     }
 
     #[test]
