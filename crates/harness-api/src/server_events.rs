@@ -322,6 +322,13 @@ pub enum ServerChange {
         session: SessionId,
         goal: Option<crate::NativeGoal>,
     },
+    /// The permission mode a session runs under changed, whoever changed it.
+    PermissionModeChanged {
+        /// Owning session.
+        session: SessionId,
+        /// The mode now in effect.
+        mode: crate::PermissionMode,
+    },
     /// Lifetime session usage changed. Carries the whole figure, so the
     /// latest reading replaces the previous one rather than adding to it.
     UsageUpdated {
@@ -792,6 +799,7 @@ impl ServerEvent {
             ServerChange::InboxDelivered { session, .. }
             | ServerChange::SessionIdle { session }
             | ServerChange::ShellChanged { session }
+            | ServerChange::PermissionModeChanged { session, .. }
             | ServerChange::CompactionStarted { session, .. }
             | ServerChange::CompactionEnded { session }
             | ServerChange::CompactionFailed { session, .. }

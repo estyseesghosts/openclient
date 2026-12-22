@@ -146,6 +146,27 @@ impl Actor {
         }
     }
 
+    /// Records the permission mode a session now runs under.
+    fn apply_permission_mode(
+        &mut self,
+        session_id: &identity::SessionId,
+        mode: harness_api::PermissionMode,
+    ) {
+        let key = SessionKey::new(self.config.server, session_id.clone());
+        let Some(summary) = self
+            .sessions
+            .all
+            .iter_mut()
+            .find(|summary| summary.key == key)
+        else {
+            return;
+        };
+        if summary.permission_mode.replace(mode) != Some(mode) {
+            self.publication.sessions_revision = self.publication.sessions_revision.wrapping_add(1);
+            self.publish();
+        }
+    }
+
     /// Applies one execution phase to the exact owned session.
     fn apply_session_execution(
         &mut self,
@@ -779,6 +800,9 @@ impl Actor {
                 tokens,
             } => {
                 self.apply_session_usage(session, *cost, *tokens, created_ms);
+            }
+            ServerChange::PermissionModeChanged { session, mode } => {
+                self.apply_permission_mode(session, *mode);
             }
             // Only this message is stale: read it alone and fold it in. A
             // failed read falls back to the session's history refresh.
@@ -2208,6 +2232,35 @@ mod tests {
         let merged = actor.reconcile_session_list(vec![stale], ListCompleteness::Complete, 0);
         assert_eq!(merged[0].cost, Some(2.0));
         assert_eq!(merged[0].tokens.input, 20.0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reported_permission_mode_replaces_the_shown_one() {
+        use harness_api::PermissionMode;
+
+        let (mut actor, key, session) = actor_with_busy_session();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+        for mode in [PermissionMode::Auto, PermissionMode::Readonly] {
+            let mut revisions = Vec::new();
+            for _ in 0..2 {
+                let event = ServerEvent::new(
+                    None,
+                    ServerChange::PermissionModeChanged {
+                        session: session.clone(),
+                        mode,
+                    },
+                    None,
+                )
+                .expect("mode event");
+                actor.apply_server_event(event, &mut inputs).await;
+                revisions.push(actor.publication.sessions_revision);
+            }
+            assert_eq!(summary_for(&actor, &key).permission_mode, Some(mode));
+            assert_eq!(
+                revisions[0], revisions[1],
+                "a repeated report publishes nothing"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

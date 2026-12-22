@@ -1864,6 +1864,9 @@ struct LiveEvents {
     /// session id. A change here is what tells the runtime its
     /// cached inbox is stale.
     queue_counts: HashMap<String, (u64, u64)>,
+    /// Last permission mode reported per amaretto session id, so only a
+    /// status that changes it raises an event.
+    modes_seen: HashMap<String, harness_api::PermissionMode>,
     /// Last command list per amaretto session id, mirroring the
     /// transport cache so an identical COMMANDS push reports
     /// nothing while a changed one refreshes the catalog.
@@ -2212,6 +2215,19 @@ impl LiveEvents {
                 let Ok(notif) = serde_json::from_value::<StatusNotif>(raw.body) else {
                     return plain(ServerChange::Undecodable(raw.t));
                 };
+                // The status is the only report of a mode change, and one
+                // status can carry both that and a moved queue.
+                if let Some(mode) =
+                    harness_api::PermissionMode::from_wire(&notif.status.permission_mode)
+                {
+                    if self.modes_seen.insert(sid.to_owned(), mode) != Some(mode) {
+                        self.pending
+                            .push_back(plain(ServerChange::PermissionModeChanged {
+                                session: key.session().clone(),
+                                mode,
+                            }));
+                    }
+                }
                 // The status carries the queue counts, not the entries.
                 // A moved count means the queue changed, so the runtime
                 // re-reads it. Steers and deferred messages are counted
@@ -2421,6 +2437,7 @@ impl SessionBackend for AmarettoConnection {
                 translator: LiveTranslator::default(),
                 pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
+                modes_seen: HashMap::new(),
                 commands_seen: HashMap::new(),
                 compact_requests: Arc::clone(&self.compact_requests),
                 compaction_watch: Arc::clone(&self.compaction_watch),
@@ -3631,11 +3648,52 @@ mod tests {
             translator: LiveTranslator::default(),
             pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
+            modes_seen: HashMap::new(),
             commands_seen: HashMap::new(),
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
             compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
             compaction_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// A status frame reports a mode change once, and a queue change in the
+    /// same frame is not lost to it.
+    #[test]
+    fn a_status_frame_reports_a_changed_permission_mode() {
+        let mut events = live_events();
+        let mut changes = |mode: &str, queued: u64| {
+            let event = events.translate(RawNotif {
+                t: amaretto_proto::client::STATUS.to_owned(),
+                sid: Some(SID.to_owned()),
+                body: serde_json::json!({ "status": {
+                    "provider": "p", "model": "m", "permission_mode": mode,
+                    "context_tokens": 0, "context_limit": 0,
+                    "input_tokens_total": 0, "output_tokens_total": 0,
+                    "deferred_queued": queued,
+                }}),
+            });
+            let mut all: Vec<ServerChange> =
+                events.pending.drain(..).map(|event| event.change).collect();
+            all.push(event.change);
+            all.retain(|change| !matches!(change, ServerChange::Other));
+            all
+        };
+        let mode = |mode| ServerChange::PermissionModeChanged {
+            session: SessionId::try_new(SID).expect("session id"),
+            mode,
+        };
+        assert_eq!(changes("ask", 0), [mode(harness_api::PermissionMode::Ask)]);
+        assert_eq!(changes("ask", 0), []);
+        assert_eq!(
+            changes("auto", 1),
+            [
+                mode(harness_api::PermissionMode::Auto),
+                ServerChange::InboxChanged {
+                    session: SessionId::try_new(SID).expect("session id"),
+                },
+            ]
+        );
+        assert_eq!(changes("some-future-mode", 1), []);
     }
 
     /// An attach reply counts exactly the live frames sent before it, however
