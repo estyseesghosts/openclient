@@ -767,9 +767,21 @@ impl Actor {
                 result,
             } => {
                 let Some(flight) = self.requests.history_older.get(&session) else {
+                    if let Some(completion) = completion {
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(HistoryOutcome::Unavailable {
+                            reason: "history request was cancelled".into(),
+                        }));
+                    }
                     return;
                 };
                 if flight.request != id {
+                    if let Some(completion) = completion {
+                        // The requester may have stopped waiting; a lost reply is not an error.
+                        drop(completion.send(HistoryOutcome::Unavailable {
+                            reason: "history request was cancelled".into(),
+                        }));
+                    }
                     return;
                 }
                 let materialized = self.conversation.view_for(&session).is_some_and(|view| {
@@ -940,13 +952,171 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::list_message_page_bounded_with_timeout;
+    use super::super::Actor;
+    use super::super::ConnectionSpec;
+    use super::super::RequestCounters;
+    use super::super::ResidencyBudget;
+    use super::super::SupervisorConfig;
+    use super::Completion;
+    use super::MessagePageRead;
+    use super::OlderHistoryFlight;
+    use super::RequestId;
+    use crate::commands::HistoryOutcome;
+    use crate::snapshot::Capabilities;
+    use crate::snapshot::ConnectionStatus;
+    use crate::snapshot::ServerSnapshot;
     use harness_api::BackendError;
+    use harness_api::Connection;
+    use harness_api::Connector;
     use harness_api::Pending;
+    use identity::BindingRevision;
+    use identity::ConnectionEpoch;
     use identity::ServerId;
     use identity::SessionId;
     use identity::SessionKey;
+    use identity::ViewGeneration;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio::sync::oneshot;
+    use tokio::sync::watch;
+
+    #[derive(Debug)]
+    struct NeverConnector;
+
+    impl Connector for NeverConnector {
+        fn connect(
+            &self,
+            _server: ServerId,
+            _epoch: ConnectionEpoch,
+        ) -> Result<Arc<dyn Connection>, BackendError> {
+            Err(BackendError::decode("test actor never connects"))
+        }
+    }
+
+    fn history_actor() -> (Actor, mpsc::Receiver<super::super::Input>) {
+        let server = ServerId::new();
+        let initial = Arc::new(ServerSnapshot {
+            server,
+            epoch: ConnectionEpoch::INITIAL,
+            status: ConnectionStatus::Connecting,
+            version: None,
+            server_now_ms: 0,
+            sessions: Arc::from(Vec::new()),
+            resources: Arc::from(Vec::new()),
+            models: Arc::from(Vec::new()),
+            agents: Arc::from(Vec::new()),
+            commands: Arc::from(Vec::new()),
+            mcp_servers: Arc::from(Vec::new()),
+            location_catalogs: Arc::from(Vec::new()),
+            capabilities: Capabilities::default(),
+            prompt_policy: harness_api::PromptPolicy::default(),
+            inbox: Arc::from(Vec::new()),
+            queue: None,
+            turn_work: None,
+            live: None,
+            live_revision: 0,
+            active: None,
+            revert_phase: None,
+            jobs: Default::default(),
+            goal: Default::default(),
+            compaction: None,
+            permissions: Arc::from(Vec::new()),
+            forms: Arc::from(Vec::new()),
+            location_forms: Arc::from(Vec::new()),
+            shell_outputs: Arc::from(Vec::new()),
+            last_error: None,
+            diagnostics: Arc::from(Vec::new()),
+            child_activity: BTreeMap::new(),
+            transcript_revision: 0,
+            sessions_revision: 0,
+            resources_revision: 0,
+            interactions_revision: 0,
+            inbox_revision: 0,
+            catalog_revision: 0,
+            shell_output_revision: 0,
+            connection_revision: 0,
+            publication_revision: 0,
+        });
+        let (updates, _updates_rx) = watch::channel(initial);
+        let (inputs, inputs_rx) = mpsc::channel(8);
+        let (completions, _completions_rx) = mpsc::channel(8);
+        let (advisories, _advisories_rx) = mpsc::channel(8);
+        let config = SupervisorConfig {
+            server,
+            connection: ConnectionSpec {
+                connector: Arc::new(NeverConnector),
+            },
+            initial_session: None,
+            storage: None,
+            residency: ResidencyBudget::default(),
+        };
+        let actor = Actor::new(
+            config,
+            updates,
+            inputs,
+            completions,
+            advisories,
+            Arc::new(RequestCounters::default()),
+        );
+        (actor, inputs_rx)
+    }
+
+    #[tokio::test]
+    async fn a_removed_history_flight_still_answers_its_caller() {
+        let (mut actor, mut inputs) = history_actor();
+        let session = SessionKey::new(
+            actor.config.server,
+            SessionId::try_new("ses_history").expect("session id"),
+        );
+        let ticket = conversations::ConversationStore::new(session.clone()).snapshot_ticket();
+        let completion = |sender| Completion::HistoryOlder {
+            epoch: ConnectionEpoch::INITIAL,
+            binding: BindingRevision::INITIAL,
+            session: session.clone(),
+            generation: ViewGeneration::INITIAL,
+            cursor: "cursor".into(),
+            ticket,
+            completion: Some(sender),
+            result: Ok(MessagePageRead::empty()),
+        };
+
+        // The flight was removed before its completion was handled.
+        let (sender, receiver) = oneshot::channel();
+        actor.complete_history(RequestId(1), completion(sender), &mut inputs);
+        assert!(matches!(
+            receiver.await.expect("the caller gets an answer"),
+            HistoryOutcome::Unavailable { .. }
+        ));
+
+        // A newer flight owns the session, so this older completion is stale.
+        actor.requests.history_older.insert(
+            session.clone(),
+            OlderHistoryFlight {
+                request: RequestId(2),
+                cursor: "newer".into(),
+                completion: None,
+                waiters: Vec::new(),
+                retries: 0,
+            },
+        );
+        let (sender, receiver) = oneshot::channel();
+        actor.complete_history(RequestId(1), completion(sender), &mut inputs);
+        assert!(matches!(
+            receiver.await.expect("the caller gets an answer"),
+            HistoryOutcome::Unavailable { .. }
+        ));
+        assert_eq!(
+            actor
+                .requests
+                .history_older
+                .get(&session)
+                .map(|flight| flight.request),
+            Some(RequestId(2)),
+            "the newer flight is left in place"
+        );
+    }
 
     struct PendingHistory;
 
