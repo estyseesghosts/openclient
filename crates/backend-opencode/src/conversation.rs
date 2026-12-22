@@ -1436,6 +1436,7 @@ pub(crate) fn translate_decoded_event(
         | DecodedEvent::FormCreated { .. }
         | DecodedEvent::FormReplied { .. }
         | DecodedEvent::GoalChanged { .. }
+        | DecodedEvent::Ignored { .. }
         | DecodedEvent::InboxCancelled { .. }
         | DecodedEvent::InboxDelivered { .. }
         | DecodedEvent::InboxDeliveryChanged { .. }

@@ -551,12 +551,43 @@ impl EventEnvelope {
             | "config.updated"
             | "credential.updated"
             | "worktree.updated"
+            | "worktree.resolved"
             | "vcs.branch.updated" => Ok(DecodedEvent::CatalogChanged {
                 kind: CatalogChangeKind::Other(self.kind.clone()),
                 server: None,
             }),
             "location.shutdown" => Ok(DecodedEvent::LocationShutdown),
             "filesystem.changed" => Ok(DecodedEvent::FilesystemChanged),
+            // Pinned kinds whose surfaces this client does not present
+            // (terminal sessions, TUI, installation and plugin notices).
+            // They are known, so they must not be reported as unknown;
+            // they change no client state.
+            "credential.switched"
+            | "integration.updated"
+            | "reference.updated"
+            | "plugin.updated"
+            | "pty.created"
+            | "pty.updated"
+            | "pty.exited"
+            | "pty.deleted"
+            | "persistent-pty.added"
+            | "persistent-pty.removed"
+            | "persistent-pty.updated"
+            | "shell.created"
+            | "shell.exited"
+            | "shell.deleted"
+            | "websearch.updated"
+            | "experimental.push.updated"
+            | "artifact.updated"
+            | "tui.prompt.append"
+            | "tui.command.execute"
+            | "tui.toast.show"
+            | "tui.session.select"
+            | "installation.updated"
+            | "installation.update-available"
+            | "experimental.mcp.event" => Ok(DecodedEvent::Ignored {
+                kind: self.kind.clone(),
+            }),
             _ => Ok(DecodedEvent::Unknown {
                 kind: self.kind.clone(),
             }),
@@ -1097,6 +1128,13 @@ pub enum DecodedEvent {
     LocationShutdown,
     /// Files changed on the server; caches may need invalidation.
     FilesystemChanged,
+    /// A pinned kind this client knows exists and deliberately ignores:
+    /// terminal, TUI and other UI-only surfaces it does not present. It
+    /// changes no client state and must not be reported as unknown.
+    Ignored {
+        /// Server event kind.
+        kind: String,
+    },
     /// A kind this build does not interpret. It is retained, never applied.
     Unknown {
         /// Server event kind.
@@ -1726,6 +1764,10 @@ mod tests {
                 CatalogChangeKind::Other("worktree.updated".into()),
             ),
             (
+                "worktree.resolved",
+                CatalogChangeKind::Other("worktree.resolved".into()),
+            ),
+            (
                 "vcs.branch.updated",
                 CatalogChangeKind::Other("vcs.branch.updated".into()),
             ),
@@ -1767,6 +1809,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn known_ignored_event_kinds_are_not_reported_unknown() {
+        for kind in [
+            "credential.switched",
+            "integration.updated",
+            "reference.updated",
+            "plugin.updated",
+            "pty.created",
+            "pty.updated",
+            "pty.exited",
+            "pty.deleted",
+            "persistent-pty.added",
+            "persistent-pty.removed",
+            "persistent-pty.updated",
+            "shell.created",
+            "shell.exited",
+            "shell.deleted",
+            "websearch.updated",
+            "experimental.push.updated",
+            "artifact.updated",
+            "tui.prompt.append",
+            "tui.command.execute",
+            "tui.toast.show",
+            "tui.session.select",
+            "installation.updated",
+            "installation.update-available",
+            "experimental.mcp.event",
+        ] {
+            assert_eq!(
+                envelope(kind, serde_json::json!({}))
+                    .decode()
+                    .expect("pinned ignored event decodes"),
+                DecodedEvent::Ignored { kind: kind.into() },
+                "{kind} is pinned and ignored, not unknown"
+            );
+        }
+        assert_eq!(
+            envelope("session.truly.new", serde_json::json!({}))
+                .decode()
+                .expect("unknown event still decodes"),
+            DecodedEvent::Unknown {
+                kind: "session.truly.new".into()
+            },
+            "a kind outside the pinned set is still reported unknown"
+        );
     }
 
     fn envelope(kind: &str, data: serde_json::Value) -> EventEnvelope {

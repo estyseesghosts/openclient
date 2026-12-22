@@ -500,6 +500,7 @@ fn change(event: DecodedEvent) -> ServerChange {
             kind: catalog_change_kind(kind),
             server,
         },
+        DecodedEvent::Ignored { .. } => ServerChange::Other,
         DecodedEvent::Unknown { kind } => ServerChange::Unknown(kind),
         // Stream-only events: the transcript translator owns their content, and
         // session-level state does not change.
@@ -1027,6 +1028,10 @@ mod audit_regressions {
                 harness_api::CatalogChangeKind::Other("worktree.updated".into()),
             ),
             (
+                "worktree.resolved",
+                harness_api::CatalogChangeKind::Other("worktree.resolved".into()),
+            ),
+            (
                 "vcs.branch.updated",
                 harness_api::CatalogChangeKind::Other("vcs.branch.updated".into()),
             ),
@@ -1061,6 +1066,50 @@ mod audit_regressions {
         assert_eq!(
             event.change,
             ServerChange::Unknown("mcp.status.changed".into())
+        );
+    }
+
+    #[test]
+    fn known_ignored_kinds_map_to_no_change_while_truly_unknown_is_reported() {
+        let mut t = fresh();
+        for kind in [
+            "credential.switched",
+            "integration.updated",
+            "reference.updated",
+            "plugin.updated",
+            "pty.created",
+            "pty.updated",
+            "pty.exited",
+            "pty.deleted",
+            "persistent-pty.added",
+            "persistent-pty.removed",
+            "persistent-pty.updated",
+            "shell.created",
+            "shell.exited",
+            "shell.deleted",
+            "websearch.updated",
+            "experimental.push.updated",
+            "artifact.updated",
+            "tui.prompt.append",
+            "tui.command.execute",
+            "tui.toast.show",
+            "tui.session.select",
+            "installation.updated",
+            "installation.update-available",
+            "experimental.mcp.event",
+        ] {
+            let event = feed_one(&mut t, kind, &json!({}));
+            assert_eq!(
+                event.change,
+                ServerChange::Other,
+                "{kind} is a known no-op, not an unknown diagnostic"
+            );
+        }
+        let event = feed_one(&mut t, "mcp.status.changed", &json!({}));
+        assert_eq!(
+            event.change,
+            ServerChange::Unknown("mcp.status.changed".into()),
+            "a truly unknown payload is still reported"
         );
     }
 
