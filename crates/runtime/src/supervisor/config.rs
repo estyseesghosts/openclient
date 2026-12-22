@@ -70,9 +70,13 @@ pub(super) const ACTOR_NETWORK_TIMEOUT: std::time::Duration = std::time::Duratio
 /// worker must surface as an error, not freeze the actor.
 pub(super) const ACTOR_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Deadline for one tracked request's network work. A hung adapter call must
+/// Backstop for one tracked request's network work. A hung adapter call must
 /// settle its request instead of holding a permit and its caller forever.
-pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+///
+/// Adapters bound each wire call themselves, at 30 seconds, and one request
+/// can make several of them (an import, a reconnect before a prompt). This
+/// stays well above that, so it ends only calls that would never return.
+pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Most per-location catalog reads that may run at once during a refresh of
 /// every cached location, so a reconnect does not crowd out other reads.
