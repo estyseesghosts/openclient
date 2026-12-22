@@ -620,7 +620,10 @@ impl Actor {
                 let idle = SessionKey::new(self.config.server, session_id.clone());
                 self.live.forget(&idle);
                 self.settle_compaction_after_idle(&idle);
-                self.queue_session_idle(&idle);
+                // An idle notification does not release the queue's hold:
+                // Codex also sends it for thread/compacted and thread/reverted
+                // during a running turn. Only a terminal execution ends it.
+                self.dispatch_queued(&idle);
                 if self
                     .sessions
                     .active_key

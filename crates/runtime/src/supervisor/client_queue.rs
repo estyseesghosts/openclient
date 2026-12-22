@@ -49,10 +49,6 @@ pub(super) struct ClientQueues {
     /// connection it was dispatched on. A hold from an earlier connection
     /// cannot block a resumed queue on the new one.
     held: HashMap<SessionKey, ConnectionEpoch>,
-    /// Sessions whose turn end already arrived as a terminal execution on
-    /// the current connection, so a trailing idle event does not end the
-    /// next dispatched turn a second time.
-    ended_turns: HashMap<SessionKey, ConnectionEpoch>,
 }
 
 impl ClientQueues {
@@ -84,7 +80,6 @@ impl ClientQueues {
         self.records.remove(session);
         self.armed.remove(session);
         self.held.remove(session);
-        self.ended_turns.remove(session);
         self.sending.remove(session);
     }
 
@@ -498,26 +493,6 @@ impl Actor {
 
     /// A turn ended. Only success lets the queue continue.
     pub(super) fn queue_turn_ended(&mut self, session: &SessionKey, stopped: Option<QueuePause>) {
-        self.queues
-            .ended_turns
-            .insert(session.clone(), self.connection.epoch);
-        self.finish_turn(session, stopped);
-    }
-
-    /// An idle event ends a turn only when no terminal execution already did.
-    ///
-    /// Harnesses that report both send the idle event right after the
-    /// execution event; the execution handler may already have dispatched
-    /// the next queued prompt, whose hold must survive that trailing idle.
-    pub(super) fn queue_session_idle(&mut self, session: &SessionKey) {
-        if self.queues.ended_turns.get(session) == Some(&self.connection.epoch) {
-            self.queues.ended_turns.remove(session);
-            return;
-        }
-        self.finish_turn(session, None);
-    }
-
-    fn finish_turn(&mut self, session: &SessionKey, stopped: Option<QueuePause>) {
         self.queues.held.remove(session);
         match stopped {
             Some(reason) => self.stop_queue(session, reason),

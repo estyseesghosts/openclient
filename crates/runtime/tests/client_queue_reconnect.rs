@@ -332,8 +332,44 @@ async fn a_held_message_is_sent_exactly_once_after_a_reconnect() {
     storage.shutdown().await.expect("storage shutdown");
 }
 
+fn emit(fake: &QueueFake, change: harness_api::ServerChange) {
+    let sender = fake
+        .events
+        .lock()
+        .expect("events")
+        .clone()
+        .expect("an open event stream");
+    sender
+        .send(ServerEvent {
+            created: None,
+            change,
+            content: None,
+        })
+        .expect("the event is queued");
+}
+
+async fn title_seen(handle: &ServerHandle, title: &str) {
+    until(handle, |snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.title == title)
+    })
+    .await;
+}
+
+fn mark_seen(fake: &QueueFake, title: &str) {
+    emit(
+        fake,
+        harness_api::ServerChange::SessionRenamed {
+            session: SessionId::try_new("ses_shared").expect("session id"),
+            title: title.into(),
+        },
+    );
+}
+
 #[tokio::test]
-async fn an_idle_only_turn_end_releases_the_queue_without_clearing_a_new_hold() {
+async fn a_mid_turn_idle_event_does_not_dispatch_a_held_queue() {
     let database = temp_file::TempFile::new(
         std::env::temp_dir().join(format!("sandcat-queue-idle-{}.redb", ServerId::new())),
     );
@@ -345,44 +381,94 @@ async fn an_idle_only_turn_end_releases_the_queue_without_clearing_a_new_hold() 
     queue(&handle, &target, prompt("first")).await;
     until(&handle, |snapshot| delivered(snapshot) == 1).await;
     queue(&handle, &target, prompt("second")).await;
-    queue(&handle, &target, prompt("third")).await;
     assert_eq!(sent(&fake).await, vec!["first".to_owned()]);
 
-    let emit = |change: harness_api::ServerChange| {
-        let sender = fake
-            .events
-            .lock()
-            .expect("events")
-            .clone()
-            .expect("an open event stream");
-        sender
-            .send(ServerEvent {
-                created: None,
-                change,
-                content: None,
-            })
-            .expect("the event is queued");
-    };
-
-    // A terminal execution ends the first turn and dispatches the second.
-    emit(harness_api::ServerChange::SessionExecution {
-        session: session.clone(),
-        phase: harness_api::ExecutionPhase::Succeeded,
-    });
-    until(&handle, |snapshot| delivered(snapshot) == 2).await;
-    // Its trailing SessionIdle must not clear the new hold and dispatch third.
-    emit(harness_api::ServerChange::SessionIdle {
-        session: session.clone(),
-    });
+    // Codex sends this during a running turn when the thread compacts.
+    emit(
+        &fake,
+        harness_api::ServerChange::SessionIdle {
+            session: session.clone(),
+        },
+    );
+    mark_seen(&fake, "idle-seen");
+    title_seen(&handle, "idle-seen").await;
     wait::wait_settled(&handle, Duration::from_secs(5)).await;
     assert_eq!(
         sent(&fake).await,
+        vec!["first".to_owned()],
+        "an idle event mid-turn must not release the hold"
+    );
+    assert_eq!(delivered(&handle.snapshot()), 1);
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    storage.shutdown().await.expect("storage shutdown");
+}
+
+#[tokio::test]
+async fn the_next_prompt_is_sent_once_when_the_terminal_execution_arrives() {
+    let database = temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-queue-turn-{}.redb", ServerId::new())),
+    );
+    let server = ServerId::new();
+    let (handle, storage, fake) = start(server, database.path());
+    let target = open(&handle).await;
+    let session = SessionId::try_new("ses_shared").expect("session id");
+
+    queue(&handle, &target, prompt("first")).await;
+    until(&handle, |snapshot| delivered(snapshot) == 1).await;
+    queue(&handle, &target, prompt("second")).await;
+    queue(&handle, &target, prompt("third")).await;
+
+    emit(
+        &fake,
+        harness_api::ServerChange::SessionIdle {
+            session: session.clone(),
+        },
+    );
+    mark_seen(&fake, "idle-seen");
+    title_seen(&handle, "idle-seen").await;
+    assert_eq!(sent(&fake).await, vec!["first".to_owned()]);
+
+    emit(
+        &fake,
+        harness_api::ServerChange::SessionExecution {
+            session: session.clone(),
+            phase: harness_api::ExecutionPhase::Succeeded,
+        },
+    );
+    until(&handle, |snapshot| delivered(snapshot) == 2).await;
+    assert_eq!(
+        sent(&fake).await,
         vec!["first".to_owned(), "second".to_owned()],
-        "the trailing idle event belongs to the turn that already ended"
+        "the next prompt is sent once when the terminal execution arrives"
     );
 
-    // An idle event with no terminal execution ends the second turn.
-    emit(harness_api::ServerChange::SessionIdle { session });
+    // The trailing idle event Codex sends after execution must not release
+    // the hold on the second turn either.
+    emit(
+        &fake,
+        harness_api::ServerChange::SessionIdle {
+            session: session.clone(),
+        },
+    );
+    mark_seen(&fake, "trailing-idle-seen");
+    title_seen(&handle, "trailing-idle-seen").await;
+    wait::wait_settled(&handle, Duration::from_secs(5)).await;
+    assert_eq!(
+        sent(&fake).await,
+        vec!["first".to_owned(), "second".to_owned()]
+    );
+
+    emit(
+        &fake,
+        harness_api::ServerChange::SessionExecution {
+            session,
+            phase: harness_api::ExecutionPhase::Succeeded,
+        },
+    );
     until(&handle, |snapshot| delivered(snapshot) == 3).await;
     assert_eq!(
         sent(&fake).await,
