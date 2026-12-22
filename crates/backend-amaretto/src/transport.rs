@@ -410,10 +410,14 @@ fn send_attach_live(
     let Some(live) = reply.get("live") else {
         return;
     };
+    let commands = reply
+        .get("commands")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
     let notification = RawNotif {
         t: ATTACH_LIVE.to_owned(),
         sid: Some(sid.to_owned()),
-        body: live.clone(),
+        body: serde_json::json!({ "live": live, "commands": commands }),
     };
     if let (Ok(slot), Ok(mut early)) = (slot.lock(), early.lock()) {
         let Some(sender) = slot.as_ref() else {

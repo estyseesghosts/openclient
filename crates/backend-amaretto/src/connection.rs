@@ -25,6 +25,8 @@ use amaretto_proto::client::BlobBeginReq;
 use amaretto_proto::client::BlobBeginRes;
 use amaretto_proto::client::BlobCommitReq;
 use amaretto_proto::client::BlobCommitRes;
+use amaretto_proto::client::CommandInfo;
+use amaretto_proto::client::CommandsNotif;
 use amaretto_proto::client::DaemonStatusRes;
 use amaretto_proto::client::EmptyBody;
 use amaretto_proto::client::EventNotif;
@@ -1661,6 +1663,10 @@ struct LiveEvents {
     /// session id. A change here is what tells the runtime its
     /// cached inbox is stale.
     queue_counts: HashMap<String, (u64, u64)>,
+    /// Last command list per amaretto session id, mirroring the
+    /// transport cache so an identical COMMANDS push reports
+    /// nothing while a changed one refreshes the catalog.
+    commands_seen: HashMap<String, Vec<CommandInfo>>,
     /// The connection's tracked compact requests, shared so a
     /// live compaction.failed frame can settle (drop) the entry
     /// it finished: no committed event ever lands for a failure.
@@ -1680,14 +1686,25 @@ impl LiveEvents {
 
     /// Queues the parts of a stream that was already running at an attach.
     fn seed_from_attach(&mut self, raw: RawNotif) {
-        let Some(Ok(key)) = raw.sid.as_deref().map(|sid| self.session_key(sid)) else {
+        let Some(sid) = raw.sid.as_deref() else {
+            return;
+        };
+        let Ok(key) = self.session_key(sid) else {
             return;
         };
         // The attach request itself reports a reply it cannot decode.
-        if let Ok(live) = serde_json::from_value(raw.body) {
-            let events = self.translator.seed_stream(&key, &live);
-            self.pending.extend(events);
+        if let Some(live) = raw.body.get("live") {
+            if let Ok(live) = serde_json::from_value(live.clone()) {
+                let events = self.translator.seed_stream(&key, &live);
+                self.pending.extend(events);
+            }
         }
+        let commands = raw
+            .body
+            .get("commands")
+            .and_then(|commands| serde_json::from_value(commands.clone()).ok())
+            .unwrap_or_default();
+        self.commands_seen.insert(sid.to_owned(), commands);
     }
 
     /// Drops the oldest tracked compact request for this
@@ -2007,7 +2024,27 @@ impl LiveEvents {
                     plain(ServerChange::Other)
                 }
             }
-            amaretto_proto::client::COMMANDS => plain(ServerChange::Other),
+            amaretto_proto::client::COMMANDS => {
+                let Some(sid) = raw.sid.as_deref() else {
+                    return plain(ServerChange::Other);
+                };
+                let Ok(notif) = serde_json::from_value::<CommandsNotif>(raw.body) else {
+                    return plain(ServerChange::Other);
+                };
+                let changed = self
+                    .commands_seen
+                    .insert(sid.to_owned(), notif.commands.clone())
+                    .as_ref()
+                    != Some(&notif.commands);
+                if changed {
+                    plain(ServerChange::CatalogChanged {
+                        kind: harness_api::CatalogChangeKind::Commands,
+                        server: None,
+                    })
+                } else {
+                    plain(ServerChange::Other)
+                }
+            }
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
@@ -2183,6 +2220,7 @@ impl SessionBackend for AmarettoConnection {
                 translator: LiveTranslator::default(),
                 pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
+                commands_seen: HashMap::new(),
                 compact_requests: Arc::clone(&self.compact_requests),
                 compaction_watch: Arc::clone(&self.compaction_watch),
                 compaction_notify: Arc::clone(&self.compaction_notify),
@@ -3516,6 +3554,7 @@ mod tests {
             translator: LiveTranslator::default(),
             pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
+            commands_seen: HashMap::new(),
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
             compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
             compaction_notify: Arc::new(tokio::sync::Notify::new()),
@@ -3643,6 +3682,43 @@ mod tests {
             ServerChange::Undecodable(amaretto_proto::client::NOTICE.to_owned()),
             "a notice the adapter cannot read must surface as a decode failure"
         );
+    }
+
+    #[test]
+    fn command_pushes_report_only_a_changed_list_as_catalog_changed() {
+        let command = |name: &str| serde_json::json!({ "name": name, "description": "desc" });
+        let push = |commands: Vec<serde_json::Value>| RawNotif {
+            t: amaretto_proto::client::COMMANDS.to_owned(),
+            sid: Some(SID.to_owned()),
+            body: serde_json::json!({ "commands": commands }),
+        };
+        let changed = ServerChange::CatalogChanged {
+            kind: harness_api::CatalogChangeKind::Commands,
+            server: None,
+        };
+
+        // The attach snapshot seeds the cached list: a push identical to it
+        // reports nothing, and a differing push reports CatalogChanged.
+        let mut events = live_events();
+        let live = serde_json::to_value(amaretto_proto::live::LiveState::default())
+            .expect("live state serialises");
+        events.seed_from_attach(RawNotif {
+            t: ATTACH_LIVE.to_owned(),
+            sid: Some(SID.to_owned()),
+            body: serde_json::json!({
+                "live": live,
+                "commands": [command("a")],
+            }),
+        });
+        assert_eq!(events.translate(push(vec![command("a")])).change, ServerChange::Other);
+        assert_eq!(events.translate(push(vec![command("b")])).change, changed);
+        assert_eq!(events.translate(push(vec![command("b")])).change, ServerChange::Other);
+
+        // With no attach baseline the first list differs from an unknown
+        // cache, and the same list repeated stays silent.
+        let mut fresh = live_events();
+        assert_eq!(fresh.translate(push(vec![command("a")])).change, changed);
+        assert_eq!(fresh.translate(push(vec![command("a")])).change, ServerChange::Other);
     }
 
     #[test]
