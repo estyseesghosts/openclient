@@ -86,6 +86,8 @@ use identity::SessionId;
 use identity::SessionKey;
 use serde_json::Value;
 
+use crate::transport::is_known_event_kind;
+
 /// Builds a ServerEvent through its validating constructor; a
 /// session mismatch (an adapter bug, never trusted wire data alone)
 /// degrades to the bare change with no content, so the supervisor
@@ -1657,24 +1659,6 @@ impl<'a> Projector<'a> {
                 let entry = compaction_failed_entry(self.session, event, &payload);
                 self.push(event.seq, HistoryRecord::Entry(Box::new(entry)));
             }
-            amaretto_proto::events::APPROVAL_REQUESTED => {
-                let excerpt = event
-                    .payload
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                self.diagnostic(event, "approval-requested", &excerpt);
-            }
-            amaretto_proto::events::QUESTION_ASKED => {
-                let excerpt = event
-                    .payload
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                self.diagnostic(event, "question-asked", &excerpt);
-            }
             amaretto_proto::events::UNDO => {
                 let Some(payload) = payload_of::<UndoPayload>(event) else {
                     self.diagnostic(event, "undo", "");
@@ -1776,7 +1760,9 @@ impl<'a> Projector<'a> {
                 }
             }
             amaretto_proto::events::TURN_STARTED
+            | amaretto_proto::events::APPROVAL_REQUESTED
             | amaretto_proto::events::APPROVAL_RESOLVED
+            | amaretto_proto::events::QUESTION_ASKED
             | amaretto_proto::events::QUESTION_ANSWERED
             | amaretto_proto::events::WAIT_RESOLVED
             | amaretto_proto::events::RESOURCE_STARTED
@@ -1792,6 +1778,10 @@ impl<'a> Projector<'a> {
                 // client, and its resolution is the prompt outcome,
                 // not a new transcript fact). Approvals and
                 // questions also arrive live as prompts.
+            }
+            other if is_known_event_kind(other) => {
+                // A known extension (plugin.*) or another known kind
+                // with no entry shape is not a decode failure.
             }
             other => {
                 self.diagnostic(event, other, "");
@@ -3244,6 +3234,14 @@ impl LiveTranslator {
             // the exit itself already carried the visible fact.
             amaretto_proto::events::SYS_CORE_STARTED => plain(ServerChange::Reload),
             amaretto_proto::events::CONFIG_CHANGED => plain(ServerChange::Reload),
+            amaretto_proto::events::APPROVAL_REQUESTED
+            | amaretto_proto::events::APPROVAL_RESOLVED
+            | amaretto_proto::events::QUESTION_ASKED
+            | amaretto_proto::events::QUESTION_ANSWERED
+            | amaretto_proto::events::WAIT_RESOLVED
+            | amaretto_proto::events::PLAN_RESOLVED
+            | amaretto_proto::events::SYS_FORKED => plain(ServerChange::Other),
+            other if is_known_event_kind(other) => plain(ServerChange::Other),
             other => plain(ServerChange::Unknown(other.to_owned())),
         }
     }
@@ -3618,6 +3616,61 @@ mod tests {
                 HistoryRecord::Entry(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn known_lifecycle_events_are_other_not_unknown_and_replay_adds_no_diagnostics() {
+        let key = session();
+        let plugin = format!(
+            "{}example",
+            amaretto_proto::events::PLUGIN_KIND_PREFIX
+        );
+        let known = [
+            amaretto_proto::events::APPROVAL_REQUESTED,
+            amaretto_proto::events::APPROVAL_RESOLVED,
+            amaretto_proto::events::QUESTION_ASKED,
+            amaretto_proto::events::QUESTION_ANSWERED,
+            amaretto_proto::events::WAIT_RESOLVED,
+            amaretto_proto::events::PLAN_RESOLVED,
+            amaretto_proto::events::SYS_FORKED,
+            plugin.as_str(),
+        ];
+        let mut translator = LiveTranslator::default();
+        for kind in known {
+            let server = translator.translate(&key, &event(1, kind, serde_json::json!({})));
+            assert!(
+                matches!(server.change, ServerChange::Other),
+                "{kind} must map to Other, got {:?}",
+                server.change
+            );
+        }
+        let unknown = translator.translate(&key, &event(2, "future.thing", serde_json::json!({})));
+        assert!(
+            matches!(&unknown.change, ServerChange::Unknown(kind) if kind == "future.thing"),
+            "a truly unknown kind must still surface: {:?}",
+            unknown.change
+        );
+
+        let events: Vec<Event> = known
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                event(
+                    i64::try_from(index).expect("index") + 1,
+                    kind,
+                    serde_json::json!({"title": "Approve", "question": "Which?"}),
+                )
+            })
+            .collect();
+        let records = decode_events(&key, &events);
+        assert!(
+            diagnostics(&records).is_empty(),
+            "known lifecycle kinds must not replay as diagnostics: {:?}",
+            diagnostics(&records)
+        );
+        let unknown_records =
+            decode_events(&key, &[event(1, "future.thing", serde_json::json!({}))]);
+        assert_eq!(diagnostics(&unknown_records), vec!["future.thing"]);
     }
 
     #[test]

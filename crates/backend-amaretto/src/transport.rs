@@ -261,7 +261,7 @@ fn bound_live(live: &mut LiveState) {
 
 /// Whether an event kind this build knows. Anything else is kept
 /// as a diagnostic; plugin-prefixed kinds are the extension point.
-fn is_known_event_kind(kind: &str) -> bool {
+pub(crate) fn is_known_event_kind(kind: &str) -> bool {
     use amaretto_proto::events as e;
     if kind.starts_with(e::PLUGIN_KIND_PREFIX) {
         return true;
