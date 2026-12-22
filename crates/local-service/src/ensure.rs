@@ -893,7 +893,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_successful_service_command_with_a_pipe_holding_grandchild_returns() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::TempDir::new().expect("temp dir");
         let script = directory.path().join("opencode");
         // The parent backgrounds a sleeper inheriting both pipes and
@@ -902,9 +901,7 @@ mod tests {
         // sleeper outlives the 2s reader bound by far, and the elapsed
         // assert sits just above that bound, so the pre-fix unbounded
         // join fails this test by waiting out the sleeper.
-        std::fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n").expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("executable script");
+        crate::test_script::write_executable(&script, b"#!/bin/sh\nsleep 30 &\nexit 0\n");
 
         let started = std::time::Instant::now();
         let outcome = run_service_start(&script, Duration::from_secs(10));
@@ -920,16 +917,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_chatty_service_command_is_drained_past_the_capture_cap() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::TempDir::new().expect("temp dir");
         let script = directory.path().join("opencode");
-        std::fs::write(
+        crate::test_script::write_executable(
             &script,
-            "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'x'\nexit 0\n",
-        )
-        .expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("executable script");
+            b"#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'x'\nexit 0\n",
+        );
 
         let outcome = run_service_start(&script, Duration::from_secs(10));
 

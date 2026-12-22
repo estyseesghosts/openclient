@@ -33,5 +33,7 @@ pub use attach::LocalAttach;
 pub use attach::LocalAttachError;
 pub use attach::LocalAttached;
 
+#[cfg(all(test, unix))]
+mod test_script;
 #[cfg(test)]
 mod tests;

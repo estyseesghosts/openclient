@@ -300,14 +300,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    use crate::test_script::write_executable;
+
+    #[cfg(not(unix))]
     fn write_executable(path: &Path, contents: &[u8]) {
         std::fs::write(path, contents).expect("stub cli");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-                .expect("executable stub");
-        }
     }
 
     fn write_stub(path: &Path) {
