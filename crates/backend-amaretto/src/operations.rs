@@ -722,6 +722,7 @@ impl AmarettoConnection {
         line: String,
         delivery: Option<Delivery>,
     ) -> Result<(), BackendError> {
+        self.rejoin_released(sid).await?;
         self.apply_deferred_agent(sid).await?;
         // Steer goes to the core, which steers the command into the
         // running turn or queues it after the turn, like a prompt.
@@ -1405,6 +1406,7 @@ impl JobBackend for AmarettoConnection {
                 ));
             }
             let sid = self.own_target(target)?;
+            self.rejoin_released(&sid).await?;
             let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionShellRunReq {
                 command: command.to_owned(),

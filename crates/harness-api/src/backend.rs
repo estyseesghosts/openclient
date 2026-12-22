@@ -561,6 +561,12 @@ pub trait SessionBackend: Send + Sync {
     ) -> Pending<'a, InboxUser>;
     /// Interrupts the running turn; `false` when nothing was running.
     fn interrupt<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, bool>;
+    /// Tells the harness that no reader shows this session any more, so a
+    /// harness that discards unused sessions may let go of it. Most have
+    /// nothing to do.
+    fn release_session<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, ()> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// Session management beyond reading and prompting.

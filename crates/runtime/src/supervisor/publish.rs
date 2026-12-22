@@ -76,9 +76,27 @@ impl Actor {
         for key in closed {
             self.publication.details.remove(&key);
             self.conversation.release_lease(DETAIL_VIEW_READER, &key);
+            self.release_unwatched(&key);
         }
         // Publication enforces the budget and reports any resulting eviction.
         self.publish();
+    }
+
+    /// Tells the harness once nobody shows `key` any more.
+    pub(super) fn release_unwatched(&self, key: &identity::SessionKey) {
+        if self.sessions.active_key.as_ref() == Some(key)
+            || self.conversation.leased_keys().contains(key)
+        {
+            return;
+        }
+        let Some(client) = self.connection.client.clone() else {
+            return;
+        };
+        let key = key.clone();
+        tokio::spawn(async move {
+            // Best effort: a session the harness keeps only stays attached.
+            drop(client.release_session(&key).await);
+        });
     }
 
     fn detail_snapshot(

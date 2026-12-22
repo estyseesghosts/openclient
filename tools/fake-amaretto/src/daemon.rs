@@ -1038,6 +1038,7 @@ async fn dispatch(
         amaretto_proto::client::SESSION_ATTACH
         | amaretto_proto::client::SESSION_HISTORY
         | amaretto_proto::client::SESSION_DETACH
+        | amaretto_proto::client::SESSION_RELEASE
         | amaretto_proto::client::SESSION_INPUT
         | amaretto_proto::client::SESSION_STEER
         | amaretto_proto::client::SESSION_COMMAND
@@ -1612,6 +1613,21 @@ async fn handle_session_frame(
                 }
             }
             enqueue(tx, Envelope::reply_ok(req_id, body_value(EmptyBody {})));
+        }
+        amaretto_proto::client::SESSION_RELEASE => {
+            let released = {
+                let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
+                let unused =
+                    find_session(&mut state, &sid).is_some_and(|session| session.events.is_empty());
+                if unused {
+                    if let Some(client) = state.clients.iter_mut().find(|c| c.id == client_id) {
+                        client.attached.remove(&sid);
+                    }
+                }
+                unused
+            };
+            let reply = body_value(amaretto_proto::client::SessionReleaseRes { released });
+            enqueue(tx, Envelope::reply_ok(req_id, reply));
         }
         amaretto_proto::client::SESSION_INPUT => {
             let req: SessionInputReq = match serde_json::from_value(frame.body.clone()) {

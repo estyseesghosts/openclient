@@ -70,6 +70,60 @@ async fn wait_for_last_error(handle: &ServerHandle) -> Arc<ServerSnapshot> {
 }
 
 #[tokio::test]
+async fn the_harness_hears_when_the_last_reader_leaves_a_session() {
+    let server = ServerId::new();
+    let released = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handle = runtime::spawn(SupervisorConfig {
+        initial_session: None,
+        ..config(
+            server,
+            Arc::new(Minimal {
+                sent: Sent::default(),
+                policy: harness_api::PromptPolicy::default(),
+                supports_fork: false,
+                forked: Arc::default(),
+                rewind_model: None,
+                notices: Vec::new(),
+                fork_on_commit: None,
+                rewind_stage_options: Arc::default(),
+                rewind_commit_options: Arc::default(),
+                commit_conflicts: Vec::new(),
+                released: Arc::clone(&released),
+            }),
+        )
+    });
+    let mut updates = handle.subscribe();
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(10),
+        |snapshot| snapshot.status == ConnectionStatus::Ready,
+        |_| "never ready".to_owned(),
+    )
+    .await;
+    let first = handle.subscribe_session(key(server)).await.expect("first");
+    let second = handle.subscribe_session(key(server)).await.expect("second");
+
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        released.lock().expect("released").is_empty(),
+        "another reader still shows it"
+    );
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while released.lock().expect("released").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the harness is told");
+    assert_eq!(
+        *released.lock().expect("released"),
+        [key(server).session().clone()]
+    );
+}
+
+#[tokio::test]
 async fn a_daemon_error_notice_is_the_last_error_and_a_lesser_one_a_diagnostic() {
     let server = ServerId::new();
     let handle = runtime::spawn(config(
@@ -91,6 +145,7 @@ async fn a_daemon_error_notice_is_the_last_error_and_a_lesser_one_a_diagnostic()
             rewind_stage_options: Arc::default(),
             rewind_commit_options: Arc::default(),
             commit_conflicts: Vec::new(),
+            released: Arc::default(),
         }),
     ));
 
@@ -165,6 +220,7 @@ async fn a_minimal_adapter_runs_beside_two_opencode_servers() {
             rewind_stage_options: Arc::default(),
             rewind_commit_options: Arc::default(),
             commit_conflicts: Vec::new(),
+            released: Arc::default(),
         }),
     ));
 
@@ -289,6 +345,7 @@ async fn a_committed_fork_checkpoint_rewind_names_the_session_it_forked() {
             rewind_stage_options: Arc::default(),
             rewind_commit_options: Arc::default(),
             commit_conflicts: Vec::new(),
+            released: Arc::default(),
         }),
     ));
     let ready = ready_snapshot(&handle).await;
@@ -363,6 +420,7 @@ async fn a_conversation_only_rewind_reaches_the_backend_as_one() {
             rewind_stage_options: Arc::clone(&stage_options),
             rewind_commit_options: Arc::clone(&commit_options),
             commit_conflicts: vec!["src/main.rs".to_owned()],
+            released: Arc::default(),
         }),
     ));
     let ready = ready_snapshot(&handle).await;
@@ -439,6 +497,7 @@ async fn a_conflicting_commit_reports_typed_files_and_force_retry_forks() {
             rewind_stage_options: Arc::default(),
             rewind_commit_options: Arc::default(),
             commit_conflicts: blocking.clone(),
+            released: Arc::default(),
         }),
     ));
     let ready = ready_snapshot(&handle).await;
@@ -530,6 +589,7 @@ async fn a_fork_with_the_feature_offered_records_the_boundary() {
             rewind_stage_options: Arc::default(),
             rewind_commit_options: Arc::default(),
             commit_conflicts: Vec::new(),
+            released: Arc::default(),
         }),
     ));
     let ready = ready_snapshot(&handle).await;

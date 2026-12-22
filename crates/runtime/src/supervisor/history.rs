@@ -148,7 +148,14 @@ impl Actor {
         } else {
             0
         };
-        self.sessions.active_key = Some(key.clone());
+        let left = self
+            .sessions
+            .active_key
+            .replace(key.clone())
+            .filter(|left| *left != key);
+        if let Some(left) = left {
+            self.release_unwatched(&left);
+        }
         // Opening a view changes its read lifetime, not the authoritative
         // project/location binding captured by operation targets.
         let epoch = self.connection.epoch;

@@ -382,6 +382,9 @@ pub struct AmarettoConnection {
     /// reconnect does not re-attach (and fail on) a session the
     /// daemon will refuse.
     pub(crate) attached: Arc<Mutex<BTreeSet<String>>>,
+    /// Unused sessions the daemon detached on request. Sending to one
+    /// attaches it again first, or its replies would not arrive.
+    released: Mutex<BTreeSet<String>>,
     /// Job id to the sessions holding that id, as last listed or
     /// started on this connection. Job ids repeat across
     /// sessions (`p1` everywhere), so the value is a set and a
@@ -538,6 +541,7 @@ impl AmarettoConnection {
             version: Mutex::new(version),
             socket,
             attached: Arc::new(Mutex::new(BTreeSet::new())),
+            released: Mutex::new(BTreeSet::new()),
             job_sessions: Mutex::new(HashMap::new()),
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
@@ -570,6 +574,7 @@ impl AmarettoConnection {
             version: Mutex::new(String::new()),
             socket,
             attached: Arc::new(Mutex::new(BTreeSet::new())),
+            released: Mutex::new(BTreeSet::new()),
             job_sessions: Mutex::new(HashMap::new()),
             subagents: Mutex::new(BTreeSet::new()),
             subagent_outcomes: Mutex::new(HashMap::new()),
@@ -960,8 +965,23 @@ impl AmarettoConnection {
                 BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
             })?
             .insert(sid.to_owned());
+        if let Ok(mut released) = self.released.lock() {
+            released.remove(sid);
+        }
         self.note_attached_compaction_state(&transport, sid)?;
         Ok(attach)
+    }
+
+    /// Attaches a session again that was released while unused.
+    pub(crate) async fn rejoin_released(&self, sid: &str) -> Result<(), BackendError> {
+        let released = self
+            .released
+            .lock()
+            .is_ok_and(|released| released.contains(sid));
+        if released {
+            self.attach(sid, 0).await?;
+        }
+        Ok(())
     }
 
     /// Queues a reload for the runtime after an attach reply showed
@@ -2711,6 +2731,7 @@ impl SessionBackend for AmarettoConnection {
                 ));
             }
             let sid = self.own_target(target)?;
+            self.rejoin_released(&sid).await?;
             let session_id = target.session().session().clone();
             // A creation-time agent deferred to this first
             // message: applying it now boots the core ahead of
@@ -2781,6 +2802,36 @@ impl SessionBackend for AmarettoConnection {
                 },
                 delivery: delivered,
             })
+        })
+    }
+
+    fn release_session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let sid = self.own_session(session)?;
+            let is_attached = self.attached.lock().is_ok_and(|set| set.contains(&sid));
+            if !is_attached {
+                return Ok(());
+            }
+            // Only the daemon knows whether the session was ever used. One
+            // too old for this request refuses it and stays attached.
+            let reply: amaretto_proto::client::SessionReleaseRes = self
+                .live_transport()
+                .await?
+                .request_typed(
+                    amaretto_proto::client::SESSION_RELEASE,
+                    Some(&sid),
+                    json!({}),
+                )
+                .await?;
+            if reply.released {
+                if let Ok(mut set) = self.attached.lock() {
+                    set.remove(&sid);
+                }
+                if let Ok(mut released) = self.released.lock() {
+                    released.insert(sid);
+                }
+            }
+            Ok(())
         })
     }
 
@@ -5133,6 +5184,58 @@ mod tests {
             via_child: None,
             questions: Vec::new(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unused_session_is_released_and_rejoined_before_a_prompt() {
+        let daemon = FakeDaemon::start(
+            Scenario::default().with_session(SessionScenario::new(session_meta(SID))),
+        )
+        .await
+        .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection.attach(SID, 0).await.expect("attach");
+        let is_attached = || connection.attached.lock().expect("attached").contains(SID);
+        let attaches = || {
+            daemon
+                .received_of_type(amaretto_proto::client::SESSION_ATTACH)
+                .len()
+        };
+
+        connection.release_session(&key).await.expect("release");
+        assert!(!is_attached(), "an unused session is let go");
+
+        connection.rejoin_released(SID).await.expect("rejoin");
+        assert!(is_attached(), "sending to it attaches it again");
+        let before = attaches();
+        connection.rejoin_released(SID).await.expect("rejoin");
+        assert_eq!(attaches(), before, "an attached session is left alone");
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_used_session_stays_attached_when_released() {
+        let session = SessionScenario::new(session_meta(SID)).event(fake_amaretto::event(
+            1,
+            amaretto_proto::events::USER_MESSAGE,
+            serde_json::json!({"content": [{"type": "text", "text": "hi"}]}),
+        ));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection.attach(SID, 0).await.expect("attach");
+        connection.release_session(&key).await.expect("release");
+        assert!(connection.attached.lock().expect("attached").contains(SID));
+        daemon.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

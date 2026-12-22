@@ -55,6 +55,8 @@ pub(crate) struct Minimal {
     /// Files a restoring, unforced commit stops on, as replaced by
     /// BackendError::rewind_conflict. Empty means commits never conflict.
     pub commit_conflicts: Vec<String>,
+    /// Sessions the supervisor said nobody shows any more.
+    pub released: Arc<Mutex<Vec<SessionId>>>,
 }
 
 impl Connector for Minimal {
@@ -74,6 +76,7 @@ impl Connector for Minimal {
             rewind_stage_options: Arc::clone(&self.rewind_stage_options),
             rewind_commit_options: Arc::clone(&self.rewind_commit_options),
             commit_conflicts: self.commit_conflicts.clone(),
+            released: Arc::clone(&self.released),
         }))
     }
 }
@@ -89,6 +92,7 @@ struct MinimalConnection {
     rewind_stage_options: Arc<Mutex<Vec<harness_api::RewindOptions>>>,
     rewind_commit_options: Arc<Mutex<Vec<Option<harness_api::RewindOptions>>>>,
     commit_conflicts: Vec<String>,
+    released: Arc<Mutex<Vec<SessionId>>>,
 }
 
 /// Replays a fixed list of live events once, then stays open and silent.
@@ -203,6 +207,11 @@ impl SessionBackend for MinimalConnection {
     }
     fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> Pending<'a, bool> {
         ready(Ok(false))
+    }
+    fn release_session<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, ()> {
+        let released = session.session().clone();
+        self.released.lock().expect("released").push(released);
+        ready(Ok(()))
     }
 }
 

@@ -648,6 +648,7 @@ fn minimal(server: ServerId) -> SupervisorConfig {
                 rewind_stage_options: Arc::default(),
                 rewind_commit_options: Arc::default(),
                 commit_conflicts: Vec::new(),
+                released: Arc::default(),
             }) as Arc<dyn Connector>,
         },
         initial_session: Some(key(server, "ses_shared")),
