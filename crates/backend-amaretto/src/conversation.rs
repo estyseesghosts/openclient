@@ -3676,10 +3676,7 @@ mod tests {
     #[test]
     fn known_lifecycle_events_are_other_not_unknown_and_replay_adds_no_diagnostics() {
         let key = session();
-        let plugin = format!(
-            "{}example",
-            amaretto_proto::events::PLUGIN_KIND_PREFIX
-        );
+        let plugin = format!("{}example", amaretto_proto::events::PLUGIN_KIND_PREFIX);
         let known = [
             amaretto_proto::events::APPROVAL_REQUESTED,
             amaretto_proto::events::APPROVAL_RESOLVED,

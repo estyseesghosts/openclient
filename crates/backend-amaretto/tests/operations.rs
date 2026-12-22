@@ -223,6 +223,56 @@ async fn diff_maps_structured_hunks_and_unknown_shapes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_and_fork_resolve_messages_older_than_the_replay_window() {
+    // The attach replay is the last 2000 events; these two messages sit at
+    // the start of a longer log, and the turn boundary before user-5 is
+    // outside the replay too.
+    const TOTAL: i64 = 2105;
+    let mut scenario = SessionScenario::new(session_meta(SID))
+        .diff(scripted_diff())
+        .event(turn_started_event(1, "t-1"))
+        .event(user_message_event(2, "first"))
+        .event(turn_ended_event(3, "t-1", "end_turn"))
+        .event(turn_started_event(4, "t-2"))
+        .event(user_message_event(5, "second"));
+    for seq in 6..=TOTAL {
+        scenario = scenario.event(user_message_event(seq, &format!("filler {seq}")));
+    }
+    let daemon = FakeDaemon::start(Scenario::default().with_session(scenario))
+        .await
+        .expect("bind fake");
+    let (server, connection) = connect(&daemon).await;
+    let session = key(server, SID);
+
+    let from = MessageId::try_new("user-2").expect("from message");
+    let to = MessageId::try_new("user-5").expect("to message");
+    connection
+        .inspection()
+        .diff(&session, Some(&from), Some(&to), None)
+        .await
+        .expect("diff of old messages");
+    let frames = daemon.received_of_type(amaretto_proto::client::SESSION_DIFF);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].body["from_seq"], serde_json::json!(2));
+    assert_eq!(frames[0].body["to_seq"], serde_json::json!(5));
+
+    let forked = connection
+        .management()
+        .fork_session(&session, Some(&to))
+        .await
+        .expect("fork before an old message");
+    assert_ne!(forked.id.as_str(), SID);
+    let forks = daemon.received_of_type(fake_amaretto::SESSION_FORK);
+    assert_eq!(forks.len(), 1);
+    assert_eq!(
+        forks[0].body["at_seq"],
+        serde_json::json!(3),
+        "the boundary before user-5 is outside the replay window"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewind_stage_commit_forks_and_the_switch_is_visible() {
     let scenario = two_turn_events()
         .checkpoint(checkpoint_info("cp-t2-b", Some("t-2"), Some(7)))

@@ -1212,6 +1212,207 @@ impl AmarettoConnection {
         transport.request_typed(frame, None, body).await
     }
 
+    /// Reads one page of session history while keeping each record's
+    /// producing seq. Shared by `history`, `message`, and the
+    /// message-id lookups diff and fork need.
+    async fn history_decoded(
+        &self,
+        session: &SessionKey,
+        query: &HistoryQuery,
+    ) -> Result<(Vec<conversation::DecodedRecord>, Option<String>), BackendError> {
+        let sid = self.own_session(session)?;
+        let descending = query.order == Some(PageOrder::Descending);
+        let mut cursor = history_cursor(query.cursor.as_deref())?;
+        let limit = u64::from(query.limit.unwrap_or(HISTORY_PAGE_LIMIT));
+        if cursor.is_none() {
+            // The first page of a view also subscribes this connection to
+            // the session's live frames, as the replay-based read did.
+            // Later cursor pages are plain reads.
+            self.attach(&sid, 0).await?;
+        }
+        let transport = self.live_transport().await?;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > MAX_HISTORY_PAGES {
+                return Err(BackendError::decode(
+                    "amaretto history paging exceeded the page bound",
+                ));
+            }
+            let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
+                direction: if descending {
+                    amaretto_proto::client::HistoryDirection::Older
+                } else {
+                    amaretto_proto::client::HistoryDirection::Newer
+                },
+                cursor,
+                limit,
+            })
+            .map_err(|error| BackendError::decode(error.to_string()))?;
+            let reply: amaretto_proto::client::SessionHistoryRes = transport
+                .request_typed(
+                    amaretto_proto::client::SESSION_HISTORY,
+                    Some(sid.as_str()),
+                    body,
+                )
+                .await?;
+            // The edge is the seq the next page continues from: the
+            // oldest event for a descending read, the newest otherwise.
+            let edge = if descending {
+                reply.events.first()
+            } else {
+                reply.events.last()
+            }
+            .map(|event| event.seq);
+            let mut records = conversation::decode_events(session, &reply.events);
+            if descending {
+                records.reverse();
+            }
+            let next = match edge {
+                Some(seq) if reply.has_more => Some(seq),
+                _ => None,
+            };
+            match next {
+                Some(seq) if records.is_empty() => {
+                    // A page that folds to no records is skipped
+                    // by continuing from its edge, but only while
+                    // the edge actually moves: a daemon handing
+                    // back the same edge forever would hang this
+                    // read at full request rate.
+                    if !history_edge_advances(descending, cursor, seq) {
+                        return Err(BackendError::decode(
+                            "amaretto history paging stopped advancing",
+                        ));
+                    }
+                    cursor = Some(seq)
+                }
+                _ => return Ok((records, next.map(|seq| seq.to_string()))),
+            }
+        }
+    }
+
+    /// Finds the first history record naming `wanted` (message native id or
+    /// item native id) by paging the whole session log.
+    async fn find_message_record(
+        &self,
+        session: &SessionKey,
+        wanted: &str,
+    ) -> Result<conversation::DecodedRecord, BackendError> {
+        let is_wanted = |record: &HistoryRecord| match record {
+            HistoryRecord::Entry(entry) => {
+                let by_message = entry
+                    .message()
+                    .is_some_and(|message| message.native() == wanted);
+                by_message || entry.item().native() == wanted
+            }
+            HistoryRecord::Diagnostic(_) => false,
+        };
+        let mut query = HistoryQuery::default();
+        // Every cursor handed back so far: a daemon repeating
+        // an edge (or cycling back to an earlier one) would
+        // otherwise refetch the same pages forever, because
+        // the guard inside history only fires on the
+        // zero-record fold it skips itself.
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > MAX_HISTORY_PAGES {
+                return Err(BackendError::decode(
+                    "amaretto message paging exceeded the page bound",
+                ));
+            }
+            let (records, next) = self.history_decoded(session, &query).await?;
+            if let Some(record) = records.into_iter().find(|record| is_wanted(&record.record)) {
+                return Ok(record);
+            }
+            match next {
+                Some(next) => {
+                    if !paging_progresses(&mut seen_cursors, &next) {
+                        return Err(BackendError::decode(
+                            "amaretto message paging stopped advancing",
+                        ));
+                    }
+                    query.cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        Err(BackendError::new(
+            ErrorKind::NotFound,
+            "amaretto has no such message in the session history",
+        ))
+    }
+
+    /// Resolves a message id (or item id) to its history seq by paging the
+    /// whole log, as `message` does.
+    pub(crate) async fn message_seq(
+        &self,
+        session: &SessionKey,
+        message: &identity::MessageId,
+    ) -> Result<i64, BackendError> {
+        Ok(self
+            .find_message_record(session, message.as_str())
+            .await?
+            .seq)
+    }
+
+    /// The last turn-ended seq strictly before `before_seq`, found by paging
+    /// the log from the start so a boundary older than the attach replay
+    /// window is not missed.
+    pub(crate) async fn turn_boundary_before(
+        &self,
+        session: &SessionKey,
+        before_seq: i64,
+    ) -> Result<i64, BackendError> {
+        let sid = self.own_session(session)?;
+        let transport = self.live_transport().await?;
+        let mut cursor = None;
+        let mut boundary = 0i64;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > MAX_HISTORY_PAGES {
+                return Err(BackendError::decode(
+                    "amaretto history paging exceeded the page bound",
+                ));
+            }
+            let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
+                direction: amaretto_proto::client::HistoryDirection::Newer,
+                cursor,
+                limit: u64::from(HISTORY_PAGE_LIMIT),
+            })
+            .map_err(|error| BackendError::decode(error.to_string()))?;
+            let reply: amaretto_proto::client::SessionHistoryRes = transport
+                .request_typed(
+                    amaretto_proto::client::SESSION_HISTORY,
+                    Some(sid.as_str()),
+                    body,
+                )
+                .await?;
+            for event in &reply.events {
+                if event.seq >= before_seq {
+                    return Ok(boundary);
+                }
+                if event.kind == amaretto_proto::events::TURN_ENDED {
+                    boundary = event.seq;
+                }
+            }
+            let Some(last) = reply.events.last() else {
+                return Ok(boundary);
+            };
+            if !reply.has_more {
+                return Ok(boundary);
+            }
+            if !history_edge_advances(false, cursor, last.seq) {
+                return Err(BackendError::decode(
+                    "amaretto history paging stopped advancing",
+                ));
+            }
+            cursor = Some(last.seq);
+        }
+    }
+
     /// The creation-time agent still deferred for one session.
     pub(crate) fn deferred_agent(&self, sid: &str) -> Option<String> {
         self.deferred_agents.get(sid)
@@ -1685,7 +1886,7 @@ impl LiveEvents {
     }
 
     /// Queues the parts of a stream that was already running at an attach.
-    fn seed_from_attach(&mut self, raw: RawNotif) {
+    fn seed_from_attach(&mut self, raw: &RawNotif) {
         let Some(sid) = raw.sid.as_deref() else {
             return;
         };
@@ -2090,7 +2291,7 @@ impl EventSource for LiveEvents {
                     () = notified => continue,
                     result = self.receiver.recv() => match result {
                         Ok(raw) if raw.t == ATTACH_LIVE => {
-                            self.seed_from_attach(raw);
+                            self.seed_from_attach(&raw);
                             if let Some(event) = self.pending.pop_front() {
                                 return Some(Ok(event));
                             }
@@ -2226,7 +2427,7 @@ impl SessionBackend for AmarettoConnection {
                 compaction_notify: Arc::clone(&self.compaction_notify),
             };
             for live in early_attaches {
-                events.seed_from_attach(live);
+                events.seed_from_attach(&live);
             }
             Ok(Box::new(events) as Box<dyn EventSource>)
         })
@@ -2418,87 +2619,14 @@ impl SessionBackend for AmarettoConnection {
         Box::pin(async move {
             // Reads the whole log in server pages, not just the replay window.
             // A server page is a bounded run of events, and folding events
-            // into records can leave it with none; the loop keeps reading
-            // until a page carries a record or the log ends, so a page with
-            // `next` set is never empty.
-            let sid = self.own_session(session)?;
-            let descending = query.order == Some(PageOrder::Descending);
-            let mut cursor = history_cursor(query.cursor.as_deref())?;
-            let limit = u64::from(query.limit.unwrap_or(HISTORY_PAGE_LIMIT));
-            if cursor.is_none() {
-                // The first page of a view also subscribes this connection to
-                // the session's live frames, as the replay-based read did.
-                // Later cursor pages are plain reads.
-                self.attach(&sid, 0).await?;
-            }
-            let transport = self.live_transport().await?;
-            let mut pages = 0usize;
-            loop {
-                pages += 1;
-                if pages > MAX_HISTORY_PAGES {
-                    return Err(BackendError::decode(
-                        "amaretto history paging exceeded the page bound",
-                    ));
-                }
-                let body = serde_json::to_value(amaretto_proto::client::SessionHistoryReq {
-                    direction: if descending {
-                        amaretto_proto::client::HistoryDirection::Older
-                    } else {
-                        amaretto_proto::client::HistoryDirection::Newer
-                    },
-                    cursor,
-                    limit,
-                })
-                .map_err(|error| BackendError::decode(error.to_string()))?;
-                let reply: amaretto_proto::client::SessionHistoryRes = transport
-                    .request_typed(
-                        amaretto_proto::client::SESSION_HISTORY,
-                        Some(sid.as_str()),
-                        body,
-                    )
-                    .await?;
-                // The edge is the seq the next page continues from: the
-                // oldest event for a descending read, the newest otherwise.
-                let edge = if descending {
-                    reply.events.first()
-                } else {
-                    reply.events.last()
-                }
-                .map(|event| event.seq);
-                let mut records: Vec<HistoryRecord> =
-                    conversation::decode_events(session, &reply.events)
-                        .into_iter()
-                        .map(|record| record.record)
-                        .collect();
-                if descending {
-                    records.reverse();
-                }
-                let next = match edge {
-                    Some(seq) if reply.has_more => Some(seq),
-                    _ => None,
-                };
-                match next {
-                    Some(seq) if records.is_empty() => {
-                        // A page that folds to no records is skipped
-                        // by continuing from its edge, but only while
-                        // the edge actually moves: a daemon handing
-                        // back the same edge forever would hang this
-                        // read at full request rate.
-                        if !history_edge_advances(descending, cursor, seq) {
-                            return Err(BackendError::decode(
-                                "amaretto history paging stopped advancing",
-                            ));
-                        }
-                        cursor = Some(seq)
-                    }
-                    _ => {
-                        return Ok(HistoryPage {
-                            records,
-                            next: next.map(|seq| seq.to_string()),
-                        });
-                    }
-                }
-            }
+            // into records can leave it with none; `history_decoded` keeps
+            // reading until a page carries a record or the log ends, so a
+            // page with `next` set is never empty.
+            let (records, next) = self.history_decoded(session, query).await?;
+            Ok(HistoryPage {
+                records: records.into_iter().map(|record| record.record).collect(),
+                next,
+            })
         })
     }
 
@@ -2539,51 +2667,10 @@ impl SessionBackend for AmarettoConnection {
                     }
                 }
             }
-            let is_wanted = |record: &HistoryRecord| match record {
-                HistoryRecord::Entry(entry) => {
-                    let by_message = entry
-                        .message()
-                        .is_some_and(|message| message.native() == wanted);
-                    by_message || entry.item().native() == wanted
-                }
-                _ => false,
-            };
-            let mut query = HistoryQuery::default();
-            // Every cursor handed back so far: a daemon repeating
-            // an edge (or cycling back to an earlier one) would
-            // otherwise refetch the same pages forever, because
-            // the guard inside history only fires on the
-            // zero-record fold it skips itself.
-            let mut seen_cursors: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut pages = 0usize;
-            loop {
-                pages += 1;
-                if pages > MAX_HISTORY_PAGES {
-                    return Err(BackendError::decode(
-                        "amaretto message paging exceeded the page bound",
-                    ));
-                }
-                let page = self.history(message.session(), &query).await?;
-                if let Some(record) = page.records.into_iter().find(|record| is_wanted(record)) {
-                    return Ok(record);
-                }
-                match page.next {
-                    Some(next) => {
-                        if !paging_progresses(&mut seen_cursors, &next) {
-                            return Err(BackendError::decode(
-                                "amaretto message paging stopped advancing",
-                            ));
-                        }
-                        query.cursor = Some(next);
-                    }
-                    None => break,
-                }
-            }
-            Err(BackendError::new(
-                ErrorKind::NotFound,
-                "amaretto has no such message in the session history",
-            ))
+            Ok(self
+                .find_message_record(message.session(), wanted)
+                .await?
+                .record)
         })
     }
 
@@ -3472,21 +3559,11 @@ impl InspectionBackend for AmarettoConnection {
             let sid = self.own_session(session)?;
             let from_seq = match from {
                 None => None,
-                Some(message) => {
-                    let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-                    Some(crate::operations::message_seq_in(
-                        session, &attach, message,
-                    )?)
-                }
+                Some(message) => Some(self.message_seq(session, message).await?),
             };
             let to_seq = match to {
                 None => None,
-                Some(message) => {
-                    let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-                    Some(crate::operations::message_seq_in(
-                        session, &attach, message,
-                    )?)
-                }
+                Some(message) => Some(self.message_seq(session, message).await?),
             };
             let transport = self.live_transport().await?;
             let body = serde_json::to_value(SessionDiffReq {
@@ -3702,7 +3779,7 @@ mod tests {
         let mut events = live_events();
         let live = serde_json::to_value(amaretto_proto::live::LiveState::default())
             .expect("live state serialises");
-        events.seed_from_attach(RawNotif {
+        events.seed_from_attach(&RawNotif {
             t: ATTACH_LIVE.to_owned(),
             sid: Some(SID.to_owned()),
             body: serde_json::json!({
@@ -3710,15 +3787,24 @@ mod tests {
                 "commands": [command("a")],
             }),
         });
-        assert_eq!(events.translate(push(vec![command("a")])).change, ServerChange::Other);
+        assert_eq!(
+            events.translate(push(vec![command("a")])).change,
+            ServerChange::Other
+        );
         assert_eq!(events.translate(push(vec![command("b")])).change, changed);
-        assert_eq!(events.translate(push(vec![command("b")])).change, ServerChange::Other);
+        assert_eq!(
+            events.translate(push(vec![command("b")])).change,
+            ServerChange::Other
+        );
 
         // With no attach baseline the first list differs from an unknown
         // cache, and the same list repeated stays silent.
         let mut fresh = live_events();
         assert_eq!(fresh.translate(push(vec![command("a")])).change, changed);
-        assert_eq!(fresh.translate(push(vec![command("a")])).change, ServerChange::Other);
+        assert_eq!(
+            fresh.translate(push(vec![command("a")])).change,
+            ServerChange::Other
+        );
     }
 
     #[test]

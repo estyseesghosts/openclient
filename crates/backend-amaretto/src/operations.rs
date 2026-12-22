@@ -995,23 +995,15 @@ impl ManagementBackend for AmarettoConnection {
             // last kept turn-ended seq, or null for the last one.
             // A before-message maps to the last boundary strictly
             // before it (0 when it is in the first turn), resolved
-            // from a replay attach. A message outside the replay
-            // is not found rather than forked at a guessed point.
+            // through the same paged history lookup `message` uses
+            // so a message outside the replay window still resolves.
+            // A message outside the log is not found rather than
+            // forked at a guessed point.
             let at_seq = match before {
                 None => None,
                 Some(message) => {
-                    let attach = self.attach(&sid, HISTORY_REPLAY_LIMIT).await?;
-                    let target_seq = crate::operations::message_seq_in(session, &attach, message)?;
-                    let boundary = attach
-                        .events
-                        .iter()
-                        .filter(|event| {
-                            event.kind == amaretto_proto::events::TURN_ENDED
-                                && event.seq < target_seq
-                        })
-                        .map(|event| event.seq)
-                        .max()
-                        .unwrap_or(0);
+                    let target_seq = self.message_seq(session, message).await?;
+                    let boundary = self.turn_boundary_before(session, target_seq).await?;
                     Some(boundary)
                 }
             };
