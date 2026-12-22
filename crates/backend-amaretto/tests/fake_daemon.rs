@@ -1724,6 +1724,17 @@ async fn catalogs_answer_without_a_session_in_the_directory() {
                 }],
             },
         )]),
+        amaretto_proto::client::CATALOG_COMMANDS_LIST => Step::send(vec![reply(
+            frame,
+            amaretto_proto::client::CommandsNotif {
+                commands: vec![ProtoCommand {
+                    name: "plan".to_owned(),
+                    args: "[prompt]".to_owned(),
+                    description: "Draft a plan".to_owned(),
+                    hidden: false,
+                }],
+            },
+        )]),
         _ => Step::send(vec![reply(frame, EmptyBody {})]),
     });
     let (_server, connection) = daemon.connect();
@@ -1743,10 +1754,19 @@ async fn catalogs_answer_without_a_session_in_the_directory() {
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].name, "fs");
     assert_eq!(servers[0].status, harness_api::McpStatus::Connected);
+    let commands = connection
+        .catalogs()
+        .commands("/srv/empty")
+        .await
+        .expect("commands without a session");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].name, "plan");
+    assert_eq!(commands[0].description.as_deref(), Some("Draft a plan"));
 
     for frame_type in [
         amaretto_proto::client::CATALOG_AGENTS_LIST,
         amaretto_proto::client::CATALOG_MCP_LIST,
+        amaretto_proto::client::CATALOG_COMMANDS_LIST,
     ] {
         let frame = daemon
             .received()

@@ -2816,15 +2816,31 @@ impl CatalogBackend for AmarettoConnection {
             // bridges through a session in this directory and
             // answers from that session cache. The last-pushed
             // list would name whichever session spoke most
-            // recently, whatever directory was asked about.
-            let sid = self.session_for_directory(directory).await?;
-            let transport = self.live_transport().await?;
-            match transport.commands_for_session(&sid)? {
-                Some(commands) => Ok(commands.iter().map(catalog::command_info).collect()),
-                None => Err(BackendError::unsupported(
-                    "command catalogs until the daemon pushes commands",
-                )),
-            }
+            // recently, whatever directory was asked about. With
+            // no session there, the directory-keyed catalog frame
+            // answers with the same reply shape from a session-less
+            // catalog core instead of failing NotFound.
+            let commands = match self.session_for_directory(directory).await {
+                Ok(sid) => {
+                    let transport = self.live_transport().await?;
+                    match transport.commands_for_session(&sid)? {
+                        Some(commands) => commands,
+                        None => {
+                            return Err(BackendError::unsupported(
+                                "command catalogs until the daemon pushes commands",
+                            ));
+                        }
+                    }
+                }
+                Err(error) if error.kind == ErrorKind::NotFound => {
+                    let reply: amaretto_proto::client::CommandsNotif = self
+                        .catalog_typed(amaretto_proto::client::CATALOG_COMMANDS_LIST, directory)
+                        .await?;
+                    reply.commands
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(commands.iter().map(catalog::command_info).collect())
         })
     }
 
