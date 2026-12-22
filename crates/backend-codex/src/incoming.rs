@@ -262,7 +262,8 @@ impl Shared {
     /// Reports one known notification whose payload does not decode, once per
     /// method, and asks for a refresh so the thread is re-read.
     fn malformed(&self, inner: &mut Inner, method: &str, session: &SessionId) {
-        if inner.malformed_methods.len() >= 32 || !inner.malformed_methods.insert(method.to_owned()) {
+        if inner.malformed_methods.len() >= 32 || !inner.malformed_methods.insert(method.to_owned())
+        {
             return;
         }
         let bounded: String = method.chars().take(64).collect();

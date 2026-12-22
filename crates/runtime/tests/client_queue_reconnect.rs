@@ -81,12 +81,7 @@ struct ChannelEvents(mpsc::UnboundedReceiver<ServerEvent>);
 
 impl EventSource for ChannelEvents {
     fn next(&mut self) -> NextEvent<'_> {
-        Box::pin(async move {
-            match self.0.recv().await {
-                Some(event) => Some(Ok(event)),
-                None => None,
-            }
-        })
+        Box::pin(async move { self.0.recv().await.map(Ok) })
     }
 }
 
@@ -168,10 +163,7 @@ impl SessionBackend for FakeConnection {
         target: &'a OperationTarget,
         draft: &'a PromptDraft,
     ) -> Pending<'a, harness_api::InboxUser> {
-        self.sent
-            .lock()
-            .expect("sent")
-            .push(draft.text.clone());
+        self.sent.lock().expect("sent").push(draft.text.clone());
         ready(Ok(harness_api::InboxUser {
             id: MessageId::try_new("msg_fake").expect("message id"),
             session_id: target.session().session().clone(),
@@ -294,10 +286,9 @@ async fn sent(fake: &QueueFake) -> Vec<String> {
 
 #[tokio::test]
 async fn a_held_message_is_sent_exactly_once_after_a_reconnect() {
-    let database = temp_file::TempFile::new(std::env::temp_dir().join(format!(
-        "sandcat-queue-reconnect-{}.redb",
-        ServerId::new()
-    )));
+    let database = temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-queue-reconnect-{}.redb", ServerId::new())),
+    );
     let server = ServerId::new();
     let (handle, storage, fake) = start(server, database.path());
     let target = open(&handle).await;
@@ -343,10 +334,9 @@ async fn a_held_message_is_sent_exactly_once_after_a_reconnect() {
 
 #[tokio::test]
 async fn an_idle_only_turn_end_releases_the_queue_without_clearing_a_new_hold() {
-    let database = temp_file::TempFile::new(std::env::temp_dir().join(format!(
-        "sandcat-queue-idle-{}.redb",
-        ServerId::new()
-    )));
+    let database = temp_file::TempFile::new(
+        std::env::temp_dir().join(format!("sandcat-queue-idle-{}.redb", ServerId::new())),
+    );
     let server = ServerId::new();
     let (handle, storage, fake) = start(server, database.path());
     let target = open(&handle).await;
@@ -396,11 +386,7 @@ async fn an_idle_only_turn_end_releases_the_queue_without_clearing_a_new_hold() 
     until(&handle, |snapshot| delivered(snapshot) == 3).await;
     assert_eq!(
         sent(&fake).await,
-        vec![
-            "first".to_owned(),
-            "second".to_owned(),
-            "third".to_owned()
-        ]
+        vec!["first".to_owned(), "second".to_owned(), "third".to_owned()]
     );
 
     handle

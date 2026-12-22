@@ -12,10 +12,7 @@ use transport::ClientLimits;
 use transport::ServerEndpoint;
 use transport::TransportSecurity;
 
-async fn stream() -> (
-    FakeServer,
-    Box<dyn harness_api::EventSource>,
-) {
+async fn stream() -> (FakeServer, Box<dyn harness_api::EventSource>) {
     let server = FakeServer::start(FakeConfig::default())
         .await
         .expect("fake server");

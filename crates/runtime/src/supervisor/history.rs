@@ -951,12 +951,12 @@ impl Actor {
 
 #[cfg(test)]
 mod tests {
-    use super::list_message_page_bounded_with_timeout;
     use super::super::Actor;
     use super::super::ConnectionSpec;
     use super::super::RequestCounters;
     use super::super::ResidencyBudget;
     use super::super::SupervisorConfig;
+    use super::list_message_page_bounded_with_timeout;
     use super::Completion;
     use super::MessagePageRead;
     use super::OlderHistoryFlight;

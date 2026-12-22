@@ -471,9 +471,7 @@ impl Actor {
                 result,
             } => {
                 self.queues.sending.remove(session);
-                if (!sent || !turn_follows)
-                    && self.queues.held.get(session) == Some(&epoch)
-                {
+                if (!sent || !turn_follows) && self.queues.held.get(session) == Some(&epoch) {
                     self.queues.held.remove(session);
                 }
                 match result {
