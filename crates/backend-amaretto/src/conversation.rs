@@ -581,7 +581,7 @@ fn assistant_entry(
                     changes: Vec::new(),
                 }))
             }
-            IrBlock::Image { .. } | IrBlock::Document { .. } => {
+            IrBlock::Image { .. } | IrBlock::Document { .. } | IrBlock::Audio { .. } => {
                 let raw = serde_json::to_string(block).unwrap_or_default();
                 ContentPart::Unknown(Some(diagnostic("ir-block", &raw)))
             }

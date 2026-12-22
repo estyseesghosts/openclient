@@ -195,6 +195,8 @@ const ADMITTED_MEDIA_TYPES: &[&str] = &[
     "image/gif",
     "image/webp",
     "application/pdf",
+    "audio/wav",
+    "audio/mpeg",
 ];
 /// Attachment kinds the prompt policy reports: exactly the daemon's
 /// allow-list above, sniffed by the client before a draft is built.
@@ -204,6 +206,8 @@ const ADMITTED_KINDS: &[AttachmentKind] = &[
     AttachmentKind::Gif,
     AttachmentKind::WebP,
     AttachmentKind::Pdf,
+    AttachmentKind::Wav,
+    AttachmentKind::Mp3,
 ];
 
 /// Creation-time agent choices not yet applied, keyed by session

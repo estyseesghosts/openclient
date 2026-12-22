@@ -80,6 +80,8 @@ async fn connect_handshakes_and_info_reports_the_daemon() {
     assert_eq!(policy.max_attachment_bytes, 32 * 1024 * 1024);
     assert!(policy.admits(harness_api::AttachmentKind::Png));
     assert!(policy.admits(harness_api::AttachmentKind::Pdf));
+    assert!(policy.admits(harness_api::AttachmentKind::Wav));
+    assert!(policy.admits(harness_api::AttachmentKind::Mp3));
     assert!(!policy.admits(harness_api::AttachmentKind::Text));
     assert!(!policy.admits(harness_api::AttachmentKind::Bmp));
     drop(connection);

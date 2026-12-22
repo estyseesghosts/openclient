@@ -1578,6 +1578,10 @@ pub enum AttachmentKind {
     Bmp,
     /// PDF document.
     Pdf,
+    /// WAV audio.
+    Wav,
+    /// MP3 audio.
+    Mp3,
     /// UTF-8 text, including source files.
     Text,
 }

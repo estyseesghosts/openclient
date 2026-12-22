@@ -171,6 +171,13 @@ pub fn admit_bytes(
         });
     }
 
+    if let Some((kind, mime)) = sniff_audio(bytes) {
+        if !policy.admits(kind) {
+            return Err(not_admitted(name, mime));
+        }
+        return Ok(Admitted::File(mime));
+    }
+
     if is_text(bytes) {
         if !policy.admits(AttachmentKind::Text) {
             return Err(not_admitted(name, text_mime(name)));
@@ -180,7 +187,7 @@ pub fn admit_bytes(
 
     Err(AdmissionError::Unsupported {
         name: name.to_owned(),
-        detail: "the file type is not a supported image, PDF or text file".into(),
+        detail: "the file type is not a supported image, PDF, audio or text file".into(),
     })
 }
 
@@ -372,6 +379,25 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     }
 }
 
+/// The audio format of `bytes`: a WAVE file with a format chunk, or an MP3
+/// starting with an ID3v2 tag or a valid MPEG layer III frame header.
+fn sniff_audio(bytes: &[u8]) -> Option<(AttachmentKind, &'static str)> {
+    if bytes.len() > 44 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        return Some((AttachmentKind::Wav, "audio/wav"));
+    }
+    let tagged = bytes.len() > 10 && bytes.starts_with(b"ID3") && bytes[3] < 0xFF;
+    // Eleven sync bits, a real MPEG version, layer III, and a bitrate and
+    // sample rate that are not the reserved values.
+    let framed = bytes.len() > 4
+        && bytes[0] == 0xFF
+        && bytes[1] & 0xE0 == 0xE0
+        && bytes[1] & 0x18 != 0x08
+        && bytes[1] & 0x06 == 0x02
+        && !matches!(bytes[2] >> 4, 0 | 0xF)
+        && bytes[2] & 0x0C != 0x0C;
+    (tagged || framed).then_some((AttachmentKind::Mp3, "audio/mpeg"))
+}
+
 fn looks_like_pdf(bytes: &[u8]) -> bool {
     if bytes.len() < 64 || !bytes.starts_with(b"%PDF-") {
         return false;
@@ -434,6 +460,32 @@ mod tests {
             admit_bytes("pixel.png", PNG, policy()),
             Ok(Admitted::Image(ImageKind::Png))
         );
+    }
+
+    #[test]
+    fn audio_is_admitted_only_by_a_harness_that_takes_it() {
+        let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        wav.resize(52, 128);
+        let mut mp3 = vec![0xFF, 0xFB, 0x90, 0x00];
+        mp3.resize(64, 0);
+        let hears = PromptPolicy::new(
+            1024,
+            &[
+                harness_api::AttachmentKind::Wav,
+                harness_api::AttachmentKind::Mp3,
+            ],
+            harness_api::MentionDialect::default(),
+        );
+        for (name, bytes, mime) in [
+            ("clip.wav", &wav, "audio/wav"),
+            ("clip.mp3", &mp3, "audio/mpeg"),
+        ] {
+            assert_eq!(admit_bytes(name, bytes, hears), Ok(Admitted::File(mime)));
+            assert!(matches!(
+                admit_bytes(name, bytes, policy()),
+                Err(AdmissionError::Unsupported { .. })
+            ));
+        }
     }
 
     #[test]
