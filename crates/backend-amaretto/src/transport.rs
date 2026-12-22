@@ -337,17 +337,35 @@ fn frame_failure(error: &amaretto_proto::codec::FrameError) -> BackendError {
 /// A reply body, already translated for the harness contract.
 type Reply = Result<Value, BackendError>;
 
+/// Frame type of the notification the reader makes from an attach reply. The
+/// daemon never sends it. Its body is the reply's live state, and it takes the
+/// reply's place among the live frames: every frame before it is part of the
+/// state, and none after it is.
+pub(crate) const ATTACH_LIVE: &str = "client.attach-live";
+
+/// A request waiting for its reply.
+#[derive(Debug)]
+struct Waiter {
+    reply: oneshot::Sender<Reply>,
+    /// The session, when the request attaches to one.
+    attach: Option<String>,
+}
+
+/// Live state from attaches that nobody was subscribed to hear about.
+type EarlyAttaches = Arc<Mutex<HashMap<String, RawNotif>>>;
+
 /// Handle to the reader and writer tasks of one connection.
 #[derive(Clone)]
 pub(crate) struct Transport {
     writer: mpsc::Sender<Envelope>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<Mutex<HashMap<u64, Waiter>>>,
     next_id: Arc<AtomicU64>,
     /// Shared with the reader and writer tasks so the sender is
     /// dropped when the connection ends. Dropping the last sender
     /// closes the broadcast channel, which wakes every event source
     /// waiting on it instead of leaving it blocked on a dead socket.
     notifications: Arc<Mutex<Option<broadcast::Sender<RawNotif>>>>,
+    early_attaches: EarlyAttaches,
     shared: Arc<Mutex<SharedState>>,
     closed: Arc<AtomicBool>,
     shutdown: watch::Sender<bool>,
@@ -369,6 +387,35 @@ fn send_notification(
     if let Ok(slot) = slot.lock() {
         if let Some(sender) = slot.as_ref() {
             drop(sender.send(notification));
+        }
+    }
+}
+
+/// Puts an attach reply's live state in line with the live frames, or keeps it
+/// for the first subscriber when there is none yet.
+///
+/// Both locks are held across the send, as they are in
+/// [`Transport::subscribe`], so a subscriber gets the state exactly once.
+fn send_attach_live(
+    slot: &Arc<Mutex<Option<broadcast::Sender<RawNotif>>>>,
+    early: &EarlyAttaches,
+    sid: &str,
+    reply: &Value,
+) {
+    let Some(live) = reply.get("live") else {
+        return;
+    };
+    let notification = RawNotif {
+        t: ATTACH_LIVE.to_owned(),
+        sid: Some(sid.to_owned()),
+        body: live.clone(),
+    };
+    if let (Ok(slot), Ok(mut early)) = (slot.lock(), early.lock()) {
+        let Some(sender) = slot.as_ref() else {
+            return;
+        };
+        if let Err(broadcast::error::SendError(unheard)) = sender.send(notification) {
+            early.insert(sid.to_owned(), unheard);
         }
     }
 }
@@ -505,8 +552,8 @@ fn shared_poison() -> BackendError {
 /// watch in request_with_timeout rather than through the
 /// (untouchable) map.
 fn lock_pending(
-    pending: &Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
-) -> Result<std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Reply>>>, BackendError> {
+    pending: &Mutex<HashMap<u64, Waiter>>,
+) -> Result<std::sync::MutexGuard<'_, HashMap<u64, Waiter>>, BackendError> {
     pending.lock().map_err(|_| pending_poison())
 }
 
@@ -658,8 +705,8 @@ impl Transport {
         let (writer_tx, mut writer_rx) = mpsc::channel::<Envelope>(WRITER_CAPACITY);
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
         let notifications = Arc::new(Mutex::new(Some(notif_tx)));
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let early_attaches = EarlyAttaches::default();
+        let pending: Arc<Mutex<HashMap<u64, Waiter>>> = Arc::new(Mutex::new(HashMap::new()));
         // A poisoned shared lock is never reached inside and
         // never panicked on (spawn runs inside the reconnect
         // caller): this generation is born closed below, so
@@ -711,6 +758,7 @@ impl Transport {
             let shared = Arc::clone(&shared);
             let closed = Arc::clone(&closed);
             let notifications = Arc::clone(&notifications);
+            let early_attaches = Arc::clone(&early_attaches);
             let mut shutdown_rx = shutdown_tx.subscribe();
             let shutdown_tx = shutdown_tx.clone();
             tokio::spawn(async move {
@@ -750,8 +798,17 @@ impl Transport {
                                         Err(error) => break error,
                                     };
                                     if let Some(waiter) = waiter {
+                                        let reply = decode_reply(&frame.body);
+                                        if let (Some(sid), Ok(body)) = (&waiter.attach, &reply) {
+                                            send_attach_live(
+                                                &notifications,
+                                                &early_attaches,
+                                                sid,
+                                                body,
+                                            );
+                                        }
                                         // The receiver may already be gone; a closed channel is not an error here.
-                                        drop(waiter.send(decode_reply(&frame.body)));
+                                        drop(waiter.reply.send(reply));
                                     }
                                 }
                                 continue;
@@ -798,7 +855,7 @@ impl Transport {
                     Ok(mut map) => {
                         for (_, waiter) in map.drain() {
                             // The receiver may already be gone; a closed channel is not an error here.
-                            drop(waiter.send(Err(terminal.clone())));
+                            drop(waiter.reply.send(Err(terminal.clone())));
                         }
                     }
                     Err(_) => {
@@ -813,6 +870,7 @@ impl Transport {
             pending,
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
             notifications,
+            early_attaches,
             shared,
             closed,
             shutdown: shutdown_tx,
@@ -851,7 +909,7 @@ impl Transport {
         if let Ok(mut pending) = lock_pending(&self.pending) {
             for (_, waiter) in pending.drain() {
                 // The receiver may already be gone; a closed channel is not an error here.
-                drop(waiter.send(Err(local_shutdown_error())));
+                drop(waiter.reply.send(Err(local_shutdown_error())));
             }
         }
     }
@@ -866,18 +924,20 @@ impl Transport {
         }
     }
 
-    /// Subscribes to future notification frames. A transport whose
-    /// notification channel is already closed yields an immediately
+    /// Subscribes to future notification frames, and returns the
+    /// [`ATTACH_LIVE`] ones that came before anybody listened. A transport
+    /// whose notification channel is already closed yields an immediately
     /// closed receiver, so the event source ends instead of hanging.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<RawNotif> {
-        if let Ok(slot) = self.notifications.lock() {
+    pub(crate) fn subscribe(&self) -> (broadcast::Receiver<RawNotif>, Vec<RawNotif>) {
+        if let (Ok(slot), Ok(mut early)) = (self.notifications.lock(), self.early_attaches.lock()) {
             if let Some(sender) = slot.as_ref() {
-                return sender.subscribe();
+                let early = early.drain().map(|(_, live)| live).collect();
+                return (sender.subscribe(), early);
             }
         }
         let (sender, receiver) = broadcast::channel(1);
         drop(sender);
-        receiver
+        (receiver, Vec::new())
     }
 
     /// Sends one request and awaits its correlated reply.
@@ -913,7 +973,7 @@ impl Transport {
         // the waiter. The guard removes it on drop, including
         // cancellation of the outer future.
         struct PendingGuard {
-            pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+            pending: Arc<Mutex<HashMap<u64, Waiter>>>,
             id: u64,
         }
         impl Drop for PendingGuard {
@@ -939,7 +999,10 @@ impl Transport {
         let (tx, rx) = oneshot::channel();
         match lock_pending(&self.pending) {
             Ok(mut pending) => {
-                pending.insert(id, tx);
+                let attach = (t == amaretto_proto::client::SESSION_ATTACH)
+                    .then(|| sid.map(str::to_owned))
+                    .flatten();
+                pending.insert(id, Waiter { reply: tx, attach });
             }
             Err(error) => {
                 self.mark_closed();
@@ -1413,7 +1476,7 @@ mod tests {
     async fn mark_closed_stops_the_reader_instead_of_orphaning_it() {
         let (client_stream, mut server_stream) = UnixStream::pair().expect("pair");
         let transport = Transport::spawn(client_stream);
-        let mut notifications = transport.subscribe();
+        let (mut notifications, _) = transport.subscribe();
         let server = tokio::spawn(async move {
             let _request = server_reads_one(&mut server_stream).await;
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1609,6 +1672,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
             notifications: Arc::new(Mutex::new(Some(notif_tx))),
+            early_attaches: EarlyAttaches::default(),
             shared: Arc::new(Mutex::new(SharedState::default())),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: watch::channel(false).0,
@@ -1654,6 +1718,7 @@ mod tests {
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
             notifications: Arc::new(Mutex::new(Some(notif_tx))),
+            early_attaches: EarlyAttaches::default(),
             shared: Arc::new(Mutex::new(SharedState::default())),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: watch::channel(false).0,
@@ -1850,7 +1915,7 @@ mod tests {
             Arc::new(Mutex::new(SharedState::default())),
             Duration::from_millis(150),
         );
-        let mut notifications = transport.subscribe();
+        let (mut notifications, _) = transport.subscribe();
         let server = tokio::spawn(async move {
             // Six frames at 40ms intervals: each resets the 150ms
             // budget, so the stream outlives it in total.

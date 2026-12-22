@@ -527,31 +527,19 @@ impl FakeDaemon {
     /// receive nothing, so tests asserting delivery should attach
     /// first.
     pub fn notify_session(&self, sid: &str, frame: &Envelope) {
-        let senders = {
-            let state = self.lock();
-            state
-                .clients
-                .iter()
-                .filter(|c| c.attached.contains(sid))
-                .map(|c| c.tx.clone())
-                .collect::<Vec<_>>()
-        };
-        for tx in &senders {
-            enqueue(tx, frame.clone());
-        }
+        notify_attached(&self.lock(), sid, frame);
     }
 
     /// Enqueues an `event` notification for clients attached to
     /// `sid`. The event is delivered as given; use
     /// [`FakeDaemon::append_event`] to also commit it to the log.
     pub fn broadcast_event(&self, sid: &str, event: &Event) {
-        {
-            let mut guard = self.lock();
-            if let Some(record) = find_session(&mut guard, sid) {
-                live_on_event(&mut record.live, event);
-            }
+        let mut guard = self.lock();
+        if let Some(record) = find_session(&mut guard, sid) {
+            live_on_event(&mut record.live, event);
         }
-        self.notify_session(
+        notify_attached(
+            &guard,
             sid,
             &Envelope::notify(
                 amaretto_proto::client::EVENT,
@@ -565,13 +553,12 @@ impl FakeDaemon {
 
     /// Enqueues a `live` notification for clients attached to `sid`.
     pub fn broadcast_live(&self, sid: &str, live: &LiveFrame) {
-        {
-            let mut guard = self.lock();
-            if let Some(record) = find_session(&mut guard, sid) {
-                amaretto_proto::live::fold(&mut record.live, live);
-            }
+        let mut guard = self.lock();
+        if let Some(record) = find_session(&mut guard, sid) {
+            amaretto_proto::live::fold(&mut record.live, live);
         }
-        self.notify_session(
+        notify_attached(
+            &guard,
             sid,
             &Envelope::notify(
                 amaretto_proto::client::LIVE,
@@ -1572,6 +1559,15 @@ fn broadcast_to(senders: &[ClientWriter], frame: &Envelope) {
     }
 }
 
+/// Queues one frame for every client attached to `sid`. The caller holds the
+/// state lock, so the frame and the state change it reports stay in step, as
+/// they do in the real daemon's session actor.
+fn notify_attached(state: &State, sid: &str, frame: &Envelope) {
+    for client in state.clients.iter().filter(|c| c.attached.contains(sid)) {
+        enqueue(&client.tx, frame.clone());
+    }
+}
+
 fn state_notif(sid: &str, state_value: SessionState) -> Envelope {
     Envelope::notify(
         amaretto_proto::client::STATE,
@@ -1899,7 +1895,7 @@ fn handle_attach(
             return;
         }
     };
-    let (result, dropped) = {
+    let dropped = {
         let mut state = inner.state.lock().expect("fake daemon state lock poisoned");
         let Some(index) = state.sessions.iter().position(|s| s.meta.id == sid) else {
             enqueue(tx, not_found(req_id, sid));
@@ -1955,9 +1951,11 @@ fn handle_attach(
         if dropped > 0 {
             res = build(&events);
         }
-        (res, dropped)
+        // Queued under the same lock too: a live frame goes out after the
+        // reply exactly when the reply's live state does not hold it.
+        enqueue(tx, Envelope::reply_ok(req_id, body_value(res)));
+        dropped
     };
-    enqueue(tx, Envelope::reply_ok(req_id, body_value(result)));
     if dropped > 0 {
         enqueue(
             tx,

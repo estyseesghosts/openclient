@@ -125,6 +125,7 @@ use crate::interactions;
 use crate::transport::RawNotif;
 use crate::transport::SharedState;
 use crate::transport::Transport;
+use crate::transport::ATTACH_LIVE;
 
 /// Builds a ServerEvent through its validating constructor; a
 /// session mismatch (an adapter bug, never trusted wire data alone)
@@ -411,9 +412,6 @@ pub struct AmarettoConnection {
     /// compaction-failed event settles it as failed. Shared with
     /// the live event source, which is where those arrive.
     pub(crate) compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
-    /// Live state of each session's latest attach snapshot, drained by the
-    /// live event source so a stream already in flight seeds its parts.
-    pub(crate) stream_seeds: Arc<Mutex<HashMap<String, amaretto_proto::live::LiveState>>>,
     /// Session compacting state shared with the live event source.
     compaction_watch: Arc<Mutex<CompactionWatch>>,
     /// Wakes the live event source when an attach reply queues a state change.
@@ -539,7 +537,6 @@ impl AmarettoConnection {
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
-            stream_seeds: Arc::new(Mutex::new(HashMap::new())),
             compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
             compaction_notify: Arc::new(tokio::sync::Notify::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
@@ -572,7 +569,6 @@ impl AmarettoConnection {
             subagent_parents: Mutex::new(HashMap::new()),
             deferred_agents,
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
-            stream_seeds: Arc::new(Mutex::new(HashMap::new())),
             compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
             compaction_notify: Arc::new(tokio::sync::Notify::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
@@ -943,12 +939,6 @@ impl AmarettoConnection {
         if transport.note_attach(sid, &attach)? {
             self.queue_reload();
         }
-        self.stream_seeds
-            .lock()
-            .map_err(|_| {
-                BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
-            })?
-            .insert(sid.to_owned(), attach.live.clone());
         // A poisoned attached lock must fail loudly: silently
         // skipping the insert leaves the session unregistered
         // for every later reconnect while looking attached now.
@@ -1656,8 +1646,6 @@ struct LiveEvents {
     /// live compaction.failed frame can settle (drop) the entry
     /// it finished: no committed event ever lands for a failure.
     compact_requests: Arc<Mutex<HashMap<String, CompactRequest>>>,
-    /// Attach snapshots' live state, shared with the connection.
-    stream_seeds: Arc<Mutex<HashMap<String, amaretto_proto::live::LiveState>>>,
     /// Session compacting state shared with the connection.
     compaction_watch: Arc<Mutex<CompactionWatch>>,
     /// Wakes this stream when an attach reply queues a state change.
@@ -1669,6 +1657,18 @@ impl LiveEvents {
         let session = SessionId::try_new(sid)
             .map_err(|_| BackendError::decode("amaretto sent an invalid session identifier"))?;
         Ok(SessionKey::new(self.server, session))
+    }
+
+    /// Queues the parts of a stream that was already running at an attach.
+    fn seed_from_attach(&mut self, raw: RawNotif) {
+        let Some(Ok(key)) = raw.sid.as_deref().map(|sid| self.session_key(sid)) else {
+            return;
+        };
+        // The attach request itself reports a reply it cannot decode.
+        if let Ok(live) = serde_json::from_value(raw.body) {
+            let events = self.translator.seed_stream(&key, &live);
+            self.pending.extend(events);
+        }
     }
 
     /// Drops the oldest tracked compact request for this
@@ -1997,23 +1997,6 @@ impl LiveEvents {
 impl EventSource for LiveEvents {
     fn next(&mut self) -> harness_api::NextEvent<'_> {
         Box::pin(async move {
-            // Seeds from attaches since the last read go first, so a stream
-            // already in flight at attach has its parts before its deltas.
-            let seeded = match self.stream_seeds.lock() {
-                Ok(mut seeds) => std::mem::take(&mut *seeds),
-                Err(_) => {
-                    return Some(Err(BackendError::new(
-                        ErrorKind::Transport,
-                        "amaretto connection lock poisoned",
-                    )))
-                }
-            };
-            for (sid, live) in seeded {
-                if let Ok(key) = self.session_key(&sid) {
-                    let events = self.translator.seed_stream(&key, &live);
-                    self.pending.extend(events);
-                }
-            }
             let attached = match self.compaction_watch.lock() {
                 Ok(mut watch) => std::mem::take(&mut watch.attach_events),
                 Err(_) => {
@@ -2050,6 +2033,12 @@ impl EventSource for LiveEvents {
                     biased;
                     () = notified => continue,
                     result = self.receiver.recv() => match result {
+                        Ok(raw) if raw.t == ATTACH_LIVE => {
+                            self.seed_from_attach(raw);
+                            if let Some(event) = self.pending.pop_front() {
+                                return Some(Ok(event));
+                            }
+                        }
                         Ok(raw) => {
                             let event = self.translate(raw);
                             self.pending.push_back(event);
@@ -2167,18 +2156,22 @@ impl SessionBackend for AmarettoConnection {
         let server = self.server;
         Box::pin(async move {
             let transport = self.live_transport().await?;
-            Ok(Box::new(LiveEvents {
+            let (receiver, early_attaches) = transport.subscribe();
+            let mut events = LiveEvents {
                 server,
                 attached: Arc::clone(&self.attached),
-                receiver: transport.subscribe(),
+                receiver,
                 translator: LiveTranslator::default(),
                 pending: std::collections::VecDeque::new(),
                 queue_counts: HashMap::new(),
                 compact_requests: Arc::clone(&self.compact_requests),
-                stream_seeds: Arc::clone(&self.stream_seeds),
                 compaction_watch: Arc::clone(&self.compaction_watch),
                 compaction_notify: Arc::clone(&self.compaction_notify),
-            }) as Box<dyn EventSource>)
+            };
+            for live in early_attaches {
+                events.seed_from_attach(live);
+            }
+            Ok(Box::new(events) as Box<dyn EventSource>)
         })
     }
 
@@ -3469,10 +3462,91 @@ mod tests {
             pending: std::collections::VecDeque::new(),
             queue_counts: HashMap::new(),
             compact_requests: Arc::new(Mutex::new(HashMap::new())),
-            stream_seeds: Arc::new(Mutex::new(HashMap::new())),
             compaction_watch: Arc::new(Mutex::new(CompactionWatch::default())),
             compaction_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// An attach reply counts exactly the live frames sent before it, however
+    /// late the event source gets to read them.
+    #[tokio::test]
+    async fn an_attach_reply_keeps_its_place_among_live_frames() {
+        use amaretto_proto::codec::read_frame;
+        use amaretto_proto::codec::write_frame;
+        use amaretto_proto::codec::Envelope;
+        use amaretto_proto::live::LiveFrame;
+        use harness_api::ConversationChange;
+
+        let (client_stream, mut daemon) = tokio::net::UnixStream::pair().expect("pair");
+        let transport = Transport::spawn(client_stream);
+        let mut events = live_events();
+        let (receiver, _) = transport.subscribe();
+        events.receiver = receiver;
+        let attach = || {
+            transport.request_typed::<serde_json::Value>(
+                amaretto_proto::client::SESSION_ATTACH,
+                Some(SID),
+                serde_json::json!({}),
+            )
+        };
+        let live = |text: &str| {
+            serde_json::json!({"live": {
+                "message_id": "m-1",
+                "blocks": [{"block_index": 0, "block_type": "text", "text": text}],
+            }})
+        };
+        let delta = |text: &str| {
+            let frame = LiveFrame::StreamDelta {
+                block_index: 0,
+                block_type: "text".to_owned(),
+                text: text.to_owned(),
+                tool_name: None,
+                tool_call_id: None,
+            };
+            Envelope::notify(
+                amaretto_proto::client::LIVE,
+                Some(SID.to_owned()),
+                serde_json::json!({ "live": frame }),
+            )
+        };
+        let daemon = async {
+            for (state, next) in [("he", "ll"), ("hell", "o")] {
+                let request = read_frame(&mut daemon).await.expect("read").expect("frame");
+                let reply = Envelope::reply_ok(request.id.expect("id"), live(state));
+                write_frame(&mut daemon, &reply).await.expect("reply");
+                write_frame(&mut daemon, &delta(next)).await.expect("delta");
+            }
+            let end = Envelope::notify(
+                amaretto_proto::client::COMMANDS,
+                Some(SID.to_owned()),
+                serde_json::json!({}),
+            );
+            write_frame(&mut daemon, &end).await.expect("end");
+        };
+        let client = async {
+            attach().await.expect("first attach");
+            attach().await.expect("second attach");
+        };
+        tokio::join!(daemon, client);
+
+        let mut text = String::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("an event arrives")
+                .expect("the stream is open")
+                .expect("a readable event");
+            let Some(update) = event.content else {
+                break;
+            };
+            match update.event.expect("no error").expect("a change").change() {
+                ConversationChange::TextDelta { delta, .. } => text.push_str(delta),
+                ConversationChange::TextFinalized { text: whole, .. } => text = whole.clone(),
+                ConversationChange::EntryRemoved(_) => text.clear(),
+                _ => {}
+            }
+        }
+        assert_eq!(text, "hello");
     }
 
     #[test]
