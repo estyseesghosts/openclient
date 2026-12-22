@@ -285,13 +285,6 @@ impl<D> AdmissionState<D> {
         })
     }
 
-    /// Refuses a submission because the conversation must reconcile first.
-    pub fn block_for_reconciliation(&mut self) {
-        self.notice = Some(Notice::info(
-            "Catching up with this conversation; send again in a moment.",
-        ));
-    }
-
     /// Reports a stopped supervisor without changing pending submissions.
     pub fn stopped(&mut self) {
         self.notice = Some(Notice::warning(
@@ -539,8 +532,8 @@ mod tests {
         let mut state = AdmissionState::new();
         let session = session("ses_1");
         state.begin_submission(1, session.clone(), "draft".to_owned());
-        state.block_for_reconciliation();
-        assert!(state.notice().is_some(), "the guard produced a notice");
+        state.stopped();
+        assert!(state.notice().is_some(), "the stop produced a notice");
         let generation = state.generation(&session);
 
         state.dismiss_notice();

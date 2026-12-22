@@ -184,11 +184,6 @@ impl<D> DraftCoordinator<D> {
             .finish(operation.get(), outcome, current_session, composer_empty)
     }
 
-    /// Refuses a submission because the conversation must reconcile first.
-    pub fn block_for_reconciliation(&mut self) {
-        self.admission.block_for_reconciliation();
-    }
-
     /// Reports a stopped supervisor without discarding pending drafts.
     pub fn stopped(&mut self) {
         self.admission.stopped();
