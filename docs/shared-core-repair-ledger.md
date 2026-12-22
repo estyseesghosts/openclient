@@ -180,7 +180,8 @@ blob/machine operations beyond the 2.4.3 basis.
   `0.173.0-alpha.4.1` preview and `0.179.0` are verified by an explicit
   profile. A release with no profile is admitted only after the connection
   verifies initialize, `account/read` and `thread/list` live and probes the
-  optional goal and review contracts; it is never accepted by shape alone.
+  optional goal contract; native review stays off because `review/start` is
+  never probed; it is never accepted by shape alone.
   Experimental methods, authentication flows, configuration writes, direct
   host access, client-implemented tools and remote transports are excluded.
 - Neither harness is ever inferred from an endpoint label, a provider name or a

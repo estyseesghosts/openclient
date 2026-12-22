@@ -105,7 +105,8 @@ itself, and the adapter cannot re-cut it to a requested context.
 The diff surface is the core turn and item contract, which the recorded 0.168.0,
 0.173.0 and 0.179.0 comparisons leave unchanged. The 0.166.0 profile marks only
 goals and review unavailable, so every accepted release advertises the diff;
-an unverified release is not gated on the optional goal or review probes.
+an unverified release is not gated on the optional goal probe, and native
+review stays off because `review/start` is never probed.
 
 ## Permission policy
 
