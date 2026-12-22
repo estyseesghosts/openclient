@@ -962,6 +962,10 @@ impl Actor {
                     incoming.idle_ms = old.idle_ms;
                     incoming.last_execution = old.last_execution;
                     incoming.status_observed_ms = old.status_observed_ms;
+                } else if incoming.last_execution.is_none() && !incoming.busy && !old.busy {
+                    // Not every server lists how the last turn ended. Silence
+                    // about it does not undo the result its event reported.
+                    incoming.last_execution = old.last_execution;
                 }
                 if observation.binding > started_generation {
                     incoming.project_id = old.project_id.clone();

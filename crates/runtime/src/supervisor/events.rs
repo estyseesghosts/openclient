@@ -72,6 +72,11 @@ impl Actor {
         self.mark_session(&key, CatalogField::Activity);
         let summary = &mut self.sessions.all[index];
         let changed = summary.activity != activity || summary.busy != busy;
+        if busy && !summary.busy {
+            // New work: how the previous turn ended no longer describes the
+            // session, and not every server reports how this one will.
+            summary.last_execution = None;
+        }
         summary.activity = activity;
         summary.busy = busy;
         // The busy instant is server-reported only: a busy observation
@@ -152,6 +157,9 @@ impl Actor {
             }
             None => {
                 let changed = summary.activity != SessionActivity::Busy;
+                if !summary.busy {
+                    summary.last_execution = None;
+                }
                 summary.activity = SessionActivity::Busy;
                 summary.busy = true;
                 if observed_ms > 0 && summary.busy_ms.is_none() {
@@ -1672,6 +1680,26 @@ mod tests {
             .expect("event");
             actor.apply_server_event(event, &mut inputs).await;
             assert_eq!(summary_for(&actor, &key).last_execution, expected);
+
+            // A later list from a server that does not report outcomes.
+            let mut listed = summary_for(&actor, &key).clone();
+            listed.last_execution = None;
+            let later = u64::MAX;
+            let merged =
+                actor.reconcile_session_list(vec![listed], ListCompleteness::Complete, later);
+            assert_eq!(merged[0].last_execution, expected);
+
+            // The next turn starts clean, however it is announced.
+            for announced_as_activity in [true, false] {
+                actor.sessions.all = merged.clone();
+                let session = key.session();
+                if announced_as_activity {
+                    actor.apply_session_activity(session, SessionActivity::Busy, 400);
+                } else {
+                    actor.apply_session_execution(session, ExecutionPhase::Started, 400);
+                }
+                assert_eq!(summary_for(&actor, &key).last_execution, None);
+            }
         }
     }
 
