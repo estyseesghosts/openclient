@@ -332,10 +332,34 @@ pub(crate) struct Transport {
     writer: mpsc::Sender<Envelope>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     next_id: Arc<AtomicU64>,
-    notifications: broadcast::Sender<RawNotif>,
+    /// Shared with the reader and writer tasks so the sender is
+    /// dropped when the connection ends. Dropping the last sender
+    /// closes the broadcast channel, which wakes every event source
+    /// waiting on it instead of leaving it blocked on a dead socket.
+    notifications: Arc<Mutex<Option<broadcast::Sender<RawNotif>>>>,
     shared: Arc<Mutex<SharedState>>,
     closed: Arc<AtomicBool>,
     shutdown: watch::Sender<bool>,
+}
+
+/// Closes the notification channel by dropping its only sender.
+fn close_notifications(slot: &Arc<Mutex<Option<broadcast::Sender<RawNotif>>>>) {
+    if let Ok(mut slot) = slot.lock() {
+        slot.take();
+    }
+}
+
+/// Sends one notification to every current subscriber. No subscribers
+/// or an already closed channel is not an error here.
+fn send_notification(
+    slot: &Arc<Mutex<Option<broadcast::Sender<RawNotif>>>>,
+    notification: RawNotif,
+) {
+    if let Ok(slot) = slot.lock() {
+        if let Some(sender) = slot.as_ref() {
+            drop(sender.send(notification));
+        }
+    }
 }
 
 /// Bounds daemon-supplied text before it reaches an error message.
@@ -574,6 +598,7 @@ impl Transport {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (writer_tx, mut writer_rx) = mpsc::channel::<Envelope>(WRITER_CAPACITY);
         let (notif_tx, _) = broadcast::channel::<RawNotif>(NOTIFICATION_CAPACITY);
+        let notifications = Arc::new(Mutex::new(Some(notif_tx)));
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         // A poisoned shared lock is never reached inside and
@@ -593,6 +618,7 @@ impl Transport {
         let (shutdown_tx, _) = watch::channel(false);
         {
             let closed = Arc::clone(&closed);
+            let notifications = Arc::clone(&notifications);
             let mut shutdown_rx = shutdown_tx.subscribe();
             tokio::spawn(async move {
                 loop {
@@ -615,6 +641,7 @@ impl Transport {
                     };
                     if written.is_err() {
                         closed.store(true, Ordering::SeqCst);
+                        close_notifications(&notifications);
                         break;
                     }
                 }
@@ -624,7 +651,7 @@ impl Transport {
             let pending = Arc::clone(&pending);
             let shared = Arc::clone(&shared);
             let closed = Arc::clone(&closed);
-            let notif_tx = notif_tx.clone();
+            let notifications = Arc::clone(&notifications);
             let mut shutdown_rx = shutdown_tx.subscribe();
             let shutdown_tx = shutdown_tx.clone();
             tokio::spawn(async move {
@@ -676,12 +703,14 @@ impl Transport {
                                     "amaretto shared-state lock poisoned",
                                 );
                             }
-                            // The receiver may already be gone; a closed channel is not an error here.
-                            drop(notif_tx.send(RawNotif {
-                                t: frame.t.clone(),
-                                sid: frame.sid.clone(),
-                                body: frame.body.clone(),
-                            }));
+                            send_notification(
+                                &notifications,
+                                RawNotif {
+                                    t: frame.t.clone(),
+                                    sid: frame.sid.clone(),
+                                    body: frame.body.clone(),
+                                },
+                            );
                         }
                         Ok(Ok(None)) => {
                             break BackendError::new(
@@ -705,6 +734,7 @@ impl Transport {
                     state.terminal_error = Some(terminal.clone());
                 }
                 closed.store(true, Ordering::SeqCst);
+                close_notifications(&notifications);
                 match lock_pending(&pending) {
                     Ok(mut map) => {
                         for (_, waiter) in map.drain() {
@@ -723,7 +753,7 @@ impl Transport {
             writer: writer_tx,
             pending,
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
-            notifications: notif_tx,
+            notifications,
             shared,
             closed,
             shutdown: shutdown_tx,
@@ -749,6 +779,9 @@ impl Transport {
     /// generation that replaced it.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Closing the notification channel ends every event source
+        // subscribed to this generation before the tasks wind down.
+        close_notifications(&self.notifications);
         // The receiver may already be gone; a closed channel is not an error here.
         let _ = self.shutdown.send(true);
         // Waiters wake here by drain when the pending lock
@@ -774,9 +807,18 @@ impl Transport {
         }
     }
 
-    /// Subscribes to future notification frames.
+    /// Subscribes to future notification frames. A transport whose
+    /// notification channel is already closed yields an immediately
+    /// closed receiver, so the event source ends instead of hanging.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<RawNotif> {
-        self.notifications.subscribe()
+        if let Ok(slot) = self.notifications.lock() {
+            if let Some(sender) = slot.as_ref() {
+                return sender.subscribe();
+            }
+        }
+        let (sender, receiver) = broadcast::channel(1);
+        drop(sender);
+        receiver
     }
 
     /// Sends one request and awaits its correlated reply.
@@ -1301,10 +1343,13 @@ mod tests {
         assert!(error.message.contains("shut down locally"), "{error:?}");
         // Give the late frame time to arrive (and be refused).
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let lagged = tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await;
+        let closed = tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await;
         assert!(
-            lagged.is_err(),
-            "no frame from the shut-down generation reaches old subscribers: {lagged:?}"
+            matches!(
+                closed,
+                Ok(Err(broadcast::error::RecvError::Closed))
+            ),
+            "no frame from the shut-down generation reaches old subscribers, and the channel closes: {closed:?}"
         );
         let cache = transport.session_cache("s-1").expect("shared lock");
         assert!(
@@ -1459,7 +1504,7 @@ mod tests {
             writer: writer_tx,
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
-            notifications: notif_tx,
+            notifications: Arc::new(Mutex::new(Some(notif_tx))),
             shared: Arc::new(Mutex::new(SharedState::default())),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: watch::channel(false).0,
@@ -1504,7 +1549,7 @@ mod tests {
             writer: writer_tx,
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(FIRST_REQUEST_ID)),
-            notifications: notif_tx,
+            notifications: Arc::new(Mutex::new(Some(notif_tx))),
             shared: Arc::new(Mutex::new(SharedState::default())),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: watch::channel(false).0,

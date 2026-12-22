@@ -4337,6 +4337,87 @@ mod tests {
             .expect("delete still works after the archived reconnect");
         daemon.shutdown().await;
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_socket_ends_the_event_source_without_a_request() {
+        let session =
+            SessionScenario::new(session_meta(SID)).event(user_message_event(1, "before drop"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+        let mut source = connection.events().await.expect("events");
+        daemon.drop_client_connections();
+        let ended = tokio::time::timeout(StdDuration::from_secs(2), source.next())
+            .await
+            .expect("the closed socket must end the event source promptly");
+        assert!(
+            matches!(ended, None | Some(Err(_))),
+            "the event source must end or fail, not stay subscribed: {ended:?}"
+        );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_replaces_the_transport_ends_the_old_event_source() {
+        let session =
+            SessionScenario::new(session_meta(SID)).event(user_message_event(1, "before drop"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+        let mut old_source = connection.events().await.expect("old events");
+        daemon.drop_client_connections();
+        for _ in 0..200 {
+            if connection.transport().expect("transport").is_closed() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        // A request replaces the transport before the old source is read.
+        connection
+            .list_sessions(&SessionFilter::default())
+            .await
+            .expect("reconnect through a request");
+        let ended = tokio::time::timeout(StdDuration::from_secs(2), old_source.next())
+            .await
+            .expect("the replaced transport must end its old event source");
+        assert!(
+            matches!(ended, None | Some(Err(_))),
+            "an event source must not stay subscribed to the dead transport: {ended:?}"
+        );
+        let mut new_source = connection.events().await.expect("new events");
+        let event = user_message_event(2, "after replacement");
+        daemon
+            .append_event(SID, &event.kind, event.payload)
+            .expect("append");
+        let received = tokio::time::timeout(StdDuration::from_secs(5), new_source.next())
+            .await
+            .expect("the new source must receive live events")
+            .expect("event stream ended")
+            .expect("event decoded");
+        assert!(
+            received.history_hint().is_some() || received.content.is_some(),
+            "the new transport's event must reach the new source: {received:?}"
+        );
+        daemon.shutdown().await;
+    }
+
     async fn connection_to(daemon: &FakeDaemon) -> AmarettoConnection {
         let (daemon_name, stream) = crate::connector::handshake_async(daemon.socket_path())
             .await
