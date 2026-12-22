@@ -12,6 +12,7 @@ use harness_api::SessionFilter;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
 use identity::MessageId;
+use identity::MessageKey;
 use identity::SessionKey;
 use storage_redb::StorageHandle;
 use tokio::sync::mpsc;
@@ -184,6 +185,10 @@ pub(super) struct RequestState {
     pub(super) history_older: HashMap<SessionKey, OlderHistoryFlight>,
     pub(super) history_dirty: std::collections::HashSet<SessionKey>,
     pub(super) history_retry_attempts: HashMap<SessionKey, u8>,
+    /// One single-message read in flight per stale message; a newer stale
+    /// notice for the same message queues exactly one follow-up read.
+    pub(super) message_reads: HashMap<MessageKey, RequestId>,
+    pub(super) message_reads_dirty: std::collections::HashSet<MessageKey>,
     pub(super) counters: Arc<RequestCounters>,
 }
 
@@ -258,6 +263,11 @@ pub(super) struct SessionCatalog {
     /// Per-session field observations. A list response may only replace a
     /// field that it is newer than.
     pub(super) observations: HashMap<SessionKey, CatalogObservation>,
+    /// Server timestamp of the newest usage reading applied from an event.
+    /// A list response carries no usage timestamp, so generation marks
+    /// protect it from a list started earlier; this protects it from an
+    /// older event.
+    pub(super) usage_observed_ms: HashMap<SessionKey, i64>,
     /// One session-list request is allowed at a time. A request made while one
     /// is pending is coalesced into a single follow-up.
     pub(super) refresh_pending: bool,
@@ -292,6 +302,7 @@ pub(super) enum CatalogField {
     Binding,
     Title,
     Archive,
+    Usage,
     Deletion,
     Creation,
 }
@@ -306,6 +317,7 @@ pub(super) struct CatalogObservation {
     pub(super) binding: u64,
     pub(super) title: u64,
     pub(super) archive: u64,
+    pub(super) usage: u64,
     /// Tombstone: the session was deleted at this generation.
     pub(super) deletion: u64,
     /// A local creation completion inserted this session at this generation.

@@ -62,6 +62,7 @@ impl Completion {
         matches!(
             self,
             Self::HistoryTail { .. }
+                | Self::StaleMessage { .. }
                 | Self::Sessions { .. }
                 | Self::Models { .. }
                 | Self::Agents { .. }
@@ -169,6 +170,16 @@ pub(super) enum Completion {
         session: SessionKey,
         message: MessageId,
         after: Option<harness_api::ItemId>,
+        ticket: conversations::SnapshotTicket,
+        result: Result<harness_api::HistoryRecord, BackendError>,
+    },
+    /// One stale message was read on its own to fold into a resident view.
+    StaleMessage {
+        epoch: ConnectionEpoch,
+        binding: BindingRevision,
+        session: SessionKey,
+        generation: identity::ViewGeneration,
+        message: MessageId,
         ticket: conversations::SnapshotTicket,
         result: Result<harness_api::HistoryRecord, BackendError>,
     },

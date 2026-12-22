@@ -10,6 +10,8 @@ use harness_api::BackendError;
 use harness_api::Connection;
 use harness_api::HistoryQuery;
 use harness_api::PageOrder;
+use identity::MessageId;
+use identity::MessageKey;
 use identity::OperationTarget;
 use identity::SessionKey;
 use projection::Projection;
@@ -333,6 +335,132 @@ impl Actor {
         match self.admit_urgent() {
             Some(slot) => self.spawn_urgent_request(id, slot, read),
             None => self.spawn_bulk_request(id, read),
+        }
+    }
+
+    /// Reads one stale message alone and folds it into its resident view.
+    ///
+    /// One read per message is in flight at a time; a newer stale notice for
+    /// the same message queues exactly one follow-up read after it. A session
+    /// without a resident view is marked dirty so the next acquire reconciles
+    /// it.
+    pub(super) fn request_message_read(&mut self, session: SessionKey, message: MessageId) {
+        let key = MessageKey::new(session.clone(), message.clone());
+        if self.requests.message_reads.contains_key(&key) {
+            self.requests.message_reads_dirty.insert(key);
+            return;
+        }
+        let Some(view) = self.conversation.view_for(&session) else {
+            self.ledger.mark_dirty(&session);
+            return;
+        };
+        let Some(client) = self.connection.client.clone() else {
+            return;
+        };
+        let epoch = self.connection.epoch;
+        let binding = self.binding_for(&session);
+        let generation = view.generation;
+        let ticket = view.store.snapshot_ticket();
+        let id = self.next_request();
+        self.requests.message_reads.insert(key.clone(), id);
+        let request_session = session;
+        self.spawn_bulk_request(id, async move {
+            let result = super::bounded_request(client.message(&key)).await;
+            Completion::StaleMessage {
+                epoch,
+                binding,
+                session: request_session,
+                generation,
+                message,
+                ticket,
+                result,
+            }
+        });
+    }
+
+    /// Folds one single-message read into its view, or falls back to the
+    /// session history refresh when the read cannot be applied.
+    pub(super) fn complete_stale_message(&mut self, id: RequestId, completion: Completion) {
+        let Completion::StaleMessage {
+            epoch,
+            binding,
+            session,
+            generation,
+            message,
+            ticket,
+            result,
+        } = completion
+        else {
+            unreachable!("complete_stale_message received another completion");
+        };
+        let key = MessageKey::new(session.clone(), message.clone());
+        if self.requests.message_reads.get(&key) != Some(&id) {
+            return;
+        }
+        self.requests.message_reads.remove(&key);
+        let dirty = self.requests.message_reads_dirty.remove(&key);
+        let current = self
+            .conversation
+            .view_for(&session)
+            .is_some_and(|view| view.generation == generation && view.binding == binding);
+        if epoch != self.connection.epoch || binding != self.binding_for(&session) || !current {
+            if dirty {
+                self.request_message_read(session, message);
+            }
+            return;
+        }
+        let mut fallback = false;
+        match result {
+            Ok(harness_api::HistoryRecord::Entry(entry)) => {
+                let item = entry.item().clone();
+                let outcome = {
+                    let Some(view) = self.conversation.view_for_mut(&session) else {
+                        return;
+                    };
+                    if view.store.message(&item).is_none() {
+                        None
+                    } else {
+                        Some(view.store.insert_authoritative(ticket, *entry, None))
+                    }
+                };
+                match outcome {
+                    None => fallback = true,
+                    Some(Ok(true)) => {
+                        self.refresh_projection_for(&session);
+                        self.persist_message_for(&session, &item);
+                        self.publish();
+                    }
+                    Some(Ok(false)) => {
+                        if self
+                            .conversation
+                            .view_for(&session)
+                            .is_some_and(|view| view.store.requires_reconciliation())
+                        {
+                            fallback = true;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        self.connection.last_error = Some(error.to_string());
+                        fallback = true;
+                    }
+                }
+            }
+            Ok(harness_api::HistoryRecord::Diagnostic(diagnostic)) => {
+                if let Some(view) = self.conversation.view_for_mut(&session) {
+                    view.store.record_diagnostics([diagnostic]);
+                    self.publish();
+                }
+            }
+            Err(_) => fallback = true,
+        }
+        if fallback {
+            // The history refresh covers every stale notice queued behind
+            // this failed read.
+            self.request_history_tail(session);
+            return;
+        }
+        if dirty {
+            self.request_message_read(session, message);
         }
     }
 

@@ -100,6 +100,52 @@ impl Actor {
         self.publish();
     }
 
+    /// Applies one lifetime usage reading to the exact owned session.
+    ///
+    /// Usage is cumulative, so the whole reading replaces the previous one.
+    /// A stamped event older than the newest applied reading is ignored; an
+    /// unstamped event cannot prove an order and applies without erasing the
+    /// stamp.
+    fn apply_session_usage(
+        &mut self,
+        session_id: &identity::SessionId,
+        cost: f64,
+        tokens: harness_api::Usage,
+        observed_ms: i64,
+    ) {
+        let key = SessionKey::new(self.config.server, session_id.clone());
+        let Some(index) = self
+            .sessions
+            .all
+            .iter()
+            .position(|summary| summary.key == key)
+        else {
+            return;
+        };
+        let stamped_ms = self
+            .sessions
+            .usage_observed_ms
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        if observation_is_stale(stamped_ms, observed_ms) {
+            return;
+        }
+        self.mark_session(&key, CatalogField::Usage);
+        let summary = &mut self.sessions.all[index];
+        let changed = summary.cost != Some(cost) || summary.tokens != tokens;
+        summary.cost = Some(cost);
+        summary.tokens = tokens;
+        let stamp = stamped_ms.max(observed_ms);
+        if stamp > 0 {
+            self.sessions.usage_observed_ms.insert(key, stamp);
+        }
+        if changed {
+            self.publication.sessions_revision = self.publication.sessions_revision.wrapping_add(1);
+            self.publish();
+        }
+    }
+
     /// Applies one execution phase to the exact owned session.
     fn apply_session_execution(
         &mut self,
@@ -526,6 +572,7 @@ impl Actor {
                 self.jobs.forget(&deleted);
                 self.reverts.forget(&deleted);
                 self.queues.forget(&deleted);
+                self.sessions.usage_observed_ms.remove(&deleted);
                 self.interactions.pending_reads.remove(&deleted);
                 self.turn_work.forget(&deleted);
                 self.live.forget(&deleted);
@@ -726,16 +773,18 @@ impl Actor {
                     self.refresh_catalog_kind(kind);
                 }
             }
-            // Lifetime usage has no slot on the session snapshot yet, so
-            // there is nothing to store. Per-message usage is derived from
-            // the messages themselves.
-            ServerChange::UsageUpdated { .. } => {}
-            // Only this message is stale. The backend's single-message read
-            // exists, but folding it into the store needs its own completion
-            // path, so for now re-read this session's history tail only.
-            ServerChange::MessageStale { session, .. } => {
+            ServerChange::UsageUpdated {
+                session,
+                cost,
+                tokens,
+            } => {
+                self.apply_session_usage(session, *cost, *tokens, created_ms);
+            }
+            // Only this message is stale: read it alone and fold it in. A
+            // failed read falls back to the session's history refresh.
+            ServerChange::MessageStale { session, message } => {
                 let key = SessionKey::new(self.config.server, session.clone());
-                self.request_history_tail(key);
+                self.request_message_read(key, message.clone());
             }
             // Summary progress is kept on the session's compaction state. It
             // is not published yet: a new phase is the only visible change.
@@ -1002,6 +1051,20 @@ mod tests {
     /// An actor holding one busy session stamped at 200, with its
     /// client queue armed and held as a live dispatch leaves it.
     fn actor_with_busy_session() -> (Actor, SessionKey, SessionId) {
+        let (actor, key, session, _completions, _advisories, _inputs) = actor_with_channels();
+        (actor, key, session)
+    }
+
+    /// The same actor with its completion, advisory and input channels kept
+    /// open.
+    fn actor_with_channels() -> (
+        Actor,
+        SessionKey,
+        SessionId,
+        mpsc::Receiver<super::super::TrackedCompletion>,
+        mpsc::Receiver<super::super::TrackedCompletion>,
+        mpsc::Receiver<super::Input>,
+    ) {
         let server = ServerId::new();
         let session = SessionId::try_new("ses_test").expect("session id");
         let key = SessionKey::new(server, session.clone());
@@ -1048,9 +1111,9 @@ mod tests {
             publication_revision: 0,
         });
         let (updates, _updates_rx) = watch::channel(initial);
-        let (inputs, _inputs_rx) = mpsc::channel(8);
-        let (completions, _completions_rx) = mpsc::channel(8);
-        let (advisories, _advisories_rx) = mpsc::channel(8);
+        let (inputs, inputs_rx) = mpsc::channel(8);
+        let (completions, completions_rx) = mpsc::channel(8);
+        let (advisories, advisories_rx) = mpsc::channel(8);
         let config = super::super::SupervisorConfig {
             server,
             connection: super::super::ConnectionSpec {
@@ -1075,7 +1138,14 @@ mod tests {
         actor
             .queues
             .arm_and_hold_for_test(key.clone(), ConnectionEpoch::INITIAL);
-        (actor, key, session)
+        (
+            actor,
+            key,
+            session,
+            completions_rx,
+            advisories_rx,
+            inputs_rx,
+        )
     }
 
     fn summary_for<'a>(actor: &'a Actor, key: &SessionKey) -> &'a SessionSummary {
@@ -1276,6 +1346,152 @@ mod tests {
                 delivery: harness_api::Delivery::Queue,
             }))
         }
+    }
+
+    /// A connection whose single-message read returns one fixed entry.
+    #[derive(Debug)]
+    struct MessageReadConnection {
+        entry: harness_api::ConversationEntry,
+        fail: bool,
+        message_calls: Arc<std::sync::atomic::AtomicUsize>,
+        history_calls: Arc<std::sync::atomic::AtomicUsize>,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl harness_api::SessionBackend for MessageReadConnection {
+        fn info(&self) -> harness_api::Pending<'_, harness_api::BackendInfo> {
+            ready(Err(BackendError::unsupported("info")))
+        }
+        fn events(&self) -> harness_api::Pending<'_, Box<dyn harness_api::EventSource>> {
+            ready(Err(BackendError::unsupported("events")))
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            _filter: &'a harness_api::SessionFilter,
+        ) -> harness_api::Pending<'a, harness_api::SessionPage> {
+            ready(Err(BackendError::unsupported("sessions")))
+        }
+        fn session<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+        ) -> harness_api::Pending<'a, SessionRecord> {
+            ready(Err(BackendError::unsupported("session")))
+        }
+        fn create_session<'a>(
+            &'a self,
+            _new: &'a harness_api::NewSession,
+        ) -> harness_api::Pending<'a, SessionRecord> {
+            ready(Err(BackendError::unsupported("create")))
+        }
+        fn history<'a>(
+            &'a self,
+            _session: &'a SessionKey,
+            _query: &'a harness_api::HistoryQuery,
+        ) -> harness_api::Pending<'a, harness_api::HistoryPage> {
+            self.history_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ready(Ok(harness_api::HistoryPage {
+                records: Vec::new(),
+                next: None,
+            }))
+        }
+        fn message<'a>(
+            &'a self,
+            _message: &'a identity::MessageKey,
+        ) -> harness_api::Pending<'a, harness_api::HistoryRecord> {
+            self.message_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.started.notify_one();
+            let entry = self.entry.clone();
+            let fail = self.fail;
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                let permit = gate.acquire().await.expect("test gate open");
+                permit.forget();
+                if fail {
+                    Err(BackendError::new(
+                        harness_api::ErrorKind::Transport,
+                        "message read failed",
+                    ))
+                } else {
+                    Ok(harness_api::HistoryRecord::Entry(Box::new(entry)))
+                }
+            })
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            _target: &'a identity::OperationTarget,
+            _draft: &'a harness_api::PromptDraft,
+        ) -> harness_api::Pending<'a, harness_api::InboxUser> {
+            ready(Err(BackendError::unsupported("prompt")))
+        }
+        fn interrupt<'a>(&'a self, _session: &'a SessionKey) -> harness_api::Pending<'a, bool> {
+            ready(Err(BackendError::unsupported("interrupt")))
+        }
+    }
+
+    impl Connection for MessageReadConnection {}
+
+    fn assistant_entry(key: &SessionKey, id: &str, text: &str) -> harness_api::ConversationEntry {
+        use harness_api::AssistantContent;
+        use harness_api::ContentPart;
+        use harness_api::ConversationEntry;
+        use harness_api::ConversationTime;
+        use harness_api::EntryContent;
+        use harness_api::ItemId;
+        use harness_api::MessageId;
+
+        ConversationEntry::new(
+            ItemId::try_new(key.clone(), None, id).expect("item id"),
+            Some(MessageId::try_new(key.clone(), id).expect("message id")),
+            ConversationTime {
+                created: Some(1.0),
+                ..ConversationTime::default()
+            },
+            EntryContent::Assistant(Box::new(AssistantContent {
+                part_ids: Vec::new(),
+                agent: None,
+                model: None,
+                parts: vec![ContentPart::Text(text.into())],
+                finish: None,
+                raw_finish: None,
+                error: None,
+                cost: None,
+                usage: None,
+            })),
+        )
+        .expect("entry")
+    }
+
+    fn message_connection(
+        _key: &SessionKey,
+        entry: harness_api::ConversationEntry,
+        fail: bool,
+        gate_permits: usize,
+    ) -> (
+        Arc<MessageReadConnection>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let message_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let history_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(gate_permits));
+        (
+            Arc::new(MessageReadConnection {
+                entry,
+                fail,
+                message_calls: Arc::clone(&message_calls),
+                history_calls: Arc::clone(&history_calls),
+                started: Arc::clone(&started),
+                gate,
+            }),
+            message_calls,
+            history_calls,
+            started,
+        )
     }
 
     fn compaction_event(change: ServerChange) -> ServerEvent {
@@ -1924,6 +2140,229 @@ mod tests {
         actor.requests.request_seq = u64::MAX;
         let _ = actor.next_request();
         assert!(actor.requests_exhausted(), "overflow must stop id reuse");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn usage_event_updates_summary_and_older_usage_does_not_overwrite_newer() {
+        let (mut actor, key, session) = actor_with_busy_session();
+        let (_inputs_tx, mut inputs) = mpsc::channel(8);
+        let usage_event = |created: f64, cost: f64, input: f64| {
+            ServerEvent::new(
+                Some(created),
+                ServerChange::UsageUpdated {
+                    session: session.clone(),
+                    cost,
+                    tokens: Usage {
+                        input,
+                        output: 0.0,
+                        reasoning: 0.0,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                    },
+                },
+                None,
+            )
+            .expect("usage event")
+        };
+        actor
+            .apply_server_event(usage_event(300.0, 1.5, 10.0), &mut inputs)
+            .await;
+        let summary = summary_for(&actor, &key);
+        assert_eq!(summary.cost, Some(1.5));
+        assert_eq!(summary.tokens.input, 10.0);
+
+        actor
+            .apply_server_event(usage_event(200.0, 9.0, 99.0), &mut inputs)
+            .await;
+        let summary = summary_for(&actor, &key);
+        assert_eq!(
+            summary.cost,
+            Some(1.5),
+            "older usage must not overwrite newer"
+        );
+        assert_eq!(summary.tokens.input, 10.0);
+
+        actor
+            .apply_server_event(usage_event(400.0, 2.0, 20.0), &mut inputs)
+            .await;
+        let summary = summary_for(&actor, &key);
+        assert_eq!(summary.cost, Some(2.0));
+        assert_eq!(summary.tokens.input, 20.0);
+
+        // A session list started before the newest usage event must not
+        // replace its cost or tokens with the older listed values.
+        let mut stale = busy_summary(key.server(), session.clone(), 200);
+        stale.cost = Some(0.1);
+        stale.tokens = Usage::default();
+        let merged = actor.reconcile_session_list(vec![stale], ListCompleteness::Complete, 0);
+        assert_eq!(merged[0].cost, Some(2.0));
+        assert_eq!(merged[0].tokens.input, 20.0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn message_stale_reads_only_that_message_and_folds_it_in() {
+        let (mut actor, key, session, _completions, mut advisories, mut inputs) =
+            actor_with_channels();
+        let old = assistant_entry(&key, "msg_1", "old");
+        let new = assistant_entry(&key, "msg_1", "new");
+        let (client, message_calls, history_calls, _started) =
+            message_connection(&key, new, false, 100);
+        actor.connection.client = Some(client);
+        let epoch = actor.connection.epoch;
+        let binding = actor.binding_for(&key);
+        actor.conversation.ensure_resident(&key, epoch, binding);
+        {
+            let view = actor.conversation.view_for_mut(&key).expect("view");
+            let ticket = view.store.snapshot_ticket();
+            view.store
+                .apply_snapshot(ticket, vec![old])
+                .expect("seed message");
+        }
+        let event = ServerEvent::new(
+            None,
+            ServerChange::MessageStale {
+                session: session.clone(),
+                message: identity::MessageId::try_new("msg_1").expect("message id"),
+            },
+            None,
+        )
+        .expect("stale event");
+        actor.apply_server_event(event, &mut inputs).await;
+        let tracked = advisories.recv().await.expect("message completion");
+        actor.handle_completion(tracked, &mut inputs).await;
+
+        assert_eq!(
+            message_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the single-message read is used"
+        );
+        assert_eq!(
+            history_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no history tail is read on success"
+        );
+        let view = actor.conversation.view_for(&key).expect("view");
+        let item = harness_api::ItemId::try_new(key.clone(), None, "msg_1").expect("item id");
+        let entry = view.store.message(&item).expect("stale entry");
+        let harness_api::EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("assistant entry");
+        };
+        assert_eq!(
+            assistant.parts,
+            vec![harness_api::ContentPart::Text("new".into())]
+        );
+        assert!(actor.requests.message_reads.is_empty());
+        assert!(actor.requests.history_tails.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_message_stale_notices_coalesce_to_one_read_in_flight_and_one_after() {
+        let (mut actor, key, session, _completions, mut advisories, mut inputs) =
+            actor_with_channels();
+        let old = assistant_entry(&key, "msg_1", "old");
+        let new = assistant_entry(&key, "msg_1", "new");
+        let (client, message_calls, _history_calls, started) =
+            message_connection(&key, new, false, 0);
+        let gate = Arc::clone(&client.gate);
+        actor.connection.client = Some(client);
+        let epoch = actor.connection.epoch;
+        let binding = actor.binding_for(&key);
+        actor.conversation.ensure_resident(&key, epoch, binding);
+        {
+            let view = actor.conversation.view_for_mut(&key).expect("view");
+            let ticket = view.store.snapshot_ticket();
+            view.store
+                .apply_snapshot(ticket, vec![old])
+                .expect("seed message");
+        }
+        let stale = || {
+            ServerEvent::new(
+                None,
+                ServerChange::MessageStale {
+                    session: session.clone(),
+                    message: identity::MessageId::try_new("msg_1").expect("message id"),
+                },
+                None,
+            )
+            .expect("stale event")
+        };
+        for _ in 0..3 {
+            actor.apply_server_event(stale(), &mut inputs).await;
+        }
+        started.notified().await;
+        assert_eq!(
+            message_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a burst of stale notices starts one read"
+        );
+        assert_eq!(actor.requests.message_reads.len(), 1);
+        assert_eq!(actor.requests.message_reads_dirty.len(), 1);
+
+        gate.add_permits(1);
+        let tracked = advisories.recv().await.expect("first completion");
+        actor.handle_completion(tracked, &mut inputs).await;
+        started.notified().await;
+        assert_eq!(
+            message_calls.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "exactly one follow-up read runs after the burst"
+        );
+        assert_eq!(actor.requests.message_reads.len(), 1);
+        assert!(actor.requests.message_reads_dirty.is_empty());
+
+        gate.add_permits(1);
+        let tracked = advisories.recv().await.expect("second completion");
+        actor.handle_completion(tracked, &mut inputs).await;
+        assert_eq!(
+            message_calls.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "no further read follows the settled burst"
+        );
+        assert!(actor.requests.message_reads.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_message_stale_read_falls_back_to_history_refresh() {
+        let (mut actor, key, session, _completions, mut advisories, mut inputs) =
+            actor_with_channels();
+        let old = assistant_entry(&key, "msg_1", "old");
+        let (client, message_calls, history_calls, _started) =
+            message_connection(&key, old, true, 100);
+        actor.connection.client = Some(client);
+        let epoch = actor.connection.epoch;
+        let binding = actor.binding_for(&key);
+        actor.conversation.ensure_resident(&key, epoch, binding);
+        {
+            let view = actor.conversation.view_for_mut(&key).expect("view");
+            let ticket = view.store.snapshot_ticket();
+            view.store
+                .apply_snapshot(ticket, vec![assistant_entry(&key, "msg_1", "old")])
+                .expect("seed message");
+        }
+        let event = ServerEvent::new(
+            None,
+            ServerChange::MessageStale {
+                session: session.clone(),
+                message: identity::MessageId::try_new("msg_1").expect("message id"),
+            },
+            None,
+        )
+        .expect("stale event");
+        actor.apply_server_event(event, &mut inputs).await;
+        let tracked = advisories.recv().await.expect("message completion");
+        actor.handle_completion(tracked, &mut inputs).await;
+        assert_eq!(message_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(
+            actor.requests.history_tails.contains_key(&key),
+            "a failed message read falls back to the history tail"
+        );
+        let tracked = advisories.recv().await.expect("history completion");
+        assert_eq!(
+            history_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the fallback actually reads history"
+        );
+        drop(tracked);
     }
 
     #[test]

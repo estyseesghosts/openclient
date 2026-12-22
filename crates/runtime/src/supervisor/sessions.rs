@@ -878,6 +878,7 @@ impl Actor {
             CatalogField::Binding => observation.binding = generation,
             CatalogField::Title => observation.title = generation,
             CatalogField::Archive => observation.archive = generation,
+            CatalogField::Usage => observation.usage = generation,
             CatalogField::Deletion => observation.deletion = generation,
             CatalogField::Creation => observation.creation = generation,
         }
@@ -977,6 +978,10 @@ impl Actor {
                 if observation.archive > started_generation {
                     incoming.archived = old.archived;
                 }
+                if observation.usage > started_generation {
+                    incoming.cost = old.cost;
+                    incoming.tokens = old.tokens;
+                }
             }
             incoming.binding = self
                 .sessions
@@ -1034,6 +1039,11 @@ impl Actor {
         self.sessions
             .observations
             .retain(|_, observation| observation.deletion > started_generation);
+        let present: std::collections::HashSet<&SessionKey> =
+            merged.iter().map(|summary| &summary.key).collect();
+        self.sessions
+            .usage_observed_ms
+            .retain(|key, _| present.contains(key));
         merged
     }
 
@@ -1630,6 +1640,7 @@ mod tests {
             bindings: HashMap::new(),
             generation: 0,
             observations: HashMap::new(),
+            usage_observed_ms: HashMap::new(),
             refresh_pending: true,
             refresh_request: Some(RequestId(7)),
             refresh_again: true,

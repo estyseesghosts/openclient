@@ -22,6 +22,7 @@ use harness_api::Connection;
 use harness_api::PermissionRequest;
 use identity::BindingRevision;
 use identity::ConnectionEpoch;
+use identity::MessageKey;
 use identity::OperationTarget;
 use identity::SessionKey;
 use std::collections::HashMap;
@@ -88,6 +89,8 @@ impl Actor {
                 history_older: HashMap::new(),
                 history_dirty: std::collections::HashSet::new(),
                 history_retry_attempts: HashMap::new(),
+                message_reads: HashMap::new(),
+                message_reads_dirty: std::collections::HashSet::new(),
                 counters,
             },
             sessions: SessionCatalog {
@@ -98,6 +101,7 @@ impl Actor {
                 bindings: HashMap::new(),
                 generation: 0,
                 observations: HashMap::new(),
+                usage_observed_ms: HashMap::new(),
                 refresh_pending: false,
                 refresh_request: None,
                 refresh_again: false,
@@ -721,6 +725,8 @@ impl Actor {
             .retired
             .fetch_add(aborted as u64, std::sync::atomic::Ordering::Relaxed);
         self.requests.history_tails.clear();
+        self.requests.message_reads.clear();
+        self.requests.message_reads_dirty.clear();
         let older = std::mem::take(&mut self.requests.history_older);
         for flight in older.into_values() {
             if let Some(completion) = flight.completion {
@@ -775,6 +781,21 @@ impl Actor {
         }
         self.requests.history_dirty.remove(session);
         self.requests.history_retry_attempts.remove(session);
+        let stale_messages: Vec<MessageKey> = self
+            .requests
+            .message_reads
+            .keys()
+            .filter(|key| key.session() == session)
+            .cloned()
+            .collect();
+        for key in stale_messages {
+            if let Some(id) = self.requests.message_reads.remove(&key) {
+                request_ids.push(id);
+            }
+        }
+        self.requests
+            .message_reads_dirty
+            .retain(|key| key.session() != session);
         for id in request_ids {
             if let Some(tracked) = self.requests.in_flight.remove(&id) {
                 tracked.handle.abort();
@@ -1462,6 +1483,9 @@ impl Actor {
             | Completion::HistoryRetry { .. }
             | Completion::HistoryOlderRetry { .. }) => {
                 self.complete_history(id, completion, inputs);
+            }
+            completion @ Completion::StaleMessage { .. } => {
+                self.complete_stale_message(id, completion);
             }
             Completion::Queue { session, done } => self.complete_queue(&session, *done),
             completion @ (Completion::DeliveredMessage { .. } | Completion::Prompt { .. }) => {
