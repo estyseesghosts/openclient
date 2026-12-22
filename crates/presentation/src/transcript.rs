@@ -335,12 +335,8 @@ impl PresentationRow {
 pub enum RowNode {
     /// One call painted on its own row.
     Call(usize),
-    /// Consecutive routine calls folded under one summary. `edit` marks a diff
-    /// group, which the accordion treats as an edit group.
-    Group {
-        range: std::ops::Range<usize>,
-        edit: bool,
-    },
+    /// Consecutive routine calls folded under one summary.
+    Group(std::ops::Range<usize>),
     /// Consecutive delegate launches painted as one agent tree.
     Agents(std::ops::Range<usize>),
 }
@@ -388,10 +384,7 @@ pub fn row_nodes(children: &[ToolChild], detail: CallDetail) -> Vec<RowNode> {
     let mut index = 0usize;
     while index < children.len() {
         if let Some(folded) = runs.get(run).filter(|folded| folded.start == index) {
-            nodes.push(RowNode::Group {
-                range: folded.clone(),
-                edit: is_edit_call(&children[folded.start]),
-            });
+            nodes.push(RowNode::Group(folded.clone()));
             index = folded.end;
             run += 1;
             continue;
@@ -414,42 +407,34 @@ pub fn row_nodes(children: &[ToolChild], detail: CallDetail) -> Vec<RowNode> {
     nodes
 }
 
-/// Every foldable run that paints as a group, in order. A lone edit keeps its
-/// own row; neighbouring runs with nothing between them merge.
+/// Every run of neighbouring foldable calls, in order.
 fn folded_runs(children: &[ToolChild]) -> Vec<std::ops::Range<usize>> {
-    let mut runs: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut runs = Vec::new();
     let mut index = 0usize;
     while index < children.len() {
-        if !is_foldable_call(&children[index]) {
-            index += 1;
-            continue;
-        }
-        let edit = is_edit_call(&children[index]);
         let start = index;
-        while index < children.len()
-            && is_foldable_call(&children[index])
-            && is_edit_call(&children[index]) == edit
-        {
+        while index < children.len() && is_foldable_call(&children[index]) {
             index += 1;
         }
-        runs.push((start..index, edit));
-    }
-    let mut grouped: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
-    for (range, edit) in runs {
-        if edit && range.len() == 1 {
-            continue;
-        }
-        match grouped.last_mut() {
-            Some((previous, _)) if previous.end == range.start => previous.end = range.end,
-            _ => grouped.push((range, edit)),
+        if index > start {
+            runs.push(start..index);
+        } else {
+            index += 1;
         }
     }
-    grouped.into_iter().map(|(range, _)| range).collect()
+    runs
 }
 
-/// A failed call and a delegation are never folded into a group.
+/// Whether a call may fold into a one-line summary. Shell commands and edits
+/// are what the reader checks, so each keeps its own row, as do failures and
+/// delegations. Reads, searches and the like still fold.
 fn is_foldable_call(child: &ToolChild) -> bool {
-    child.status != ItemStatus::Failed && !is_delegate_launch(child)
+    child.status != ItemStatus::Failed
+        && !is_delegate_launch(child)
+        && !matches!(
+            ToolCategory::from(child.kind),
+            ToolCategory::Shell | ToolCategory::Edit
+        )
 }
 
 fn is_delegate_launch(child: &ToolChild) -> bool {
@@ -457,9 +442,6 @@ fn is_delegate_launch(child: &ToolChild) -> bool {
         || child.name.eq_ignore_ascii_case("delegate")
 }
 
-fn is_edit_call(child: &ToolChild) -> bool {
-    ToolCategory::from(child.kind) == ToolCategory::Edit
-}
 /// Rows, expansion and inspector state for the open conversation.
 #[derive(Debug)]
 pub struct TranscriptState {
@@ -1816,7 +1798,6 @@ mod tests {
     use super::PresentationKind;
     use super::RowNode;
     use super::TranscriptState;
-    use projection::ToolCategory;
 
     fn session(name: &str) -> SessionKey {
         SessionKey::new(
@@ -1897,92 +1878,8 @@ mod tests {
         }
     }
 
-    /// The painter's grouping as it was before the builder owned it. The row
-    /// builder must reproduce it for every sequence below.
-    fn reference_runs(children: &[ToolChild]) -> Vec<(std::ops::Range<usize>, bool)> {
-        let foldable = |child: &ToolChild| {
-            child.status != ItemStatus::Failed
-                && ToolCategory::from(child.kind) != ToolCategory::Delegate
-        };
-        let delegate = |child: &ToolChild| {
-            ToolCategory::from(child.kind) == ToolCategory::Delegate
-                || child.name.eq_ignore_ascii_case("delegate")
-        };
-        let edit = |child: &ToolChild| ToolCategory::from(child.kind) == ToolCategory::Edit;
-        let mut runs = Vec::new();
-        let mut index = 0usize;
-        while index < children.len() {
-            if !foldable(&children[index]) || delegate(&children[index]) {
-                index += 1;
-                continue;
-            }
-            let flag = edit(&children[index]);
-            let start = index;
-            while index < children.len()
-                && foldable(&children[index])
-                && !delegate(&children[index])
-                && edit(&children[index]) == flag
-            {
-                index += 1;
-            }
-            runs.push((start..index, flag));
-        }
-        let mut grouped: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
-        for (range, flag) in runs {
-            if flag && range.len() == 1 {
-                continue;
-            }
-            match grouped.last_mut() {
-                Some(previous) if previous.0.end == range.start => previous.0.end = range.end,
-                _ => grouped.push((range, flag)),
-            }
-        }
-        grouped
-    }
-
-    fn reference_nodes(children: &[ToolChild], detailed: bool) -> Vec<RowNode> {
-        if detailed {
-            return (0..children.len()).map(RowNode::Call).collect();
-        }
-        let delegate = |child: &ToolChild| {
-            ToolCategory::from(child.kind) == ToolCategory::Delegate
-                || child.name.eq_ignore_ascii_case("delegate")
-        };
-        let runs = reference_runs(children);
-        let mut nodes = Vec::new();
-        let mut segment = 0usize;
-        let mut index = 0usize;
-        while index < children.len() {
-            if let Some((range, flag)) = runs.get(segment).filter(|(range, _)| range.start == index)
-            {
-                nodes.push(RowNode::Group {
-                    range: range.clone(),
-                    edit: *flag,
-                });
-                index = range.end;
-                segment += 1;
-                continue;
-            }
-            if delegate(&children[index]) {
-                let start = index;
-                while index < children.len() && delegate(&children[index]) {
-                    index += 1;
-                }
-                if index - start == 1 {
-                    nodes.push(RowNode::Call(start));
-                } else {
-                    nodes.push(RowNode::Agents(start..index));
-                }
-                continue;
-            }
-            nodes.push(RowNode::Call(index));
-            index += 1;
-        }
-        nodes
-    }
-
     #[test]
-    fn the_row_builder_reproduces_the_painters_grouping_for_every_short_sequence() {
+    fn every_short_sequence_shows_shells_edits_and_failures_on_their_own_rows() {
         use harness_api::ToolKind;
         let variants = [
             (ToolKind::Read, "read", ItemStatus::Completed),
@@ -2017,17 +1914,40 @@ mod tests {
                         }
                     })
                     .collect();
-                for detailed in [false, true] {
-                    assert_eq!(
-                        row_nodes(&children, call_detail(detailed)),
-                        reference_nodes(&children, detailed),
-                        "length {length}, code {code}, detailed {detailed}"
-                    );
-                    checked += 1;
+                let itemized = row_nodes(&children, call_detail(true));
+                let every_call: Vec<RowNode> = (0..children.len()).map(RowNode::Call).collect();
+                assert_eq!(itemized, every_call, "length {length}, code {code}");
+
+                let mut next = 0usize;
+                let mut after_group = false;
+                for node in row_nodes(&children, call_detail(false)) {
+                    let (range, group) = match node {
+                        RowNode::Call(index) => (index..index + 1, false),
+                        RowNode::Group(range) => (range, true),
+                        RowNode::Agents(range) => {
+                            assert!(range.len() > 1, "a lone launch is a call");
+                            (range, false)
+                        }
+                    };
+                    assert_eq!(range.start, next, "length {length}, code {code}: a gap");
+                    assert!(!(group && after_group), "neighbouring groups must merge");
+                    for call in &children[range.clone()] {
+                        let quiet =
+                            call.kind == ToolKind::Read && call.status != ItemStatus::Failed;
+                        assert_eq!(group, quiet, "length {length}, code {code}: {}", call.label);
+                    }
+                    next = range.end;
+                    after_group = group;
                 }
+                assert_eq!(
+                    next,
+                    children.len(),
+                    "length {length}, code {code}: a call is lost"
+                );
+                checked += 1;
             }
         }
-        assert_eq!(checked, 2 * (1 + 8 + 64 + 512 + 4096 + 32768));
+        assert_eq!(checked, 1 + 8 + 64 + 512 + 4096 + 32768);
     }
 
     /// A delegate launch that settled, as a background or blocking child.
@@ -2240,15 +2160,9 @@ mod tests {
         assert_eq!(
             rows[0].nodes(false),
             vec![
-                super::RowNode::Group {
-                    range: 0..1,
-                    edit: false
-                },
+                super::RowNode::Group(0..1),
                 super::RowNode::Call(1),
-                super::RowNode::Group {
-                    range: 2..3,
-                    edit: false
-                },
+                super::RowNode::Group(2..3),
             ]
         );
     }
