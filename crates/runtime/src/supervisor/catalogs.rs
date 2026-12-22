@@ -198,7 +198,7 @@ impl Actor {
         }
         match kind {
             CatalogKind::Models => self.spawn_bulk_request(id, async move {
-                let result = client.catalogs().models(&location).await;
+                let result = super::bounded_request(client.catalogs().models(&location)).await;
                 Completion::Models {
                     epoch,
                     location,
@@ -206,7 +206,7 @@ impl Actor {
                 }
             }),
             CatalogKind::Agents => self.spawn_bulk_request(id, async move {
-                let result = client.catalogs().agents(&location).await;
+                let result = super::bounded_request(client.catalogs().agents(&location)).await;
                 Completion::Agents {
                     epoch,
                     location,
@@ -214,7 +214,7 @@ impl Actor {
                 }
             }),
             CatalogKind::Commands => self.spawn_bulk_request(id, async move {
-                let result = client.catalogs().commands(&location).await;
+                let result = super::bounded_request(client.catalogs().commands(&location)).await;
                 Completion::CommandsCatalog {
                     epoch,
                     location,
@@ -222,7 +222,7 @@ impl Actor {
                 }
             }),
             CatalogKind::Mcp => self.spawn_bulk_request(id, async move {
-                let result = client.catalogs().mcp_servers(&location).await;
+                let result = super::bounded_request(client.catalogs().mcp_servers(&location)).await;
                 Completion::McpCatalog {
                     epoch,
                     location,
@@ -230,7 +230,7 @@ impl Actor {
                 }
             }),
             CatalogKind::Skills => self.spawn_bulk_request(id, async move {
-                let result = client.catalogs().skills(&location).await;
+                let result = super::bounded_request(client.catalogs().skills(&location)).await;
                 Completion::SkillsCatalog {
                     epoch,
                     location,
@@ -300,7 +300,8 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.management().switch_agent(&target, &agent).await;
+            let result =
+                super::bounded_request(client.management().switch_agent(&target, &agent)).await;
             let completion = settle.take_sender();
             Completion::SwitchAgent {
                 epoch,
@@ -351,19 +352,21 @@ impl Actor {
             settle.mark_dispatched();
             let result = match action {
                 crate::commands::SessionAction::UndoFileChanges { turns } => {
-                    client.management().undo_file_changes(&target, turns).await
+                    super::bounded_request(client.management().undo_file_changes(&target, turns))
+                        .await
                 }
                 crate::commands::SessionAction::RedoFileChanges => {
-                    client.management().redo_file_changes(&target).await
+                    super::bounded_request(client.management().redo_file_changes(&target)).await
                 }
                 crate::commands::SessionAction::SetPermissionMode(mode) => {
-                    client.management().set_permission_mode(&target, mode).await
+                    super::bounded_request(client.management().set_permission_mode(&target, mode))
+                        .await
                 }
                 crate::commands::SessionAction::SetPermissionPolicy(policy) => {
-                    client
-                        .management()
-                        .set_permission_policy(&target, policy)
-                        .await
+                    super::bounded_request(
+                        client.management().set_permission_policy(&target, policy),
+                    )
+                    .await
                 }
             };
             let completion = settle.take_sender();
@@ -427,7 +430,8 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.management().switch_model(&target, &model).await;
+            let result =
+                super::bounded_request(client.management().switch_model(&target, &model)).await;
             let completion = settle.take_sender();
             Completion::SwitchModel {
                 epoch,

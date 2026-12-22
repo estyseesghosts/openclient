@@ -681,3 +681,60 @@ async fn a_reconnect_does_not_freeze_the_actor() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_reconnect_settles_a_cancelled_request_with_connection_changed() {
+    let shared = Arc::new(TestShared {
+        hang_usage: AtomicBool::new(true),
+        sessions: vec![("ses_a".into(), "/work/a".into())],
+        ..TestShared::default()
+    });
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&shared, server, &a));
+    let mut updates = handle.subscribe();
+    wait_ready(&mut updates).await;
+
+    let pending = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.usage_limits("/work/a".into()).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while shared.usage_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the usage read never reached the adapter"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    shared.hang_usage.store(false, Ordering::SeqCst);
+    handle
+        .replace_connection(runtime::ConnectionSpec {
+            connector: Arc::new(TestConnector {
+                shared: Arc::clone(&shared),
+            }),
+        })
+        .await
+        .expect("replace connection accepted");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("the cancelled request must settle")
+        .expect("task");
+    let reason = outcome
+        .expect("a cancelled read is a typed error, not SupervisorStopped")
+        .expect_err("the read was cancelled");
+    assert!(
+        reason.contains("connection changed"),
+        "unexpected cancellation reason: {reason}"
+    );
+
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(5),
+        |snapshot: &Arc<ServerSnapshot>| snapshot.status == ConnectionStatus::Ready,
+        |snapshot| format!("never reconnected: {:?}", snapshot.status),
+    )
+    .await;
+    handle.shutdown().await;
+}

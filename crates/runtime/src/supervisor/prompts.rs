@@ -110,7 +110,8 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.management().start_review(&target, &changes).await;
+            let result =
+                super::bounded_request(client.management().start_review(&target, &changes)).await;
             Completion::CommandRun {
                 goal_session: None,
                 feature: harness_api::Feature::NativeReview,
@@ -211,10 +212,12 @@ impl Actor {
         let goal_session = (name == "goal").then(|| target.session().clone());
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .run_command(&target, &name, &text, &files, &agents, delivery)
-                .await;
+            let result = super::bounded_request(
+                client
+                    .management()
+                    .run_command(&target, &name, &text, &files, &agents, delivery),
+            )
+            .await;
             let completion = settle.take_sender();
             Completion::CommandRun {
                 goal_session,
@@ -457,7 +460,7 @@ impl Actor {
         let session = target.session().clone();
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.send_prompt(&target, &draft).await;
+            let result = super::bounded_request(client.send_prompt(&target, &draft)).await;
             let completion = settle.take_sender();
             Completion::Prompt {
                 epoch,
@@ -509,7 +512,7 @@ impl Actor {
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.interrupt(&session).await;
+            let result = super::bounded_request(client.interrupt(&session)).await;
             let completion = settle.take_sender();
             Completion::InterruptChild { completion, result }
         });
@@ -541,7 +544,7 @@ impl Actor {
         self.stop_queue(&session, storage_redb::QueuePause::Interrupted);
         let id = self.next_request();
         self.spawn_urgent_request(id, slot, async move {
-            let result = client.interrupt(&session).await;
+            let result = super::bounded_request(client.interrupt(&session)).await;
             Completion::Interrupt {
                 epoch,
                 session,

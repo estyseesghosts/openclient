@@ -314,21 +314,20 @@ impl Actor {
         self.spawn_scenario_request(id, slot, async move {
             // The inbox, not local memory, says whether one already waits:
             // another client may have asked.
-            let result = match client.inbox().pending_compactions(&session).await {
-                Ok(pending) if !pending.is_empty() => Ok(CompactionRequest::AlreadyPending(
-                    pending.into_iter().next().map(|item| item.id),
-                )),
-                Ok(_) => {
-                    settle.mark_dispatched();
-                    client
-                        .inbox()
-                        .compact(&target)
-                        .await
-                        .map(CompactionRequest::Queued)
-                }
-                // The read failed, so nothing was sent.
-                Err(error) => Ok(CompactionRequest::NotSent(error.message)),
-            };
+            let result =
+                match super::bounded_request(client.inbox().pending_compactions(&session)).await {
+                    Ok(pending) if !pending.is_empty() => Ok(CompactionRequest::AlreadyPending(
+                        pending.into_iter().next().map(|item| item.id),
+                    )),
+                    Ok(_) => {
+                        settle.mark_dispatched();
+                        super::bounded_request(client.inbox().compact(&target))
+                            .await
+                            .map(CompactionRequest::Queued)
+                    }
+                    // The read failed, so nothing was sent.
+                    Err(error) => Ok(CompactionRequest::NotSent(error.message)),
+                };
             Completion::Compact {
                 request: id,
                 epoch,
@@ -500,7 +499,8 @@ impl Actor {
         let epoch: ConnectionEpoch = self.connection.epoch;
         let id = self.next_request();
         self.spawn_bulk_request(id, async move {
-            let result = read_evidence(client.as_ref(), &session, input).await;
+            let result =
+                super::bounded_request(read_evidence(client.as_ref(), &session, input)).await;
             Completion::CompactionEvidence {
                 epoch,
                 session,

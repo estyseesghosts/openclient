@@ -187,7 +187,7 @@ impl Actor {
             return;
         };
         self.spawn_scenario_request(id, slot, async move {
-            let result = client.jobs().background_tools(&target).await;
+            let result = super::bounded_request(client.jobs().background_tools(&target)).await;
             Completion::SteerBackground { epoch, result }
         });
     }
@@ -253,7 +253,7 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.jobs().background_tools(&target).await;
+            let result = super::bounded_request(client.jobs().background_tools(&target)).await;
             let completion = settle.take_sender();
             Completion::Background {
                 epoch,
@@ -283,11 +283,20 @@ impl Actor {
         let session = target.session().clone();
         let directory = self.directory_for(&session);
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the shell removal was cancelled before dispatch".into()),
+            Err("connection changed before the shell removal was known".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client
-                .jobs()
-                .remove_shell(&session, directory.as_deref(), &shell_id)
-                .await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.jobs().remove_shell(
+                &session,
+                directory.as_deref(),
+                &shell_id,
+            ))
+            .await;
+            let completion = settle.take_sender();
             Completion::RemoveShell { completion, result }
         });
     }
@@ -312,8 +321,15 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the shell list was cancelled before dispatch".into()),
+            Err("connection changed before the shells were listed".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.jobs().list_shells(&directory).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.jobs().list_shells(&directory)).await;
+            let completion = settle.take_sender();
             Completion::ListShells { completion, result }
         });
     }
@@ -336,8 +352,15 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the shell read was cancelled before dispatch".into()),
+            Err("connection changed before the shell was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.jobs().shell(&directory, &shell_id).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.jobs().shell(&directory, &shell_id)).await;
+            let completion = settle.take_sender();
             Completion::ReadShell { completion, result }
         });
     }
@@ -382,16 +405,14 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = client
-                .jobs()
-                .shell_output(
-                    &key.0,
-                    directory.as_deref(),
-                    &key.1,
-                    Some(start),
-                    request_limit,
-                )
-                .await;
+            let result = super::bounded_request(client.jobs().shell_output(
+                &key.0,
+                directory.as_deref(),
+                &key.1,
+                Some(start),
+                request_limit,
+            ))
+            .await;
             let completion = settle.take_sender();
             Completion::ShellOutput {
                 epoch,
@@ -495,16 +516,14 @@ impl Actor {
             let id = self.next_request();
             self.shell.in_flight.insert(key.clone(), id);
             self.spawn_bulk_request(id, async move {
-                let result = client
-                    .jobs()
-                    .shell_output(
-                        &key.0,
-                        directory.as_deref(),
-                        &key.1,
-                        Some(cursor),
-                        Some(SHELL_POLL_LIMIT),
-                    )
-                    .await;
+                let result = super::bounded_request(client.jobs().shell_output(
+                    &key.0,
+                    directory.as_deref(),
+                    &key.1,
+                    Some(cursor),
+                    Some(SHELL_POLL_LIMIT),
+                ))
+                .await;
                 Completion::ShellOutput {
                     epoch,
                     key,

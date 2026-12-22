@@ -100,7 +100,7 @@ impl Actor {
         let id = self.next_request();
         self.jobs.running_in_flight = Some(id);
         self.spawn_bulk_request(id, async move {
-            let result = client.running_sessions().await;
+            let result = super::bounded_request(client.running_sessions()).await;
             Completion::RunningSessions {
                 epoch,
                 started_generation,
@@ -126,7 +126,7 @@ impl Actor {
         let id = self.next_request();
         self.jobs.all_jobs_in_flight = Some(id);
         self.spawn_bulk_request(id, async move {
-            let result = client.jobs().list_all().await;
+            let result = super::bounded_request(client.jobs().list_all()).await;
             Completion::AllJobs { epoch, result }
         });
     }

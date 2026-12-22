@@ -1257,8 +1257,9 @@ impl Actor {
         let ticket = reads.ticket;
         let observed_changes = reads.changes;
         self.spawn_bulk_request(id, async move {
-            let permissions = client.interactions().permissions(&session).await;
-            let forms = client.interactions().forms(&session).await;
+            let permissions =
+                super::bounded_request(client.interactions().permissions(&session)).await;
+            let forms = super::bounded_request(client.interactions().forms(&session)).await;
             Completion::Pending {
                 epoch,
                 session,
@@ -1305,10 +1306,10 @@ impl Actor {
                 .insert(directory.as_str().to_owned(), id);
             let requested = directory.clone();
             self.spawn_bulk_request(id, async move {
-                let result = client
-                    .interactions()
-                    .location_forms(requested.as_str())
-                    .await;
+                let result = super::bounded_request(
+                    client.interactions().location_forms(requested.as_str()),
+                )
+                .await;
                 Completion::LocationForms {
                     epoch,
                     directory: requested,

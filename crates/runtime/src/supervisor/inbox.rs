@@ -36,7 +36,7 @@ impl Actor {
         let epoch = self.connection.epoch;
         let key = MessageKey::new(session.clone(), message.clone());
         self.spawn_bulk_request(id, async move {
-            let result = client.message(&key).await;
+            let result = super::bounded_request(client.message(&key)).await;
             Completion::DeliveredMessage {
                 epoch,
                 session,
@@ -79,7 +79,7 @@ impl Actor {
                 let (completion, _receiver) = oneshot::channel();
                 let id = self.next_request();
                 self.spawn_bulk_request(id, async move {
-                    let result = client.inbox().list(&session).await;
+                    let result = super::bounded_request(client.inbox().list(&session)).await;
                     Completion::InboxLoad {
                         epoch,
                         session,
@@ -271,7 +271,7 @@ impl Actor {
                 );
                 self.spawn_bulk_request(id, async move {
                     settle.mark_dispatched();
-                    let result = client.inbox().list(&session).await;
+                    let result = super::bounded_request(client.inbox().list(&session)).await;
                     let completion = settle.take_sender();
                     Completion::InboxLoad {
                         epoch,
@@ -333,12 +333,12 @@ impl Actor {
             settle.mark_dispatched();
             let result = match delivery {
                 Some(delivery) => {
-                    client
-                        .inbox()
-                        .update_delivery(&target, &inbox_id, delivery)
-                        .await
+                    super::bounded_request(
+                        client.inbox().update_delivery(&target, &inbox_id, delivery),
+                    )
+                    .await
                 }
-                None => client.inbox().cancel(&target, &inbox_id).await,
+                None => super::bounded_request(client.inbox().cancel(&target, &inbox_id)).await,
             };
             let completion = settle.take_sender();
             Completion::InboxMutation {

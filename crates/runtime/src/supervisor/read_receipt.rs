@@ -44,7 +44,8 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = client.management().mark_viewed(&target, idle).await;
+            let result =
+                super::bounded_request(client.management().mark_viewed(&target, idle)).await;
             Completion::MarkViewed {
                 epoch,
                 completion: settle.take_sender(),

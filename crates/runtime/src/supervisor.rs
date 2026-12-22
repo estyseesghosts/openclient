@@ -141,6 +141,7 @@ use config::ADVISORY_QUEUE;
 use config::COMPLETION_QUEUE;
 use config::MAX_SESSION_PAGES;
 use config::NETWORK_CONCURRENCY;
+use config::REQUEST_TIMEOUT;
 use config::SESSION_PAGE_LIMIT;
 use config::SHELL_INSPECT_LIMIT;
 use listing::fetch_children;
@@ -151,3 +152,16 @@ use listing::SessionListing;
 use messages::Completion;
 use messages::Input;
 use messages::SessionMutationKind;
+/// Bounds one adapter request future so a call that never answers settles
+/// with a timeout instead of leaving its caller and budget held forever.
+pub(super) async fn bounded_request<T>(
+    future: impl std::future::Future<Output = Result<T, harness_api::BackendError>>,
+) -> Result<T, harness_api::BackendError> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, future).await {
+        Ok(result) => result,
+        Err(_) => Err(harness_api::BackendError::new(
+            harness_api::ErrorKind::Timeout,
+            "the request timed out",
+        )),
+    }
+}

@@ -165,7 +165,7 @@ impl Actor {
         let id = self.next_request();
         self.jobs.in_flight.insert(session.clone(), id);
         self.spawn_bulk_request(id, async move {
-            let result = client.jobs().list(&session).await;
+            let result = super::bounded_request(client.jobs().list(&session)).await;
             Completion::Jobs {
                 epoch,
                 session,
@@ -232,8 +232,15 @@ impl Actor {
             return;
         };
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the default model read was cancelled before dispatch".into()),
+            Err("connection changed before the default model was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.catalogs().default_model(&directory).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.catalogs().default_model(&directory)).await;
+            let completion = settle.take_sender();
             Completion::DefaultModel { completion, result }
         });
     }
@@ -251,8 +258,17 @@ impl Actor {
             return;
         };
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the file search was cancelled before dispatch".into()),
+            Err("connection changed before the file search was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().find_files(&directory, &query, 20).await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.inspection().find_files(&directory, &query, 20))
+                    .await;
+            let completion = settle.take_sender();
             Completion::Files { completion, result }
         });
     }
@@ -298,7 +314,7 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.jobs().run_shell(&target, &command).await;
+            let result = super::bounded_request(client.jobs().run_shell(&target, &command)).await;
             Completion::Shell {
                 epoch,
                 session,

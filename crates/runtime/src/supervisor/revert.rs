@@ -221,24 +221,26 @@ impl Actor {
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
             let result = match &action {
-                RevertAction::Stage { boundary, options } => client
-                    .rewind()
-                    .stage_with_options(&target, boundary, *options)
-                    .await
-                    .map(|state| (Some(state), None)),
+                RevertAction::Stage { boundary, options } => super::bounded_request(
+                    client
+                        .rewind()
+                        .stage_with_options(&target, boundary, *options),
+                )
+                .await
+                .map(|state| (Some(state), None)),
                 RevertAction::Commit { options, .. } => match options {
-                    Some(options) => client
-                        .rewind()
-                        .commit_with_options(&target, *options)
-                        .await
-                        .map(|forked| (None, forked)),
-                    None => client
-                        .rewind()
-                        .commit(&target)
+                    Some(options) => super::bounded_request(
+                        client.rewind().commit_with_options(&target, *options),
+                    )
+                    .await
+                    .map(|forked| (None, forked)),
+                    None => super::bounded_request(client.rewind().commit(&target))
                         .await
                         .map(|forked| (None, forked)),
                 },
-                RevertAction::Clear => client.rewind().clear(&target).await.map(|()| (None, None)),
+                RevertAction::Clear => super::bounded_request(client.rewind().clear(&target))
+                    .await
+                    .map(|()| (None, None)),
             };
             Completion::Revert {
                 request: id,

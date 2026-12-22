@@ -180,10 +180,9 @@ impl Actor {
         }
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .inspection()
-                .change_native_goal(&target, &action)
-                .await;
+            let result =
+                super::bounded_request(client.inspection().change_native_goal(&target, &action))
+                    .await;
             Completion::NativeGoalMutation {
                 target,
                 ticket,
@@ -267,7 +266,8 @@ impl Actor {
         let binding = self.binding_for(&session);
         let id = self.next_request();
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().native_goal(&session, &directory).await;
+            let result =
+                super::bounded_request(client.inspection().native_goal(&session, &directory)).await;
             Completion::Goal {
                 epoch,
                 binding,

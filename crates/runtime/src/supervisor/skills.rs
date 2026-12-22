@@ -34,11 +34,20 @@ impl Actor {
         };
         let epoch = self.connection.epoch;
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the skill file read was cancelled before dispatch".into()),
+            Err("connection changed before the skill file was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client
-                .catalogs()
-                .skill_file(&directory, &skill, &path, max_bytes)
-                .await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(
+                client
+                    .catalogs()
+                    .skill_file(&directory, &skill, &path, max_bytes),
+            )
+            .await;
+            let completion = settle.take_sender();
             Completion::SkillFile {
                 epoch,
                 completion,
@@ -90,10 +99,9 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .activate_skill(&target, &skill, resume)
-                .await;
+            let result =
+                super::bounded_request(client.management().activate_skill(&target, &skill, resume))
+                    .await;
             let completion = settle.take_sender();
             Completion::SkillActivation {
                 epoch,
@@ -138,11 +146,13 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = client
-                .catalogs()
-                .set_skill_enabled(&directory, &selector, enabled)
-                .await
-                .map(Some);
+            let result = super::bounded_request(
+                client
+                    .catalogs()
+                    .set_skill_enabled(&directory, &selector, enabled),
+            )
+            .await
+            .map(Some);
             let completion = settle.take_sender();
             Completion::SkillWrite {
                 epoch,
@@ -188,11 +198,10 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = client
-                .catalogs()
-                .set_skill_extra_roots(&directory, &roots)
-                .await
-                .map(|()| None);
+            let result =
+                super::bounded_request(client.catalogs().set_skill_extra_roots(&directory, &roots))
+                    .await
+                    .map(|()| None);
             let completion = settle.take_sender();
             Completion::SkillWrite {
                 epoch,

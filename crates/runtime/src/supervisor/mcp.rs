@@ -45,8 +45,15 @@ impl Actor {
         };
         let epoch = self.connection.epoch;
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the MCP resource read was cancelled before dispatch".into()),
+            Err("connection changed before the MCP resources were read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.catalogs().mcp_resources(&directory).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.catalogs().mcp_resources(&directory)).await;
+            let completion = settle.take_sender();
             Completion::McpResources {
                 epoch,
                 completion,
@@ -105,19 +112,22 @@ impl Actor {
             settle.mark_dispatched();
             let result = match &change {
                 McpChange::Add(config) => {
-                    client.catalogs().add_mcp_server(&directory, config).await
+                    super::bounded_request(client.catalogs().add_mcp_server(&directory, config))
+                        .await
                 }
                 McpChange::Remove(name) => {
-                    client.catalogs().remove_mcp_server(&directory, name).await
+                    super::bounded_request(client.catalogs().remove_mcp_server(&directory, name))
+                        .await
                 }
                 McpChange::Connect(name) => {
-                    client.catalogs().connect_mcp_server(&directory, name).await
+                    super::bounded_request(client.catalogs().connect_mcp_server(&directory, name))
+                        .await
                 }
                 McpChange::Disconnect(name) => {
-                    client
-                        .catalogs()
-                        .disconnect_mcp_server(&directory, name)
-                        .await
+                    super::bounded_request(
+                        client.catalogs().disconnect_mcp_server(&directory, name),
+                    )
+                    .await
                 }
             };
             let completion = settle.take_sender();

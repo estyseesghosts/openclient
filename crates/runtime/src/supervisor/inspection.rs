@@ -67,10 +67,13 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = client
-                .inspection()
-                .diff(&session, from.as_ref(), to.as_ref(), context)
-                .await;
+            let result = super::bounded_request(client.inspection().diff(
+                &session,
+                from.as_ref(),
+                to.as_ref(),
+                context,
+            ))
+            .await;
             let completion = settle.take_sender();
             Completion::SessionDiff {
                 epoch,
@@ -134,18 +137,27 @@ impl Actor {
         );
         self.spawn_bulk_request(id, async move {
             settle.mark_dispatched();
-            let result = crate::export::export_session(
-                client,
-                session,
-                destination,
-                format,
-                if include_reasoning {
-                    ReasoningInclusion::Include
-                } else {
-                    ReasoningInclusion::Omit
-                },
+            let result = match tokio::time::timeout(
+                super::REQUEST_TIMEOUT,
+                crate::export::export_session(
+                    client,
+                    session,
+                    destination,
+                    format,
+                    if include_reasoning {
+                        ReasoningInclusion::Include
+                    } else {
+                        ReasoningInclusion::Omit
+                    },
+                ),
             )
-            .await;
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => crate::export::ExportOutcome::Failed {
+                    reason: "the request timed out".into(),
+                },
+            };
             let completion = settle.take_sender();
             Completion::Export { completion, result }
         });
@@ -174,8 +186,15 @@ impl Actor {
         }
         let query = query.clone();
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the statistics read was cancelled before dispatch".into()),
+            Err("connection changed before the statistics were read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().session_stats(&query).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.inspection().session_stats(&query)).await;
+            let completion = settle.take_sender();
             Completion::SessionStats { completion, result }
         });
     }
@@ -207,8 +226,17 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the session log read was cancelled before dispatch".into()),
+            Err("connection changed before the session log was opened".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().session_log(&session, after, mode).await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.inspection().session_log(&session, after, mode))
+                    .await;
+            let completion = settle.take_sender();
             Completion::SessionLog { completion, result }
         });
     }
@@ -234,8 +262,16 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the rules read was cancelled before dispatch".into()),
+            Err("connection changed before the permission rules were read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().permission_rules(&directory).await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.inspection().permission_rules(&directory)).await;
+            let completion = settle.take_sender();
             Completion::PermissionRules { completion, result }
         });
     }
@@ -258,35 +294,45 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the VCS read was cancelled before dispatch".into()),
+            Err("connection changed before the VCS read was known".into()),
+        );
         self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
             let inspection = client.inspection();
             let result = match &request {
-                VcsReadRequest::Info => inspection
-                    .vcs_info(&directory)
+                VcsReadRequest::Info => super::bounded_request(inspection.vcs_info(&directory))
                     .await
                     .map(VcsReadOutcome::Info),
-                VcsReadRequest::Status => inspection
-                    .vcs_status(&directory)
+                VcsReadRequest::Status => super::bounded_request(inspection.vcs_status(&directory))
                     .await
                     .map(VcsReadOutcome::Status),
-                VcsReadRequest::Base => inspection
-                    .vcs_base(&directory)
+                VcsReadRequest::Base => super::bounded_request(inspection.vcs_base(&directory))
                     .await
                     .map(VcsReadOutcome::Base),
-                VcsReadRequest::Branches { search, limit } => inspection
-                    .vcs_branches(&directory, search.as_deref(), *limit)
-                    .await
-                    .map(VcsReadOutcome::Branches),
+                VcsReadRequest::Branches { search, limit } => super::bounded_request(
+                    inspection.vcs_branches(&directory, search.as_deref(), *limit),
+                )
+                .await
+                .map(VcsReadOutcome::Branches),
                 VcsReadRequest::Diff {
                     mode,
                     base,
                     context,
                     untracked,
-                } => inspection
-                    .vcs_diff(&directory, *mode, base.as_deref(), *context, *untracked)
-                    .await
-                    .map(VcsReadOutcome::Diff),
+                } => super::bounded_request(inspection.vcs_diff(
+                    &directory,
+                    *mode,
+                    base.as_deref(),
+                    *context,
+                    *untracked,
+                ))
+                .await
+                .map(VcsReadOutcome::Diff),
             };
+            let completion = settle.take_sender();
             Completion::VcsRead { completion, result }
         });
     }
@@ -312,8 +358,16 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the file list was cancelled before dispatch".into()),
+            Err("connection changed before the files were listed".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().list_files(&directory, &path).await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.inspection().list_files(&directory, &path)).await;
+            let completion = settle.take_sender();
             Completion::ListFiles { completion, result }
         });
     }
@@ -339,11 +393,17 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the file read was cancelled before dispatch".into()),
+            Err("connection changed before the file was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client
-                .inspection()
-                .read_file(&directory, &path, max_bytes)
-                .await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.inspection().read_file(&directory, &path, max_bytes))
+                    .await;
+            let completion = settle.take_sender();
             Completion::ReadFile { completion, result }
         });
     }
@@ -403,16 +463,14 @@ impl Actor {
             );
             self.spawn_bulk_request(id, async move {
                 settle.mark_dispatched();
-                let result = client
-                    .jobs()
-                    .shell_output(
-                        &key.0,
-                        directory.as_deref(),
-                        &key.1,
-                        Some(0),
-                        Some(SHELL_INSPECT_LIMIT),
-                    )
-                    .await;
+                let result = super::bounded_request(client.jobs().shell_output(
+                    &key.0,
+                    directory.as_deref(),
+                    &key.1,
+                    Some(0),
+                    Some(SHELL_INSPECT_LIMIT),
+                ))
+                .await;
                 let completion = settle.take_sender();
                 Completion::Inspection {
                     epoch,

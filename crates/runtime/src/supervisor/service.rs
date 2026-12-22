@@ -75,8 +75,12 @@ impl Actor {
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
             let result = match operation {
-                ServiceOperation::Reload => client.service().reload_service().await,
-                ServiceOperation::Restart => client.service().restart_service().await,
+                ServiceOperation::Reload => {
+                    super::bounded_request(client.service().reload_service()).await
+                }
+                ServiceOperation::Restart => {
+                    super::bounded_request(client.service().restart_service()).await
+                }
             };
             Completion::Service {
                 epoch,

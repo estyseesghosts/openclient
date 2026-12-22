@@ -345,10 +345,12 @@ impl Actor {
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .interactions()
-                .reply_permission(&ticket.target, &ticket.request_id, ticket.reply)
-                .await;
+            let result = super::bounded_request(client.interactions().reply_permission(
+                &ticket.target,
+                &ticket.request_id,
+                ticket.reply,
+            ))
+            .await;
             let completion = settle.take_sender();
             Completion::PermissionReply {
                 epoch,
@@ -385,8 +387,16 @@ impl Actor {
         }
         let key = key.clone();
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the form read was cancelled before dispatch".into()),
+            Err("connection changed before the form was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.interactions().form(key.session(), key.id()).await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.interactions().form(key.session(), key.id())).await;
+            let completion = settle.take_sender();
             Completion::FormGet { completion, result }
         });
     }
@@ -463,10 +473,12 @@ impl Actor {
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .interactions()
-                .reply_form(&ticket.target, &ticket.form_id, &ticket.answer)
-                .await;
+            let result = super::bounded_request(client.interactions().reply_form(
+                &ticket.target,
+                &ticket.form_id,
+                &ticket.answer,
+            ))
+            .await;
             let completion = settle.take_sender();
             Completion::FormReply {
                 epoch,
@@ -551,14 +563,12 @@ impl Actor {
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .interactions()
-                .reply_location_form(
-                    ticket.target.directory().as_str(),
-                    &ticket.form_id,
-                    &ticket.answer,
-                )
-                .await;
+            let result = super::bounded_request(client.interactions().reply_location_form(
+                ticket.target.directory().as_str(),
+                &ticket.form_id,
+                &ticket.answer,
+            ))
+            .await;
             let completion = settle.take_sender();
             Completion::LocationFormReply {
                 epoch,
@@ -639,10 +649,12 @@ impl Actor {
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .interactions()
-                .cancel_location_form(ticket.target.directory().as_str(), &ticket.form_id)
-                .await;
+            let result = super::bounded_request(
+                client
+                    .interactions()
+                    .cancel_location_form(ticket.target.directory().as_str(), &ticket.form_id),
+            )
+            .await;
             let completion = settle.take_sender();
             Completion::LocationFormCancel {
                 epoch,
@@ -719,10 +731,12 @@ impl Actor {
         );
         self.spawn_urgent_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .interactions()
-                .cancel_form(&ticket.target, &ticket.form_id, None)
-                .await;
+            let result = super::bounded_request(client.interactions().cancel_form(
+                &ticket.target,
+                &ticket.form_id,
+                None,
+            ))
+            .await;
             let completion = settle.take_sender();
             Completion::FormCancel {
                 epoch,

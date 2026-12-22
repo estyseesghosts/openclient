@@ -205,8 +205,19 @@ impl Actor {
         let epoch = self.connection.epoch;
         let started_generation = self.sessions.generation;
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            ChildrenOutcome::Unavailable {
+                reason: "the child list was cancelled before dispatch".into(),
+            },
+            ChildrenOutcome::Unavailable {
+                reason: "connection changed before the children were read".into(),
+            },
+        );
         self.spawn_bulk_request(id, async move {
+            settle.mark_dispatched();
             let result = fetch_children(client.as_ref(), server, &parent, &filter).await;
+            let completion = settle.take_sender();
             Completion::Children {
                 target,
                 parent,
@@ -238,8 +249,12 @@ impl Actor {
         };
         let epoch = self.connection.epoch;
         let id = self.next_request();
+        let mut settle =
+            CallerSettlement::new(completion, ParentLookup::Replaced, ParentLookup::Replaced);
         self.spawn_bulk_request(id, async move {
-            let result = client.session(&session).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.session(&session)).await;
+            let completion = settle.take_sender();
             Completion::ParentLookup {
                 epoch,
                 completion,
@@ -291,21 +306,23 @@ impl Actor {
         self.spawn_durable_scenario_request(id, slot, async move {
             settle.mark_dispatched();
             let result = match kind {
-                SessionMutationKind::Rename => client
-                    .management()
-                    .update_session(&target, title.as_deref(), None)
-                    .await
-                    .map(|()| None),
-                SessionMutationKind::Archive => client
-                    .management()
-                    .update_session(&target, None, archived)
-                    .await
-                    .map(|()| None),
-                SessionMutationKind::Delete => client
-                    .management()
-                    .delete_session(&target)
-                    .await
-                    .map(|()| None),
+                SessionMutationKind::Rename => super::bounded_request(
+                    client
+                        .management()
+                        .update_session(&target, title.as_deref(), None),
+                )
+                .await
+                .map(|()| None),
+                SessionMutationKind::Archive => super::bounded_request(
+                    client.management().update_session(&target, None, archived),
+                )
+                .await
+                .map(|()| None),
+                SessionMutationKind::Delete => {
+                    super::bounded_request(client.management().delete_session(&target))
+                        .await
+                        .map(|()| None)
+                }
                 SessionMutationKind::Fork
                 | SessionMutationKind::Move
                 | SessionMutationKind::RevertHistory
@@ -340,8 +357,15 @@ impl Actor {
             return;
         };
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the limits read was cancelled before dispatch".into()),
+            Err("connection changed before the limits were read".into()),
+        );
         self.spawn_scenario_request(id, slot, async move {
-            let result = client.inspection().usage_limits(&directory).await;
+            settle.mark_dispatched();
+            let result = super::bounded_request(client.inspection().usage_limits(&directory)).await;
+            let completion = settle.take_sender();
             Completion::UsageLimits { completion, result }
         });
     }
@@ -359,8 +383,16 @@ impl Actor {
             return;
         };
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            Err("the policy read was cancelled before dispatch".into()),
+            Err("connection changed before the policy was read".into()),
+        );
         self.spawn_bulk_request(id, async move {
-            let result = client.inspection().permission_policy(&directory).await;
+            settle.mark_dispatched();
+            let result =
+                super::bounded_request(client.inspection().permission_policy(&directory)).await;
+            let completion = settle.take_sender();
             Completion::PermissionPolicy { completion, result }
         });
     }
@@ -405,11 +437,10 @@ impl Actor {
         );
         self.spawn_durable_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .revert_history(&target, &before)
-                .await
-                .map(|()| None);
+            let result =
+                super::bounded_request(client.management().revert_history(&target, &before))
+                    .await
+                    .map(|()| None);
             let completion = settle.take_sender();
             Completion::SessionMutation {
                 epoch,
@@ -480,11 +511,13 @@ impl Actor {
         );
         self.spawn_durable_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .import_session(&export, location.as_ref())
-                .await
-                .map(Some);
+            let result = super::bounded_request(
+                client
+                    .management()
+                    .import_session(&export, location.as_ref()),
+            )
+            .await
+            .map(Some);
             let completion = settle.take_sender();
             Completion::SessionMutation {
                 epoch,
@@ -521,8 +554,27 @@ impl Actor {
             return;
         }
         let id = self.next_request();
+        let mut settle = CallerSettlement::new(
+            completion,
+            SessionMutationOutcome::Failed {
+                reason: "the import was cancelled before dispatch".into(),
+            },
+            SessionMutationOutcome::Unknown {
+                reason: "connection changed before the import was known".into(),
+            },
+        );
         self.spawn_bulk_request(id, async move {
-            let result = crate::import::read_document(&source).await;
+            settle.mark_dispatched();
+            let result = match tokio::time::timeout(
+                super::REQUEST_TIMEOUT,
+                crate::import::read_document(&source),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err("the request timed out".into()),
+            };
+            let completion = settle.take_sender();
             Completion::ImportDocument {
                 location,
                 completion,
@@ -589,11 +641,13 @@ impl Actor {
         );
         self.spawn_durable_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .import_session_document(&document, location.as_ref())
-                .await
-                .map(Some);
+            let result = super::bounded_request(
+                client
+                    .management()
+                    .import_session_document(&document, location.as_ref()),
+            )
+            .await
+            .map(Some);
             let completion = settle.take_sender();
             Completion::SessionMutation {
                 epoch,
@@ -645,11 +699,13 @@ impl Actor {
         );
         self.spawn_durable_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .fork_session(target.session(), before.as_ref())
-                .await
-                .map(Some);
+            let result = super::bounded_request(
+                client
+                    .management()
+                    .fork_session(target.session(), before.as_ref()),
+            )
+            .await
+            .map(Some);
             let completion = settle.take_sender();
             Completion::SessionMutation {
                 epoch,
@@ -705,11 +761,13 @@ impl Actor {
         );
         self.spawn_durable_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client
-                .management()
-                .move_session(&target, &destination, delivery)
-                .await
-                .map(|()| None);
+            let result = super::bounded_request(client.management().move_session(
+                &target,
+                &destination,
+                delivery,
+            ))
+            .await
+            .map(|()| None);
             let completion = settle.take_sender();
             Completion::SessionMutation {
                 epoch,

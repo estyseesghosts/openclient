@@ -62,7 +62,8 @@ impl Actor {
         );
         self.spawn_scenario_request(id, slot, async move {
             settle.mark_dispatched();
-            let result = client.management().generate(&target, &question).await;
+            let result =
+                super::bounded_request(client.management().generate(&target, &question)).await;
             Completion::SideQuestion {
                 epoch,
                 completion: settle.take_sender(),
