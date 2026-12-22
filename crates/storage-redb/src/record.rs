@@ -388,6 +388,10 @@ pub(crate) fn decode<T: DeserializeOwned>(
 /// transcript snapshot that this caller never needs. Unknown fields are
 /// skipped by the deserializer rather than decoded into a value tree.
 pub(crate) fn decode_message_revision(bytes: &[u8]) -> Result<u64, StorageError> {
+    #[derive(Deserialize)]
+    struct RevisionOnly {
+        revision: u64,
+    }
     let (header, payload) = bytes
         .split_first_chunk::<2>()
         .ok_or(StorageError::Corrupt {
@@ -401,10 +405,6 @@ pub(crate) fn decode_message_revision(bytes: &[u8]) -> Result<u64, StorageError>
             found: version,
             supported: MESSAGE_VERSION,
         });
-    }
-    #[derive(Deserialize)]
-    struct RevisionOnly {
-        revision: u64,
     }
     let record: RevisionOnly = serde_json::from_slice(payload).map_err(StorageError::Decode)?;
     Ok(record.revision)
