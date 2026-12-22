@@ -22,6 +22,7 @@ use fake_amaretto::SessionScenario;
 use harness_api::BackendError;
 use harness_api::Connection;
 use harness_api::Connector;
+use harness_api::PromptDraft;
 use identity::ConnectionEpoch;
 use identity::ServerId;
 use identity::SessionId;
@@ -383,6 +384,158 @@ async fn an_error_that_still_applies_is_not_cleared_by_a_turn_start() {
         .await
         .expect("shutdown");
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_sent_while_the_daemon_is_down_is_refused_and_never_sent_twice() {
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(session_meta(PARENT))
+            .event(user_message_event(1, "hello"))
+            .event(assistant_message_event(2, "answer"))
+            .event(turn_ended_event(3, "t-0", "end_turn")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let socket = daemon.socket_path().to_path_buf();
+    let server = ServerId::new();
+    let session = key(server);
+    let handle = runtime::spawn(config(
+        Arc::new(AmarettoConnector::new(socket.clone())),
+        server,
+        session.clone(),
+    ));
+    let mut updates = handle.subscribe();
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "answer")
+    })
+    .await;
+    let target = handle.action_target(&session).expect("captured target");
+
+    daemon.shutdown().await;
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(2),
+        |snapshot| snapshot.status == ConnectionStatus::Offline,
+        |snapshot| {
+            format!(
+                "expected offline within 2 seconds: status={:?} error={:?}",
+                snapshot.status, snapshot.last_error
+            )
+        },
+    )
+    .await;
+    let outcome = handle
+        .submit_prompt(
+            target,
+            PromptDraft {
+                text: "sent while down".into(),
+                ..PromptDraft::default()
+            },
+        )
+        .await
+        .expect("prompt command");
+    assert!(
+        !outcome.is_accepted(),
+        "a prompt sent while down must not be reported admitted: {outcome:?}"
+    );
+    assert!(
+        matches!(
+            outcome,
+            runtime::SubmissionOutcome::NotAdmitted { .. }
+                | runtime::SubmissionOutcome::Unknown { .. }
+        ),
+        "a prompt sent while down must be reported failed or unknown: {outcome:?}"
+    );
+
+    let replacement = FakeDaemon::bind(
+        socket,
+        Scenario::default().with_session(SessionScenario::new(session_meta(PARENT))),
+    )
+    .await
+    .expect("bind replacement daemon");
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    assert!(
+        replacement
+            .received_of_type(amaretto_proto::client::SESSION_INPUT)
+            .is_empty(),
+        "a prompt refused while down must never be sent after reconnect"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    replacement.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_sent_as_the_socket_dies_is_reported_and_never_resent() {
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(session_meta(PARENT))
+            .event(user_message_event(1, "hello"))
+            .event(assistant_message_event(2, "answer"))
+            .event(turn_ended_event(3, "t-0", "end_turn")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let socket = daemon.socket_path().to_path_buf();
+    let server = ServerId::new();
+    let session = key(server);
+    let handle = runtime::spawn(config(
+        Arc::new(AmarettoConnector::new(socket.clone())),
+        server,
+        session.clone(),
+    ));
+    let mut updates = handle.subscribe();
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "answer")
+    })
+    .await;
+    let target = handle.action_target(&session).expect("captured target");
+
+    daemon.shutdown().await;
+    let outcome = handle
+        .submit_prompt(
+            target,
+            PromptDraft {
+                text: "sent as the socket died".into(),
+                ..PromptDraft::default()
+            },
+        )
+        .await
+        .expect("prompt command");
+    assert!(
+        matches!(
+            outcome,
+            runtime::SubmissionOutcome::NotAdmitted { .. }
+                | runtime::SubmissionOutcome::Unknown { .. }
+        ),
+        "a prompt racing the daemon death must be reported, never silently lost: {outcome:?}"
+    );
+
+    let replacement = FakeDaemon::bind(
+        socket,
+        Scenario::default().with_session(SessionScenario::new(session_meta(PARENT))),
+    )
+    .await
+    .expect("bind replacement daemon");
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && snapshot.active.is_some()
+    })
+    .await;
+    assert!(
+        replacement
+            .received_of_type(amaretto_proto::client::SESSION_INPUT)
+            .is_empty(),
+        "the unacknowledged prompt must not be sent a second time after reconnect"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    replacement.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
