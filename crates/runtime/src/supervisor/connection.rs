@@ -295,7 +295,8 @@ impl Actor {
         self.connection.reconnect_attempt = self.connection.reconnect_attempt.saturating_add(1);
         let base = 500_u64.saturating_mul(1 << self.connection.reconnect_attempt.min(5));
         let jitter = u64::from(fastrand::u32(0..500));
-        let delay = Duration::from_millis((base + jitter).min(10_000));
+        let delay = Duration::from_millis(base + jitter)
+            .min(self.connection.spec.connector.longest_reconnect_wait());
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;

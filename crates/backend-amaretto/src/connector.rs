@@ -215,6 +215,12 @@ impl AmarettoConnector {
 }
 
 impl Connector for AmarettoConnector {
+    /// A daemon that comes back is on this machine, and trying costs one
+    /// failed `connect`.
+    fn longest_reconnect_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(2)
+    }
+
     fn connect(
         &self,
         server: ServerId,

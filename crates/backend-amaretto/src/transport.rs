@@ -13,6 +13,7 @@
 //! into a claim that the daemon refused the request.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -39,6 +40,7 @@ use amaretto_proto::live::LiveState;
 use harness_api::BackendError;
 use harness_api::ErrorKind;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
@@ -144,6 +146,9 @@ pub(crate) struct SessionCache {
     pub commands: Option<Vec<CommandInfo>>,
     /// Highest committed-event seq seen live or on attach.
     pub last_seq: Option<i64>,
+    /// Set when an attach reply proved events were missed, until
+    /// [`Transport::take_missed_events`] reports it.
+    pub missed_events: bool,
     /// Unknown event kinds retained (bounded, arrival order) so a
     /// future daemon event survives as a diagnostic instead of
     /// silently vanishing.
@@ -557,6 +562,68 @@ fn lock_pending(
     pending.lock().map_err(|_| pending_poison())
 }
 
+/// Records an attach reply as the cache for its session. The reader calls
+/// this in arrival order: applied later, by the task that asked, the reply
+/// would overwrite newer frames, such as a question asked just after it.
+///
+/// `first` marks the first attach of `sid` on this connection. Only that one
+/// can reveal events missed while nothing was connected.
+///
+/// Returns false when the shared lock is poisoned, as [`update_shared`] does.
+fn apply_attach(
+    shared: &Arc<Mutex<SharedState>>,
+    sid: &str,
+    attach: SessionAttachRes,
+    first: bool,
+) -> bool {
+    let Ok(mut state) = shared.lock() else {
+        return false;
+    };
+    let seen_seqs = Arc::clone(&state.seen_seqs);
+    let previous = if first {
+        state
+            .sessions
+            .get(sid)
+            .and_then(|cache| cache.last_seq)
+            .or_else(|| {
+                seen_seqs
+                    .lock()
+                    .ok()
+                    .and_then(|seen| seen.get(sid).copied())
+            })
+    } else {
+        None
+    };
+    let missed = attach_missed_events(previous, &attach);
+    let current = attach.session.last_seq;
+    let reset = previous.is_some_and(|seen| current < seen);
+    let cache = state.cache_for(sid);
+    cache.missed_events |= missed;
+    let newest = attach
+        .events
+        .iter()
+        .map(|event| event.seq)
+        .fold(current, i64::max);
+    let next_seq = if reset {
+        current
+    } else {
+        cache.last_seq.map_or(newest, |seen| seen.max(newest))
+    };
+    cache.last_seq = Some(next_seq);
+    record_seen(&seen_seqs, sid, next_seq, reset);
+    for event in &attach.events {
+        note_unknown(cache, &event.kind);
+    }
+    cache.replace_prompts(attach.prompt.as_ref());
+    cache.meta = Some(attach.session);
+    cache.live = attach.live;
+    bound_live(&mut cache.live);
+    cache.state = Some(attach.state);
+    cache.status = attach.status;
+    cache.commands = Some(attach.commands);
+    true
+}
+
 fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) -> bool {
     // False when the shared lock is poisoned: the caller (the
     // reader task) ends the generation with a terminal error
@@ -763,6 +830,7 @@ impl Transport {
             let shutdown_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let mut read_half = read_half;
+                let mut attached = HashSet::new();
                 let terminal: BackendError = loop {
                     // A local shutdown wins over a frame that is
                     // still in flight: this generation is being
@@ -800,6 +868,15 @@ impl Transport {
                                     if let Some(waiter) = waiter {
                                         let reply = decode_reply(&frame.body);
                                         if let (Some(sid), Ok(body)) = (&waiter.attach, &reply) {
+                                            // A reply that does not decode is
+                                            // reported by the task that asked.
+                                            if let Ok(attach) = SessionAttachRes::deserialize(body)
+                                            {
+                                                let first = attached.insert(sid.clone());
+                                                if !apply_attach(&shared, sid, attach, first) {
+                                                    break shared_poison();
+                                                }
+                                            }
                                             send_attach_live(
                                                 &notifications,
                                                 &early_attaches,
@@ -1081,82 +1158,17 @@ impl Transport {
             .map_err(|error| BackendError::decode(format!("invalid {t} reply: {error}")))
     }
 
-    /// Records an attach snapshot as the cache for its session.
-    /// Returns whether the reply proved events were missed, which
-    /// asks the runtime to re-read the session's history.
-    pub(crate) fn note_attach(
-        &self,
-        sid: &str,
-        attach: &SessionAttachRes,
-    ) -> Result<bool, BackendError> {
-        self.note_attach_with(sid, attach, false)
-    }
-
-    /// Like [`Self::note_attach`], for a re-attach after this
-    /// transport generation replaced a dropped one: the seq held by
-    /// the inherited cache is compared even though it is present.
-    pub(crate) fn note_reattach(
-        &self,
-        sid: &str,
-        attach: &SessionAttachRes,
-    ) -> Result<bool, BackendError> {
-        self.note_attach_with(sid, attach, true)
-    }
-
-    fn note_attach_with(
-        &self,
-        sid: &str,
-        attach: &SessionAttachRes,
-        reattach: bool,
-    ) -> Result<bool, BackendError> {
+    /// Whether an attach reply since the last call proved that events of
+    /// `sid` were missed, which asks the runtime to re-read its history.
+    pub(crate) fn take_missed_events(&self, sid: &str) -> Result<bool, BackendError> {
         let Ok(mut state) = self.shared.lock() else {
             self.mark_closed();
             return Err(shared_poison());
         };
-        let seen_seqs = Arc::clone(&state.seen_seqs);
-        let previous_cache = state.sessions.get(sid).and_then(|cache| cache.last_seq);
-        let previous_shared = seen_seqs
-            .lock()
-            .ok()
-            .and_then(|seen| seen.get(sid).copied());
-        // A fresh connection compares its first attach against the
-        // connector's memory of the previous connection; an existing
-        // connection compares only an explicit re-attach, so a live
-        // frame racing an ordinary attach cannot look like a log swap.
-        let previous = if reattach || previous_cache.is_none() {
-            previous_cache.or(previous_shared)
-        } else {
-            None
-        };
-        let needs_reload = attach_missed_events(previous, attach);
-        let reset = previous.is_some_and(|seen| attach.session.last_seq < seen);
-        let cache = state.cache_for(sid);
-        cache.meta = Some(attach.session.clone());
-        let mut live = attach.live.clone();
-        bound_live(&mut live);
-        cache.live = live;
-        let attach_seq = attach
-            .events
-            .iter()
-            .map(|event| event.seq)
-            .max()
-            .unwrap_or(attach.session.last_seq);
-        let seen = attach.session.last_seq.max(attach_seq);
-        let next_seq = if reset {
-            attach.session.last_seq
-        } else {
-            cache.last_seq.map_or(seen, |prev| prev.max(seen))
-        };
-        cache.last_seq = Some(next_seq);
-        record_seen(&seen_seqs, sid, next_seq, reset);
-        for event in &attach.events {
-            note_unknown(cache, &event.kind);
-        }
-        cache.replace_prompts(attach.prompt.as_ref());
-        cache.state = Some(attach.state);
-        cache.status = attach.status.clone();
-        cache.commands = Some(attach.commands.clone());
-        Ok(needs_reload)
+        Ok(state
+            .sessions
+            .get_mut(sid)
+            .is_some_and(|cache| std::mem::take(&mut cache.missed_events)))
     }
 
     /// The cached snapshot for one session, when any frame named it.
@@ -1253,6 +1265,7 @@ mod tests {
     use amaretto_proto::errors::ALL_ERROR_CODES;
     use amaretto_proto::live::LiveBlock;
     use amaretto_proto::live::LiveTool;
+    use serde_json::json;
     use tokio::io::AsyncWriteExt as _;
 
     fn expected_kind(code: &str) -> ErrorKind {
@@ -1838,6 +1851,102 @@ mod tests {
             .expect_err("lost ack");
         assert!(error.kind.admission_unknown(), "{error:?}");
         server.await.expect("server task");
+    }
+
+    /// Frames that follow an attach reply are newer than it, however late
+    /// the task that asked gets to read the reply.
+    #[tokio::test]
+    async fn frames_after_an_attach_reply_are_not_overwritten_by_it() {
+        let (client_stream, mut daemon) = UnixStream::pair().expect("pair");
+        let transport = Transport::spawn(client_stream);
+        let reply = |turn: &str, last_seq: i64| {
+            json!({
+                "session": {
+                    "id": "s-1", "cwd": "/srv", "title": null, "profile": "default",
+                    "model": "local/m", "created_at": "2026-12-21T00:00:00Z", "updated_at": "2026-12-21T00:00:00Z", "last_seq": last_seq,
+                },
+                "events": [],
+                "live": {},
+                "prompt": null,
+                "state": {"core": "ready", "turn": turn, "compacting": true},
+            })
+        };
+        let ask = || {
+            transport.request_typed::<SessionAttachRes>(
+                amaretto_proto::client::SESSION_ATTACH,
+                Some("s-1"),
+                json!({}),
+            )
+        };
+        let send = async {
+            let request = server_reads_one(&mut daemon).await;
+            let frames = [
+                Envelope::reply_ok(request.id.expect("id"), reply("running", 7)),
+                Envelope::notify(
+                    amaretto_proto::client::PROMPT,
+                    Some("s-1".to_owned()),
+                    json!({"prompt": {
+                        "prompt_id": "p-1", "tool_call_id": "c-1", "kind": "question", "title": "Which?",
+                        "detail": "Which?", "choices": [],
+                    }}),
+                ),
+                Envelope::notify(
+                    amaretto_proto::client::STATE,
+                    Some("s-1".to_owned()),
+                    json!({"state": {"core": "ready", "turn": "idle", "compacting": false}}),
+                ),
+            ];
+            for frame in &frames {
+                amaretto_proto::codec::write_frame(&mut daemon, frame)
+                    .await
+                    .expect("write");
+            }
+        };
+        let (attach, ()) = tokio::join!(ask(), send);
+        assert_eq!(attach.expect("attach").session.last_seq, 7);
+        let cache = loop {
+            let cache = transport
+                .session_cache("s-1")
+                .expect("shared lock")
+                .expect("cache");
+            if cache.state.is_some_and(|state| !state.compacting) {
+                break cache;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(cache.prompt_by_id("p-1").is_some());
+        assert_eq!(cache.last_seq, Some(7));
+        assert!(!transport.take_missed_events("s-1").expect("shared lock"));
+    }
+
+    /// The first attach of a connection shows what was missed while nothing
+    /// was connected, and says so once.
+    #[test]
+    fn the_first_attach_reports_missed_events_once() {
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let attach = |last_seq: i64| -> SessionAttachRes {
+            serde_json::from_value(json!({
+                "session": {
+                    "id": "s-1", "cwd": "/srv", "title": null, "profile": "default",
+                    "model": "local/m", "created_at": "2026-12-21T00:00:00Z", "updated_at": "2026-12-21T00:00:00Z", "last_seq": last_seq,
+                },
+                "events": [],
+                "live": {},
+                "state": {"core": "ready", "turn": "idle", "compacting": false},
+            }))
+            .expect("attach reply")
+        };
+        let missed = || {
+            let mut state = shared.lock().expect("shared lock");
+            std::mem::take(&mut state.cache_for("s-1").missed_events)
+        };
+        assert!(apply_attach(&shared, "s-1", attach(3), true));
+        assert!(!missed(), "nothing was held before");
+        assert!(apply_attach(&shared, "s-1", attach(5), true));
+        // A second reply must not hide what the first one proved.
+        assert!(apply_attach(&shared, "s-1", attach(5), false));
+        assert!(missed());
+        assert!(!missed());
     }
 
     #[tokio::test]

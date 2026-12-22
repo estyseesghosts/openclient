@@ -10,6 +10,7 @@ use harness_api::BackendError;
 use harness_api::CompactionStatus;
 use harness_api::Connection;
 use harness_api::EntryContent;
+use harness_api::ErrorKind;
 use harness_api::HistoryRecord;
 use harness_api::InboxCompaction;
 use harness_api::ServerChange;
@@ -259,7 +260,9 @@ async fn read_evidence(
             _ => CompactionEvidence::Absent,
         }),
         Ok(HistoryRecord::Diagnostic(_)) => Ok(CompactionEvidence::Absent),
-        Err(error) if error.status == Some(404) => Ok(CompactionEvidence::Absent),
+        Err(error) if error.kind == ErrorKind::NotFound || error.status == Some(404) => {
+            Ok(CompactionEvidence::Absent)
+        }
         Err(error) => Err(error),
     }
 }

@@ -824,7 +824,7 @@ impl AmarettoConnection {
             }
             while let Some(joined) = tasks.join_next().await {
                 match joined {
-                    Ok((sid, Ok(attach))) => match transport.note_reattach(&sid, &attach) {
+                    Ok((sid, Ok(_))) => match transport.take_missed_events(&sid) {
                         Ok(gap) => missed |= gap,
                         Err(error) => {
                             refused.get_or_insert(error);
@@ -934,11 +934,16 @@ impl AmarettoConnection {
             env: std::collections::HashMap::new(),
         })
         .map_err(|error| BackendError::decode(error.to_string()))?;
-        let attach: SessionAttachRes = transport
+        let mut attach: SessionAttachRes = transport
             .request_typed(amaretto_proto::client::SESSION_ATTACH, Some(sid), body)
             .await?;
-        if transport.note_attach(sid, &attach)? {
+        if transport.take_missed_events(sid)? {
             self.queue_reload();
+        }
+        // The turn may have moved on while the reply waited to be read.
+        if let Some(cache) = transport.session_cache(sid)? {
+            attach.state = cache.state.unwrap_or(attach.state);
+            attach.status = cache.status.or(attach.status);
         }
         // A poisoned attached lock must fail loudly: silently
         // skipping the insert leaves the session unregistered
@@ -949,7 +954,7 @@ impl AmarettoConnection {
                 BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
             })?
             .insert(sid.to_owned());
-        self.note_attached_compaction_state(sid, attach.state.compacting);
+        self.note_attached_compaction_state(&transport, sid)?;
         Ok(attach)
     }
 
@@ -975,12 +980,24 @@ impl AmarettoConnection {
     /// Surfaces the compacting flag from an attach reply on the event stream:
     /// a running compaction becomes `CompactionStarted`, and one that stopped
     /// without an outcome event asks the runtime to re-read evidence.
-    fn note_attached_compaction_state(&self, sid: &str, compacting: bool) {
+    ///
+    /// The flag is read from the session cache while the watch is locked. The
+    /// reader updates the cache before the event source sees a frame, so a
+    /// compaction that ended since the reply is never reported as running.
+    fn note_attached_compaction_state(
+        &self,
+        transport: &Transport,
+        sid: &str,
+    ) -> Result<(), BackendError> {
         let Ok(session_id) = SessionId::try_new(sid) else {
-            return;
+            return Ok(());
         };
         let mut queued = false;
         if let Ok(mut watch) = self.compaction_watch.lock() {
+            let compacting = transport
+                .session_cache(sid)?
+                .and_then(|cache| cache.state)
+                .is_some_and(|state| state.compacting);
             match watch.note_compacting(sid, compacting) {
                 Some(CompactionStateSignal::Started) => {
                     watch.attach_events.push_back(checked_server_event(
@@ -1007,6 +1024,7 @@ impl AmarettoConnection {
         if queued {
             self.compaction_notify.notify_one();
         }
+        Ok(())
     }
 
     /// The pending prompts of one session, refreshed by an attach
@@ -3043,17 +3061,34 @@ impl InteractionBackend for AmarettoConnection {
     }
 }
 
+/// How often, and how far apart, the queue is asked for while its core
+/// starts. Together about 3 seconds, several times a normal start.
+const QUEUE_LIST_ATTEMPTS: u32 = 20;
+const QUEUE_LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(150);
+
 impl InboxBackend for AmarettoConnection {
     fn list<'a>(&'a self, session: &'a SessionKey) -> Pending<'a, Vec<harness_api::InboxUser>> {
         Box::pin(async move {
             let sid = self.own_session(session)?;
-            let reply: SessionQueueListRes = self
-                .session_typed(
-                    &sid,
-                    amaretto_proto::client::SESSION_QUEUE_LIST,
-                    json_body(&EmptyBody {})?,
-                )
-                .await?;
+            // A core that is starting owns the queue and refuses to guess at
+            // it. That lasts a moment, so ask again before reporting it.
+            let mut attempts = QUEUE_LIST_ATTEMPTS;
+            let reply: SessionQueueListRes = loop {
+                attempts -= 1;
+                let reply = self
+                    .session_typed(
+                        &sid,
+                        amaretto_proto::client::SESSION_QUEUE_LIST,
+                        json_body(&EmptyBody {})?,
+                    )
+                    .await;
+                match reply {
+                    Err(error) if error.kind == ErrorKind::ServerFailure && attempts > 0 => {
+                        tokio::time::sleep(QUEUE_LIST_RETRY).await;
+                    }
+                    reply => break reply?,
+                }
+            };
             let listed_ms = now_ms();
             reply
                 .entries

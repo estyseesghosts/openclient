@@ -15,6 +15,7 @@ use harness_api::ServerChange;
 use harness_api::ServerEvent;
 use identity::SessionKey;
 use tokio::sync::mpsc;
+use tracing::debug;
 
 /// What [`Actor::reconcile_session`] re-reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -679,6 +680,18 @@ impl Actor {
                     self.publish();
                 }
             }
+            // The turn ended with the core, and nothing else will say so.
+            ServerChange::CoreExited {
+                session,
+                during_turn: true,
+                ..
+            } => {
+                self.apply_session_execution(
+                    session,
+                    harness_api::ExecutionPhase::Failed,
+                    created_ms,
+                );
+            }
             ServerChange::AccountChanged => {
                 self.queues.disarm_all();
                 self.publish();
@@ -811,8 +824,9 @@ impl Actor {
             Ok(Some(event)) => event,
             Ok(None) => return,
             Err(error) => {
-                self.connection.last_error =
-                    Some(format!("conversation translation failed: {error}"));
+                // Not the reader's problem: the read below repairs it, and
+                // reports its own failure.
+                debug!(%error, "conversation translation failed; reading history again");
                 self.live.hold(&key, None);
                 self.request_history_tail(key);
                 return;
@@ -1638,6 +1652,27 @@ mod tests {
             published.borrow().live.is_some(),
             "the history merge publishes the released live state"
         );
+    }
+
+    #[tokio::test]
+    async fn a_core_that_dies_during_a_turn_fails_it() {
+        let (_sender, mut inputs) = mpsc::channel(1);
+        for (during_turn, expected) in [(true, Some(ExecutionResult::Failed)), (false, None)] {
+            let (mut actor, key, session) = actor_with_busy_session();
+            let event = ServerEvent::new(
+                Some(300.0),
+                ServerChange::CoreExited {
+                    session,
+                    exit_code: None,
+                    signal: Some(9),
+                    during_turn,
+                },
+                None,
+            )
+            .expect("event");
+            actor.apply_server_event(event, &mut inputs).await;
+            assert_eq!(summary_for(&actor, &key).last_execution, expected);
+        }
     }
 
     #[test]

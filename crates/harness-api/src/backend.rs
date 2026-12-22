@@ -516,6 +516,12 @@ pub trait Connector: Send + Sync + std::fmt::Debug {
         server: ServerId,
         epoch: ConnectionEpoch,
     ) -> Result<Arc<dyn Connection>, BackendError>;
+
+    /// The longest wait between two attempts to reconnect. A connector whose
+    /// attempts cost nothing, such as a local socket, can ask for less.
+    fn longest_reconnect_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(10)
+    }
 }
 
 /// Sessions, history and turns: what every adapter provides.
@@ -738,9 +744,10 @@ pub trait CatalogBackend: Send + Sync {
     fn models<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<ModelInfo>> {
         unsupported("model catalogs")
     }
-    /// The model used when none is pinned.
+    /// The model used when none is pinned. An adapter that cannot name one
+    /// answers `None`: that is an ordinary answer, not a failed read.
     fn default_model<'a>(&'a self, _directory: &'a str) -> Pending<'a, Option<ModelInfo>> {
-        unsupported("a default model")
+        Box::pin(std::future::ready(Ok(None)))
     }
     /// Agents.
     fn agents<'a>(&'a self, _directory: &'a str) -> Pending<'a, Vec<AgentInfo>> {
