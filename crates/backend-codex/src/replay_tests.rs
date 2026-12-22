@@ -92,6 +92,40 @@ fn mcp_progress_qualifies_reused_items_by_turn() {
 }
 
 #[test]
+fn a_broken_item_completed_leaves_one_diagnostic_and_asks_for_a_refresh() {
+    let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
+    let incoming = Incoming(Arc::new(shared));
+    let session = SessionId::try_new("thread").expect("session id");
+
+    // No turnId or item: a known notification whose payload does not decode.
+    incoming.notification("item/completed", json!({ "threadId": "thread" }));
+    let diagnostic = events
+        .try_recv()
+        .expect("one diagnostic")
+        .expect("valid event");
+    assert!(
+        matches!(
+            &diagnostic.change,
+            harness_api::ServerChange::SessionDiagnostic {
+                session: named,
+                diagnostic,
+            } if named == &session && diagnostic.excerpt().contains("item/completed")
+        ),
+        "got {:?}",
+        diagnostic.change
+    );
+    let refresh = events
+        .try_recv()
+        .expect("one refresh request")
+        .expect("valid event");
+    assert_eq!(refresh.change, harness_api::ServerChange::Reload);
+
+    // The same broken method again is bounded to the one report.
+    incoming.notification("item/completed", json!({ "threadId": "thread" }));
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
 fn command_output_deltas_reach_the_tool_as_tool_output() {
     let (shared, mut events) = Shared::new(ServerId::new(), ConnectionEpoch::new(1));
     let incoming = Incoming(Arc::new(shared));

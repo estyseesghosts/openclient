@@ -10,6 +10,7 @@ use harness_api::ContentUpdateError;
 use harness_api::ConversationChange;
 use harness_api::ConversationEvent;
 use harness_api::DataValue;
+use harness_api::Diagnostic;
 use harness_api::ErrorKind;
 use harness_api::ExecutionPhase;
 use harness_api::FormField;
@@ -258,12 +259,29 @@ fn file_changes(changes: &[Value]) -> Vec<harness_api::FileDiff> {
 }
 
 impl Shared {
-    fn file_patch(inner: &mut Inner, key: &SessionKey, params: &Value) {
+    /// Reports one known notification whose payload does not decode, once per
+    /// method, and asks for a refresh so the thread is re-read.
+    fn malformed(&self, inner: &mut Inner, method: &str, session: &SessionId) {
+        if inner.malformed_methods.len() >= 32 || !inner.malformed_methods.insert(method.to_owned()) {
+            return;
+        }
+        let bounded: String = method.chars().take(64).collect();
+        if let Ok(diagnostic) = Diagnostic::new("codex.notification".into(), bounded, false) {
+            inner.emit(change(ServerChange::SessionDiagnostic {
+                session: session.clone(),
+                diagnostic,
+            }));
+        }
+        inner.emit(change(ServerChange::Reload));
+    }
+
+    fn file_patch(&self, inner: &mut Inner, key: &SessionKey, method: &str, params: &Value) {
         let (Some(turn), Some(id), Some(changes)) = (
             string(params, "turnId"),
             string(params, "itemId"),
             params.get("changes").and_then(Value::as_array),
         ) else {
+            self.malformed(inner, method, key.session());
             return;
         };
         // A patch update is a real report even when its item is no longer
@@ -295,8 +313,16 @@ impl Shared {
         inner.emit(event);
     }
 
-    fn item(&self, inner: &mut Inner, key: &SessionKey, params: &Value, completed: bool) {
+    fn item(
+        &self,
+        inner: &mut Inner,
+        key: &SessionKey,
+        method: &str,
+        params: &Value,
+        completed: bool,
+    ) {
         let (Some(turn), Some(raw)) = (string(params, "turnId"), params.get("item")) else {
+            self.malformed(inner, method, key.session());
             return;
         };
         let kind = string(raw, "type").unwrap_or_default();
@@ -352,11 +378,12 @@ impl Shared {
         }
     }
 
-    fn turn(&self, inner: &mut Inner, key: &SessionKey, params: &Value) {
+    fn turn(&self, inner: &mut Inner, key: &SessionKey, method: &str, params: &Value) {
         let Some(turn) = params
             .get("turn")
             .and_then(|turn| serde_json::from_value::<Turn>(turn.clone()).ok())
         else {
+            self.malformed(inner, method, key.session());
             return;
         };
         let session = key.session().clone();
@@ -496,24 +523,28 @@ impl Shared {
         };
         let key = SessionKey::new(self.server, session.clone());
         let event = match method {
-            "item/started" => return self.item(inner, &key, params, false),
-            "item/completed" => return self.item(inner, &key, params, true),
-            "item/fileChange/patchUpdated" => return Self::file_patch(inner, &key, params),
-            "turn/started" | "turn/completed" => return self.turn(inner, &key, params),
+            "item/started" => return self.item(inner, &key, method, params, false),
+            "item/completed" => return self.item(inner, &key, method, params, true),
+            "item/fileChange/patchUpdated" => {
+                return self.file_patch(inner, &key, method, params);
+            }
+            "turn/started" | "turn/completed" => return self.turn(inner, &key, method, params),
             "item/agentMessage/delta" | "item/plan/delta" => {
-                if let Some(event) = text_delta(&key, params, TextKind::Answer) {
-                    inner.emit(event);
+                match text_delta(&key, params, TextKind::Answer) {
+                    Some(event) => inner.emit(event),
+                    None => self.malformed(inner, method, &session),
                 }
                 return;
             }
             "item/reasoning/summaryTextDelta" => {
-                if let Some(event) = text_delta(&key, params, TextKind::Reasoning) {
-                    inner.emit(event);
+                match text_delta(&key, params, TextKind::Reasoning) {
+                    Some(event) => inner.emit(event),
+                    None => self.malformed(inner, method, &session),
                 }
                 return;
             }
             "item/mcpToolCall/progress" => {
-                if let Some(event) = tool_update(&key, params, |target| {
+                let event = tool_update(&key, params, |target| {
                     let message = items::bounded(string(params, "message")?.to_owned());
                     Some(ConversationChange::ToolProgress {
                         title: None,
@@ -523,25 +554,32 @@ impl Shared {
                         ),
                         changes: Vec::new(),
                     })
-                }) {
-                    inner.emit(event);
+                });
+                match event {
+                    Some(event) => inner.emit(event),
+                    None => self.malformed(inner, method, &session),
                 }
                 return;
             }
             "item/commandExecution/outputDelta" => {
-                if let Some(event) = tool_update(&key, params, |target| {
+                let event = tool_update(&key, params, |target| {
                     Some(ConversationChange::ToolOutputDelta {
                         target,
                         delta: items::bounded(string(params, "delta")?.to_owned()),
                     })
-                }) {
-                    inner.emit(event);
+                });
+                match event {
+                    Some(event) => inner.emit(event),
+                    None => self.malformed(inner, method, &session),
                 }
                 return;
             }
-            "turn/plan/updated" => match plan(session, params) {
+            "turn/plan/updated" => match plan(session.clone(), params) {
                 Some(event) => event,
-                None => return,
+                None => {
+                    self.malformed(inner, method, &session);
+                    return;
+                }
             },
             "turn/diff/updated" => match (string(params, "turnId"), string(params, "diff")) {
                 (Some(turn), Some(diff)) => {
@@ -554,7 +592,10 @@ impl Shared {
                         diff: items::bounded(diff.to_owned()),
                     }
                 }
-                _ => return,
+                _ => {
+                    self.malformed(inner, method, &session);
+                    return;
+                }
             },
             "thread/goal/updated" => {
                 let Some(goal) = params
@@ -625,8 +666,11 @@ impl Shared {
                 let total = params
                     .pointer("/tokenUsage/total")
                     .and_then(|total| serde_json::from_value(total.clone()).ok());
-                if let Some(total) = total {
-                    inner.thread(session.as_str()).usage = Some(usage(total));
+                match total {
+                    Some(total) => {
+                        inner.thread(session.as_str()).usage = Some(usage(total));
+                    }
+                    None => self.malformed(inner, method, &session),
                 }
                 return;
             }

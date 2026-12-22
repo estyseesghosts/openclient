@@ -135,6 +135,8 @@ pub(crate) struct Inner {
     /// Paths of file changes in progress, for their approval prompts.
     pub changing: HashMap<(String, String, String), Vec<String>>,
     pub unknown_methods: HashSet<String>,
+    /// Known methods whose payload did not decode, reported once each.
+    pub malformed_methods: HashSet<String>,
     request_sequence: u64,
     events: Option<mpsc::Sender<EventResult>>,
     /// An event was dropped, so the supervisor must re-read.
