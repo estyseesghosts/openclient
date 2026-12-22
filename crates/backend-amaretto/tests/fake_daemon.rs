@@ -407,6 +407,8 @@ fn history_events() -> Vec<Event> {
                 call_id: "sc-1".to_owned(),
                 name: "read_file".to_owned(),
                 ui: ToolStartedUi {
+                    subject: None,
+                    description: None,
                     title: "Read".to_owned(),
                     summary: "src/main.rs".to_owned(),
                 },
@@ -421,6 +423,8 @@ fn history_events() -> Vec<Event> {
                 call_id: "sc-2".to_owned(),
                 name: "edit_file".to_owned(),
                 ui: ToolStartedUi {
+                    subject: None,
+                    description: None,
                     title: "Edit".to_owned(),
                     summary: "src/lib.rs".to_owned(),
                 },

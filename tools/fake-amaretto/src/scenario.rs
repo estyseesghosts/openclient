@@ -594,6 +594,8 @@ pub fn script_call_started_event(
             call_id: call_id.to_owned(),
             name: name.to_owned(),
             ui: amaretto_proto::events::ToolStartedUi {
+                subject: None,
+                description: None,
                 title: name.to_owned(),
                 summary: summary.to_owned(),
             },

@@ -189,11 +189,10 @@ pub struct ExecuteChildren {
 /// Derives nested calls from execute metadata
 /// (`{toolCalls: [{tool, status, input?}], files?: [{file, status,
 /// patch?}]}`), in order. Rows that do not parse are skipped and
-/// noted, never invented. `files` never attaches to a child: the
-/// rows carry no call id, so no file can be matched to a call without
-/// guessing. The execute call itself carries every file as its own
-/// change (see `session_values::tool_changes`), and children stay
-/// positional rows with no invented patches.
+/// noted, never invented. A file entry carries no call id, but it names its
+/// path: it goes to the first completed edit or write of that path that has no
+/// change yet (see `attach_file_change`). The execute call itself also
+/// carries every file as its own change (see `session_values::tool_changes`).
 pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
     let not_applicable = |diagnostics: Vec<domain::Diagnostic>| ExecuteChildren {
         applicable: false,
@@ -306,9 +305,8 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
             });
         }
     }
-    // Files are validated, not attached: each entry that does not decode
-    // is noted, and every decodable entry reaches the execute call's own
-    // changes through `tool()`.
+    // Each entry that does not decode is noted. Every decodable entry also
+    // reaches the execute call's own changes through `tool()`.
     if let Some(files) = files_raw {
         let Some(entries) = files.as_array() else {
             note("execute-files", files);
@@ -323,8 +321,9 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
                 .get("file")
                 .and_then(Value::as_str)
                 .is_some_and(|file| !file.is_empty());
-            if !named || crate::session_values::file_change(entry).is_none() {
-                note("execute-files", entry);
+            match crate::session_values::file_change(entry).filter(|_| named) {
+                Some(change) => attach_file_change(&mut children, change),
+                None => note("execute-files", entry),
             }
         }
     }
@@ -333,6 +332,44 @@ pub fn execute_children(parent_id: &str, metadata: &Value) -> ExecuteChildren {
         children,
         diagnostics,
     }
+}
+
+/// Gives one reported file change to the edit that made it: the first
+/// completed edit or write of that path without a change. OpenCode reports one
+/// entry per completed edit, and entries for one path in call order. An entry
+/// no call matches stays on the execute call alone.
+fn attach_file_change(children: &mut [domain::ToolCall], change: domain::FileDiff) {
+    let made_it = |child: &&mut domain::ToolCall| {
+        let target = &child.input_target;
+        matches!(child.kind, domain::ToolKind::Edit | domain::ToolKind::Write)
+            && matches!(child.state, domain::ToolState::Completed { .. })
+            && child.changes.is_empty()
+            && [&target.path, &target.file_path, &target.file]
+                .into_iter()
+                .flatten()
+                .any(|path| names_file(path, &change.file))
+    };
+    if let Some(child) = children.iter_mut().find(made_it) {
+        child.changes.push(change);
+    }
+}
+
+/// Whether a call's `path` is the reported `file`. A call may name a file
+/// absolutely, from the home folder or with a leading `./`, where the report
+/// is relative to the session or the other way round.
+fn names_file(path: &str, file: &str) -> bool {
+    let is_tail = |whole: &str, tail: &str| {
+        whole == tail
+            || whole
+                .strip_suffix(tail)
+                .is_some_and(|head| head.ends_with('/'))
+    };
+    let plain = |text: &'_ str| -> String {
+        let text = text.strip_prefix("~/").unwrap_or(text);
+        text.strip_prefix("./").unwrap_or(text).to_owned()
+    };
+    let (path, file) = (plain(path), plain(file));
+    !path.is_empty() && (is_tail(&path, &file) || is_tail(&file, &path))
 }
 
 /// A delegate launch's typed launch facts. OpenCode reports a background
@@ -1774,8 +1811,11 @@ mod tests {
             matches!(&children[2].state, domain::ToolState::Error { error, .. }
             if error.message == "tool failed")
         );
-        // Children carry no file changes: the rows name no file identity.
-        assert!(children.iter().all(|child| child.changes.is_empty()));
+        // The edit gets the change that names its file; the entry no call
+        // matches stays on the execute call.
+        assert_eq!(children[1].changes.len(), 1);
+        assert_eq!(children[1].changes[0].patch, patch_lib);
+        assert!(children[0].changes.is_empty() && children[2].changes.is_empty());
         // Every reported file is a change on the execute call, in order.
         let patches: Vec<&str> = host
             .changes
@@ -1792,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn two_edits_to_one_file_stay_two_changes_on_the_execute_call() {
+    fn two_edits_to_one_file_each_get_their_own_change() {
         let first = "@@ -1 +1 @@\n-a\n+b\n";
         let second = "@@ -5 +5 @@\n-c\n+d\n";
         let raw = json!({
@@ -1835,7 +1875,33 @@ mod tests {
             (host.changes[2].additions, host.changes[2].deletions),
             (2, 1)
         );
-        assert!(host.children.iter().all(|child| child.changes.is_empty()));
+        let patches: Vec<&str> = host
+            .children
+            .iter()
+            .flat_map(|child| &child.changes)
+            .map(|change| change.patch.as_str())
+            .collect();
+        assert_eq!(patches, [first, second]);
+        assert!(host.children.iter().all(|child| child.changes.len() == 1));
+    }
+
+    #[test]
+    fn a_reported_file_matches_the_way_its_call_named_it() {
+        for (path, file) in [
+            ("src/a.rs", "src/a.rs"),
+            ("./src/a.rs", "src/a.rs"),
+            ("/home/me/work/src/a.rs", "src/a.rs"),
+            ("~/scratch/a.py", "/home/me/scratch/a.py"),
+        ] {
+            assert!(names_file(path, file), "{path} is {file}");
+        }
+        for (path, file) in [
+            ("src/aa.rs", "a.rs"),
+            ("src/b.rs", "src/a.rs"),
+            ("", "src/a.rs"),
+        ] {
+            assert!(!names_file(path, file), "{path} is not {file}");
+        }
     }
 
     #[test]

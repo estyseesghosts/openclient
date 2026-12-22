@@ -298,6 +298,8 @@ async fn streamed_amaretto_content_lands_in_transcript_and_live_status_clears_at
                 tool_call_id: "toolu_1".to_owned(),
                 name: "read_file".to_owned(),
                 ui: amaretto_proto::events::ToolStartedUi {
+                    subject: None,
+                    description: None,
                     title: "Read".to_owned(),
                     summary: "a.rs".to_owned(),
                 },

@@ -339,6 +339,8 @@ pub enum RowNode {
     Group(std::ops::Range<usize>),
     /// Consecutive delegate launches painted as one agent tree.
     Agents(std::ops::Range<usize>),
+    /// Consecutive edits painted as one tree, a branch for each changed file.
+    Edits(std::ops::Range<usize>),
 }
 
 impl PresentationRow {
@@ -401,8 +403,16 @@ pub fn row_nodes(children: &[ToolChild], detail: CallDetail) -> Vec<RowNode> {
             }
             continue;
         }
-        nodes.push(RowNode::Call(index));
-        index += 1;
+        let start = index;
+        while index < children.len() && is_shown_edit(&children[index]) {
+            index += 1;
+        }
+        if index - start > 1 {
+            nodes.push(RowNode::Edits(start..index));
+            continue;
+        }
+        nodes.push(RowNode::Call(start));
+        index = start + 1;
     }
     nodes
 }
@@ -433,6 +443,13 @@ fn is_foldable_call(child: &ToolChild) -> bool {
     child.status != ItemStatus::Failed
         && !is_delegate_launch(child)
         && ToolCategory::from(child.kind) != ToolCategory::Edit
+}
+
+/// Whether a call is an edit that did not fail. A failure keeps its own row.
+fn is_shown_edit(child: &ToolChild) -> bool {
+    child.status != ItemStatus::Failed
+        && !is_delegate_launch(child)
+        && ToolCategory::from(child.kind) == ToolCategory::Edit
 }
 
 fn is_delegate_launch(child: &ToolChild) -> bool {
@@ -1926,8 +1943,14 @@ mod tests {
 
                 let mut next = 0usize;
                 let mut after_group = false;
+                let mut after_edit = false;
                 for node in row_nodes(&children, call_detail(false)) {
+                    let edits = matches!(node, RowNode::Edits(_));
                     let (range, group) = match node {
+                        RowNode::Edits(range) => {
+                            assert!(range.len() > 1, "a lone edit is a call");
+                            (range, false)
+                        }
                         RowNode::Call(index) => (index..index + 1, false),
                         RowNode::Group(range) => (range, true),
                         RowNode::Agents(range) => {
@@ -1937,6 +1960,13 @@ mod tests {
                     };
                     assert_eq!(range.start, next, "length {length}, code {code}: a gap");
                     assert!(!(group && after_group), "neighbouring groups must merge");
+                    let shown_edit = |call: &ToolChild| {
+                        call.kind == ToolKind::Edit && call.status != ItemStatus::Failed
+                    };
+                    let edit = children[range.clone()].iter().all(shown_edit);
+                    assert!(edit || !edits, "only edits join an edit tree");
+                    assert!(!(edit && after_edit), "neighbouring edits must join");
+                    after_edit = edit;
                     for call in &children[range.clone()] {
                         let folds = matches!(call.kind, ToolKind::Read | ToolKind::Shell)
                             && call.status != ItemStatus::Failed;

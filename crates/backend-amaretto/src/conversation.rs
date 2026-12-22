@@ -395,8 +395,9 @@ fn object_data(pairs: Vec<(&str, DataValue)>) -> DataValue {
 /// Synthesises the minimal input a nested or started call can carry. The
 /// started summary is the call's subject (path, pattern or command by tool).
 ///
-/// Deficiency B3: amaretto sends no typed input for nested calls, so the
-/// subject is recovered from display text here. Edit diffs never come through
+/// Deficiency B3: amaretto sends no typed input for nested calls. A started
+/// call names its subject; for a result or an older session it is recovered
+/// from display text here. Edit diffs never come through
 /// this path; a result's `ui.diff` settles as typed `changes`. Remove this
 /// once nested calls carry typed input.
 fn synthesized_input(canonical: &str, summary: &str) -> DataValue {
@@ -422,6 +423,21 @@ fn synthesized_input(canonical: &str, summary: &str) -> DataValue {
         return DataValue::Object(BTreeMap::new());
     }
     object_data(vec![(key, DataValue::Text(summary.to_owned()))])
+}
+
+/// The input of a started nested call: its typed subject and description, or
+/// the subject read from its summary for a session logged before those fields.
+fn started_input(payload: &ScriptCallStartedPayload) -> DataValue {
+    let ui = &payload.ui;
+    let subject = ui.subject.as_deref().unwrap_or(&ui.summary);
+    let mut input = synthesized_input(&canonical_name(&payload.name), subject);
+    if let (DataValue::Object(fields), Some(description)) = (&mut input, &ui.description) {
+        fields.insert(
+            "description".to_owned(),
+            DataValue::Text(description.clone()),
+        );
+    }
+    input
 }
 
 fn entry(
@@ -716,10 +732,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
     );
     ToolCall {
         delegate: None,
-        input_target: harness_api::ToolInputTarget::from_input(&synthesized_input(
-            &canonical_name(&payload.name),
-            &payload.ui.summary,
-        )),
+        input_target: harness_api::ToolInputTarget::from_input(&started_input(payload)),
         title: Some(payload.ui.title.clone()).filter(|value| !value.is_empty()),
         summary: None,
         kind: tool_kind(&payload.name),
@@ -728,7 +741,7 @@ fn script_started_child(payload: &ScriptCallStartedPayload, synthetic: &str) -> 
         executed: true,
         state: ToolState::Running {
             output: None,
-            input: synthesized_input(&canonical_name(&payload.name), &payload.ui.summary),
+            input: started_input(payload),
             metadata,
         },
         time: ConversationTime::default(),
@@ -1422,7 +1435,7 @@ impl<'a> Projector<'a> {
                     self.diagnostic(event, "script-children-overflow", &synthetic);
                     return;
                 }
-                let input = synthesized_input(&canonical_name(&payload.name), &payload.ui.summary);
+                let input = started_input(&payload);
                 let metadata = tool_metadata(
                     &payload.name,
                     vec![
@@ -3625,6 +3638,8 @@ mod tests {
                 call_id: call_id.to_owned(),
                 name: name.to_owned(),
                 ui: amaretto_proto::events::ToolStartedUi {
+                    subject: None,
+                    description: None,
                     title: "Read".to_owned(),
                     summary: summary.to_owned(),
                 },
@@ -4373,6 +4388,8 @@ mod tests {
                 tool_call_id: "call_1".to_owned(),
                 name: "execute".to_owned(),
                 ui: amaretto_proto::events::ToolStartedUi {
+                    subject: None,
+                    description: None,
                     title: "Read".to_owned(),
                     summary: "a.rs".to_owned(),
                 },
@@ -4591,6 +4608,22 @@ mod tests {
             .and_then(|parent| parent.children.first())
             .expect("the script child is nested under its parent");
         assert_eq!(child.title.as_deref(), Some("Read"));
+    }
+
+    #[test]
+    fn a_nested_call_keeps_its_command_apart_from_its_description() {
+        let started = script_started(4, "c-1", "shell", "Listing the directory");
+        let mut payload = payload_of::<ScriptCallStartedPayload>(&started)
+            .expect("fixture is a script-call-started payload");
+        let old = script_started_child(&payload, "call_1/s-1/c-1").input_target;
+        assert_eq!(old.command.as_deref(), Some("Listing the directory"));
+        assert_eq!(old.description, None);
+
+        payload.ui.subject = Some("ls -la".to_owned());
+        payload.ui.description = Some("Listing the directory".to_owned());
+        let new = script_started_child(&payload, "call_1/s-1/c-1").input_target;
+        assert_eq!(new.command.as_deref(), Some("ls -la"));
+        assert_eq!(new.description.as_deref(), Some("Listing the directory"));
     }
 
     fn content_change(event: &ServerEvent) -> &ConversationChange {
@@ -5974,6 +6007,8 @@ mod identified_streaming_tests {
                     tool_call_id: "toolu_1".to_owned(),
                     name: "read_file".to_owned(),
                     ui: amaretto_proto::events::ToolStartedUi {
+                        subject: None,
+                        description: None,
                         title: "Read".to_owned(),
                         summary: "a.rs".to_owned(),
                     },
