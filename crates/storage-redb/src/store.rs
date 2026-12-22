@@ -146,6 +146,83 @@ fn removal(revision: u64) -> DraftRecord {
     }
 }
 
+/// State of an existing cache record under a key we are about to write.
+enum ExistingRecord<T> {
+    Absent,
+    Valid(T),
+    Undecodable,
+    Newer,
+}
+
+struct EvictionCandidate {
+    observed_ms: i64,
+    key: Vec<u8>,
+    raw: Vec<u8>,
+    record: Option<MessageRecord>,
+}
+
+/// Classifies an existing cache record without letting a damaged payload or a
+/// record from a newer build abort a whole cache operation.
+fn read_cache_record<T: serde::de::DeserializeOwned>(
+    table: &'static str,
+    supported: u16,
+    bytes: &[u8],
+) -> Result<ExistingRecord<T>, StorageError> {
+    match record::decode(table, supported, bytes) {
+        Ok(record) => Ok(ExistingRecord::Valid(record)),
+        Err(StorageError::NewerRecord { .. }) => Ok(ExistingRecord::Newer),
+        Err(StorageError::Decode(_)) | Err(StorageError::Corrupt { .. }) => {
+            Ok(ExistingRecord::Undecodable)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_message_index_entries(
+    index: &mut redb::Table<'_, &[u8], &[u8]>,
+    server: ServerId,
+    session: &SessionId,
+    message_id: &str,
+) -> Result<(), StorageError> {
+    let prefix = keys::message_prefix(server, session);
+    let mut stale = Vec::new();
+    for entry in index.range(prefix.as_slice()..)? {
+        let (key, _) = entry?;
+        if !key.value().starts_with(&prefix) {
+            break;
+        }
+        if keys::message_by_session_message_id(key.value(), prefix.len()) == Some(message_id) {
+            stale.push(key.value().to_vec());
+        }
+    }
+    for key in stale {
+        index.remove(key.as_slice())?;
+    }
+    Ok(())
+}
+
+fn remove_session_index_entries(
+    index: &mut redb::Table<'_, &[u8], &[u8]>,
+    server: ServerId,
+    session: &SessionId,
+) -> Result<(), StorageError> {
+    let prefix = keys::server_prefix(server);
+    let mut stale = Vec::new();
+    for entry in index.range(prefix.as_slice()..)? {
+        let (key, _) = entry?;
+        if !key.value().starts_with(&prefix) {
+            break;
+        }
+        if keys::session_by_project_session_id(key.value()) == Some(session.as_str()) {
+            stale.push(key.value().to_vec());
+        }
+    }
+    for key in stale {
+        index.remove(key.as_slice())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_key_component(field: &'static str, value: &str) -> Result<(), StorageError> {
     // Key components are length-prefixed with a u16, so a component over
     // u16::MAX bytes would saturate the prefix while the full text is still
@@ -799,7 +876,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Invalid`] if the project or location is not a valid key component, [`StorageError::Decode`] if the stored record cannot be decoded, and transaction, table, commit, or value errors if the write fails. A stale revision is not an error; it returns [`CachePut::Stale`].
+    /// Returns [`StorageError::Invalid`] if the project or location is not a valid key component, and transaction, table, commit, or value errors if the write fails. A stale revision or a newer-version cached summary that is left in place is not an error; both return [`CachePut::Stale`]. An undecodable cached summary is replaced by this write.
     pub fn upsert_session(
         &self,
         server: ServerId,
@@ -817,36 +894,46 @@ impl Store {
             // write transaction, so a concurrent writer in another process
             // cannot land a newer revision between the check and the write.
             let key = keys::session_record(server, &session);
-            let existing: Option<SessionRecord> = match records.get(key.as_slice())? {
-                Some(value) => Some(record::decode(
+            let existing = match records.get(key.as_slice())? {
+                Some(value) => read_cache_record::<SessionRecord>(
                     "session_records",
                     record::SESSION_VERSION,
                     value.value(),
-                )?),
-                None => None,
+                )?,
+                None => ExistingRecord::Absent,
             };
-            if existing
-                .as_ref()
-                .is_some_and(|existing| existing.revision > record.revision)
-            {
+            let stale = match &existing {
+                ExistingRecord::Newer => true,
+                ExistingRecord::Valid(existing) => existing.revision > record.revision,
+                ExistingRecord::Absent | ExistingRecord::Undecodable => false,
+            };
+            if stale {
                 CachePut::Stale
             } else {
-                if let Some(existing) = &existing {
-                    if existing.project_id != record.project_id
-                        || existing.location != record.location
-                        || existing.updated_ms != record.updated_ms
-                    {
-                        index.remove(
-                            keys::session_by_project(
-                                server,
-                                &existing.project_id,
-                                &existing.location,
-                                existing.updated_ms,
-                                &session,
-                            )
-                            .as_slice(),
-                        )?;
+                match &existing {
+                    ExistingRecord::Valid(existing) => {
+                        if existing.project_id != record.project_id
+                            || existing.location != record.location
+                            || existing.updated_ms != record.updated_ms
+                        {
+                            index.remove(
+                                keys::session_by_project(
+                                    server,
+                                    &existing.project_id,
+                                    &existing.location,
+                                    existing.updated_ms,
+                                    &session,
+                                )
+                                .as_slice(),
+                            )?;
+                        }
                     }
+                    ExistingRecord::Undecodable => {
+                        // The cached summary cannot be read, so its old index
+                        // entry cannot be named from the record.
+                        remove_session_index_entries(&mut index, server, &session)?;
+                    }
+                    ExistingRecord::Absent | ExistingRecord::Newer => {}
                 }
                 index.insert(
                     keys::session_by_project(
@@ -870,13 +957,14 @@ impl Store {
 
     /// Applies session and message records in one write transaction.
     ///
-    /// Stale records are skipped without touching their index entries. Invalid
-    /// input rejects the whole batch, so the transaction is not partially
-    /// applied.
+    /// Stale records are skipped without touching their index entries. An
+    /// undecodable cached record is replaced, and a record from a newer build
+    /// is skipped and left untouched. Invalid input rejects the whole batch,
+    /// so the transaction is not partially applied.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Invalid`] if a key component is invalid or a message does not belong to its stated session. Any such error rejects the whole batch. Storage and decoding errors also reject it, while stale records are reported as [`CachePut::Stale`] rather than as errors.
+    /// Returns [`StorageError::Invalid`] if a key component is invalid or a message does not belong to its stated session. Any such error rejects the whole batch. Storage errors also reject it, while stale and skipped records are reported as [`CachePut::Stale`] rather than as errors.
     pub fn commit_batch(&self, batch: &StoreBatch) -> Result<BatchOutcome, StorageError> {
         let transaction = self.db.begin_write()?;
         let mut session_outcomes = Vec::with_capacity(batch.sessions().len());
@@ -892,37 +980,45 @@ impl Store {
                 validate_key_component("location", &record.location)?;
                 let session = session_id(record)?;
                 let key = keys::session_record(*server, &session);
-                let existing: Option<SessionRecord> = match sessions.get(key.as_slice())? {
-                    Some(value) => Some(record::decode(
+                let existing = match sessions.get(key.as_slice())? {
+                    Some(value) => read_cache_record::<SessionRecord>(
                         "session_records",
                         record::SESSION_VERSION,
                         value.value(),
-                    )?),
-                    None => None,
+                    )?,
+                    None => ExistingRecord::Absent,
                 };
-                if existing
-                    .as_ref()
-                    .is_some_and(|existing| existing.revision > record.revision)
-                {
+                let stale = match &existing {
+                    ExistingRecord::Newer => true,
+                    ExistingRecord::Valid(existing) => existing.revision > record.revision,
+                    ExistingRecord::Absent | ExistingRecord::Undecodable => false,
+                };
+                if stale {
                     session_outcomes.push(CachePut::Stale);
                     continue;
                 }
-                if let Some(existing) = &existing {
-                    if existing.project_id != record.project_id
-                        || existing.location != record.location
-                        || existing.updated_ms != record.updated_ms
-                    {
-                        session_index.remove(
-                            keys::session_by_project(
-                                *server,
-                                &existing.project_id,
-                                &existing.location,
-                                existing.updated_ms,
-                                &session,
-                            )
-                            .as_slice(),
-                        )?;
+                match &existing {
+                    ExistingRecord::Valid(existing) => {
+                        if existing.project_id != record.project_id
+                            || existing.location != record.location
+                            || existing.updated_ms != record.updated_ms
+                        {
+                            session_index.remove(
+                                keys::session_by_project(
+                                    *server,
+                                    &existing.project_id,
+                                    &existing.location,
+                                    existing.updated_ms,
+                                    &session,
+                                )
+                                .as_slice(),
+                            )?;
+                        }
                     }
+                    ExistingRecord::Undecodable => {
+                        remove_session_index_entries(&mut session_index, *server, &session)?;
+                    }
+                    ExistingRecord::Absent | ExistingRecord::Newer => {}
                 }
                 session_index.insert(
                     keys::session_by_project(
@@ -949,33 +1045,46 @@ impl Store {
                     });
                 }
                 let key = keys::message_record(*server, session, &record.message_id);
-                let existing: Option<MessageRecord> = match messages.get(key.as_slice())? {
-                    Some(value) => Some(record::decode(
+                let existing = match messages.get(key.as_slice())? {
+                    Some(value) => read_cache_record::<MessageRecord>(
                         "message_records",
                         record::MESSAGE_VERSION,
                         value.value(),
-                    )?),
-                    None => None,
+                    )?,
+                    None => ExistingRecord::Absent,
                 };
-                if existing
-                    .as_ref()
-                    .is_some_and(|existing| existing.revision > record.revision)
-                {
+                let stale = match &existing {
+                    ExistingRecord::Newer => true,
+                    ExistingRecord::Valid(existing) => existing.revision > record.revision,
+                    ExistingRecord::Absent | ExistingRecord::Undecodable => false,
+                };
+                if stale {
                     message_outcomes.push(CachePut::Stale);
                     continue;
                 }
-                if let Some(existing) = &existing {
-                    if existing.order_ms != record.order_ms {
-                        message_index.remove(
-                            keys::message_by_session(
-                                *server,
-                                session,
-                                existing.order_ms,
-                                &existing.message_id,
-                            )
-                            .as_slice(),
+                match &existing {
+                    ExistingRecord::Valid(existing) => {
+                        if existing.order_ms != record.order_ms {
+                            message_index.remove(
+                                keys::message_by_session(
+                                    *server,
+                                    session,
+                                    existing.order_ms,
+                                    &existing.message_id,
+                                )
+                                .as_slice(),
+                            )?;
+                        }
+                    }
+                    ExistingRecord::Undecodable => {
+                        remove_message_index_entries(
+                            &mut message_index,
+                            *server,
+                            session,
+                            &record.message_id,
                         )?;
                     }
+                    ExistingRecord::Absent | ExistingRecord::Newer => {}
                 }
                 message_index.insert(
                     keys::message_by_session(*server, session, record.order_ms, &record.message_id)
@@ -1075,32 +1184,45 @@ impl Store {
             // As in upsert_session, the staleness read happens inside the
             // write transaction rather than before it.
             let key = keys::message_record(server, session, &record.message_id);
-            let existing: Option<MessageRecord> = match records.get(key.as_slice())? {
-                Some(value) => Some(record::decode(
+            let existing = match records.get(key.as_slice())? {
+                Some(value) => read_cache_record::<MessageRecord>(
                     "message_records",
                     record::MESSAGE_VERSION,
                     value.value(),
-                )?),
-                None => None,
+                )?,
+                None => ExistingRecord::Absent,
             };
-            if existing
-                .as_ref()
-                .is_some_and(|existing| existing.revision > record.revision)
-            {
+            let stale = match &existing {
+                ExistingRecord::Newer => true,
+                ExistingRecord::Valid(existing) => existing.revision > record.revision,
+                ExistingRecord::Absent | ExistingRecord::Undecodable => false,
+            };
+            if stale {
                 CachePut::Stale
             } else {
-                if let Some(existing) = &existing {
-                    if existing.order_ms != record.order_ms {
-                        index.remove(
-                            keys::message_by_session(
-                                server,
-                                session,
-                                existing.order_ms,
-                                &existing.message_id,
-                            )
-                            .as_slice(),
+                match &existing {
+                    ExistingRecord::Valid(existing) => {
+                        if existing.order_ms != record.order_ms {
+                            index.remove(
+                                keys::message_by_session(
+                                    server,
+                                    session,
+                                    existing.order_ms,
+                                    &existing.message_id,
+                                )
+                                .as_slice(),
+                            )?;
+                        }
+                    }
+                    ExistingRecord::Undecodable => {
+                        remove_message_index_entries(
+                            &mut index,
+                            server,
+                            session,
+                            &record.message_id,
                         )?;
                     }
+                    ExistingRecord::Absent | ExistingRecord::Newer => {}
                 }
                 index.insert(
                     keys::message_by_session(server, session, record.order_ms, &record.message_id)
@@ -1239,7 +1361,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::Corrupt`] if a cached message has an invalid session ID, and decoding or storage errors if the scan or eviction fails. Eviction commits in a single transaction, so an error leaves the cache unchanged.
+    /// Returns [`StorageError::Corrupt`] if a cached message has an invalid session ID, and storage errors if the scan or eviction fails. An undecodable cached message is evicted first, and a newer-version record is left in place. Eviction commits in a single transaction, so an error leaves the cache unchanged.
     pub fn enforce_cache_budget(&self, max_bytes: u64) -> Result<u64, StorageError> {
         let total = self.cache_bytes()?;
         if total <= max_bytes {
@@ -1251,13 +1373,40 @@ impl Store {
             let table = transaction.open_table(MESSAGE_RECORDS)?;
             for entry in table.iter()? {
                 let (key, value) = entry?;
-                let size = key.value().len() as u64 + value.value().len() as u64;
-                let record: MessageRecord =
-                    record::decode("message_records", record::MESSAGE_VERSION, value.value())?;
-                candidates.push((record.observed_ms, key.value().to_vec(), record, size));
+                let raw = value.value().to_vec();
+                match read_cache_record::<MessageRecord>(
+                    "message_records",
+                    record::MESSAGE_VERSION,
+                    &raw,
+                )? {
+                    // A record from a newer build may hold data this build
+                    // cannot understand, and the user may return to it. Leave
+                    // it in place; it still counts toward the total.
+                    ExistingRecord::Newer => continue,
+                    ExistingRecord::Valid(record) => {
+                        let observed_ms = record.observed_ms;
+                        candidates.push(EvictionCandidate {
+                            observed_ms,
+                            key: key.value().to_vec(),
+                            raw,
+                            record: Some(record),
+                        });
+                    }
+                    ExistingRecord::Undecodable => {
+                        // Cache payloads can be fetched again, so a record that
+                        // cannot be decoded is the first eviction candidate.
+                        candidates.push(EvictionCandidate {
+                            observed_ms: i64::MIN,
+                            key: key.value().to_vec(),
+                            raw,
+                            record: None,
+                        });
+                    }
+                    ExistingRecord::Absent => {}
+                }
             }
         }
-        candidates.sort_by_key(|(observed, ..)| *observed);
+        candidates.sort_by_key(|candidate| candidate.observed_ms);
 
         let transaction = self.db.begin_write()?;
         let total = {
@@ -1273,39 +1422,55 @@ impl Store {
                     .saturating_add(key.value().len() as u64)
                     .saturating_add(value.value().len() as u64);
             }
-            for (_, key, record, _scanned_size) in candidates {
+            for candidate in candidates {
                 if total <= max_bytes {
                     break;
                 }
-                let current = {
-                    let Some(value) = records.get(key.as_slice())? else {
+                let size = {
+                    let Some(value) = records.get(candidate.key.as_slice())? else {
                         continue;
                     };
-                    let size = key.len() as u64 + value.value().len() as u64;
-                    let current: MessageRecord =
-                        record::decode("message_records", record::MESSAGE_VERSION, value.value())?;
-                    (current, size)
-                };
-                let (current, size) = current;
-                if current != record {
-                    continue;
-                }
-                let session = SessionId::try_new(current.session_id.clone()).map_err(|_| {
-                    StorageError::Corrupt {
-                        table: "message_records",
-                        reason: "session id is not valid",
+                    if value.value() != candidate.raw.as_slice() {
+                        continue;
                     }
-                })?;
-                index.remove(
-                    keys::message_by_session(
-                        server_of_key(&key),
-                        &session,
-                        current.order_ms,
-                        &current.message_id,
-                    )
-                    .as_slice(),
-                )?;
-                records.remove(key.as_slice())?;
+                    candidate.key.len() as u64 + value.value().len() as u64
+                };
+                match candidate.record {
+                    Some(record) => {
+                        let session =
+                            SessionId::try_new(record.session_id.clone()).map_err(|_| {
+                                StorageError::Corrupt {
+                                    table: "message_records",
+                                    reason: "session id is not valid",
+                                }
+                            })?;
+                        index.remove(
+                            keys::message_by_session(
+                                server_of_key(&candidate.key),
+                                &session,
+                                record.order_ms,
+                                &record.message_id,
+                            )
+                            .as_slice(),
+                        )?;
+                    }
+                    None => {
+                        let (server, session, message_id) = keys::message_record_parts(
+                            &candidate.key,
+                        )
+                        .ok_or(StorageError::Corrupt {
+                            table: "message_records",
+                            reason: "key is not a valid message key",
+                        })?;
+                        remove_message_index_entries(
+                            &mut index,
+                            server,
+                            &session,
+                            &message_id,
+                        )?;
+                    }
+                }
+                records.remove(candidate.key.as_slice())?;
                 total = total.saturating_sub(size);
             }
             total

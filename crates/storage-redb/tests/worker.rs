@@ -62,6 +62,16 @@ fn message(revision: u64, order_ms: i64) -> MessageRecord {
     }
 }
 
+fn worker_raw_record_key(server: ServerId, components: &[&str]) -> Vec<u8> {
+    let mut key = server.as_uuid().as_bytes().to_vec();
+    for component in components {
+        let length = u16::try_from(component.len()).expect("component fits");
+        key.extend_from_slice(&length.to_be_bytes());
+        key.extend_from_slice(component.as_bytes());
+    }
+    key
+}
+
 fn config() -> StorageConfig {
     StorageConfig {
         queue_capacity: 256,
@@ -817,6 +827,67 @@ async fn invalid_cache_records_are_rejected_at_enqueue_and_do_not_block_critical
     assert_eq!(outcome, storage_redb::CachePut::Written);
 
     worker.shutdown().await.expect("shutdown should succeed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupt_cached_message_does_not_block_a_worker_batch() {
+    const MESSAGES: redb::TableDefinition<'_, &[u8], &[u8]> =
+        redb::TableDefinition::new("message_records");
+    let db = TestDb::new();
+    let server = ServerId::new();
+    let session = session_id("ses_1");
+    {
+        let store = Store::open(db.path()).expect("open");
+        store
+            .put_message(server, &session, &message(1, 10))
+            .expect("put");
+    }
+    let key = worker_raw_record_key(server, &[session.as_str(), "msg_1"]);
+    {
+        let raw = redb::Database::open(db.path()).expect("raw open");
+        let transaction = raw.begin_write().expect("write");
+        {
+            let mut table = transaction.open_table(MESSAGES).expect("table");
+            table
+                .insert(key.as_slice(), [0_u8, 1, b'{'].as_slice())
+                .expect("corrupt");
+        }
+        transaction.commit().expect("commit");
+    }
+
+    let worker = StorageWorker::spawn(db.path(), config()).expect("worker should open");
+    let handle = worker.handle();
+    handle
+        .try_cache_message(server, session.clone(), message(2, 10))
+        .expect("replacement queued");
+    let mut good = message(1, 20);
+    good.message_id = "msg_2".into();
+    handle
+        .try_cache_message(server, session.clone(), good)
+        .expect("good message queued");
+    let stats = handle
+        .flush()
+        .await
+        .expect("a corrupt cached record must not wedge the batch");
+    assert_eq!(stats.messages_written, 2);
+    worker.shutdown().await.expect("shutdown");
+
+    let store = Store::open(db.path()).expect("reopen");
+    assert_eq!(
+        store
+            .message(server, &session, "msg_1")
+            .expect("read")
+            .expect("exists")
+            .revision,
+        2
+    );
+    assert_eq!(
+        store
+            .messages(server, &session)
+            .expect("scan")
+            .len(),
+        2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

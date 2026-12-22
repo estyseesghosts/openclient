@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use identity::ServerId;
 use identity::SessionId;
+use redb::ReadableDatabase;
+use redb::ReadableTable;
 use identity::SessionKey;
 use serde_json::json;
 use storage_redb::CachePut;
@@ -21,6 +23,7 @@ use storage_redb::ServerProfile;
 use storage_redb::SessionRecord;
 use storage_redb::StorageError;
 use storage_redb::Store;
+use storage_redb::StoreBatch;
 use storage_redb::SubmissionRecord;
 use storage_redb::ViewStateRecord;
 use uuid::Uuid;
@@ -158,14 +161,47 @@ fn message(id: &str, session_id: &str, order_ms: i64, revision: u64) -> MessageR
     }
 }
 
-fn message_record_key(server: ServerId, session: &SessionId, message_id: &str) -> Vec<u8> {
+const RAW_MESSAGE_RECORDS: redb::TableDefinition<'_, &[u8], &[u8]> =
+    redb::TableDefinition::new("message_records");
+const RAW_SESSION_RECORDS: redb::TableDefinition<'_, &[u8], &[u8]> =
+    redb::TableDefinition::new("session_records");
+const RAW_DRAFT_RECORDS: redb::TableDefinition<'_, &[u8], &[u8]> =
+    redb::TableDefinition::new("draft_records");
+
+fn raw_record_key(server: ServerId, components: &[&str]) -> Vec<u8> {
     let mut key = server.as_uuid().as_bytes().to_vec();
-    for component in [session.as_str(), message_id] {
+    for component in components {
         let length = u16::try_from(component.len()).expect("component fits");
         key.extend_from_slice(&length.to_be_bytes());
         key.extend_from_slice(component.as_bytes());
     }
     key
+}
+
+fn raw_overwrite(
+    db: &TestDb,
+    table: redb::TableDefinition<'_, &[u8], &[u8]>,
+    key: &[u8],
+    bytes: &[u8],
+) {
+    let raw = redb::Database::open(&db.path).expect("raw open");
+    let transaction = raw.begin_write().expect("write");
+    {
+        let mut table = transaction.open_table(table).expect("table");
+        table.insert(key, bytes).expect("insert");
+    }
+    transaction.commit().expect("commit");
+}
+
+fn raw_read(
+    db: &TestDb,
+    table: redb::TableDefinition<'_, &[u8], &[u8]>,
+    key: &[u8],
+) -> Option<Vec<u8>> {
+    let raw = redb::Database::open(&db.path).expect("raw open");
+    let transaction = raw.begin_read().expect("read");
+    let table = transaction.open_table(table).expect("table");
+    table.get(key).expect("get").map(|value| value.value().to_vec())
 }
 
 #[test]
@@ -696,8 +732,6 @@ fn latest_revision_is_monotonic_across_reopen_and_out_of_order_writes() {
 
 #[test]
 fn latest_revision_reads_only_revisions_and_skips_unreadable_cache_records() {
-    const MESSAGES: redb::TableDefinition<'_, &[u8], &[u8]> =
-        redb::TableDefinition::new("message_records");
     let db = TestDb::new();
     let server = ServerId::new();
     let session = session("ses_1");
@@ -708,22 +742,13 @@ fn latest_revision_reads_only_revisions_and_skips_unreadable_cache_records() {
             .expect("put");
     }
 
-    let raw = redb::Database::open(&db.path).expect("raw open");
-    let transaction = raw.begin_write().expect("write");
-    {
-        let mut table = transaction.open_table(MESSAGES).expect("table");
-        // A record with only a revision has no decodable message body.
-        let key = message_record_key(server, &session, "msg_revision_only");
-        let mut bytes = vec![0, 1];
-        bytes.extend_from_slice(br#"{"revision":9}"#);
-        table.insert(key.as_slice(), bytes.as_slice()).expect("insert");
-        let key = message_record_key(server, &session, "msg_corrupt");
-        table
-            .insert(key.as_slice(), [0_u8, 1, b'{'].as_slice())
-            .expect("insert");
-    }
-    transaction.commit().expect("commit");
-    drop(raw);
+    // A record with only a revision has no decodable message body.
+    let key = raw_record_key(server, &[session.as_str(), "msg_revision_only"]);
+    let mut bytes = vec![0, 1];
+    bytes.extend_from_slice(br#"{"revision":9}"#);
+    raw_overwrite(&db, RAW_MESSAGE_RECORDS, &key, &bytes);
+    let key = raw_record_key(server, &[session.as_str(), "msg_corrupt"]);
+    raw_overwrite(&db, RAW_MESSAGE_RECORDS, &key, &[0_u8, 1, b'{']);
 
     let store = db.open();
     assert_eq!(
@@ -736,6 +761,257 @@ fn latest_revision_reads_only_revisions_and_skips_unreadable_cache_records() {
     assert!(
         store.message(server, &session, "msg_revision_only").is_err(),
         "the body really was not a complete message record"
+    );
+}
+
+#[test]
+fn a_corrupt_cached_message_does_not_block_the_rest_of_a_batch() {
+    let db = TestDb::new();
+    let server = ServerId::new();
+    let session = session("ses_1");
+    {
+        let store = db.open();
+        store
+            .put_message(server, &session, &message("msg_bad", "ses_1", 10, 1))
+            .expect("put");
+    }
+    let bad_key = raw_record_key(server, &[session.as_str(), "msg_bad"]);
+    raw_overwrite(&db, RAW_MESSAGE_RECORDS, &bad_key, &[0_u8, 1, b'{']);
+
+    let store = db.open();
+    let mut batch = StoreBatch::new();
+    batch.push_message(server, session.clone(), message("msg_bad", "ses_1", 10, 2));
+    batch.push_message(
+        server,
+        session.clone(),
+        message("msg_good_1", "ses_1", 20, 1),
+    );
+    batch.push_message(
+        server,
+        session.clone(),
+        message("msg_good_2", "ses_1", 30, 1),
+    );
+    let outcome = store
+        .commit_batch(&batch)
+        .expect("a corrupt cached record must not fail the batch");
+    assert_eq!(outcome.written(), 3);
+    assert_eq!(
+        store
+            .message(server, &session, "msg_good_1")
+            .expect("good message reads")
+            .expect("good message exists")
+            .revision,
+        1
+    );
+    assert_eq!(
+        store
+            .message(server, &session, "msg_good_2")
+            .expect("good message reads")
+            .expect("good message exists")
+            .revision,
+        1
+    );
+    assert_eq!(
+        store
+            .message(server, &session, "msg_bad")
+            .expect("replacement reads")
+            .expect("replacement exists")
+            .revision,
+        2
+    );
+    assert_eq!(
+        store
+            .messages(server, &session)
+            .expect("all cached messages are readable again")
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn a_corrupt_cached_session_does_not_block_the_rest_of_a_batch() {
+    let db = TestDb::new();
+    let server = ServerId::new();
+    let bad = session("ses_bad");
+    {
+        let store = db.open();
+        store
+            .upsert_session(
+                server,
+                &session_record("ses_bad", "prj_a", "/srv/repo", 1),
+            )
+            .expect("put");
+    }
+    let bad_key = raw_record_key(server, &[bad.as_str()]);
+    raw_overwrite(&db, RAW_SESSION_RECORDS, &bad_key, &[0_u8, 1, b'{']);
+
+    let store = db.open();
+    let mut batch = StoreBatch::new();
+    batch.push_session(
+        server,
+        session_record("ses_bad", "prj_a", "/srv/repo", 2),
+    );
+    batch.push_session(
+        server,
+        session_record("ses_good", "prj_a", "/srv/repo", 1),
+    );
+    let outcome = store
+        .commit_batch(&batch)
+        .expect("a corrupt cached session must not fail the batch");
+    assert_eq!(outcome.written(), 2);
+    assert_eq!(
+        store
+            .session(server, &bad)
+            .expect("replacement reads")
+            .expect("replacement exists")
+            .revision,
+        2
+    );
+    assert_eq!(
+        store
+            .session(server, &session("ses_good"))
+            .expect("good session reads")
+            .expect("good session exists")
+            .revision,
+        1
+    );
+    assert_eq!(
+        store
+            .sessions_in_project(server, "prj_a", "/srv/repo")
+            .expect("index scan")
+            .len(),
+        2,
+        "the corrupt record's old index entry must not duplicate the session"
+    );
+}
+
+#[test]
+fn cache_eviction_still_runs_with_a_corrupt_record_present() {
+    let db = TestDb::new();
+    let server = ServerId::new();
+    let session = session("ses_1");
+    {
+        let store = db.open();
+        for (index, observed) in [1_i64, 2, 3].into_iter().enumerate() {
+            let record = MessageRecord {
+                payload: json!({"text": "x".repeat(1024)}),
+                observed_ms: observed,
+                ..message(&format!("msg_{index}"), "ses_1", observed, 1)
+            };
+            store.put_message(server, &session, &record).expect("put");
+        }
+    }
+    let corrupt_key = raw_record_key(server, &[session.as_str(), "msg_corrupt"]);
+    raw_overwrite(&db, RAW_MESSAGE_RECORDS, &corrupt_key, &[0_u8, 1, b'{']);
+
+    let store = db.open();
+    let full = store.cache_bytes().expect("bytes");
+    let remaining = store
+        .enforce_cache_budget(full / 2)
+        .expect("eviction must not abort on a corrupt record");
+    assert!(remaining <= full / 2);
+    let messages = store.messages(server, &session).expect("list");
+    assert!(messages.iter().all(|record| record.message_id != "msg_0"));
+    assert!(messages.iter().any(|record| record.message_id == "msg_2"));
+    drop(store);
+    assert!(
+        raw_read(&db, RAW_MESSAGE_RECORDS, &corrupt_key).is_none(),
+        "the undecodable cache record is removable"
+    );
+}
+
+#[test]
+fn newer_version_cache_records_are_skipped_and_left_in_place() {
+    let db = TestDb::new();
+    let server = ServerId::new();
+    let session = session("ses_1");
+    {
+        let store = db.open();
+        store
+            .put_message(server, &session, &message("msg_future", "ses_1", 10, 1))
+            .expect("put");
+        store
+            .upsert_session(
+                server,
+                &session_record("ses_future", "prj_a", "/srv/repo", 1),
+            )
+            .expect("put");
+    }
+    let message_key = raw_record_key(server, &[session.as_str(), "msg_future"]);
+    let mut message_bytes = vec![0_u8, 2];
+    message_bytes.extend_from_slice(br#"{"revision":999,"payload":"from a newer build"}"#);
+    raw_overwrite(&db, RAW_MESSAGE_RECORDS, &message_key, &message_bytes);
+    let future_session = SessionId::try_new("ses_future").expect("session id");
+    let session_key = raw_record_key(server, &[future_session.as_str()]);
+    let mut session_bytes = vec![0_u8, 2];
+    session_bytes.extend_from_slice(br#"{"future":"session"}"#);
+    raw_overwrite(&db, RAW_SESSION_RECORDS, &session_key, &session_bytes);
+
+    let store = db.open();
+    let mut batch = StoreBatch::new();
+    batch.push_message(server, session.clone(), message("msg_future", "ses_1", 10, 5));
+    batch.push_message(server, session.clone(), message("msg_good", "ses_1", 20, 1));
+    batch.push_session(
+        server,
+        session_record("ses_future", "prj_b", "/srv/other", 5),
+    );
+    batch.push_session(
+        server,
+        session_record("ses_good", "prj_a", "/srv/repo", 1),
+    );
+    let outcome = store
+        .commit_batch(&batch)
+        .expect("newer records are skipped, not fatal");
+    assert_eq!(outcome.stale(), 2);
+    assert_eq!(outcome.written(), 2);
+    assert_eq!(
+        store
+            .latest_message_revision(server, &session)
+            .expect("latest"),
+        1,
+        "a newer-version record does not contribute a guessable revision"
+    );
+    let _ = store.enforce_cache_budget(0).expect("eviction");
+    drop(store);
+    assert_eq!(
+        raw_read(&db, RAW_MESSAGE_RECORDS, &message_key),
+        Some(message_bytes),
+        "a newer-version message record is left byte for byte"
+    );
+    assert_eq!(
+        raw_read(&db, RAW_SESSION_RECORDS, &session_key),
+        Some(session_bytes),
+        "a newer-version session record is left byte for byte"
+    );
+}
+
+#[test]
+fn a_corrupt_draft_is_not_deleted_or_overwritten_by_cache_work() {
+    let db = TestDb::new();
+    let server = ServerId::new();
+    {
+        let store = db.open();
+        store
+            .put_draft(server, "ses_1", &unsent("keep me", 1))
+            .expect("draft");
+    }
+    let draft_key = raw_record_key(server, &["ses_1"]);
+    let corrupt = vec![0_u8, 2, b'{'];
+    raw_overwrite(&db, RAW_DRAFT_RECORDS, &draft_key, &corrupt);
+
+    let store = db.open();
+    assert!(
+        store.put_draft(server, "ses_1", &unsent("replace", 2)).is_err(),
+        "a corrupt draft must not be overwritten as if it were cache"
+    );
+    assert!(store.draft(server, "ses_1").is_err());
+    store.clear_cache().expect("clear cache");
+    store.enforce_cache_budget(0).expect("eviction");
+    drop(store);
+    assert_eq!(
+        raw_read(&db, RAW_DRAFT_RECORDS, &draft_key),
+        Some(corrupt),
+        "the local-only draft is untouched by cache recovery"
     );
 }
 

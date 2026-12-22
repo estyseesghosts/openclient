@@ -18,8 +18,48 @@ use identity::SessionId;
 /// Longest identifier or location this client accepts.
 const MAX_COMPONENT_BYTES: usize = 65_535;
 
-fn server_prefix(server: ServerId) -> Vec<u8> {
+pub(crate) fn server_prefix(server: ServerId) -> Vec<u8> {
     server.as_uuid().as_bytes().to_vec()
+}
+
+/// Reads the session identifier from a session-by-project index key.
+///
+/// A corrupt session payload still has to find the index entries that name it,
+/// and the record no longer carries the project, location or update time.
+pub(crate) fn session_by_project_session_id(key: &[u8]) -> Option<&str> {
+    let rest = key.get(16..)?;
+    let (_, rest) = split_component(rest)?;
+    let (_, rest) = split_component(rest)?;
+    let rest = rest.get(8..)?;
+    let (session, rest) = split_component(rest)?;
+    rest.is_empty().then_some(session)
+}
+
+/// Reads the message identifier from a message-by-session index key.
+pub(crate) fn message_by_session_message_id(key: &[u8], prefix_len: usize) -> Option<&str> {
+    let rest = key.get(prefix_len + 8..)?;
+    let (message_id, rest) = split_component(rest)?;
+    rest.is_empty().then_some(message_id)
+}
+
+/// Splits a message record key into its server, session and message id.
+pub(crate) fn message_record_parts(key: &[u8]) -> Option<(ServerId, SessionId, String)> {
+    let server_bytes: [u8; 16] = key.get(..16)?.try_into().ok()?;
+    let server = ServerId::from_uuid(uuid::Uuid::from_bytes(server_bytes));
+    let (session, rest) = split_component(key.get(16..)?)?;
+    let (message_id, rest) = split_component(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((server, SessionId::try_new(session).ok()?, message_id.to_owned()))
+}
+
+fn split_component(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let header = bytes.get(..2)?;
+    let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
+    let body = bytes.get(2..2 + length)?;
+    let rest = bytes.get(2 + length..)?;
+    std::str::from_utf8(body).ok().map(|value| (value, rest))
 }
 
 fn push_component(buffer: &mut Vec<u8>, value: &str) {
