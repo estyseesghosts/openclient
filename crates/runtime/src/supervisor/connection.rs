@@ -44,6 +44,11 @@ impl Actor {
         self.publish();
         self.abort_pump();
         self.abort_requests(AbortScope::KeepDurable);
+        // Poll cursors and in-flight markers belong to the replaced connection;
+        // leaving them would skip every later poll for a still-running shell.
+        self.shell.polls.clear();
+        self.shell.in_flight.clear();
+        self.shell.watch.clear();
         self.interactions
             .store
             .mark_epoch_stale(self.connection.epoch);

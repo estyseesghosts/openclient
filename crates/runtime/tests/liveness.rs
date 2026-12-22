@@ -738,3 +738,64 @@ async fn a_reconnect_settles_a_cancelled_request_with_connection_changed() {
     .await;
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn shell_output_continues_after_replace_connection() {
+    let shared = Arc::new(TestShared {
+        hang_shell_output: AtomicBool::new(true),
+        sessions: vec![("ses_a".into(), "/work/a".into())],
+        shell_session: Some("ses_a".into()),
+        ..TestShared::default()
+    });
+    shared
+        .shell_text
+        .lock()
+        .expect("shell text")
+        .insert(2, "after-reconnect\n".into());
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&shared, server, &a));
+    let mut updates = handle.subscribe();
+    wait_ready(&mut updates).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while shared.shell_calls(1) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the running shell was never polled on the first connection"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    shared.hang_shell_output.store(false, Ordering::SeqCst);
+    handle
+        .replace_connection(runtime::ConnectionSpec {
+            connector: Arc::new(TestConnector {
+                shared: Arc::clone(&shared),
+            }),
+        })
+        .await
+        .expect("replace connection accepted");
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(5),
+        |snapshot: &Arc<ServerSnapshot>| {
+            snapshot
+                .shell_outputs
+                .iter()
+                .any(|view| view.tail.contains("after-reconnect"))
+        },
+        |snapshot| {
+            format!(
+                "shell output never continued after replace: {:?}",
+                snapshot.shell_outputs
+            )
+        },
+    )
+    .await;
+    assert!(
+        shared.shell_calls(2) > 0,
+        "the replacement connection was never polled for the shell"
+    );
+    handle.shutdown().await;
+}
