@@ -494,6 +494,8 @@ pub fn user_message_event(seq: i64, text: &str) -> Event {
             text: text.to_owned(),
         }],
         steer: false,
+        from_session: None,
+        hop: None,
     };
     event(seq, amaretto_proto::events::USER_MESSAGE, payload)
 }

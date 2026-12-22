@@ -282,6 +282,8 @@ fn user_event(seq: i64, text: &str) -> Event {
                 text: text.to_owned(),
             }],
             steer: false,
+            from_session: None,
+            hop: None,
         },
     )
 }

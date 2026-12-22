@@ -72,6 +72,8 @@ fn user_payload(text: &str) -> serde_json::Value {
             text: text.to_owned(),
         }],
         steer: false,
+        from_session: None,
+        hop: None,
     })
     .expect("user payload")
 }

@@ -3841,6 +3841,8 @@ mod tests {
                         text: text.to_owned(),
                     }],
                     steer: false,
+                    from_session: None,
+                    hop: None,
                 },
             )
         };
@@ -4860,6 +4862,8 @@ mod tests {
                     text: "hi".to_owned(),
                 }],
                 steer: false,
+                from_session: None,
+                hop: None,
             },
         );
         let records = decode_events(&key, &[wake.clone(), user.clone()]);
@@ -5096,6 +5100,8 @@ mod tests {
                         text: text.to_owned(),
                     }],
                     steer: false,
+                    from_session: None,
+                    hop: None,
                 },
             )
         };

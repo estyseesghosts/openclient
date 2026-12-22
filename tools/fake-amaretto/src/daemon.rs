@@ -2002,6 +2002,8 @@ fn handle_input(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text: 
                     text: text.to_owned(),
                 }],
                 steer,
+                from_session: None,
+                hop: None,
             }),
         ));
         events.push(commit_event(
