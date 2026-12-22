@@ -166,6 +166,74 @@ async fn a_daemon_socket_drop_goes_offline_within_two_seconds_and_reconnects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_logged_while_disconnected_appear_exactly_once_after_reconnect() {
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(session_meta(PARENT))
+            .event(user_message_event(1, "hello"))
+            .event(assistant_message_event(2, "answer"))
+            .event(turn_ended_event(3, "t-0", "end_turn")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let server = ServerId::new();
+    let session = key(server);
+    let handle = runtime::spawn(config(
+        Arc::new(AmarettoConnector::new(daemon.socket_path().to_path_buf())),
+        server,
+        session,
+    ));
+    let mut updates = handle.subscribe();
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "answer")
+    })
+    .await;
+
+    daemon.drop_client_connections();
+    wait::wait_watch(
+        &mut updates,
+        Duration::from_secs(2),
+        |snapshot| snapshot.status == ConnectionStatus::Offline,
+        |snapshot| {
+            format!(
+                "expected offline within 2 seconds: status={:?} error={:?}",
+                snapshot.status, snapshot.last_error
+            )
+        },
+    )
+    .await;
+    let event = assistant_message_event(0, "while away");
+    daemon
+        .append_event(PARENT, &event.kind, event.payload)
+        .expect("append event while disconnected");
+
+    let snapshot = wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "while away")
+    })
+    .await;
+    let active = snapshot.active.as_ref().expect("active conversation");
+    let away = active
+        .items
+        .iter()
+        .filter(|item| item.body == "while away")
+        .count();
+    let answer = active
+        .items
+        .iter()
+        .filter(|item| item.body == "answer")
+        .count();
+    assert_eq!(away, 1, "an event logged while away appears exactly once");
+    assert_eq!(
+        answer, 1,
+        "prior history is not duplicated by the reconnect"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_daemon_that_stays_down_does_not_cause_a_tight_reconnect_loop() {
     let scenario = Scenario::default().with_session(SessionScenario::new(session_meta(PARENT)));
     let daemon = FakeDaemon::start(scenario).await.expect("bind fake");

@@ -198,9 +198,20 @@ pub(crate) struct SharedState {
     order: VecDeque<String>,
     /// Why the reader stopped, when it stopped on a bad frame.
     terminal_error: Option<BackendError>,
+    /// Highest committed seq seen per session, shared with the
+    /// connector so it survives a reconnect that builds a fresh
+    /// connection from the same connector.
+    seen_seqs: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl SharedState {
+    pub(crate) fn with_seen(seen_seqs: Arc<Mutex<HashMap<String, i64>>>) -> Self {
+        Self {
+            seen_seqs,
+            ..Self::default()
+        }
+    }
+
     fn cache_for(&mut self, sid: &str) -> &mut SessionCache {
         if !self.sessions.contains_key(sid) {
             self.order.push_back(sid.to_owned());
@@ -362,6 +373,49 @@ fn send_notification(
     }
 }
 
+/// Records the highest committed seq seen for one session. `reset`
+/// replaces the remembered value instead of taking the maximum, for
+/// an attach that proved the log was replaced by a shorter one.
+fn record_seen(seen_seqs: &Arc<Mutex<HashMap<String, i64>>>, sid: &str, seq: i64, reset: bool) {
+    let Ok(mut seen) = seen_seqs.lock() else {
+        return;
+    };
+    if reset {
+        seen.insert(sid.to_owned(), seq);
+    } else {
+        seen.entry(sid.to_owned())
+            .and_modify(|current| *current = (*current).max(seq))
+            .or_insert(seq);
+    }
+}
+
+/// Whether an attach reply leaves committed events after `previous`
+/// unseen. A lower reported `last_seq` than the one already held is a
+/// different log; a higher one needs the replayed range to start at
+/// the next seq and reach the reported last seq.
+fn attach_missed_events(previous: Option<i64>, attach: &SessionAttachRes) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let current = attach.session.last_seq;
+    if current < previous {
+        return true;
+    }
+    if current == previous {
+        return false;
+    }
+    let Some(first) = attach.events.iter().map(|event| event.seq).min() else {
+        return true;
+    };
+    let last = attach
+        .events
+        .iter()
+        .map(|event| event.seq)
+        .max()
+        .unwrap_or(current);
+    first > previous + 1 || last < current
+}
+
 /// Bounds daemon-supplied text before it reaches an error message.
 fn bounded(text: &str) -> String {
     let mut end = text.len().min(512);
@@ -469,12 +523,16 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) -> bool {
                 &frame.sid,
                 serde_json::from_value::<EventNotif>(frame.body.clone()),
             ) {
+                let seen_seqs = Arc::clone(&state.seen_seqs);
                 let cache = state.cache_for(sid);
                 cache.last_seq = Some(
                     cache
                         .last_seq
                         .map_or(notif.event.seq, |seen| seen.max(notif.event.seq)),
                 );
+                if let Some(seq) = cache.last_seq {
+                    record_seen(&seen_seqs, sid, seq, false);
+                }
                 note_unknown(cache, &notif.event.kind);
                 amaretto_proto::live::on_event(&mut cache.live, &notif.event);
                 bound_live(&mut cache.live);
@@ -570,6 +628,7 @@ fn update_shared(shared: &Arc<Mutex<SharedState>>, frame: &Envelope) -> bool {
 
 impl Transport {
     /// Splits the post-hello stream and spawns the reader and writer.
+    #[cfg(test)]
     pub(crate) fn spawn(stream: UnixStream) -> Self {
         Self::spawn_with_shared(stream, Arc::new(Mutex::new(SharedState::default())))
     }
@@ -960,15 +1019,54 @@ impl Transport {
     }
 
     /// Records an attach snapshot as the cache for its session.
+    /// Returns whether the reply proved events were missed, which
+    /// asks the runtime to re-read the session's history.
     pub(crate) fn note_attach(
         &self,
         sid: &str,
         attach: &SessionAttachRes,
-    ) -> Result<(), BackendError> {
+    ) -> Result<bool, BackendError> {
+        self.note_attach_with(sid, attach, false)
+    }
+
+    /// Like [`Self::note_attach`], for a re-attach after this
+    /// transport generation replaced a dropped one: the seq held by
+    /// the inherited cache is compared even though it is present.
+    pub(crate) fn note_reattach(
+        &self,
+        sid: &str,
+        attach: &SessionAttachRes,
+    ) -> Result<bool, BackendError> {
+        self.note_attach_with(sid, attach, true)
+    }
+
+    fn note_attach_with(
+        &self,
+        sid: &str,
+        attach: &SessionAttachRes,
+        reattach: bool,
+    ) -> Result<bool, BackendError> {
         let Ok(mut state) = self.shared.lock() else {
             self.mark_closed();
             return Err(shared_poison());
         };
+        let seen_seqs = Arc::clone(&state.seen_seqs);
+        let previous_cache = state.sessions.get(sid).and_then(|cache| cache.last_seq);
+        let previous_shared = seen_seqs
+            .lock()
+            .ok()
+            .and_then(|seen| seen.get(sid).copied());
+        // A fresh connection compares its first attach against the
+        // connector's memory of the previous connection; an existing
+        // connection compares only an explicit re-attach, so a live
+        // frame racing an ordinary attach cannot look like a log swap.
+        let previous = if reattach || previous_cache.is_none() {
+            previous_cache.or(previous_shared)
+        } else {
+            None
+        };
+        let needs_reload = attach_missed_events(previous, attach);
+        let reset = previous.is_some_and(|seen| attach.session.last_seq < seen);
         let cache = state.cache_for(sid);
         cache.meta = Some(attach.session.clone());
         let mut live = attach.live.clone();
@@ -981,7 +1079,13 @@ impl Transport {
             .max()
             .unwrap_or(attach.session.last_seq);
         let seen = attach.session.last_seq.max(attach_seq);
-        cache.last_seq = Some(cache.last_seq.map_or(seen, |prev| prev.max(seen)));
+        let next_seq = if reset {
+            attach.session.last_seq
+        } else {
+            cache.last_seq.map_or(seen, |prev| prev.max(seen))
+        };
+        cache.last_seq = Some(next_seq);
+        record_seen(&seen_seqs, sid, next_seq, reset);
         for event in &attach.events {
             note_unknown(cache, &event.kind);
         }
@@ -989,7 +1093,7 @@ impl Transport {
         cache.state = Some(attach.state);
         cache.status = attach.status.clone();
         cache.commands = Some(attach.commands.clone());
-        Ok(())
+        Ok(needs_reload)
     }
 
     /// The cached snapshot for one session, when any frame named it.

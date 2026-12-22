@@ -123,6 +123,7 @@ use crate::conversation;
 use crate::conversation::LiveTranslator;
 use crate::interactions;
 use crate::transport::RawNotif;
+use crate::transport::SharedState;
 use crate::transport::Transport;
 
 /// Builds a ServerEvent through its validating constructor; a
@@ -224,12 +225,20 @@ const ADMITTED_KINDS: &[AttachmentKind] = &[
 #[derive(Debug, Default)]
 pub(crate) struct DeferredAgents {
     by_session: Mutex<HashMap<String, String>>,
+    /// Highest committed event seq seen per session, shared with
+    /// every connection this connector builds so a reconnect can
+    /// tell whether events landed while the client was disconnected.
+    seen_seqs: Arc<Mutex<HashMap<String, i64>>>,
     pub(crate) switch_lock: tokio::sync::Mutex<()>,
 }
 
 impl DeferredAgents {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn seen_seqs(&self) -> Arc<Mutex<HashMap<String, i64>>> {
+        Arc::clone(&self.seen_seqs)
     }
 
     /// Acquires the switch lock with the standard bound, so no
@@ -660,7 +669,10 @@ impl AmarettoConnection {
             let stream = stream.ok_or_else(|| {
                 BackendError::new(ErrorKind::Transport, "amaretto connection is closed")
             })?;
-            let transport = Transport::spawn(stream);
+            let shared = Arc::new(Mutex::new(SharedState::with_seen(
+                self.deferred_agents.seen_seqs(),
+            )));
+            let transport = Transport::spawn_with_shared(stream, shared);
             *slot = Some(transport.clone());
             Ok(transport)
         }
@@ -748,10 +760,12 @@ impl AmarettoConnection {
                 })?;
                 *version = daemon;
             }
-            let transport = match shared {
-                Some(shared) => Transport::spawn_with_shared(stream, shared),
-                None => Transport::spawn(stream),
-            };
+            let shared = shared.unwrap_or_else(|| {
+                Arc::new(Mutex::new(SharedState::with_seen(
+                    self.deferred_agents.seen_seqs(),
+                )))
+            });
+            let transport = Transport::spawn_with_shared(stream, shared);
             {
                 let mut slot = self.transport.lock().map_err(|_| {
                     BackendError::new(ErrorKind::Transport, "amaretto connection lock poisoned")
@@ -778,6 +792,7 @@ impl AmarettoConnection {
             // Eight in flight keeps the queue draining.
             let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(REATTACH_CONCURRENCY));
             let mut refused: Option<BackendError> = None;
+            let mut missed = false;
             let mut tasks = tokio::task::JoinSet::new();
             for sid in attached {
                 let transport = transport.clone();
@@ -812,11 +827,12 @@ impl AmarettoConnection {
             }
             while let Some(joined) = tasks.join_next().await {
                 match joined {
-                    Ok((sid, Ok(attach))) => {
-                        if let Err(error) = transport.note_attach(&sid, &attach) {
+                    Ok((sid, Ok(attach))) => match transport.note_reattach(&sid, &attach) {
+                        Ok(gap) => missed |= gap,
+                        Err(error) => {
                             refused.get_or_insert(error);
                         }
-                    }
+                    },
                     Ok((sid, Err(error)))
                         if error.kind == ErrorKind::NotFound || error.kind == ErrorKind::Busy =>
                     {
@@ -859,6 +875,9 @@ impl AmarettoConnection {
                 // Closing it makes the next call reconnect and retry.
                 transport.mark_closed();
                 return Err(error);
+            }
+            if missed {
+                self.queue_reload();
             }
             Ok(transport)
         }
@@ -921,7 +940,9 @@ impl AmarettoConnection {
         let attach: SessionAttachRes = transport
             .request_typed(amaretto_proto::client::SESSION_ATTACH, Some(sid), body)
             .await?;
-        transport.note_attach(sid, &attach)?;
+        if transport.note_attach(sid, &attach)? {
+            self.queue_reload();
+        }
         self.stream_seeds
             .lock()
             .map_err(|_| {
@@ -939,6 +960,25 @@ impl AmarettoConnection {
             .insert(sid.to_owned());
         self.note_attached_compaction_state(sid, attach.state.compacting);
         Ok(attach)
+    }
+
+    /// Queues a reload for the runtime after an attach reply showed
+    /// committed events the live stream did not deliver.
+    fn queue_reload(&self) {
+        let queued = match self.compaction_watch.lock() {
+            Ok(mut watch) => {
+                watch.attach_events.push_back(checked_server_event(
+                    None,
+                    ServerChange::Reload,
+                    None,
+                ));
+                true
+            }
+            Err(_) => false,
+        };
+        if queued {
+            self.compaction_notify.notify_one();
+        }
     }
 
     /// Surfaces the compacting flag from an attach reply on the event stream:
@@ -4416,6 +4456,153 @@ mod tests {
             "the new transport's event must reach the new source: {received:?}"
         );
         daemon.shutdown().await;
+    }
+
+    async fn wait_transport_closed(connection: &AmarettoConnection) {
+        for _ in 0..200 {
+            if connection.transport().expect("transport").is_closed() {
+                return;
+            }
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        panic!("transport never observed the closed socket");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reattach_with_nothing_missed_does_not_emit_a_reload() {
+        let session =
+            SessionScenario::new(session_meta(SID)).event(user_message_event(1, "before drop"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+        daemon.drop_client_connections();
+        wait_transport_closed(&connection).await;
+
+        // The replay window covers the one event logged while disconnected.
+        let event = user_message_event(2, "while away");
+        daemon
+            .append_event(SID, &event.kind, event.payload)
+            .expect("append");
+        connection
+            .list_sessions(&SessionFilter::default())
+            .await
+            .expect("reconnect through a request");
+        let mut source = connection.events().await.expect("events");
+        let quiet = tokio::time::timeout(StdDuration::from_millis(150), source.next()).await;
+        assert!(
+            quiet.is_err(),
+            "nothing was missed, so a reattach must not emit a reload: {quiet:?}"
+        );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reattach_whose_replay_window_has_a_gap_emits_a_reload() {
+        let session = SessionScenario::new(session_meta(SID))
+            .event(user_message_event(1, "one"))
+            .event(user_message_event(2, "two"))
+            .event(user_message_event(3, "three"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+        daemon.drop_client_connections();
+        wait_transport_closed(&connection).await;
+
+        // More than the attach replay window is logged while disconnected:
+        // the replay starts past seq 4, leaving a gap after the seen seq 3.
+        for seq in 4..=2_004 {
+            let event = user_message_event(seq, &format!("away {seq}"));
+            daemon
+                .append_event(SID, &event.kind, event.payload)
+                .expect("append");
+        }
+        connection
+            .list_sessions(&SessionFilter::default())
+            .await
+            .expect("reconnect through a request");
+        let mut source = connection.events().await.expect("events");
+        let event = tokio::time::timeout(StdDuration::from_secs(5), source.next())
+            .await
+            .expect("the gap must emit a reload promptly")
+            .expect("event stream ended")
+            .expect("event decoded");
+        assert_eq!(
+            event.change,
+            ServerChange::Reload,
+            "a missed replay range must make the runtime re-read history"
+        );
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reattach_to_a_lower_last_seq_emits_a_reload() {
+        let session = SessionScenario::new(session_meta(SID))
+            .event(user_message_event(1, "one"))
+            .event(user_message_event(2, "two"))
+            .event(user_message_event(3, "three"))
+            .event(user_message_event(4, "four"))
+            .event(user_message_event(5, "five"));
+        let daemon = FakeDaemon::start(Scenario::default().with_session(session))
+            .await
+            .expect("bind fake");
+        let socket = daemon.socket_path().to_path_buf();
+        let connection = connection_to(&daemon).await;
+        let key = SessionKey::new(
+            connection.server,
+            SessionId::try_new(SID).expect("valid sid"),
+        );
+        connection
+            .history(&key, &HistoryQuery::default())
+            .await
+            .expect("attach");
+        daemon.shutdown().await;
+        wait_transport_closed(&connection).await;
+
+        // A restarted daemon serves a different, shorter log for the id.
+        let replacement = FakeDaemon::bind(
+            socket,
+            Scenario::default().with_session(
+                SessionScenario::new(session_meta(SID))
+                    .event(user_message_event(1, "new one"))
+                    .event(user_message_event(2, "new two")),
+            ),
+        )
+        .await
+        .expect("bind replacement daemon");
+        connection
+            .list_sessions(&SessionFilter::default())
+            .await
+            .expect("reconnect through a request");
+        let mut source = connection.events().await.expect("events");
+        let event = tokio::time::timeout(StdDuration::from_secs(5), source.next())
+            .await
+            .expect("a lower last seq must emit a reload promptly")
+            .expect("event stream ended")
+            .expect("event decoded");
+        assert_eq!(
+            event.change,
+            ServerChange::Reload,
+            "a lower last seq means a different log and must reload"
+        );
+        replacement.shutdown().await;
     }
 
     async fn connection_to(daemon: &FakeDaemon) -> AmarettoConnection {
