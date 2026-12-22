@@ -1,9 +1,9 @@
 /// SHA-256 of the active `fixtures/opencode-v2/openapi.json` pin.
 pub const PINNED_OPENAPI_SHA256: &str =
-    "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797";
+    "b5b8e91eabc016033fc3b0f2af0117a833e4a12fa344f66005b13ff60ca8f52b";
 
 /// Exact byte length of the active pin, independently checked on fetch.
-pub const PINNED_OPENAPI_BYTES: usize = 1_029_544;
+pub const PINNED_OPENAPI_BYTES: usize = 1_135_695;
 
 /// SHA-256 of the retained v2.3.0 fixture (`openapi-v2.3.0.json`).
 pub const RETAINED_V230_SHA256: &str =
@@ -13,10 +13,10 @@ pub const RETAINED_V230_SHA256: &str =
 pub const PINNED_OPENAPI_VERSION: &str = "3.1.0";
 
 /// `@opencode/protocol` package version of the pinned checkout.
-pub const PINNED_UPSTREAM_VERSION: &str = "2.4.4";
+pub const PINNED_UPSTREAM_VERSION: &str = "2.6.5";
 
 /// Upstream commit the snapshot was copied from.
-pub const PINNED_UPSTREAM_COMMIT: &str = "5b84793faccfc258d866080ae3d9bdc3586c6ae9";
+pub const PINNED_UPSTREAM_COMMIT: &str = "224ee6e2b793f63aec5e52a31f3a96ae7349a738";
 
 /// One HTTP operation the client is allowed to call.
 #[non_exhaustive]
@@ -332,6 +332,18 @@ mod tests {
         assert_eq!(bytes.len(), PINNED_OPENAPI_BYTES, "pin byte length changed");
         assert_eq!(sha256(&bytes), PINNED_OPENAPI_SHA256, "pin hash changed");
         let openapi: serde_json::Value = serde_json::from_slice(&bytes).expect("parse active pin");
+        assert_eq!(operation_count(&openapi), 217, "v2.6.5 inventory count");
+    }
+
+    #[test]
+    fn retained_v244_fixture_keeps_its_original_hash() {
+        let bytes = fs::read(fixture("openapi-v2.4.4.json")).expect("read retained v2.4.4");
+        assert_eq!(
+            sha256(&bytes),
+            "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797"
+        );
+        let openapi: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("parse retained v2.4.4");
         assert_eq!(operation_count(&openapi), 201, "v2.4.4 inventory count");
     }
 
@@ -360,7 +372,12 @@ mod tests {
 
     #[test]
     fn every_declared_operation_matches_the_compatible_snapshots() {
-        for name in ["openapi.json", "openapi-v2.4.3.json", "openapi-v2.3.0.json"] {
+        for name in [
+            "openapi.json",
+            "openapi-v2.4.4.json",
+            "openapi-v2.4.3.json",
+            "openapi-v2.3.0.json",
+        ] {
             let raw =
                 fs::read(fixture(name)).unwrap_or_else(|error| panic!("read {name}: {error}"));
             let openapi: serde_json::Value = serde_json::from_slice(&raw)

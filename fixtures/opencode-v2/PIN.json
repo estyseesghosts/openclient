@@ -1,15 +1,15 @@
 {
-  "source_url": "https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/protocol/openapi.json",
-  "fetched_from_checkout": "HTTPS raw fetch of the commit resolved from the upstream v2.4.4 tag",
-  "fetch_date": "2026-12-03",
-  "upstream_commit": "5b84793faccfc258d866080ae3d9bdc3586c6ae9",
-  "upstream_commit_date": "not asserted",
+  "source_url": "https://github.com/anomalyco/opencode/blob/224ee6e2b793f63aec5e52a31f3a96ae7349a738/packages/protocol/openapi.json",
+  "fetched_from_checkout": "git show of packages/protocol/openapi.json at the upstream v2.6.5 tag",
+  "fetch_date": "2026-12-22",
+  "upstream_commit": "224ee6e2b793f63aec5e52a31f3a96ae7349a738",
+  "upstream_commit_date": "2026-12-19T20:30:27Z",
   "upstream_package": "@opencode/protocol",
-  "upstream_package_version": "2.4.4",
+  "upstream_package_version": "2.6.5",
   "openapi_version": "3.1.0",
-  "sha256": "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797",
-  "bytes": 1029544,
-  "operation_count": 201,
+  "sha256": "b5b8e91eabc016033fc3b0f2af0117a833e4a12fa344f66005b13ff60ca8f52b",
+  "bytes": 1135695,
+  "operation_count": 217,
   "license": "MIT",
   "redaction": "None. The schema is public protocol metadata and contains no credentials or user content.",
   "retained": {
@@ -28,11 +28,20 @@
       "sha256": "bc555d388c3f484b42544a012652fdd915fba1b00309881570ae176f09b1e6da",
       "bytes": 1001266,
       "operation_count": 195
+    },
+    "v2.4.4": {
+      "fixture": "openapi-v2.4.4.json",
+      "upstream_commit": "5b84793faccfc258d866080ae3d9bdc3586c6ae9",
+      "upstream_package_version": "2.4.4",
+      "sha256": "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797",
+      "bytes": 1029544,
+      "operation_count": 201
     }
   },
   "notes": [
     "The document title is opencode HttpApi and its info.version is 0.0.1. The package version records the upstream release.",
-    "openapi.json is the active pin. Standalone v2.4.3 and v2.3.0 fixtures retain their original bytes.",
-    "v2.4.4 preserves 195 v2.4.3 operation IDs and adds six experimental blob and machine operations."
+    "openapi.json is the active pin. Standalone v2.4.4, v2.4.3 and v2.3.0 fixtures retain their original bytes.",
+    "v2.4.4 preserves 195 v2.4.3 operation IDs and adds six experimental blob and machine operations.",
+    "v2.6.5 preserves all 201 v2.4.4 operation IDs, methods and paths, and adds sixteen experimental operations."
   ]
 }

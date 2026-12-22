@@ -43,7 +43,7 @@ pub struct SavedPermissionTime {
 
 /// One saved permission rule from `permission.saved.list`.
 ///
-/// The pinned v2.4.4 schema reports identity, project, action, resource and
+/// The pinned v2.6.5 schema reports identity, project, action, resource and
 /// timestamps only. It never reports an effect, so none is invented here: the
 /// neutral mapping keeps the effect absent instead of reading it as allow.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

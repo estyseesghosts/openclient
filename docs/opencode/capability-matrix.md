@@ -3,16 +3,44 @@
 Source inventory inspected on Windows, 2026-11-28. The audit baseline is Sandcat
 `bcaaad0c4251e3c8368964aa686ecb181a863649` and Margarita
 `fe212134632c198b65c69b723a318c6e42823b9b`; current code includes subsequent
-cleanup-9 changes. The active OpenCode v2.4.4 schema is
+cleanup-9 changes. The active OpenCode v2.6.5 schema is
 [`openapi.json`](../../fixtures/opencode-v2/openapi.json), upstream commit
-`5b84793faccfc258d866080ae3d9bdc3586c6ae9`, SHA-256
-`fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797`. The older
+`224ee6e2b793f63aec5e52a31f3a96ae7349a738`, SHA-256
+`b5b8e91eabc016033fc3b0f2af0117a833e4a12fa344f66005b13ff60ca8f52b`. The older
 v2.3.0 bytes are retained at
 [`openapi-v2.3.0.json`](../../fixtures/opencode-v2/openapi-v2.3.0.json)
 (SHA-256 `6b6151fb1da1bf75cb9a60e0c242007cb5a8061f6ef26a690526fdf56a4bbd90`).
 This inventory describes source evidence, not a claim that each path was run
 in this audit. The [baseline](../../../sandcat/docs/marg-rs/parity-baseline.md)
 records the initial limitations and issue list.
+
+## v2.6.5 pin delta
+
+The schema preserves all 201 v2.4.4 operation IDs with the same methods and
+paths, and adds 16. Nothing this client calls was removed or renamed.
+
+| Operation IDs added | Disposition |
+| --- | --- |
+| `experimental.session.contextUsage`, `experimental.session.contextRaw` | Not called yet. A measured context breakdown for one session. |
+| `experimental.session.asset` | Not called. Lists files a session produced. |
+| `experimental.automation.update`, `experimental.automation.run` | Not called. Automations are read and paused only. |
+| `experimental.generate.speech`, `experimental.generate.transcription` | Excluded. Voice needs its own design. |
+| `experimental.mcp.app.resource`, `experimental.mcp.app.call` | Excluded. MCP apps need an embedded web view. |
+| `experimental.secret.list`, `experimental.secret.set`, `experimental.secret.remove` | Excluded. The operator manages secrets. |
+| `experimental.machine.file.ticket`, `experimental.machine.file.read`, `experimental.machine.file.list`, `experimental.location.scratch` | Excluded. The operator manages machines. |
+
+Four new events are known and ignored: `session.asset.added`,
+`session.asset.updated`, `session.asset.removed` and `env_secret.updated`.
+`session.tool.durable`, handled since before this pin, now has a schema, so a
+payload without a session ID is a decode error.
+
+Other changes add optional fields: `progress` on every job, `persistent` on
+shell jobs, `data` on a running tool, and `credentialID` on assistant messages
+and completed compactions. The client ignores them today. `server.connect` and
+`server.pair` declare `403`, and `session.permission.create` declares `409`.
+
+A server newer than 2.6.5 still works. It gets no per-operation version
+evidence until its schema is pinned.
 
 ## v2.4.4 pin delta
 

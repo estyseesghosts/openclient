@@ -201,6 +201,7 @@ mod tests {
         assert!(looks_compatible("2.3.0"));
         assert!(looks_compatible("2.4.3"));
         assert!(looks_compatible("2.4.4"));
+        assert!(looks_compatible("2.6.5"));
         assert!(!looks_compatible("2.999.0"));
         assert!(!looks_compatible("2.4"));
         assert!(!looks_compatible("1.18.0"));

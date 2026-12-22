@@ -1,5 +1,5 @@
 {
-  "count": 201,
+  "count": 217,
   "operations": [
     {
       "method": "GET",
@@ -137,6 +137,16 @@
       "path": "/api/experimental/automation/{automationID}/resume"
     },
     {
+      "method": "POST",
+      "operationId": "experimental.automation.run",
+      "path": "/api/experimental/automation/{automationID}/run"
+    },
+    {
+      "method": "PATCH",
+      "operationId": "experimental.automation.update",
+      "path": "/api/experimental/automation/{automationID}"
+    },
+    {
       "method": "GET",
       "operationId": "experimental.blob.content",
       "path": "/api/experimental/blob/{blobID}/content"
@@ -208,6 +218,11 @@
     },
     {
       "method": "POST",
+      "operationId": "experimental.generate.speech",
+      "path": "/api/experimental/generate/speech"
+    },
+    {
+      "method": "POST",
       "operationId": "experimental.generate.text",
       "path": "/api/experimental/generate/text"
     },
@@ -215,6 +230,11 @@
       "method": "POST",
       "operationId": "experimental.generate.textLegacy",
       "path": "/api/experimental/generate"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.generate.transcription",
+      "path": "/api/experimental/generate/transcription"
     },
     {
       "method": "POST",
@@ -243,8 +263,28 @@
     },
     {
       "method": "POST",
+      "operationId": "experimental.location.scratch",
+      "path": "/api/experimental/location/scratch"
+    },
+    {
+      "method": "POST",
       "operationId": "experimental.machine.add",
       "path": "/api/experimental/machine"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.machine.file.list",
+      "path": "/api/experimental/machine/file/list"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.machine.file.read",
+      "path": "/api/experimental/machine/file/read"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.machine.file.ticket",
+      "path": "/api/experimental/machine/file/ticket"
     },
     {
       "method": "GET",
@@ -270,6 +310,16 @@
       "method": "PUT",
       "operationId": "experimental.mcp.add",
       "path": "/api/experimental/mcp/{server}"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.mcp.app.call",
+      "path": "/api/experimental/mcp/{server}/app/call"
+    },
+    {
+      "method": "POST",
+      "operationId": "experimental.mcp.app.resource",
+      "path": "/api/experimental/mcp/{server}/app/resource"
     },
     {
       "method": "GET",
@@ -405,6 +455,36 @@
       "method": "PUT",
       "operationId": "experimental.push.settings.set",
       "path": "/api/experimental/push/settings"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.secret.list",
+      "path": "/api/experimental/secret"
+    },
+    {
+      "method": "DELETE",
+      "operationId": "experimental.secret.remove",
+      "path": "/api/experimental/secret"
+    },
+    {
+      "method": "PUT",
+      "operationId": "experimental.secret.set",
+      "path": "/api/experimental/secret"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.asset",
+      "path": "/api/experimental/session/{sessionID}/asset"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.contextRaw",
+      "path": "/api/experimental/session/{sessionID}/context/raw"
+    },
+    {
+      "method": "GET",
+      "operationId": "experimental.session.contextUsage",
+      "path": "/api/experimental/session/{sessionID}/context/usage"
     },
     {
       "method": "GET",
@@ -1007,6 +1087,6 @@
       "path": "/api/worktree"
     }
   ],
-  "sha256": "fd2b5f4f4897622bacb2cba0e223ba5bca71f93c4aed0c272afacd3b7b399797",
+  "sha256": "b5b8e91eabc016033fc3b0f2af0117a833e4a12fa344f66005b13ff60ca8f52b",
   "source": "openapi.json"
 }

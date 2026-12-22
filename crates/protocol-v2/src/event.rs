@@ -499,21 +499,11 @@ impl EventEnvelope {
             | "session.skill.activated"
             | "session.usage.recorded"
             | "session.instructions.updated"
+            | "session.tool.durable"
             | "session.viewed" => Ok(DecodedEvent::SessionChanged {
                 session_id: self.session_only()?,
                 kind: self.kind.clone(),
             }),
-            // Post-pin: shape unpinned, so a payload without a session
-            // id stays Unknown rather than becoming a decode error.
-            "session.tool.durable" => match self.session_only() {
-                Ok(session_id) => Ok(DecodedEvent::SessionChanged {
-                    session_id,
-                    kind: self.kind.clone(),
-                }),
-                Err(_) => Ok(DecodedEvent::Unknown {
-                    kind: self.kind.clone(),
-                }),
-            },
             // Server catalogs change outside any session. Model, agent and
             // command catalogs are re-read by their own capability; the rest
             // are retained as a kind this build does not refresh so the
@@ -559,7 +549,8 @@ impl EventEnvelope {
             "location.shutdown" => Ok(DecodedEvent::LocationShutdown),
             "filesystem.changed" => Ok(DecodedEvent::FilesystemChanged),
             // Pinned kinds whose surfaces this client does not present
-            // (terminal sessions, TUI, installation and plugin notices).
+            // (terminal sessions, TUI, installation and plugin notices, session
+            // assets and stored secrets).
             // They are known, so they must not be reported as unknown;
             // they change no client state.
             "credential.switched"
@@ -585,6 +576,10 @@ impl EventEnvelope {
             | "tui.session.select"
             | "installation.updated"
             | "installation.update-available"
+            | "session.asset.added"
+            | "session.asset.updated"
+            | "session.asset.removed"
+            | "env_secret.updated"
             | "experimental.mcp.event" => Ok(DecodedEvent::Ignored {
                 kind: self.kind.clone(),
             }),
@@ -1719,16 +1714,6 @@ mod tests {
             envelope("session.forked", serde_json::json!({})).decode(),
             Err(DecodeError::Field { .. })
         ));
-        // The post-pin kind has no pinned shape to violate, so a
-        // session-less payload stays Unknown.
-        assert_eq!(
-            envelope("session.tool.durable", serde_json::json!({}))
-                .decode()
-                .expect("post-pin event without session id"),
-            DecodedEvent::Unknown {
-                kind: "session.tool.durable".into()
-            }
-        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Opt-in integration against a disposable OpenCode v2.4.3 binary.
+//! Opt-in integration against a disposable OpenCode binary, v2.4.3 unless
+//! `SANDCAT_OPENCODE_VERSION` names another pinned version, such as 2.6.5.
 //!
 //! This suite is deliberately separate from `opencode_v23.rs`. It is skipped
 //! unless `SANDCAT_OPENCODE_BIN_V243` names a v2.4.3 executable **and**
@@ -51,6 +52,11 @@ const MOCK_MODEL: &str = "mock-model";
 
 fn binary() -> Option<PathBuf> {
     support::binary_from_env("SANDCAT_OPENCODE_BIN_V243")
+}
+
+/// The exact version the opted-in binary must report.
+fn expected_version() -> String {
+    std::env::var("SANDCAT_OPENCODE_VERSION").unwrap_or_else(|_| "2.4.3".to_owned())
 }
 
 fn expected_hash() -> Option<String> {
@@ -406,8 +412,9 @@ async fn mutating_routes_work_on_a_disposable_v243_server() {
     let (ok, version) = output(&binary, &std::env::temp_dir(), &["--version"]);
     assert!(ok, "could not read the OpenCode version: {version}");
     assert!(
-        version_token_matches(&version, "2.4.3"),
-        "this suite requires exactly OpenCode v2.4.3, got {version:?}"
+        version_token_matches(&version, &expected_version()),
+        "this suite requires exactly OpenCode v{}, got {version:?}",
+        expected_version()
     );
     let hash = verify_binary(&binary);
     eprintln!("opencode-v243: binary SHA-256 {hash} verified");
@@ -456,7 +463,7 @@ async fn mutating_routes_work_on_a_disposable_v243_server() {
     eprintln!("opencode-v243: connected");
 
     let info = handle.snapshot();
-    assert_eq!(info.version.as_deref(), Some("2.4.3"));
+    assert_eq!(info.version.as_deref(), Some(expected_version().as_str()));
 
     let location = LocationKey::try_new(project.to_string_lossy()).expect("location");
     let created = handle

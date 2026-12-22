@@ -25,7 +25,7 @@ change the contract.
 
 | Harness | Accepted versions | Evidence | Deliberately excluded |
 | --- | --- | --- | --- |
-| OpenCode v2 | 2.3.0, 2.4.3, 2.4.4 | Pinned OpenAPI snapshots with SHA-256 in `fixtures/opencode-v2/PIN.json`; the v2.4.3 operations are the transport basis and 2.4.4 adds only six experimental blob/machine operations | Those six operations, provider login, plugin/credential setup and host-side fs mutation |
+| OpenCode v2 | 2.3.0, 2.4.3, 2.4.4, 2.6.5 | Pinned OpenAPI snapshots with SHA-256 in `fixtures/opencode-v2/PIN.json`; the v2.4.3 operations are the transport basis and 2.4.4 adds only six experimental blob/machine operations | Those six operations, provider login, plugin/credential setup and host-side fs mutation |
 | Codex app-server | 0.166.0, 0.168.0, 0.173.0, 0.173.0-alpha.4.1 | Pinned 0.168.0 schema and redacted traces plus the reviewed 0.173 delta in `fixtures/codex`; handshake validates the exact product token and version, and rejects malformed or unnamed releases | Experimental APIs, auth flows, config writes, direct host access, client-implemented tools, remote transports |
 
 A version outside its row is `Incompatible`, never accepted because it looks
@@ -173,8 +173,9 @@ blob/machine operations beyond the 2.4.3 basis.
 
 ### Versions and exclusions
 
-- OpenCode v2: 2.3.0, 2.4.3 and 2.4.4 are the only accepted basis. The six
-  experimental 2.4.4 blob/machine operations are excluded; provider login and
+- OpenCode v2: 2.3.0, 2.4.3, 2.4.4 and 2.6.5 are the only accepted basis. The six
+  experimental 2.4.4 blob/machine operations are excluded, and the client calls
+  none of the sixteen that 2.6.5 adds; provider login and
   remote credential setup stay upstream.
 - Codex app-server: `0.166.0`, `0.168.0`, `0.173.0`, the exact
   `0.173.0-alpha.4.1` preview and `0.179.0` are verified by an explicit

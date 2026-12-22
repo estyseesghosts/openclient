@@ -17,6 +17,27 @@ use crate::ApiErrorKind;
 use crate::Operation;
 use crate::PINNED_UPSTREAM_VERSION;
 
+/// Operation IDs added by the v2.6.5 pin. They are absent from a v2.4.4
+/// server even though the local client may declare them.
+const V265_ADDED_OPERATIONS: &[&str] = &[
+    "experimental.automation.run",
+    "experimental.automation.update",
+    "experimental.generate.speech",
+    "experimental.generate.transcription",
+    "experimental.location.scratch",
+    "experimental.machine.file.list",
+    "experimental.machine.file.read",
+    "experimental.machine.file.ticket",
+    "experimental.mcp.app.call",
+    "experimental.mcp.app.resource",
+    "experimental.secret.list",
+    "experimental.secret.remove",
+    "experimental.secret.set",
+    "experimental.session.asset",
+    "experimental.session.contextRaw",
+    "experimental.session.contextUsage",
+];
+
 /// Operation IDs added by the v2.4.4 pin. They are absent from a v2.4.3
 /// server even though the local client may declare them.
 const V244_ADDED_OPERATIONS: &[&str] = &[
@@ -163,13 +184,16 @@ pub enum Capability {
 pub fn declared_in(version: &str, operation_id: &str) -> Option<bool> {
     let added_in_v243 = V243_ADDED_OPERATIONS.contains(&operation_id);
     let added_in_v244 = V244_ADDED_OPERATIONS.contains(&operation_id);
-    if !added_in_v243 && !added_in_v244 && Operation::find(operation_id).is_none() {
+    let added_in_v265 = V265_ADDED_OPERATIONS.contains(&operation_id);
+    let added = added_in_v243 || added_in_v244 || added_in_v265;
+    if !added && Operation::find(operation_id).is_none() {
         return None;
     }
     match version {
-        "2.4.4" => Some(true),
-        "2.4.3" => Some(!added_in_v244),
-        "2.3.0" => Some(!added_in_v243 && !added_in_v244),
+        "2.6.5" => Some(true),
+        "2.4.4" => Some(!added_in_v265),
+        "2.4.3" => Some(!added_in_v244 && !added_in_v265),
+        "2.3.0" => Some(!added),
         _ => None,
     }
 }
@@ -278,7 +302,20 @@ mod tests {
 
     #[test]
     fn the_active_pin_and_retained_versions_have_distinct_route_evidence() {
-        assert_eq!(pinned_version(), "2.4.4");
+        assert_eq!(pinned_version(), "2.6.5");
+        assert_eq!(declared_in("2.6.5", "session.prompt"), Some(true));
+        for (version, declared) in [
+            ("2.6.5", true),
+            ("2.4.4", false),
+            ("2.4.3", false),
+            ("2.3.0", false),
+        ] {
+            assert_eq!(
+                declared_in(version, "experimental.session.contextUsage"),
+                Some(declared),
+                "{version}"
+            );
+        }
         assert_eq!(declared_in("2.4.4", "experimental.blob.create"), Some(true));
         assert_eq!(
             declared_in("2.4.3", "experimental.blob.create"),
