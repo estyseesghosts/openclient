@@ -378,7 +378,7 @@ impl Actor {
                 .forms
                 .iter()
                 .any(|view| !view.stale && view.target.session() == session);
-        if !waiting || !idle || asking || self.requires_reconciliation_for(session) {
+        if !waiting || !idle || asking {
             return;
         }
         let (Some(client), Some(storage)) = (self.connection.client.clone(), self.storage.clone())

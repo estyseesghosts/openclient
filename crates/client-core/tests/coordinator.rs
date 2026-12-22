@@ -197,6 +197,137 @@ async fn actions_use_the_intended_session_and_settle_by_operation_identity() {
     fake.shutdown();
 }
 
+/// A history read that overlaps streamed text leaves the transcript marked for
+/// another read. The turn is still running, so the user must be able to stop
+/// it, add to it and change its settings; only a rewind names a place in the
+/// transcript and waits.
+#[tokio::test]
+async fn a_transcript_read_overlapping_a_stream_blocks_only_transcript_actions() {
+    let mut settings = fake_config();
+    settings.messages.insert(
+        "ses_a".to_string(),
+        vec![json!({
+            "id": "msg_a",
+            "type": "assistant",
+            "agent": "build",
+            "model": {"id": "model", "providerID": "provider"},
+            "time": {"created": 1.0},
+            "content": [{"type": "text", "text": "answer"}]
+        })],
+    );
+    let fake = FakeServer::start(settings).await.expect("fake server");
+    let server = ServerId::new();
+    let a = SessionKey::new(server, SessionId::try_new("ses_a").expect("session id"));
+    let handle = runtime::spawn(config(&fake, server, a.clone()));
+    let mut updates = handle.subscribe();
+    let body = |snapshot: &ServerSnapshot, text: &str| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| active.items.iter().any(|item| item.body == text))
+    };
+    let snapshot = wait_for(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && body(snapshot, "answer")
+    })
+    .await;
+    let target = snapshot.active.as_ref().expect("active").target.clone();
+    let mut client: ClientCoordinator<String> = ClientCoordinator::new();
+    client.attach(handle.clone());
+    client.select_server(server).expect("select server");
+
+    // The first read is held until newer text has streamed. The read that
+    // follows it stays held, so the overlap lasts for the whole check.
+    let gate = MessageGate::default();
+    fake.state().lock().await.config.messages_gate = Some(gate.clone());
+    let entered = gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    handle.refresh_session(target).await.expect("refresh");
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("the read reaches the gate");
+    fake.state()
+        .emit(json!({
+            "id": "evt_delta", "created": 3.0, "type": "session.text.delta",
+            "data": {
+                "sessionID": "ses_a", "assistantMessageID": "msg_a",
+                "ordinal": 0, "delta": " streamed"
+            }
+        }))
+        .await
+        .expect("emit delta");
+    wait_for(&mut updates, |snapshot| body(snapshot, "answer streamed")).await;
+    // A released gate stays open, so the follow-up read gets a gate of its own.
+    let follow_up = MessageGate::default();
+    fake.state().lock().await.config.messages_gate = Some(follow_up.clone());
+    gate.release.add_permits(1);
+    let overlapped = wait_for(&mut updates, |snapshot| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| active.requires_reconciliation)
+    })
+    .await;
+    assert!(body(&overlapped, "answer streamed"), "newer text is kept");
+    assert_eq!(
+        overlapped.last_error, None,
+        "an overlap is not a connection problem"
+    );
+
+    let prompt = client
+        .prepare_prompt(&a, ComposerAction::Send, "more".to_owned(), prompt("more"))
+        .expect("a prompt does not wait for the transcript");
+    let outcome = prompt.dispatch().await;
+    assert!(
+        matches!(
+            client.settle_prompt(outcome, Some(&a), ComposerContent::Empty),
+            client_core::PromptSettlement::Finished(_)
+        ),
+        "the runtime admits the prompt"
+    );
+    assert_eq!(fake.state().lock().await.admitted_prompts.len(), 1);
+    let interrupt = client
+        .prepare_interrupt(&a)
+        .expect("a running turn can always be stopped");
+    interrupt.dispatch().await.result.expect("send interrupt");
+    // Dispatch only hands the interrupt to the supervisor; wait for its arrival.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.state().lock().await.interrupted_sessions != ["ses_a"] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the interrupt reaches the server");
+    client
+        .capture_session_action(&a)
+        .expect("settings and commands do not wait for the transcript");
+    assert_eq!(
+        client
+            .prepare_history_revert(
+                &a,
+                identity::MessageId::try_new("msg_a").expect("message id")
+            )
+            .err(),
+        Some(ActionBlocked::NeedsReconciliation(a.clone())),
+        "a rewind waits for a complete transcript"
+    );
+
+    follow_up.release.add_permits(1);
+    wait_for(&mut updates, |snapshot| {
+        snapshot
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.requires_reconciliation)
+    })
+    .await;
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    fake.shutdown();
+}
+
 #[tokio::test]
 async fn removing_a_server_refuses_actions_without_dispatching() {
     let fake = FakeServer::start(fake_config()).await.expect("fake server");

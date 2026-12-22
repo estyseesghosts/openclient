@@ -23,8 +23,6 @@ pub(super) enum PromptBlock {
     UnknownSession,
     /// The connection epoch or binding revision changed.
     StaleTarget,
-    /// The conversation must be reconciled before another mutation.
-    NeedsReconciliation,
     /// No client is available.
     Offline,
 }
@@ -35,9 +33,6 @@ impl PromptBlock {
             Self::ForeignServer => "prompt target belongs to another server",
             Self::UnknownSession => "prompt target is no longer in the session list",
             Self::StaleTarget => "prompt target is stale; reselect the session",
-            Self::NeedsReconciliation => {
-                "conversation needs reconciliation; refresh before sending"
-            }
             Self::Offline => "server is offline",
         }
     }
@@ -55,11 +50,9 @@ pub(super) fn prompt_block(
     target: &OperationTarget,
     epoch: ConnectionEpoch,
     binding: BindingRevision,
-    requires_reconciliation: Reconciliation,
     online: Connectivity,
 ) -> Option<PromptBlock> {
     let online = online == Connectivity::Online;
-    let requires_reconciliation = requires_reconciliation == Reconciliation::Required;
     let known = known == Knowledge::Known;
     if target.session().server() != server {
         return Some(PromptBlock::ForeignServer);
@@ -69,9 +62,6 @@ pub(super) fn prompt_block(
     }
     if target.expected_connection() != epoch || target.expected_binding() != binding {
         return Some(PromptBlock::StaleTarget);
-    }
-    if requires_reconciliation {
-        return Some(PromptBlock::NeedsReconciliation);
     }
     if !online {
         return Some(PromptBlock::Offline);
@@ -90,13 +80,6 @@ impl Actor {
             // The requester may have stopped waiting; a lost reply is not an error.
             drop(completion.send(CommandOutcome::Stale {
                 reason: block.message().to_owned(),
-            }));
-            return;
-        }
-        if self.requires_reconciliation_for(target.session()) {
-            // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(CommandOutcome::NotAdmitted {
-                reason: "the session needs reconciliation before review can begin".into(),
             }));
             return;
         }
@@ -428,11 +411,6 @@ impl Actor {
             &target,
             self.connection.epoch,
             self.binding_for(target.session()),
-            if self.requires_reconciliation_for(target.session()) {
-                Reconciliation::Required
-            } else {
-                Reconciliation::NotRequired
-            },
             if self.connection.client.is_some() {
                 Connectivity::Online
             } else {
@@ -578,13 +556,6 @@ impl Actor {
 pub(super) enum Knowledge {
     Known,
     Unknown,
-}
-
-/// Whether the prompt block needs reconciliation first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reconciliation {
-    Required,
-    NotRequired,
 }
 
 /// Whether the connection is online.

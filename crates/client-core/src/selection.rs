@@ -21,8 +21,6 @@ pub enum ActionBlocker {
     Connecting,
     /// No conversation is open.
     NoSession,
-    /// The conversation must reconcile before another mutation.
-    NeedsReconciliation,
 }
 
 /// Captures the current conversation's operation target, or a typed blocker.
@@ -33,7 +31,7 @@ pub enum ActionBlocker {
 ///
 /// # Errors
 ///
-/// Returns [`ActionBlocker::Connecting`] while the server is connecting or has no snapshot, [`ActionBlocker::Offline`] when it is not ready, [`ActionBlocker::NoSession`] when no session is active, or [`ActionBlocker::NeedsReconciliation`] when the session must be reconciled first.
+/// Returns [`ActionBlocker::Connecting`] while the server is connecting or has no snapshot, [`ActionBlocker::Offline`] when it is not ready, or [`ActionBlocker::NoSession`] when no session is active.
 pub fn ready_action_target(
     snapshot: Option<&ServerSnapshot>,
 ) -> Result<OperationTarget, ActionBlocker> {
@@ -49,9 +47,6 @@ pub fn ready_action_target(
     let Some(active) = snapshot.active.as_ref() else {
         return Err(ActionBlocker::NoSession);
     };
-    if active.requires_reconciliation {
-        return Err(ActionBlocker::NeedsReconciliation);
-    }
     Ok(active.target.clone())
 }
 

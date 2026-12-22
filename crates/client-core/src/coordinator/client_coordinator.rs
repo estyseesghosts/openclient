@@ -465,7 +465,7 @@ impl<D> ClientCoordinator<D> {
     ///
     /// Returns [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn action_target(&self, session: &SessionKey) -> Result<OperationTarget, ActionBlocked> {
-        self.servers.ready_action_target(session)
+        self.servers.action_target(session)
     }
 
     /// Captures the current binding for session inspection, paging and tool control.
@@ -522,7 +522,7 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_prompt(
         &mut self,
         session: &SessionKey,
@@ -530,7 +530,7 @@ impl<D> ClientCoordinator<D> {
         draft: D,
         prompt: PromptDraft,
     ) -> Result<PreparedPrompt<'_, D>, ActionBlocked> {
-        let target = self.servers.ready_action_target(session)?;
+        let target = self.servers.action_target(session)?;
         let handle = self
             .servers
             .handle(session.server())
@@ -579,12 +579,12 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_interrupt(
         &mut self,
         session: &SessionKey,
     ) -> Result<PreparedInterrupt, ActionBlocked> {
-        let target = self.servers.ready_action_target(session)?;
+        let target = self.servers.action_target(session)?;
         let handle = self
             .servers
             .handle(session.server())
@@ -606,13 +606,13 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown.
     pub fn prepare_side_question(
         &mut self,
         session: &SessionKey,
         question: &str,
     ) -> Result<PreparedSideQuestion, ActionBlocked> {
-        let target = self.servers.ready_action_target(session)?;
+        let target = self.servers.action_target(session)?;
         let handle = self
             .servers
             .handle(session.server())
@@ -633,7 +633,7 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_permission_reply(
         &mut self,
         displayed: &SessionKey,
@@ -642,7 +642,7 @@ impl<D> ClientCoordinator<D> {
     ) -> Result<PreparedPermissionReply, ActionBlocked> {
         let session = permission.target.session().clone();
         self.ensure_owned_request(displayed, &session, permission.stale)?;
-        let target = self.servers.ready_action_target(&session)?;
+        let target = self.servers.action_target(&session)?;
         if target != permission.target {
             return Err(ActionBlocked::StaleRequest {
                 session,
@@ -666,7 +666,7 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_form_reply(
         &mut self,
         displayed: &SessionKey,
@@ -675,7 +675,7 @@ impl<D> ClientCoordinator<D> {
     ) -> Result<PreparedFormReply, ActionBlocked> {
         let session = form.target.session().clone();
         self.ensure_owned_request(displayed, &session, form.stale)?;
-        let target = self.servers.ready_action_target(&session)?;
+        let target = self.servers.action_target(&session)?;
         if target != form.target {
             return Err(ActionBlocked::StaleRequest {
                 session,
@@ -699,7 +699,7 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::StaleRequest`] if the request no longer matches the session's current state.
     pub fn prepare_form_cancel(
         &mut self,
         displayed: &SessionKey,
@@ -707,7 +707,7 @@ impl<D> ClientCoordinator<D> {
     ) -> Result<PreparedFormCancel, ActionBlocked> {
         let session = form.target.session().clone();
         self.ensure_owned_request(displayed, &session, form.stale)?;
-        let target = self.servers.ready_action_target(&session)?;
+        let target = self.servers.action_target(&session)?;
         if target != form.target {
             return Err(ActionBlocked::StaleRequest {
                 session,
@@ -828,13 +828,13 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::NotSelectable`] if the model cannot be selected in the session's current state.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::NotSelectable`] if the model cannot be selected in the session's current state.
     pub fn prepare_switch_model(
         &mut self,
         session: &SessionKey,
         model: ModelRef,
     ) -> Result<PreparedModelSwitch, ActionBlocked> {
-        let target = self.servers.ready_action_target(session)?;
+        let target = self.servers.action_target(session)?;
         let snapshot = self
             .servers
             .snapshot(session.server())
@@ -885,7 +885,7 @@ impl<D> ClientCoordinator<D> {
         session: &SessionKey,
         action: runtime::SessionAction,
     ) -> Result<crate::action_coordinator::PreparedSessionAction, ActionBlocked> {
-        let target = self.servers.ready_action_target(session)?;
+        let target = self.servers.action_target(session)?;
         let snapshot = self
             .servers
             .snapshot(session.server())
@@ -923,13 +923,13 @@ impl<D> ClientCoordinator<D> {
     ///
     /// # Errors
     ///
-    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::NotSelectable`] if the agent cannot be selected in the session's current state.
+    /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, or [`ActionBlocked::UnknownSession`] if the session is unknown. [`ActionBlocked::NotSelectable`] if the agent cannot be selected in the session's current state.
     pub fn prepare_switch_agent(
         &mut self,
         session: &SessionKey,
         agent: String,
     ) -> Result<PreparedAgentSwitch, ActionBlocked> {
-        let target = self.servers.ready_action_target(session)?;
+        let target = self.servers.action_target(session)?;
         let snapshot = self
             .servers
             .snapshot(session.server())

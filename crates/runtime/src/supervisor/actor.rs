@@ -1892,17 +1892,6 @@ impl Actor {
             .is_some_and(|client| client.supports(feature))
     }
 
-    /// Whether one exact session has an unresolved local reconciliation.
-    ///
-    /// Inactive sessions have no materialized transcript, so they inherit no
-    /// flag from the displayed conversation.
-    #[must_use]
-    pub(super) fn requires_reconciliation_for(&self, session: &SessionKey) -> bool {
-        self.conversation
-            .view_for(session)
-            .is_some_and(|view| view.store.requires_reconciliation())
-    }
-
     /// Current project/location binding of one session.
     pub(super) fn binding_for(&self, session: &SessionKey) -> BindingRevision {
         self.sessions

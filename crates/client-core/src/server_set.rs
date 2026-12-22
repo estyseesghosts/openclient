@@ -253,12 +253,17 @@ impl ServerSet {
             .ok_or_else(|| ActionBlocked::UnknownSession(session.clone()))
     }
 
-    /// Resolves the target and refuses a conversation that must reconcile.
+    /// Resolves the target for an action that names a place in the transcript.
+    ///
+    /// A history read that overlaps live events leaves the conversation marked
+    /// for another read, which is normal while a turn streams. Only an action
+    /// whose meaning depends on the transcript, such as a rewind, waits for it.
+    /// Prompts, interrupts, replies and settings use [`Self::action_target`].
     ///
     /// # Errors
     ///
     /// [`ActionBlocked::ServerNotAttached`] if the session's server is not attached, [`ActionBlocked::Connecting`] or [`ActionBlocked::Offline`] while that server is not ready, [`ActionBlocked::NeedsReconciliation`] if the session must be reconciled first, or [`ActionBlocked::UnknownSession`] if the session is unknown.
-    pub fn ready_action_target(
+    pub fn reconciled_action_target(
         &self,
         session: &SessionKey,
     ) -> Result<OperationTarget, ActionBlocked> {

@@ -538,12 +538,13 @@ impl Actor {
                             already_loaded = view.history_loaded;
                             view.store.record_diagnostics(history.diagnostics);
                             match view.store.apply_snapshot(ticket, history.entries) {
-                                Ok(SnapshotOutcome::Applied) => {}
-                                Ok(SnapshotOutcome::MergedWithNewerLocalState) => {
-                                    self.connection.last_error = Some(
-                                        "authoritative page was older than observed events".into(),
-                                    );
-                                }
+                                // A page that overlaps live events keeps the newer
+                                // local rows. That is ordinary while a turn streams,
+                                // not a connection problem.
+                                Ok(
+                                    SnapshotOutcome::Applied
+                                    | SnapshotOutcome::MergedWithNewerLocalState,
+                                ) => {}
                                 Err(error) => {
                                     self.connection.last_error =
                                         Some(format!("history page rejected: {error}"));
