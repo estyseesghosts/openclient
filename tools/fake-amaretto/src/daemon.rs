@@ -2142,6 +2142,7 @@ fn handle_command(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str, text
 /// Whether a respond body is one the real daemon accepts
 /// (DX-03): a listed choice with no text, or `__text` on a
 /// question prompt that allows text, carrying 1..=8192 bytes.
+/// `__answers` needs one entry per question of the prompt.
 /// Any other reserved `__` id from a client is refused.
 fn respond_choice_valid(prompt: &amaretto_proto::client::Prompt, req: &SessionRespondReq) -> bool {
     if req.choice == "__text" {
@@ -2151,6 +2152,21 @@ fn respond_choice_valid(prompt: &amaretto_proto::client::Prompt, req: &SessionRe
                 .text
                 .as_ref()
                 .is_some_and(|text| !text.is_empty() && text.len() <= 8_192);
+    }
+    if req.choice == "__answers" {
+        return req.text.is_none()
+            && !prompt.questions.is_empty()
+            && prompt.questions.len() == req.answers.len()
+            && prompt
+                .questions
+                .iter()
+                .zip(&req.answers)
+                .all(|(question, values)| {
+                    (question.multiple || values.len() <= 1)
+                        && values
+                            .iter()
+                            .all(|value| !value.is_empty() && value.len() <= 8_192)
+                });
     }
     if req.choice.starts_with("__") {
         return false;

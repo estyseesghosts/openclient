@@ -874,28 +874,22 @@ fn questions(id: &str, session: &SessionId, params: &Value) -> Option<FormInfo> 
                     })
                 })
                 .collect();
-            let mut description = string(question, "question").map(str::to_owned);
-            // A question allowing other answers stays free text, with the
-            // suggestions named in its description.
-            if open && !choices.is_empty() {
-                let labels: Vec<_> = choices.iter().map(|c| c.label.as_str()).collect();
-                let text = description.get_or_insert_with(String::new);
-                text.push_str(&format!(" (suggested: {})", labels.join(", ")));
-            }
+            // Without choices, typed text is the only possible answer.
+            let custom = open || choices.is_empty();
             Some(FormField {
                 key: string(question, "id")?.to_owned(),
                 // Sandcat has no protected entry field, so a secret question
                 // is one it cannot answer.
                 kind: if secret { "secret" } else { "string" }.to_owned(),
                 title: string(question, "header").map(str::to_owned),
-                description,
+                description: string(question, "question").map(str::to_owned),
                 required: true,
                 hidden: false,
-                options: if open { Vec::new() } else { choices },
+                options: choices,
                 multiline: false,
                 when: Vec::new(),
                 default: None,
-                custom: false,
+                custom,
                 url: None,
             })
         })
@@ -1005,6 +999,7 @@ impl Handler for Incoming {
 
 #[cfg(test)]
 mod tests {
+    use super::questions;
     use super::text_delta;
     use super::usage;
     use crate::wire::TokenCounts;
@@ -1071,6 +1066,37 @@ mod tests {
             )),
             "rs4/summary/1",
             "a later summary section keeps its own part when earlier ones are absent"
+        );
+    }
+
+    #[test]
+    fn a_question_keeps_its_choices_when_other_answers_are_allowed() {
+        let session = SessionId::try_new("thr_1").expect("valid session");
+        let form = questions(
+            "7",
+            &session,
+            &serde_json::json!({"questions": [
+                {"id": "db", "header": "Database", "question": "Which?", "isOther": true,
+                 "options": [{"label": "Postgres", "description": "Big."}, {"label": "SQLite"}]},
+                {"id": "env", "question": "Where?", "isOther": false,
+                 "options": [{"label": "Local"}]},
+                {"id": "name", "question": "Name?", "options": null},
+            ]}),
+        )
+        .expect("valid questions");
+        let summary: Vec<_> = form
+            .fields
+            .iter()
+            .map(|field| (field.key.as_str(), field.options.len(), field.custom))
+            .collect();
+        assert_eq!(
+            summary,
+            [("db", 2, true), ("env", 1, false), ("name", 0, true)]
+        );
+        assert_eq!(form.fields[0].description.as_deref(), Some("Which?"));
+        assert_eq!(
+            form.fields[0].options[0].description.as_deref(),
+            Some("Big.")
         );
     }
 }

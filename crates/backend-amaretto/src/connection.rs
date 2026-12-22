@@ -122,6 +122,7 @@ use crate::catalog;
 use crate::conversation;
 use crate::conversation::LiveTranslator;
 use crate::interactions;
+use crate::interactions::PromptAnswer;
 use crate::transport::RawNotif;
 use crate::transport::SharedState;
 use crate::transport::Transport;
@@ -1059,14 +1060,14 @@ impl AmarettoConnection {
         &self,
         sid: &str,
         prompt_id: &str,
-        choice: &str,
-        text: Option<String>,
+        answer: PromptAnswer,
     ) -> Result<(), BackendError> {
         let transport = self.live_transport().await?;
         let body = serde_json::to_value(SessionRespondReq {
             prompt_id: prompt_id.to_owned(),
-            choice: choice.to_owned(),
-            text,
+            choice: answer.choice,
+            text: answer.text,
+            answers: answer.answers,
         })
         .map_err(|error| BackendError::decode(error.to_string()))?;
         let reply: SessionRespondRes = transport
@@ -2938,7 +2939,8 @@ impl InteractionBackend for AmarettoConnection {
                     "the prompt does not offer that reply",
                 ));
             };
-            self.respond(&sid, &prompt.prompt_id, &choice, None).await
+            self.respond(&sid, &prompt.prompt_id, PromptAnswer::choice(choice))
+                .await
         })
     }
 
@@ -2981,9 +2983,8 @@ impl InteractionBackend for AmarettoConnection {
                     "this prompt is a permission, not a form",
                 ));
             }
-            let submitted = interactions::answer_text(answer)?;
-            let (choice, text) = interactions::resolve_answer(&prompt, &submitted)?;
-            self.respond(&sid, &prompt.prompt_id, &choice, text).await
+            let answer = interactions::resolve_form(&prompt, answer)?;
+            self.respond(&sid, &prompt.prompt_id, answer).await
         })
     }
 
@@ -3020,7 +3021,10 @@ impl InteractionBackend for AmarettoConnection {
             // offers one, and otherwise interrupt the session,
             // which unwinds the turn the question blocks.
             match interactions::cancel_choice(&prompt) {
-                Some(choice) => self.respond(&sid, &prompt.prompt_id, &choice, None).await,
+                Some(choice) => {
+                    self.respond(&sid, &prompt.prompt_id, PromptAnswer::choice(choice))
+                        .await
+                }
                 None => {
                     let transport = self.live_transport().await?;
                     drop(
@@ -4852,6 +4856,7 @@ mod tests {
             text_placeholder: None,
             timeout_s: None,
             via_child: None,
+            questions: Vec::new(),
         }
     }
 

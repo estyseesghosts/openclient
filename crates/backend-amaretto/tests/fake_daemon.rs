@@ -527,6 +527,7 @@ fn approval_prompt() -> Prompt {
         text_placeholder: None,
         timeout_s: None,
         via_child: None,
+        questions: Vec::new(),
     }
 }
 
@@ -546,6 +547,7 @@ fn question_prompt() -> Prompt {
         text_placeholder: Some("type an answer".to_owned()),
         timeout_s: None,
         via_child: None,
+        questions: Vec::new(),
     }
 }
 

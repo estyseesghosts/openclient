@@ -2,13 +2,15 @@
 //!
 //! An approval prompt becomes a [`PermissionRequest`] whose decisions
 //! are exactly the choices the daemon offered, mapped by choice id.
-//! A question prompt becomes a one-field [`FormInfo`]: the field's
-//! options are the daemon's choices, and a free-text answer is only
-//! possible when the prompt allows text. Replies go back through
+//! A question prompt becomes a [`FormInfo`]. One with `questions` has a
+//! field for each, all answered together; a plain one has a single field
+//! whose options are the daemon's choices, and takes free text only when
+//! the prompt allows it. Replies go back through
 //! `session.respond`; the daemon accepts the first response only.
 
 use amaretto_proto::client::Prompt;
 use amaretto_proto::client::PromptKind;
+use amaretto_proto::events::Question;
 use harness_api::AnswerValue;
 use harness_api::BackendError;
 use harness_api::ErrorKind;
@@ -27,9 +29,33 @@ use identity::SessionKey;
 pub(crate) const ANSWER_KEY: &str = "answer";
 /// Choice id carrying a free-text answer in `session.respond`.
 pub(crate) const TEXT_CHOICE: &str = "__text";
+/// Choice id carrying the answers to a prompt's questions.
+const ANSWERS_CHOICE: &str = "__answers";
 /// Largest free-text answer the daemon accepts, in bytes (DX-03).
 /// The daemon refuses an empty text and one past this bound.
 pub(crate) const MAX_TEXT_ANSWER_BYTES: usize = 8_192;
+
+/// What a `session.respond` answers a prompt with.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PromptAnswer {
+    /// A choice the prompt lists, or a reserved id.
+    pub(crate) choice: String,
+    /// Free text, with [`TEXT_CHOICE`].
+    pub(crate) text: Option<String>,
+    /// The answers to each question, with [`ANSWERS_CHOICE`].
+    pub(crate) answers: Vec<Vec<String>>,
+}
+
+impl PromptAnswer {
+    /// An answer that is only a listed choice.
+    pub(crate) const fn choice(choice: String) -> Self {
+        Self {
+            choice,
+            text: None,
+            answers: Vec::new(),
+        }
+    }
+}
 
 fn invalid_id(what: &str) -> BackendError {
     BackendError::new(
@@ -133,6 +159,19 @@ pub(crate) fn permission_request(
 /// Translates a question prompt into a one-field form.
 pub(crate) fn form_info(session: &SessionKey, prompt: &Prompt) -> Result<FormInfo, BackendError> {
     let id = FormId::try_new(&prompt.prompt_id).map_err(|_| invalid_id("form"))?;
+    if !prompt.questions.is_empty() {
+        return Ok(FormInfo {
+            id,
+            session_id: session.session().clone(),
+            title: prompt.title.clone(),
+            fields: prompt
+                .questions
+                .iter()
+                .enumerate()
+                .map(|(index, question)| question_field(index, question))
+                .collect(),
+        });
+    }
     let options = prompt
         .choices
         .iter()
@@ -172,6 +211,48 @@ pub(crate) fn form_info(session: &SessionKey, prompt: &Prompt) -> Result<FormInf
     })
 }
 
+/// The answer key of the question at `index`.
+fn question_key(index: usize) -> String {
+    format!("q{index}")
+}
+
+/// One question as a form field. Nothing is required: the user may leave a
+/// question unanswered, and may always type an answer of their own.
+fn question_field(index: usize, question: &Question) -> FormField {
+    let kind = if question.multiple {
+        "multiselect"
+    } else {
+        "string"
+    };
+    FormField {
+        key: question_key(index),
+        kind: kind.to_owned(),
+        title: Some(
+            question
+                .header
+                .clone()
+                .unwrap_or_else(|| format!("Question {}", index + 1)),
+        ),
+        description: Some(question.question.clone()),
+        required: false,
+        hidden: false,
+        options: question
+            .options
+            .iter()
+            .map(|option| FormOption {
+                value: option.label.clone(),
+                label: option.label.clone(),
+                description: option.description.clone(),
+            })
+            .collect(),
+        multiline: false,
+        when: Vec::new(),
+        default: None,
+        custom: true,
+        url: None,
+    }
+}
+
 /// The daemon choice id for a canonical permission reply, when the
 /// prompt offers one. When several offered choices carry the same
 /// kind, the first in prompt order wins, matching the dedupe rule
@@ -184,8 +265,59 @@ pub(crate) fn choice_for_reply(prompt: &Prompt, reply: PermissionReply) -> Optio
         .map(|choice| choice.id.clone())
 }
 
+/// Turns a submitted form into the respond that answers `prompt`.
+pub(crate) fn resolve_form(
+    prompt: &Prompt,
+    answer: &harness_api::FormAnswer,
+) -> Result<PromptAnswer, BackendError> {
+    if prompt.questions.is_empty() {
+        let (choice, text) = resolve_answer(prompt, &answer_text(answer)?)?;
+        return Ok(PromptAnswer {
+            choice,
+            text,
+            answers: Vec::new(),
+        });
+    }
+    let answers = (0..prompt.questions.len())
+        .map(|index| question_answers(answer.get(&question_key(index))))
+        .collect::<Result<_, _>>()?;
+    Ok(PromptAnswer {
+        choice: ANSWERS_CHOICE.to_owned(),
+        text: None,
+        answers,
+    })
+}
+
+/// The distinct answers one question's field holds. Blank text is no answer.
+fn question_answers(value: Option<&AnswerValue>) -> Result<Vec<String>, BackendError> {
+    let submitted = match value {
+        None => &[],
+        Some(AnswerValue::Text(text)) => std::slice::from_ref(text),
+        Some(AnswerValue::List(items)) => items.as_slice(),
+        Some(_) => {
+            return Err(BackendError::new(
+                ErrorKind::InvalidRequest,
+                "an amaretto question takes text answers",
+            ));
+        }
+    };
+    let mut answers: Vec<String> = Vec::new();
+    for text in submitted {
+        if text.len() > MAX_TEXT_ANSWER_BYTES {
+            return Err(BackendError::new(
+                ErrorKind::InvalidRequest,
+                format!("an answer must be at most {MAX_TEXT_ANSWER_BYTES} bytes"),
+            ));
+        }
+        if !text.trim().is_empty() && !answers.contains(text) {
+            answers.push(text.clone());
+        }
+    }
+    Ok(answers)
+}
+
 /// Extracts the submitted answer text from a form answer.
-pub(crate) fn answer_text(answer: &harness_api::FormAnswer) -> Result<String, BackendError> {
+fn answer_text(answer: &harness_api::FormAnswer) -> Result<String, BackendError> {
     let value = answer.get(ANSWER_KEY).ok_or_else(|| {
         BackendError::new(
             ErrorKind::InvalidRequest,
@@ -203,7 +335,7 @@ pub(crate) fn answer_text(answer: &harness_api::FormAnswer) -> Result<String, Ba
 }
 
 /// Resolves submitted text to a daemon choice plus optional free text.
-pub(crate) fn resolve_answer(
+fn resolve_answer(
     prompt: &Prompt,
     submitted: &str,
 ) -> Result<(String, Option<String>), BackendError> {
@@ -234,8 +366,12 @@ pub(crate) fn resolve_answer(
 /// whose id names cancel, or whose label is a cancel action. The
 /// daemon accepts such a listed choice like any other; it refuses
 /// the reserved cancelled id from clients outright, so a cancel
-/// with no listed choice cannot be sent as a response.
+/// with no listed choice cannot be sent as a response. An option
+/// of a question the model put is an answer, never a cancel.
 pub(crate) fn cancel_choice(prompt: &Prompt) -> Option<String> {
+    if !prompt.questions.is_empty() {
+        return None;
+    }
     prompt
         .choices
         .iter()
@@ -269,6 +405,8 @@ mod tests {
     use super::form_info;
     use super::permission_request;
     use super::resolve_answer;
+    use super::resolve_form;
+    use super::PromptAnswer;
 
     fn session() -> SessionKey {
         SessionKey::new(
@@ -296,6 +434,7 @@ mod tests {
             text_placeholder: None,
             timeout_s: None,
             via_child: None,
+            questions: Vec::new(),
         }
     }
 
@@ -461,6 +600,84 @@ mod tests {
             .expect("8192 bytes is the daemon bound and passes");
         assert_eq!(choice, "__text");
         assert_eq!(text.as_deref().map(str::len), Some(8_192));
+    }
+
+    fn questions() -> Prompt {
+        serde_json::from_value(serde_json::json!({
+            "prompt_id": "p-many", "tool_call_id": "call", "title": "Questions",
+            "detail": "1. Which?\n2. Extras?\n3. Name?", "kind": "question",
+            "choices": [], "allow_text": true,
+            "questions": [
+                {"question": "Which?", "header": "Database", "options": [
+                    {"label": "Postgres", "description": "Big."},
+                    {"label": "Cancel"},
+                ]},
+                {"question": "Extras?", "multiple": true,
+                 "options": [{"label": "Metrics"}, {"label": "Tracing"}]},
+                {"question": "Name?"},
+            ],
+        }))
+        .expect("prompt")
+    }
+
+    #[test]
+    fn every_question_becomes_a_field_that_takes_typed_text() {
+        let form = form(&questions());
+        assert_eq!(form.title, "Questions");
+        let summary: Vec<_> = form
+            .fields
+            .iter()
+            .map(|field| (field.kind.as_str(), field.title.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("string", "Database"),
+                ("multiselect", "Question 2"),
+                ("string", "Question 3"),
+            ]
+        );
+        assert!(form
+            .fields
+            .iter()
+            .all(|field| field.custom && !field.required));
+        assert_eq!(form.fields[0].description.as_deref(), Some("Which?"));
+        assert_eq!(
+            form.fields[0].options[0].description.as_deref(),
+            Some("Big.")
+        );
+    }
+
+    #[test]
+    fn answers_go_out_in_question_order_with_blanks_unanswered() {
+        let text = |text: &str| harness_api::AnswerValue::Text(text.to_owned());
+        let list = |items: &[&str]| {
+            harness_api::AnswerValue::List(items.iter().map(|&item| item.to_owned()).collect())
+        };
+        let prompt = questions();
+        let answer = [
+            ("q0".to_owned(), text("  ")),
+            ("q1".to_owned(), list(&["Metrics", "my own", "Metrics", ""])),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            resolve_form(&prompt, &answer).expect("valid answers"),
+            PromptAnswer {
+                choice: "__answers".to_owned(),
+                text: None,
+                answers: vec![
+                    Vec::new(),
+                    vec!["Metrics".to_owned(), "my own".to_owned()],
+                    Vec::new(),
+                ],
+            }
+        );
+        let long = [("q2".to_owned(), text(&"x".repeat(8_193)))]
+            .into_iter()
+            .collect();
+        assert!(resolve_form(&prompt, &long).is_err());
+        assert_eq!(cancel_choice(&prompt), None, "Cancel is an answer here");
     }
 
     #[test]

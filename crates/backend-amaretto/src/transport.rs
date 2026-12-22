@@ -1420,6 +1420,7 @@ mod tests {
             text_placeholder: None,
             timeout_s: None,
             via_child: None,
+            questions: Vec::new(),
         };
         let mut cache = SessionCache::default();
         cache.note_prompt(prompt("p-first"));
@@ -1452,6 +1453,7 @@ mod tests {
             text_placeholder: None,
             timeout_s: None,
             via_child: None,
+            questions: Vec::new(),
         };
         let mut cache = SessionCache::default();
         for n in 0..=MAX_PENDING_PROMPTS {
@@ -1531,6 +1533,7 @@ mod tests {
         use amaretto_proto::client::PromptKind;
         use amaretto_proto::events::PromptChoice;
         let prompt = |prompt_id: &str, via_child: Option<&str>| Prompt {
+            questions: Vec::new(),
             prompt_id: prompt_id.to_owned(),
             tool_call_id: "call".to_owned(),
             title: "Run?".to_owned(),

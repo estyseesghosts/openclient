@@ -171,6 +171,7 @@ fn approval_prompt() -> Prompt {
         text_placeholder: None,
         timeout_s: None,
         via_child: None,
+        questions: Vec::new(),
     }
 }
 
@@ -353,6 +354,7 @@ async fn first_respond_wins_across_two_clients() {
             prompt_id: "p-0000000000000001".to_owned(),
             choice: choice.to_owned(),
             text: None,
+            answers: Vec::new(),
         })
         .expect("respond body")
     };

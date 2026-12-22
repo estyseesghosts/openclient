@@ -750,5 +750,6 @@ pub fn approval_prompt(prompt_id: &str, title: &str) -> amaretto_proto::client::
         text_placeholder: None,
         timeout_s: None,
         via_child: None,
+        questions: Vec::new(),
     }
 }
