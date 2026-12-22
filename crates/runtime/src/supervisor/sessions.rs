@@ -1006,7 +1006,7 @@ impl Actor {
                         self.reverts.reconciled();
                         self.ledger
                             .retain(self.sessions.all.iter().map(|summary| summary.key.clone()));
-                        self.persist_sessions().await;
+                        self.persist_sessions();
                         self.resume_held_transcripts();
                         if let Some(active) = &self.sessions.active_key {
                             if let Some(location) = self
@@ -1077,7 +1077,7 @@ impl Actor {
                         self.publication.sessions_revision =
                             self.publication.sessions_revision.wrapping_add(1);
                         self.connection.last_error = None;
-                        self.persist_sessions().await;
+                        self.persist_sessions();
                         CreateSessionOutcome::Created { session: key }
                     }
                     Err(error) if error.kind.admission_unknown() => {

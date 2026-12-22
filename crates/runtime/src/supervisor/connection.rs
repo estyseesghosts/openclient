@@ -139,7 +139,7 @@ impl Actor {
                 return;
             }
         }
-        self.persist_sessions().await;
+        self.persist_sessions();
 
         let events = match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),

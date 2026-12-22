@@ -1462,12 +1462,7 @@ impl Store {
                             table: "message_records",
                             reason: "key is not a valid message key",
                         })?;
-                        remove_message_index_entries(
-                            &mut index,
-                            server,
-                            &session,
-                            &message_id,
-                        )?;
+                        remove_message_index_entries(&mut index, server, &session, &message_id)?;
                     }
                 }
                 records.remove(candidate.key.as_slice())?;

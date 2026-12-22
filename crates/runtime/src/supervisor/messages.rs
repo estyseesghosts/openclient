@@ -542,4 +542,6 @@ pub(super) enum Completion {
         session: SessionKey,
         result: Result<(), String>,
     },
+    /// A session-cache offer settled off the actor thread.
+    CacheSessions { diagnostic: Option<String> },
 }

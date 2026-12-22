@@ -529,7 +529,7 @@ impl Actor {
                 self.abort_history(&deleted);
                 self.clear_shell_session_state(&deleted);
                 self.conversation.remove(&deleted);
-                self.persist_sessions().await;
+                self.persist_sessions();
                 self.publish();
             }
             ServerChange::SessionArchived {
@@ -548,7 +548,7 @@ impl Actor {
                 } else {
                     self.refresh_sessions();
                 }
-                self.persist_sessions().await;
+                self.persist_sessions();
                 self.publish();
             }
             ServerChange::SessionRenamed {
@@ -567,7 +567,7 @@ impl Actor {
                 } else {
                     self.refresh_sessions();
                 }
-                self.persist_sessions().await;
+                self.persist_sessions();
                 self.publish();
             }
             ServerChange::SessionMoved {
@@ -595,7 +595,7 @@ impl Actor {
                 }
                 self.interactions.store.mark_session_stale(&moved);
                 self.invalidate_inbox(&moved);
-                self.persist_sessions().await;
+                self.persist_sessions();
                 if self.sessions.active_key.as_ref() == Some(&moved) {
                     // Reconcile the moved conversation before accepting any
                     // location-sensitive mutation. `load_session` advances the

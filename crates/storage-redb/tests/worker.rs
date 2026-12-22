@@ -881,13 +881,7 @@ async fn a_corrupt_cached_message_does_not_block_a_worker_batch() {
             .revision,
         2
     );
-    assert_eq!(
-        store
-            .messages(server, &session)
-            .expect("scan")
-            .len(),
-        2
-    );
+    assert_eq!(store.messages(server, &session).expect("scan").len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

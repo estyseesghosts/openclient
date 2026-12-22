@@ -51,7 +51,11 @@ pub(crate) fn message_record_parts(key: &[u8]) -> Option<(ServerId, SessionId, S
     if !rest.is_empty() {
         return None;
     }
-    Some((server, SessionId::try_new(session).ok()?, message_id.to_owned()))
+    Some((
+        server,
+        SessionId::try_new(session).ok()?,
+        message_id.to_owned(),
+    ))
 }
 
 fn split_component(bytes: &[u8]) -> Option<(&str, &[u8])> {

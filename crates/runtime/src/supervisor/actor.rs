@@ -1601,6 +1601,12 @@ impl Actor {
             Completion::FlushCache { session, result } => {
                 self.complete_flush_cache(&session, result);
             }
+            Completion::CacheSessions { diagnostic } => {
+                if let Some(diagnostic) = diagnostic {
+                    self.connection.last_error = Some(diagnostic);
+                    self.publish();
+                }
+            }
             completion @ (Completion::InterruptChild { .. }
             | Completion::Children { .. }
             | Completion::ParentLookup { .. }

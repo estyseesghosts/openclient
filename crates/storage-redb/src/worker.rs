@@ -136,6 +136,20 @@ impl std::fmt::Debug for StorageHandle {
     }
 }
 
+/// Validates every key component at enqueue time. A record that can never
+/// commit must be rejected here, not restored into the pending batch where it
+/// would wedge every later flush.
+fn validate_session_cache(record: &SessionRecord) -> Result<SessionId, StorageError> {
+    crate::store::validate_key_component("project_id", &record.project_id)?;
+    crate::store::validate_key_component("location", &record.location)?;
+    let session =
+        SessionId::try_new(record.session_id.clone()).map_err(|_| StorageError::Invalid {
+            field: "session_id",
+        })?;
+    crate::store::validate_key_component("session_id", session.as_str())?;
+    Ok(session)
+}
+
 impl StorageHandle {
     /// Queues a session cache record.
     ///
@@ -147,22 +161,39 @@ impl StorageHandle {
         server: ServerId,
         record: SessionRecord,
     ) -> Result<(), StorageError> {
-        // Validate every key component at enqueue time. A record that can
-        // never commit must be rejected here, not restored into the pending
-        // batch where it would wedge every later flush.
-        crate::store::validate_key_component("project_id", &record.project_id)?;
-        crate::store::validate_key_component("location", &record.location)?;
-        let session =
-            SessionId::try_new(record.session_id.clone()).map_err(|_| StorageError::Invalid {
-                field: "session_id",
-            })?;
-        crate::store::validate_key_component("session_id", session.as_str())?;
+        let session = validate_session_cache(&record)?;
         self.send(Command::CacheSession {
             server,
             session,
             record,
         })
         .await
+    }
+
+    /// Queues a session cache record without waiting for a queue slot.
+    ///
+    /// A full queue drops the cache write rather than delaying the supervisor;
+    /// the next session-list change offers the whole list again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Invalid`] if a key component is invalid, [`StorageError::QueueFull`] if the queue has no free slot, and [`StorageError::QueueClosed`] if the worker has stopped.
+    pub fn try_cache_session(
+        &self,
+        server: ServerId,
+        record: SessionRecord,
+    ) -> Result<(), StorageError> {
+        let session = validate_session_cache(&record)?;
+        self.commands
+            .try_send(Command::CacheSession {
+                server,
+                session,
+                record,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => StorageError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => StorageError::QueueClosed,
+            })
     }
 
     /// Queues a message cache record without waiting for a queue slot.
@@ -654,6 +685,24 @@ impl StorageHandle {
             .await
     }
 
+    /// Holds the worker inside its command loop until `resume` is notified.
+    ///
+    /// This is a test hook, not product configuration. `entered` fires once the
+    /// worker has stopped draining its queue, so tests can observe backpressure
+    /// without relying on timing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Worker`] if the worker has stopped before it accepted the command.
+    #[doc(hidden)]
+    pub async fn pause_processing_for_test(
+        &self,
+        entered: oneshot::Sender<()>,
+        resume: Arc<tokio::sync::Notify>,
+    ) -> Result<(), StorageError> {
+        self.send(Command::TestPause { entered, resume }).await
+    }
+
     /// Returns retained cache bytes after committing pending records.
     ///
     /// # Errors
@@ -937,6 +986,11 @@ enum Command {
     InjectCommitFailures {
         count: u32,
         reply: Reply<()>,
+    },
+    #[doc(hidden)]
+    TestPause {
+        entered: oneshot::Sender<()>,
+        resume: Arc<tokio::sync::Notify>,
     },
     CacheBytes {
         reply: Reply<u64>,
@@ -1589,6 +1643,10 @@ async fn handle(
             // The caller may have stopped waiting, so a failed send is ignored.
             drop(reply.send(Ok(())));
         }
+        Command::TestPause { entered, resume } => {
+            let _ = entered.send(());
+            resume.notified().await;
+        }
         Command::CacheBytes { reply } => {
             let result = async {
                 flush(store, pending, metrics).await?;
@@ -1912,6 +1970,58 @@ mod tests {
                 SessionId::try_new("ses_1").expect("session id"),
                 record,
             )
+            .expect_err("a closed queue must not be reported as enqueued");
+        assert!(matches!(error, StorageError::QueueClosed));
+    }
+
+    #[tokio::test]
+    async fn a_full_command_queue_rejects_a_session_cache_write() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let handle = StorageHandle {
+            commands: commands.clone(),
+            draft_revision: Arc::default(),
+        };
+        let (reply, _response) = oneshot::channel::<Result<WorkerStats, StorageError>>();
+        commands
+            .try_send(Command::Stats { reply })
+            .expect("queue should accept one command");
+        let record = SessionRecord {
+            session_id: "ses_1".into(),
+            project_id: "prj_a".into(),
+            location: "/srv/repo".into(),
+            title: "Session".into(),
+            parent_session_id: None,
+            updated_ms: 1,
+            archived: false,
+            revision: 1,
+        };
+        let error = handle
+            .try_cache_session(ServerId::new(), record)
+            .expect_err("a full queue must not be reported as enqueued");
+        assert!(matches!(error, StorageError::QueueFull));
+        drop(receiver.try_recv());
+    }
+
+    #[tokio::test]
+    async fn a_closed_command_queue_rejects_a_session_cache_write_distinctly() {
+        let (commands, receiver) = mpsc::channel(1);
+        let handle = StorageHandle {
+            commands,
+            draft_revision: Arc::default(),
+        };
+        drop(receiver);
+        let record = SessionRecord {
+            session_id: "ses_1".into(),
+            project_id: "prj_a".into(),
+            location: "/srv/repo".into(),
+            title: "Session".into(),
+            parent_session_id: None,
+            updated_ms: 1,
+            archived: false,
+            revision: 1,
+        };
+        let error = handle
+            .try_cache_session(ServerId::new(), record)
             .expect_err("a closed queue must not be reported as enqueued");
         assert!(matches!(error, StorageError::QueueClosed));
     }

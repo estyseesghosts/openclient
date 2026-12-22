@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 use identity::ServerId;
 use identity::SessionId;
+use identity::SessionKey;
 use redb::ReadableDatabase;
 use redb::ReadableTable;
-use identity::SessionKey;
 use serde_json::json;
 use storage_redb::CachePut;
 use storage_redb::DraftRecord;
@@ -201,7 +201,10 @@ fn raw_read(
     let raw = redb::Database::open(&db.path).expect("raw open");
     let transaction = raw.begin_read().expect("read");
     let table = transaction.open_table(table).expect("table");
-    table.get(key).expect("get").map(|value| value.value().to_vec())
+    table
+        .get(key)
+        .expect("get")
+        .map(|value| value.value().to_vec())
 }
 
 #[test]
@@ -759,7 +762,9 @@ fn latest_revision_reads_only_revisions_and_skips_unreadable_cache_records() {
         "the revision field is read without decoding the message body"
     );
     assert!(
-        store.message(server, &session, "msg_revision_only").is_err(),
+        store
+            .message(server, &session, "msg_revision_only")
+            .is_err(),
         "the body really was not a complete message record"
     );
 }
@@ -836,10 +841,7 @@ fn a_corrupt_cached_session_does_not_block_the_rest_of_a_batch() {
     {
         let store = db.open();
         store
-            .upsert_session(
-                server,
-                &session_record("ses_bad", "prj_a", "/srv/repo", 1),
-            )
+            .upsert_session(server, &session_record("ses_bad", "prj_a", "/srv/repo", 1))
             .expect("put");
     }
     let bad_key = raw_record_key(server, &[bad.as_str()]);
@@ -847,14 +849,8 @@ fn a_corrupt_cached_session_does_not_block_the_rest_of_a_batch() {
 
     let store = db.open();
     let mut batch = StoreBatch::new();
-    batch.push_session(
-        server,
-        session_record("ses_bad", "prj_a", "/srv/repo", 2),
-    );
-    batch.push_session(
-        server,
-        session_record("ses_good", "prj_a", "/srv/repo", 1),
-    );
+    batch.push_session(server, session_record("ses_bad", "prj_a", "/srv/repo", 2));
+    batch.push_session(server, session_record("ses_good", "prj_a", "/srv/repo", 1));
     let outcome = store
         .commit_batch(&batch)
         .expect("a corrupt cached session must not fail the batch");
@@ -949,16 +945,17 @@ fn newer_version_cache_records_are_skipped_and_left_in_place() {
 
     let store = db.open();
     let mut batch = StoreBatch::new();
-    batch.push_message(server, session.clone(), message("msg_future", "ses_1", 10, 5));
+    batch.push_message(
+        server,
+        session.clone(),
+        message("msg_future", "ses_1", 10, 5),
+    );
     batch.push_message(server, session.clone(), message("msg_good", "ses_1", 20, 1));
     batch.push_session(
         server,
         session_record("ses_future", "prj_b", "/srv/other", 5),
     );
-    batch.push_session(
-        server,
-        session_record("ses_good", "prj_a", "/srv/repo", 1),
-    );
+    batch.push_session(server, session_record("ses_good", "prj_a", "/srv/repo", 1));
     let outcome = store
         .commit_batch(&batch)
         .expect("newer records are skipped, not fatal");
@@ -1001,7 +998,9 @@ fn a_corrupt_draft_is_not_deleted_or_overwritten_by_cache_work() {
 
     let store = db.open();
     assert!(
-        store.put_draft(server, "ses_1", &unsent("replace", 2)).is_err(),
+        store
+            .put_draft(server, "ses_1", &unsent("replace", 2))
+            .is_err(),
         "a corrupt draft must not be overwritten as if it were cache"
     );
     assert!(store.draft(server, "ses_1").is_err());
