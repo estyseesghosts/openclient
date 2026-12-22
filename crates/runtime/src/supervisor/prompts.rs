@@ -325,6 +325,7 @@ impl Actor {
                 let outcome = match result {
                     Ok(inbox) => {
                         self.connection.last_error = None;
+                        self.connection.inbox_error = None;
                         // Task 6: only after the steer is admitted. A plain
                         // Send resolves to Steer on the wire, but it is only a
                         // steer when the session was already executing.

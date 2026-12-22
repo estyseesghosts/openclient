@@ -62,9 +62,14 @@ impl Actor {
         if observation_is_stale(self.sessions.all[index].status_observed_ms, observed_ms) {
             return;
         }
+        let busy = activity.is_working();
+        let cleared = if busy {
+            self.clear_inbox_error()
+        } else {
+            false
+        };
         self.mark_session(&key, CatalogField::Activity);
         let summary = &mut self.sessions.all[index];
-        let busy = activity.is_working();
         let changed = summary.activity != activity || summary.busy != busy;
         summary.activity = activity;
         summary.busy = busy;
@@ -80,6 +85,9 @@ impl Actor {
         if !changed {
             // The observation is newer even when the visible value is not;
             // future list responses must see that this session was observed.
+            if cleared {
+                self.publish();
+            }
             return;
         }
         self.publication.sessions_revision = self.publication.sessions_revision.wrapping_add(1);
@@ -108,9 +116,15 @@ impl Actor {
         if observation_is_stale(self.sessions.all[index].status_observed_ms, observed_ms) {
             return;
         }
+        let terminal = ExecutionResult::from_phase(phase);
+        let cleared = if terminal.is_none() {
+            self.clear_inbox_error()
+        } else {
+            false
+        };
         self.mark_session(&key, CatalogField::Activity);
         let summary = &mut self.sessions.all[index];
-        match ExecutionResult::from_phase(phase) {
+        match terminal {
             Some(result) => {
                 let changed = summary.last_execution != Some(result)
                     || summary.activity != SessionActivity::Idle;
@@ -145,7 +159,7 @@ impl Actor {
                 // An unstamped event (0) must not erase a stamped observation:
                 // keeping the maximum preserves the stale protection.
                 summary.status_observed_ms = summary.status_observed_ms.max(observed_ms);
-                if changed {
+                if changed || cleared {
                     self.publication.sessions_revision =
                         self.publication.sessions_revision.wrapping_add(1);
                     self.publish();

@@ -118,6 +118,10 @@ pub struct SessionScenario {
     /// instead of an answer, the shape the real daemon sends
     /// when the core does not answer a queue request in time.
     pub queue_times_out: bool,
+    /// When true, queue requests reply with `core_unavailable` and
+    /// the daemon's starting-core text, as it does before a core is
+    /// ready to answer.
+    pub queue_core_starting: bool,
     /// Root-relative paths `session.files.search` ranks.
     pub files: Vec<String>,
     // --- Operations section (diff, checkpoints, jobs, rewinding):
@@ -180,6 +184,7 @@ impl SessionScenario {
             mcp_mounted: true,
             queue: Vec::new(),
             queue_times_out: false,
+            queue_core_starting: false,
             files: Vec::new(),
             diff: None,
             checkpoints: Vec::new(),
@@ -362,6 +367,13 @@ impl SessionScenario {
     #[must_use]
     pub fn with_queue_timeout(mut self) -> Self {
         self.queue_times_out = true;
+        self
+    }
+
+    /// Makes queue requests fail as they do while the core starts.
+    #[must_use]
+    pub fn with_core_starting(mut self) -> Self {
+        self.queue_core_starting = true;
         self
     }
 

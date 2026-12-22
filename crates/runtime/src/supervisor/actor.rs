@@ -64,6 +64,7 @@ impl Actor {
                 reconnect_pending: false,
                 reconnect_attempt: 0,
                 last_error: None,
+                inbox_error: None,
                 dial_permits: Arc::new(tokio::sync::Semaphore::new(
                     super::connection::MAX_CONCURRENT_DIALS,
                 )),

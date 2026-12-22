@@ -131,6 +131,11 @@ pub(super) struct ConnectionState {
     pub(super) reconnect_pending: bool,
     pub(super) reconnect_attempt: u32,
     pub(super) last_error: Option<String>,
+    /// The error a failed inbox read left on `last_error`, while it is
+    /// still that error. A later inbox read that succeeds or the
+    /// session's next turn starting supersedes it; a different error
+    /// that still applies is left alone.
+    pub(super) inbox_error: Option<String>,
     /// Permits bounding concurrent dials, including dials abandoned by a
     /// timeout whose blocking connector call may never return. An
     /// abandoned dial holds its permit until the blocking call finishes,

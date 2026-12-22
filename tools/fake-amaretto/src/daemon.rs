@@ -222,6 +222,7 @@ struct SessionRecord {
     mcp_mounted: bool,
     queue: Vec<QueueEntry>,
     queue_times_out: bool,
+    queue_core_starting: bool,
     files: Vec<String>,
     // Operations section (scripted diff/checkpoint/job replies).
     diff: Option<SessionDiffRes>,
@@ -760,6 +761,16 @@ impl FakeDaemon {
     /// with an event on the parent.
     pub fn add_session(&self, session: &SessionScenario) {
         self.lock().sessions.push(session_record(session));
+    }
+
+    /// Switches whether queue requests for `sid` answer with the
+    /// daemon's core-starting refusal, for tests that let a core
+    /// finish starting mid-run.
+    pub fn set_queue_core_starting(&self, sid: &str, starting: bool) {
+        let mut state = self.lock();
+        if let Some(record) = find_session(&mut state, sid) {
+            record.queue_core_starting = starting;
+        }
     }
 
     /// Sets the pending prompt of a session and broadcasts it.
@@ -1365,6 +1376,7 @@ fn handle_create(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         mcp_mounted: true,
         queue: Vec::new(),
         queue_times_out: false,
+        queue_core_starting: false,
         files: Vec::new(),
         diff: None,
         checkpoints: Vec::new(),
@@ -1491,6 +1503,7 @@ fn handle_fork(inner: &Inner, req_id: u64, body: &Value) -> Envelope {
         mcp_mounted: true,
         queue: Vec::new(),
         queue_times_out: false,
+        queue_core_starting: false,
         files: src_files,
         diff: None,
         checkpoints: Vec::new(),
@@ -2497,6 +2510,17 @@ fn handle_queue_list(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str) {
         );
         return;
     }
+    if record.queue_core_starting {
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::CoreUnavailable,
+                "core is starting; queue state is not known yet",
+            ),
+        );
+        return;
+    }
     enqueue(
         tx,
         Envelope::reply_ok(
@@ -2521,6 +2545,17 @@ fn handle_queue_cancel(inner: &Inner, tx: &ClientWriter, req_id: u64, sid: &str,
                 req_id,
                 ErrorCode::Timeout,
                 "session.queue.cancel timed out waiting for the core",
+            ),
+        );
+        return;
+    }
+    if record.queue_core_starting {
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::CoreUnavailable,
+                "core is starting; queue state is not known yet",
             ),
         );
         return;
@@ -2557,6 +2592,17 @@ fn handle_queue_update(
                 req_id,
                 ErrorCode::Timeout,
                 "session.queue.update timed out waiting for the core",
+            ),
+        );
+        return;
+    }
+    if record.queue_core_starting {
+        enqueue(
+            tx,
+            err_reply(
+                req_id,
+                ErrorCode::CoreUnavailable,
+                "core is starting; queue state is not known yet",
             ),
         );
         return;
@@ -2898,6 +2944,7 @@ fn handle_checkpoint_rewind(
                 mcp_mounted: true,
                 queue: Vec::new(),
                 queue_times_out: false,
+                queue_core_starting: false,
                 files: src_files,
                 diff: None,
                 checkpoints: Vec::new(),
@@ -3370,6 +3417,7 @@ fn session_record(session: &SessionScenario) -> SessionRecord {
         mcp_mounted: session.mcp_mounted,
         queue: session.queue.clone(),
         queue_times_out: session.queue_times_out,
+        queue_core_starting: session.queue_core_starting,
         files: session.files.clone(),
         diff: session.diff.clone(),
         checkpoints: session.checkpoints.clone(),

@@ -160,6 +160,7 @@ impl Actor {
                 self.connection.status = ConnectionStatus::Ready;
                 self.connection.reconnect_attempt = 0;
                 self.connection.last_error = None;
+                self.connection.inbox_error = None;
             }
             Err(error) => {
                 self.handle_connect_failure(&error);
@@ -312,6 +313,19 @@ impl Actor {
         if let Some(pump) = self.connection.pump.take() {
             pump.abort();
         }
+    }
+
+    /// Clears an error left by a failed inbox read once a later inbox
+    /// read succeeds or the session's next turn starts. A different
+    /// error still applies and stays on `last_error`.
+    pub(super) fn clear_inbox_error(&mut self) -> bool {
+        let cleared = self.connection.inbox_error.is_some()
+            && self.connection.last_error == self.connection.inbox_error;
+        self.connection.inbox_error = None;
+        if cleared {
+            self.connection.last_error = None;
+        }
+        cleared
     }
 
     pub(super) fn mark_offline(&mut self) {

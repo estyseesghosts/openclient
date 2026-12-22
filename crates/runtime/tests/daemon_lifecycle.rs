@@ -9,10 +9,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use amaretto_proto::events::NoticeLevel;
 use backend_amaretto::AmarettoConnector;
 use fake_amaretto::assistant_message_event;
 use fake_amaretto::session_meta;
 use fake_amaretto::turn_ended_event;
+use fake_amaretto::turn_started_event;
 use fake_amaretto::user_message_event;
 use fake_amaretto::FakeDaemon;
 use fake_amaretto::Scenario;
@@ -224,6 +226,156 @@ async fn events_logged_while_disconnected_appear_exactly_once_after_reconnect() 
     assert_eq!(
         answer, 1,
         "prior history is not duplicated by the reconnect"
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    daemon.shutdown().await;
+}
+
+const CORE_STARTING: &str = "core is starting; queue state is not known yet";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stale_core_starting_error_clears_when_the_next_turn_starts() {
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(session_meta(PARENT))
+            .with_core_starting()
+            .event(user_message_event(1, "hello"))
+            .event(assistant_message_event(2, "answer"))
+            .event(turn_ended_event(3, "t-0", "end_turn")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let server = ServerId::new();
+    let session = key(server);
+    let handle = runtime::spawn(config(
+        Arc::new(AmarettoConnector::new(daemon.socket_path().to_path_buf())),
+        server,
+        session.clone(),
+    ));
+    let mut updates = handle.subscribe();
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "answer")
+    })
+    .await;
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.last_error.as_deref() == Some(CORE_STARTING)
+    })
+    .await;
+
+    daemon.set_queue_core_starting(PARENT, false);
+    let started = turn_started_event(0, "t-next");
+    daemon
+        .append_event(PARENT, &started.kind, started.payload)
+        .expect("start next turn");
+    wait_snapshot(&mut updates, |snapshot| snapshot.last_error.is_none()).await;
+
+    let ended = turn_ended_event(0, "t-next", "end_turn");
+    daemon
+        .append_event(PARENT, &ended.kind, ended.payload)
+        .expect("end next turn");
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.key == session && !summary.busy)
+    })
+    .await;
+    assert!(
+        updates.borrow().last_error.is_none(),
+        "the stale error must stay cleared after the turn finishes: {:?}",
+        updates.borrow().last_error
+    );
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successful_inbox_read_clears_the_core_starting_error() {
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(session_meta(PARENT))
+            .with_core_starting()
+            .event(user_message_event(1, "hello")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let server = ServerId::new();
+    let session = key(server);
+    let handle = runtime::spawn(config(
+        Arc::new(AmarettoConnector::new(daemon.socket_path().to_path_buf())),
+        server,
+        session,
+    ));
+    let mut updates = handle.subscribe();
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "hello")
+    })
+    .await;
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.last_error.as_deref() == Some(CORE_STARTING)
+    })
+    .await;
+
+    daemon.set_queue_core_starting(PARENT, false);
+    handle
+        .send(ServerCommand::refresh())
+        .await
+        .expect("refresh requested");
+    wait_snapshot(&mut updates, |snapshot| snapshot.last_error.is_none()).await;
+
+    handle
+        .send(ServerCommand::Shutdown)
+        .await
+        .expect("shutdown");
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_that_still_applies_is_not_cleared_by_a_turn_start() {
+    let scenario = Scenario::default().with_session(
+        SessionScenario::new(session_meta(PARENT))
+            .event(user_message_event(1, "hello"))
+            .event(assistant_message_event(2, "answer"))
+            .event(turn_ended_event(3, "t-0", "end_turn")),
+    );
+    let daemon = FakeDaemon::start(scenario).await.expect("bind fake");
+    let server = ServerId::new();
+    let session = key(server);
+    let handle = runtime::spawn(config(
+        Arc::new(AmarettoConnector::new(daemon.socket_path().to_path_buf())),
+        server,
+        session.clone(),
+    ));
+    let mut updates = handle.subscribe();
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.status == ConnectionStatus::Ready && has_row(snapshot, "answer")
+    })
+    .await;
+    daemon.broadcast_notice(PARENT, NoticeLevel::Error, "core exited");
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot.last_error.as_deref() == Some("core exited")
+    })
+    .await;
+
+    let started = turn_started_event(0, "t-next");
+    daemon
+        .append_event(PARENT, &started.kind, started.payload)
+        .expect("start next turn");
+    wait_snapshot(&mut updates, |snapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .any(|summary| summary.key == session && summary.busy)
+    })
+    .await;
+    assert_eq!(
+        updates.borrow().last_error.as_deref(),
+        Some("core exited"),
+        "an error that still applies must stay"
     );
 
     handle

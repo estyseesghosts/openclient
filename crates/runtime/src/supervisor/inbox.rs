@@ -136,11 +136,15 @@ impl Actor {
                     .inboxes
                     .finish(&session, epoch, ticket, binding, result)
                 {
-                    InboxFinish::Loaded { items } => InboxOutcome::Loaded {
-                        items: items.to_vec(),
-                    },
+                    InboxFinish::Loaded { items } => {
+                        self.clear_inbox_error();
+                        InboxOutcome::Loaded {
+                            items: items.to_vec(),
+                        }
+                    }
                     InboxFinish::Failed { error } => {
                         self.connection.last_error = Some(error.message.clone());
+                        self.connection.inbox_error = Some(error.message.clone());
                         InboxOutcome::Unavailable {
                             reason: error.message,
                         }
