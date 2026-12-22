@@ -129,6 +129,8 @@ pub(super) struct ConnectionState {
     pub(super) client: Option<Arc<dyn Connection>>,
     pub(super) pump: Option<JoinHandle<()>>,
     pub(super) reconnect_pending: bool,
+    /// Whether a connection attempt is running and has not settled.
+    pub(super) connecting: bool,
     pub(super) reconnect_attempt: u32,
     pub(super) last_error: Option<String>,
     /// The error a failed inbox read left on `last_error`, while it is
@@ -516,6 +518,8 @@ pub(super) struct Actor {
     pub(super) storage: Option<StorageHandle>,
     pub(super) inputs: mpsc::Sender<Input>,
     pub(super) deferred_inputs: VecDeque<Input>,
+    /// Commands that arrived during a connection attempt and need its result.
+    pub(super) waiting_commands: VecDeque<crate::commands::ServerCommand>,
     pub(super) connection: ConnectionState,
     pub(super) requests: RequestState,
     pub(super) sessions: SessionCatalog,

@@ -380,9 +380,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::FormGet) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err(
-                "this server does not support reading a form by identity".into(),
-            )));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support reading a form by identity")
+                    .into())),
+            );
             return;
         }
         let key = key.clone();

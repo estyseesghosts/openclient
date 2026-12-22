@@ -179,9 +179,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::SessionStats) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err(
-                "this server does not support session statistics".into(),
-            )));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support session statistics")
+                    .into())),
+            );
             return;
         }
         let query = query.clone();
@@ -222,7 +224,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::SessionLog) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support the session log".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support the session log")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();
@@ -258,7 +264,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::PermissionRules) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support permission rules".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support permission rules")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();
@@ -290,7 +300,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::VcsRead) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support VCS reads".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support VCS reads")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();
@@ -354,7 +368,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::FileList) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support listing files".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support listing files")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();
@@ -389,7 +407,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::FileRead) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support reading files".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support reading files")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();

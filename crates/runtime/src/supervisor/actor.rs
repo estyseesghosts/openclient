@@ -52,6 +52,7 @@ impl Actor {
             config,
             inputs,
             deferred_inputs: VecDeque::new(),
+            waiting_commands: VecDeque::new(),
             connection: ConnectionState {
                 spec: connection,
                 epoch: ConnectionEpoch::INITIAL,
@@ -62,6 +63,7 @@ impl Actor {
                 client: None,
                 pump: None,
                 reconnect_pending: false,
+                connecting: false,
                 reconnect_attempt: 0,
                 last_error: None,
                 inbox_error: None,
@@ -190,11 +192,23 @@ impl Actor {
             while let Some(input) = self.deferred_inputs.pop_front() {
                 self.handle_input(input, &mut inputs).await;
             }
+            if !self.connection.connecting {
+                if let Some(command) = self.waiting_commands.pop_front() {
+                    if !self.handle_command(command, &mut inputs).await {
+                        break;
+                    }
+                    continue;
+                }
+            }
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else {
                         break;
                     };
+                    if self.must_wait_for_connection(&command) {
+                        self.waiting_commands.push_back(command);
+                        continue;
+                    }
                     if !self.handle_command(command, &mut inputs).await {
                         break;
                     }
@@ -776,6 +790,25 @@ impl Actor {
         }
     }
 
+    /// Whether a command needs the server and a connection attempt is still
+    /// running. Such a command runs when the attempt settles, so it is refused
+    /// only if the server really is out of reach.
+    ///
+    /// Opening and subscribing to a session work without a server and are read
+    /// again once it connects. Past the bound a command runs, and is refused,
+    /// at once: the wait must not hold back a shutdown.
+    fn must_wait_for_connection(&self, command: &ServerCommand) -> bool {
+        self.connection.connecting
+            && self.waiting_commands.len() < super::config::MAX_WAITING_COMMANDS
+            && !matches!(
+                command,
+                ServerCommand::Shutdown
+                    | ServerCommand::ReplaceConnection { .. }
+                    | ServerCommand::OpenSession(_)
+                    | ServerCommand::SubscribeSession { .. }
+            )
+    }
+
     pub(super) async fn handle_command(
         &mut self,
         command: ServerCommand,
@@ -1196,7 +1229,11 @@ impl Actor {
         match input {
             Input::Reconnect => {
                 self.connection.reconnect_pending = false;
-                self.connect();
+                // Another attempt may have started, or succeeded, while this
+                // one waited out its delay. Dialling again would drop it.
+                if self.connection.client.is_none() && !self.connection.connecting {
+                    self.connect();
+                }
             }
             Input::Event { epoch, event } => {
                 if epoch != self.connection.epoch {
@@ -1901,6 +1938,16 @@ impl Actor {
     ) -> Option<ActionBlock> {
         self.action_block(target)
             .or_else(|| (!self.supports(feature)).then_some(ActionBlock::Unsupported))
+    }
+
+    /// Why an action was refused when [`Self::supports`] said no. Nothing is
+    /// known about a server that is not connected, so that is what it says.
+    pub(super) fn refusal(&self, unsupported: &'static str) -> &'static str {
+        if self.connection.client.is_none() {
+            ActionBlock::Offline.message()
+        } else {
+            unsupported
+        }
     }
 
     /// Whether the connected harness offers a feature.

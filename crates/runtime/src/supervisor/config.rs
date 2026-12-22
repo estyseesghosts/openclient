@@ -78,6 +78,10 @@ pub(super) const ACTOR_STORAGE_TIMEOUT: std::time::Duration = std::time::Duratio
 /// stays well above that, so it ends only calls that would never return.
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Most commands held while a connection attempt runs. Attempts are bounded, so
+/// this only limits what a client can pile up against a server that hangs.
+pub(super) const MAX_WAITING_COMMANDS: usize = 256;
+
 /// Most per-location catalog reads that may run at once during a refresh of
 /// every cached location, so a reconnect does not crowd out other reads.
 pub(super) const MAX_CONCURRENT_CATALOG_REFRESHES: usize = 4;

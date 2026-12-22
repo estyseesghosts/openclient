@@ -19,7 +19,11 @@ impl Actor {
     ) {
         if !self.supports(harness_api::Feature::SkillFiles) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support skill files".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support skill files")
+                    .into())),
+            );
             return;
         }
         if path.is_empty() {
@@ -126,7 +130,7 @@ impl Actor {
         if !self.supports(harness_api::Feature::SkillConfigWrite) {
             // The requester may have stopped waiting; a lost reply is not an error.
             drop(completion.send(refused(
-                "this server does not support skill configuration writes",
+                self.refusal("this server does not support skill configuration writes"),
             )));
             return;
         }
@@ -179,7 +183,9 @@ impl Actor {
         };
         if !self.supports(harness_api::Feature::SkillExtraRoots) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(refused("this server does not support skill extra roots")));
+            drop(completion.send(refused(
+                self.refusal("this server does not support skill extra roots"),
+            )));
             return;
         }
         let Some(client) = self.connection.client.clone() else {

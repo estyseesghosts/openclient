@@ -35,7 +35,11 @@ impl Actor {
     ) {
         if !self.supports(harness_api::Feature::McpResources) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support MCP resources".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support MCP resources")
+                    .into())),
+            );
             return;
         }
         let Some(client) = self.connection.client.clone() else {
@@ -78,7 +82,9 @@ impl Actor {
         };
         if !self.supports(feature) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(refused("this server does not support MCP server changes")));
+            drop(completion.send(refused(
+                self.refusal("this server does not support MCP server changes"),
+            )));
             return;
         }
         if let McpChange::Add(config) = &change {

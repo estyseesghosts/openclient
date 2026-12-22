@@ -28,6 +28,7 @@ pub(super) struct Connected {
 impl Actor {
     pub(super) fn connect(&mut self) {
         self.connection.status = ConnectionStatus::Connecting;
+        self.connection.connecting = true;
         self.connection.prompt_policy = harness_api::PromptPolicy::default();
         for summary in &self.sessions.all {
             if self.ledger.was_materialized(&summary.key) {
@@ -150,6 +151,7 @@ impl Actor {
         if epoch != self.connection.epoch {
             return;
         }
+        self.connection.connecting = false;
         let connected = match result {
             Ok(connected) => connected,
             Err(error) => {
@@ -202,9 +204,11 @@ impl Actor {
         // without changing the compatibility route selected by the frontend.
         let resident = self.conversation.resident_keys();
         for key in resident {
-            if self.sessions.active_key.as_ref() == Some(&key)
-                || !self.sessions.all.iter().any(|summary| summary.key == key)
-            {
+            // A session somebody subscribed to is read even when the catalog
+            // does not list it, as subscribing on a live connection does.
+            let wanted = self.publication.details.contains_key(&key)
+                || self.sessions.all.iter().any(|summary| summary.key == key);
+            if self.sessions.active_key.as_ref() == Some(&key) || !wanted {
                 continue;
             }
             let binding = self.binding_for(&key);

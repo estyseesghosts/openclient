@@ -317,7 +317,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::ShellInventory) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support shell inventory".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support shell inventory")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();
@@ -348,7 +352,11 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::ShellInventory) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(Err("this server does not support shell inventory".into())));
+            drop(
+                completion.send(Err(self
+                    .refusal("this server does not support shell inventory")
+                    .into())),
+            );
             return;
         }
         let id = self.next_request();

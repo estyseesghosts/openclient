@@ -680,6 +680,43 @@ async fn a_reconnect_does_not_freeze_the_actor() {
     handle.shutdown().await;
 }
 
+/// A command that needs the server waits for the attempt already running. It
+/// must not be told that the server lacks a feature nobody has asked it about.
+#[tokio::test]
+async fn a_command_sent_while_connecting_waits_for_the_connection() {
+    let shared = Arc::new(TestShared {
+        hang_info: AtomicBool::new(true),
+        sessions: vec![("ses_a".into(), "/work/a".into())],
+        ..TestShared::default()
+    });
+    let server = ServerId::new();
+    let a = key(server, "ses_a");
+    let handle = runtime::spawn(config(&shared, server, &a));
+    let mut asked = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.usage_limits("/work/a".into()).await }
+    });
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut asked).await;
+    assert!(early.is_err(), "answered before the server did: {early:?}");
+
+    shared.hang_info.store(false, Ordering::SeqCst);
+    handle
+        .replace_connection(runtime::ConnectionSpec {
+            connector: Arc::new(TestConnector {
+                shared: Arc::clone(&shared),
+            }),
+        })
+        .await
+        .expect("a new connection is accepted during the first attempt");
+    tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("the command is answered once connected")
+        .expect("task")
+        .expect("the supervisor is running")
+        .expect("the server answered the read");
+    handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_reconnect_settles_a_cancelled_request_with_connection_changed() {
     let shared = Arc::new(TestShared {

@@ -489,7 +489,9 @@ impl Actor {
         };
         if !client.supports(harness_api::Feature::SessionImport) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(failed("this server does not support session import")));
+            drop(completion.send(failed(
+                self.refusal("this server does not support session import"),
+            )));
             return;
         }
         let Some(slot) = self.admit_scenario() else {
@@ -545,7 +547,9 @@ impl Actor {
         };
         if !self.supports(harness_api::Feature::SessionImport) {
             // The requester may have stopped waiting; a lost reply is not an error.
-            drop(completion.send(failed("this server does not support session import")));
+            drop(completion.send(failed(
+                self.refusal("this server does not support session import"),
+            )));
             return;
         }
         if self.connection.client.is_none() {
