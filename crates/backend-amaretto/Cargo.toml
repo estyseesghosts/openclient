@@ -22,6 +22,7 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 
 [dev-dependencies]
 amaretto-proto.workspace = true
+conversations.workspace = true
 fake-amaretto = { path = "../../tools/fake-amaretto" }
 harness-api.workspace = true
 identity.workspace = true

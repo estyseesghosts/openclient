@@ -3414,6 +3414,39 @@ impl LiveTranslator {
                 }
             }
         });
+        // Only the event returned to the caller carries the event's native
+        // id: the store dedupes by native event id, so a queued companion
+        // sharing it would be dropped as a duplicate and the settle would
+        // never apply. Companions are idempotent and carry no id, as the
+        // opencode adapter does.
+        let has_children = children_event.is_some();
+        let update_for = |message: &MessageId, change: ConversationChange, primary: bool| {
+            if primary {
+                Self::content_update(session, event, message, change)
+            } else {
+                Self::extra_content_update(session, event, message, change)
+            }
+        };
+        // The launch facts go out ahead of the settle, so the settled call
+        // already names its child session when the row reads it.
+        let delegate_event = match (
+            delegate_result(payload),
+            Self::tool_target(&loc, &payload.tool_call_id),
+        ) {
+            (Some(delegate), Ok(target)) => Some((target, delegate)),
+            _ => None,
+        };
+        let delegate_event = delegate_event.map(|(target, delegate)| {
+            checked_server_event(
+                created,
+                ServerChange::Other,
+                Some(update_for(
+                    &loc.message,
+                    ConversationChange::ToolDelegate { target, delegate },
+                    !has_children,
+                )),
+            )
+        });
         // The settle carries no changes, so the file changes ride a progress
         // update emitted just before the settle, as the opencode adapter does.
         // The summary rides the settle itself, so it survives without changes.
@@ -3422,38 +3455,19 @@ impl LiveTranslator {
             Ok(target) if !changes.is_empty() => Some(checked_server_event(
                 created,
                 ServerChange::Other,
-                Some(Self::content_update(
-                    session,
-                    event,
-                    &loc.message.clone(),
+                Some(update_for(
+                    &loc.message,
                     ConversationChange::ToolProgress {
                         target,
                         metadata: result_metadata(payload),
                         changes,
                         title: loc.title.clone(),
                     },
+                    !has_children && delegate_event.is_none(),
                 )),
             )),
             _ => None,
         };
-        // The launch facts go out ahead of the settle, so the settled call
-        // already names its child session when the row reads it.
-        let delegate_event = delegate_result(payload).and_then(|delegate| {
-            Self::tool_target(&loc, &payload.tool_call_id)
-                .ok()
-                .map(|target| {
-                    checked_server_event(
-                        created,
-                        ServerChange::Other,
-                        Some(Self::content_update(
-                            session,
-                            event,
-                            &loc.message.clone(),
-                            ConversationChange::ToolDelegate { target, delegate },
-                        )),
-                    )
-                })
-        });
         let progress = match (delegate_event, progress) {
             (Some(delegate_event), Some(progress)) => {
                 self.pending.push_back(progress);
@@ -3466,7 +3480,11 @@ impl LiveTranslator {
                 created,
                 self.turn_diff(session, &payload.ui.body_kind, &payload.ui.body)
                     .unwrap_or(ServerChange::ToolFinished { session: sid }),
-                Some(Self::content_update(session, event, &message, change)),
+                Some(update_for(
+                    &message,
+                    change,
+                    !has_children && progress.is_none(),
+                )),
             ),
             Err(_) => checked_server_event(created, ServerChange::Other, None),
         };
@@ -4460,6 +4478,70 @@ mod tests {
             content_change(&queued[0]),
             ConversationChange::ToolSucceeded { .. }
         ));
+    }
+
+    #[test]
+    fn live_tool_result_file_changes_settle_in_the_real_store() {
+        let key = session();
+        let mut translator = LiveTranslator::default();
+        let mut events = vec![translator.translate(&key, &assistant_with_execute())];
+        events.extend(translator.take_pending());
+        let mut result = tool_result(4, false, "edited a.txt");
+        result.payload = serde_json::json!({
+            "tool_call_id": "call_1",
+            "name": "execute",
+            "content": "edited a.txt",
+            "is_error": false,
+            "synthetic": false,
+            "duration_ms": 3,
+            "ui": {
+                "summary": "edited a.txt (+1 -1)", "body_kind": "diff", "body": "",
+                "diff": [{
+                    "path": "a.txt", "status": "modified", "old_path": null,
+                    "binary": false, "additions": 1, "deletions": 1,
+                    "hunks": [{
+                        "old_start": 2, "old_lines": 1, "new_start": 2, "new_lines": 1,
+                        "lines": [
+                            {"kind": "deleted", "text": "b", "old_lineno": 2, "new_lineno": null},
+                            {"kind": "added", "text": "B", "old_lineno": null, "new_lineno": 2}
+                        ]
+                    }]
+                }]
+            }
+        });
+        events.push(translator.translate(&key, &result));
+        events.extend(translator.take_pending());
+
+        let mut store = conversations::ConversationStore::new(key.clone());
+        for event in &events {
+            let Some(content) = &event.content else {
+                continue;
+            };
+            let Ok(Some(conversation)) = &content.event else {
+                continue;
+            };
+            store
+                .apply_event(conversation)
+                .expect("conversation event applies to the store");
+        }
+        let item = ItemId::try_new(key.clone(), None, "msg_1").expect("item id");
+        let entry = store.message(&item).expect("assistant entry");
+        let EntryContent::Assistant(assistant) = &entry.content else {
+            panic!("assistant entry");
+        };
+        let tool = assistant
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .expect("tool call");
+        assert!(
+            matches!(tool.state, harness_api::ToolState::Completed { .. }),
+            "the settle must apply after the progress update: {:?}",
+            tool.state
+        );
     }
 
     #[test]

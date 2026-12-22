@@ -117,6 +117,7 @@ name = "backend-amaretto"
 version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
+ "conversations",
  "fake-amaretto",
  "harness-api",
  "identity",
