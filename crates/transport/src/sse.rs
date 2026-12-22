@@ -26,7 +26,6 @@ pub struct SseParser {
     buffer: Vec<u8>,
     event: Option<String>,
     id: Option<String>,
-    last_event_id: Option<String>,
     data: String,
     has_data: bool,
     max_buffer_bytes: usize,
@@ -41,7 +40,6 @@ impl SseParser {
             buffer: Vec::new(),
             event: None,
             id: None,
-            last_event_id: None,
             data: String::new(),
             has_data: false,
             max_buffer_bytes,
@@ -123,12 +121,6 @@ impl SseParser {
         Ok(events)
     }
 
-    /// The most recent event ID seen, retained across dispatches.
-    #[must_use]
-    pub fn last_event_id(&self) -> Option<&str> {
-        self.last_event_id.as_deref()
-    }
-
     fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
         if line.is_empty() {
             // Frame completion dispatches when the frame carried a data
@@ -162,7 +154,6 @@ impl SseParser {
             "event" => self.event = Some(value.to_string()),
             "id" => {
                 if !value.contains('\u{0}') {
-                    self.last_event_id = Some(value.to_string());
                     self.id = Some(value.to_string());
                 }
             }
@@ -361,13 +352,13 @@ mod tests {
     }
 
     #[test]
-    fn last_event_id_is_retained_across_dispatch() {
+    fn an_event_id_belongs_to_its_own_event() {
         let mut parser = SseParser::new(64 * 1024, 64 * 1024);
         let events = parser
             .push(b"id: evt-42\ndata: first\n\ndata: second\n\n")
             .expect("parse events");
         assert_eq!(events[0].id.as_deref(), Some("evt-42"));
-        assert_eq!(parser.last_event_id(), Some("evt-42"));
+        assert_eq!(events[1].id, None);
     }
 
     #[test]

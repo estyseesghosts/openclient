@@ -2626,33 +2626,16 @@ impl OpenCodeClient {
 
     /// Subscribes to `/api/event`.
     ///
-    /// Events arriving during disconnection are lost. The caller reconciles
-    /// after every reconnect or overflow.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransportError`] when the event subscription cannot be opened, as described for
-    /// [`OpenCodeClient::event_stream_after`].
-    pub async fn event_stream(&self) -> Result<EventStream, TransportError> {
-        self.event_stream_after(None).await
-    }
-
-    /// Subscribes to `/api/event`, resuming after `last_event_id` when one
-    /// is supplied: it is sent as the `Last-Event-ID` header so a server
-    /// that honours resume can replay from that point. [`EventStream::last_event_id`]
-    /// supplies the value from a previous stream. A server that ignores the
-    /// header simply starts live, as with [`Self::event_stream`], and the
-    /// caller still reconciles after reconnecting.
+    /// Events arriving during disconnection are lost, because OpenCode
+    /// neither sends SSE ids nor reads `Last-Event-ID`. The caller
+    /// reconciles after every reconnect or overflow.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError`] when the subscribe operation is missing from the inventory or its
-    /// URL cannot be built, the resume id is not a valid header value, the connection fails or does
-    /// not respond within the request timeout, or the server returns a non-success status.
-    pub async fn event_stream_after(
-        &self,
-        last_event_id: Option<&str>,
-    ) -> Result<EventStream, TransportError> {
+    /// URL cannot be built, the connection fails or does not respond within the request timeout, or
+    /// the server returns a non-success status.
+    pub async fn event_stream(&self) -> Result<EventStream, TransportError> {
         let operation = Operation::find("event.subscribe").ok_or_else(|| {
             TransportError::decode("event.subscribe is missing from the operation inventory")
         })?;
@@ -2661,14 +2644,6 @@ impl OpenCodeClient {
             .request_url(operation.path, &[], &[])
             .map_err(|error| TransportError::decode(error.to_string()))?;
         let mut request = self.http.get(url);
-        if let Some(last_event_id) = last_event_id.filter(|id| !id.is_empty()) {
-            let value = reqwest::header::HeaderValue::from_str(last_event_id)
-                .map_err(|_| TransportError::decode("last event id is not a valid header value"))?;
-            request = request.header(
-                reqwest::header::HeaderName::from_static("last-event-id"),
-                value,
-            );
-        }
         if let Some(credential) = &self.credential {
             request = credential.apply(request);
         }
@@ -2929,15 +2904,6 @@ impl<T> SseStream<T> {
     #[must_use]
     pub const fn epoch(&self) -> ConnectionEpoch {
         self.epoch
-    }
-
-    /// The most recent SSE `id:` seen on this stream, retained across
-    /// dispatches. A caller reconnecting through
-    /// [`OpenCodeClient::event_stream_after`] can pass it back as the
-    /// `Last-Event-ID` resume point.
-    #[must_use]
-    pub fn last_event_id(&self) -> Option<&str> {
-        self.parser.last_event_id()
     }
 
     /// Produces the next decoded event.
@@ -3591,71 +3557,6 @@ mod tests {
             .expect("terminal result present")
             .expect_err("same terminal failure kept");
         assert_eq!(repeated.message, failure.message);
-    }
-
-    #[tokio::test]
-    async fn last_event_id_is_exposed_and_sent_on_resume() {
-        use tokio::io::AsyncReadExt;
-        use tokio::io::AsyncWriteExt;
-
-        // A resume id that is not a header value fails before any network.
-        let client = client(ServerId::new(), ConnectionEpoch::INITIAL);
-        let Err(error) = client.event_stream_after(Some("evt\r\nInjected: 1")).await else {
-            panic!("newline in a resume id must be rejected");
-        };
-        assert_eq!(error.kind, ApiErrorKind::Decode);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let address = listener.local_addr().expect("loopback address");
-        let (request_tx, request_rx) = tokio::sync::oneshot::channel::<String>();
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buffer = [0_u8; 4096];
-                let read = socket.read(&mut buffer).await.unwrap_or(0);
-                drop(request_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned()));
-                let payload =
-                    "id: evt-42\ndata: {\"id\":\"evt_1\",\"type\":\"server.connected\",\"data\":{}}\n\n";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
-                    payload.len()
-                );
-                drop(socket.write_all(response.as_bytes()).await);
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
-        let endpoint = ServerEndpoint::parse(
-            &format!("http://{address}"),
-            crate::endpoint::TransportSecurity::AllowPlaintext,
-        )
-        .expect("endpoint");
-        let client = OpenCodeClient::new(
-            ServerId::new(),
-            ConnectionEpoch::INITIAL,
-            endpoint,
-            None,
-            ClientLimits::default(),
-        )
-        .expect("client");
-        let mut stream = client
-            .event_stream_after(Some("evt-41"))
-            .await
-            .expect("subscription opens");
-        let request = request_rx.await.expect("request captured");
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("last-event-id: evt-41"),
-            "resume header missing from request: {request}"
-        );
-        let envelope = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("event arrives")
-            .expect("event result")
-            .expect("event decodes");
-        assert_eq!(envelope.kind, "server.connected");
-        assert_eq!(stream.last_event_id(), Some("evt-42"));
     }
 
     #[tokio::test]
