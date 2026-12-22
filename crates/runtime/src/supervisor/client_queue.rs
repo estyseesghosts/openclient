@@ -8,7 +8,6 @@
 //! it. Servers with their own queue are untouched.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use harness_api::BackendError;
@@ -46,8 +45,14 @@ pub(super) struct ClientQueues {
     /// Sessions with a dispatch task running, by request id, so a dead
     /// task's dispatch can be reaped by identity.
     sending: HashMap<SessionKey, super::RequestId>,
-    /// Sessions whose last dispatch has not seen its turn end.
-    held: HashSet<SessionKey>,
+    /// Sessions whose last dispatch has not seen its turn end, and the
+    /// connection it was dispatched on. A hold from an earlier connection
+    /// cannot block a resumed queue on the new one.
+    held: HashMap<SessionKey, ConnectionEpoch>,
+    /// Sessions whose turn end already arrived as a terminal execution on
+    /// the current connection, so a trailing idle event does not end the
+    /// next dispatched turn a second time.
+    ended_turns: HashMap<SessionKey, ConnectionEpoch>,
 }
 
 impl ClientQueues {
@@ -79,6 +84,7 @@ impl ClientQueues {
         self.records.remove(session);
         self.armed.remove(session);
         self.held.remove(session);
+        self.ended_turns.remove(session);
         self.sending.remove(session);
     }
 
@@ -101,7 +107,7 @@ impl ClientQueues {
     #[cfg(test)]
     pub(super) fn arm_and_hold_for_test(&mut self, session: SessionKey, epoch: ConnectionEpoch) {
         self.armed.insert(session.clone(), epoch);
-        self.held.insert(session);
+        self.held.insert(session, epoch);
     }
 
     /// Test seam: whether the queue is armed (not paused/stopped).
@@ -113,7 +119,7 @@ impl ClientQueues {
     /// Test seam: whether a dispatch is still held awaiting its turn end.
     #[cfg(test)]
     pub(super) fn is_held_for_test(&self, session: &SessionKey) -> bool {
-        self.held.contains(session)
+        self.held.contains_key(session)
     }
 }
 
@@ -133,6 +139,7 @@ pub(super) enum QueueDone {
     },
     /// A dispatch attempt. `sent` is false when nothing was claimed.
     Dispatch {
+        epoch: ConnectionEpoch,
         sent: bool,
         /// Whether the harness accepted the prompt or a turn is running, so
         /// a turn end will follow.
@@ -352,7 +359,7 @@ impl Actor {
         let epoch = self.connection.epoch;
         if self.queues.armed.get(session) != Some(&epoch)
             || self.queues.sending.contains_key(session)
-            || self.queues.held.contains(session)
+            || self.queues.held.get(session) == Some(&epoch)
             || !self.queues_locally()
         {
             return;
@@ -387,7 +394,7 @@ impl Actor {
             return;
         };
         let target = OperationTarget::new(session.clone(), self.binding_for(session), epoch);
-        self.queues.held.insert(session.clone());
+        self.queues.held.insert(session.clone(), epoch);
         let id = self.next_request();
         self.queues.sending.insert(session.clone(), id);
         let key = session.clone();
@@ -419,6 +426,7 @@ impl Actor {
             Completion::Queue {
                 session: key,
                 done: Box::new(QueueDone::Dispatch {
+                    epoch,
                     sent,
                     turn_follows,
                     result,
@@ -457,12 +465,15 @@ impl Actor {
                 drop(reply.send(answer));
             }
             QueueDone::Dispatch {
+                epoch,
                 sent,
                 turn_follows,
                 result,
             } => {
                 self.queues.sending.remove(session);
-                if !sent || !turn_follows {
+                if (!sent || !turn_follows)
+                    && self.queues.held.get(session) == Some(&epoch)
+                {
                     self.queues.held.remove(session);
                 }
                 match result {
@@ -489,6 +500,26 @@ impl Actor {
 
     /// A turn ended. Only success lets the queue continue.
     pub(super) fn queue_turn_ended(&mut self, session: &SessionKey, stopped: Option<QueuePause>) {
+        self.queues
+            .ended_turns
+            .insert(session.clone(), self.connection.epoch);
+        self.finish_turn(session, stopped);
+    }
+
+    /// An idle event ends a turn only when no terminal execution already did.
+    ///
+    /// Harnesses that report both send the idle event right after the
+    /// execution event; the execution handler may already have dispatched
+    /// the next queued prompt, whose hold must survive that trailing idle.
+    pub(super) fn queue_session_idle(&mut self, session: &SessionKey) {
+        if self.queues.ended_turns.get(session) == Some(&self.connection.epoch) {
+            self.queues.ended_turns.remove(session);
+            return;
+        }
+        self.finish_turn(session, None);
+    }
+
+    fn finish_turn(&mut self, session: &SessionKey, stopped: Option<QueuePause>) {
         self.queues.held.remove(session);
         match stopped {
             Some(reason) => self.stop_queue(session, reason),

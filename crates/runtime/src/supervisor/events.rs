@@ -620,7 +620,7 @@ impl Actor {
                 let idle = SessionKey::new(self.config.server, session_id.clone());
                 self.live.forget(&idle);
                 self.settle_compaction_after_idle(&idle);
-                self.dispatch_queued(&idle);
+                self.queue_session_idle(&idle);
                 if self
                     .sessions
                     .active_key
