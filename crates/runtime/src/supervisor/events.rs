@@ -786,6 +786,17 @@ impl Actor {
                 let key = SessionKey::new(self.config.server, session.clone());
                 self.request_message_read(key, message.clone());
             }
+            // This session's messages changed without naming one message:
+            // refresh only its transcript, never the whole server state.
+            ServerChange::SessionMessagesStale { session } => {
+                let key = SessionKey::new(self.config.server, session.clone());
+                if self.conversation.view_for(&key).is_some() {
+                    self.request_history_tail(key);
+                } else {
+                    self.ledger.mark_dirty(&key);
+                }
+                self.publish();
+            }
             // Summary progress is kept on the session's compaction state. It
             // is not published yet: a new phase is the only visible change.
             ServerChange::CompactionProgress { session, text } => {
@@ -2197,6 +2208,43 @@ mod tests {
         let merged = actor.reconcile_session_list(vec![stale], ListCompleteness::Complete, 0);
         assert_eq!(merged[0].cost, Some(2.0));
         assert_eq!(merged[0].tokens.input, 20.0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_messages_stale_refreshes_only_that_session_transcript() {
+        let (mut actor, key, session, _completions, mut advisories, mut inputs) =
+            actor_with_channels();
+        let old = assistant_entry(&key, "msg_1", "old");
+        let (client, _message_calls, history_calls, _started) =
+            message_connection(&key, old, false, 100);
+        actor.connection.client = Some(client);
+        let epoch = actor.connection.epoch;
+        let binding = actor.binding_for(&key);
+        actor.conversation.ensure_resident(&key, epoch, binding);
+        let event = ServerEvent::new(
+            None,
+            ServerChange::SessionMessagesStale {
+                session: session.clone(),
+            },
+            None,
+        )
+        .expect("session messages event");
+        actor.apply_server_event(event, &mut inputs).await;
+        assert!(
+            !actor.sessions.refresh_pending,
+            "a durable tool call must not trigger a full server reload"
+        );
+        assert!(
+            actor.requests.history_tails.contains_key(&key),
+            "only the affected session's transcript is requested"
+        );
+        let tracked = advisories.recv().await.expect("history completion");
+        assert_eq!(
+            history_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the session transcript read ran"
+        );
+        drop(tracked);
     }
 
     #[tokio::test(flavor = "current_thread")]

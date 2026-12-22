@@ -340,6 +340,13 @@ pub enum ServerChange {
         /// The message to re-read.
         message: MessageId,
     },
+    /// A session's canonical messages changed without naming one message
+    /// (for example a durable tool call saved at start). Only that session's
+    /// transcript needs re-reading.
+    SessionMessagesStale {
+        /// Owning session.
+        session: SessionId,
+    },
     /// Summary text of a running compaction, streamed ephemerally. It is
     /// progress only; the committed result arrives as `CompactionEnded`.
     CompactionProgress {

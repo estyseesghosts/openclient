@@ -483,6 +483,13 @@ fn change(event: DecodedEvent) -> ServerChange {
             session: session_id,
             message: message_id,
         },
+        // A durable tool call saved at start changes only that session's
+        // messages, so only its transcript is refreshed.
+        DecodedEvent::SessionChanged { session_id, kind } if kind == "session.tool.durable" => {
+            ServerChange::SessionMessagesStale {
+                session: session_id,
+            }
+        }
         // Pinned session-scoped changes applied elsewhere (fork,
         // synthetic message, permissions, ...): reload re-reads the
         // session so they appear live rather than on the next refresh.
@@ -989,6 +996,18 @@ mod audit_regressions {
                 "{kind} must reload its session instead of decoding to Unknown"
             );
         }
+        let event = feed_one(
+            &mut t,
+            "session.tool.durable",
+            &json!({"sessionID": "ses_1"}),
+        );
+        assert_eq!(
+            event.change,
+            ServerChange::SessionMessagesStale {
+                session: identity::SessionId::try_new("ses_1").expect("test id is valid"),
+            },
+            "a durable tool call refreshes only that session's messages"
+        );
     }
 
     #[test]
